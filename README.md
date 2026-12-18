@@ -68,4 +68,4 @@ The server and client take a TOML config path as their first argument (`jumar-se
 
 ## License
 
-[MIT](LICENSE) © BIT Emgineering GmbH
+[MIT](LICENSE) © BIT Engineering GmbH
