@@ -3,7 +3,7 @@
 ## Components
 
 **jumar server (edge)** — runs on a host with a public IP (or inside a VPN):
-- Terminates TLS on :443 using one or more wildcard certificates, selected by SNI (MVP: manually provisioned files; ACME DNS-01 is roadmap slice 3)
+- Terminates TLS on :443 using one or more wildcard certificates, selected by SNI — each is either a manually provisioned PEM file or obtained automatically via ACME DNS-01 (hook command publishes the TXT record; certs are cached on disk and renewed before expiry)
 - Accepts outbound control connections from clients
 - Keeps an in-memory routing table: hostname → client
 - Authorizes each registration against the client's `allowed_hostnames` grants (exact host or single-level wildcard)

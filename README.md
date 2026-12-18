@@ -2,7 +2,7 @@
 
 Lightweight self-hosted reverse tunnel with automatic wildcard TLS — clients dial out and register their hostnames at runtime.
 
-**Status: working MVP.** The tunnel, multi-client routing, per-client authorization, and multi-certificate TLS termination are implemented and covered by a local Docker e2e suite (`tests/e2e/run.sh`). ACME automation is the remaining roadmap item — see the [Roadmap](docs/ROADMAP.md).
+**Status: working MVP.** The tunnel, multi-client routing, per-client authorization, multi-certificate TLS termination, and ACME DNS-01 issuance with renewal are implemented and covered by a local Docker e2e suite (`tests/e2e/run.sh`, including a Pebble-based ACME phase). See the [Roadmap](docs/ROADMAP.md) for what's next.
 
 ## Why
 
