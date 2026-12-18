@@ -1007,6 +1007,22 @@ async fn main() {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
 
     println!("listening.");
+
+    // #25: graceful shutdown on SIGTERM/SIGINT — docker stop should not
+    // wait out the SIGKILL grace period. Exiting directly is fine: the
+    // routing table is in-memory and clients re-register on reconnect.
+    #[cfg(unix)]
+    tokio::spawn(async {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("cannot install SIGTERM handler");
+        let mut int = signal(SignalKind::interrupt()).expect("cannot install SIGINT handler");
+        tokio::select! {
+            _ = term.recv() => eprintln!("SIGTERM received, shutting down"),
+            _ = int.recv() => eprintln!("SIGINT received, shutting down"),
+        }
+        std::process::exit(0);
+    });
+
     loop {
         match https_listener.accept().await {
             Ok((stream, peer_addr)) => {
