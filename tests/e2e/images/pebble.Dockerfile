@@ -1,7 +1,10 @@
 # Builds Pebble (ACME test server) from source — ghcr.io is not reachable
 # from every environment, so we build from the GitHub repo instead.
+# Pinned to a fixed commit (#28) so the e2e run stays reproducible.
 FROM golang:1.26-bookworm AS build
-RUN git clone --depth 1 https://github.com/letsencrypt/pebble.git /src
+RUN git init /src && git -C /src remote add origin https://github.com/letsencrypt/pebble.git \
+    && git -C /src fetch --depth 1 origin e06fce8a9af1e101bbad86ee22601bdac30377e5 \
+    && git -C /src checkout FETCH_HEAD
 WORKDIR /src
 RUN go build -o /out/pebble ./cmd/pebble \
     && go build -o /out/pebble-challtestsrv ./cmd/pebble-challtestsrv
