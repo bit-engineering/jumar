@@ -1,53 +1,69 @@
-# Registration Protocol
+# Registration & tunneling protocol
 
-Status: design draft, not implemented.
+Status: implemented; e2e-covered in `tests/e2e/run.sh`.
 
 ## Transport
 
-- TCP, one control connection per client
-- Messages: length-prefixed JSON (u32 big-endian length prefix, then UTF-8 JSON)
-- Chosen for simplicity and debuggability over compactness (KISS)
+- Everything runs on the server's **HTTPS port (:443)** — there is no separate
+  control port. TLS is terminated by the server (one or more wildcard
+  certificates, selected by SNI).
+- HTTP/1.1 only (ALPN `http/1.1`).
 
-## Handshake
+## Control channel (client → server)
+
+The reserved `control_hostname` (e.g. `jumar.example.com`, covered by a
+wildcard certificate) is pre-seeded in the server's routing table with an
+internal pseudo-owner, so clients can never register it (`conflict`).
+A request to it performs the control handshake:
 
 ```
-client → server : { "type": "hello", "client_id": "...", "token": "..." }
-server → client : { "type": "hello_ack" }
-                 — or, on failure: { "type": "error", "reason": "auth_failed" } then close
-client → server : { "type": "register", "hostnames": ["toolb.example.com"] }
-server → client : { "type": "registered", "accepted": ["toolb.example.com"], "rejected": [] }
+client →  GET / HTTP/1.1
+          Host: jumar.example.com
+          Authorization: Bearer <token>
+          X-Jumar-Client: <client-chosen ownership label>
+          X-Jumar-Route: toolb.example.com        (repeatable)
+          Connection: Upgrade
+          Upgrade: jumar-control-v1
+
+server →  401 Unauthorized + WWW-Authenticate: Bearer   (bad/unknown token;
+                                                       connection never upgrades)
+   or     101 Switching Protocols
+          Upgrade: jumar-control-v1
+          X-Jumar-Accepted: toolb.example.com
+          X-Jumar-Rejected: evil.example.com:not_authorized
 ```
 
-Each stream the server opens for an incoming request starts with one
-length-prefixed hostname frame, then carries raw HTTP/1.1 bytes in both
-directions.
+After the `101`, the TLS connection becomes the **data plane**: a yamux
+multiplexed connection. The server opens one stream per incoming request;
+clients never open streams.
 
-The two messages are deliberately separate:
+## Authentication & authorization
 
-- **`hello` authenticates.** On an unauthenticated connection it is the only valid message; anything else is rejected and the connection is closed. A bad token fails here, before any route state is touched — the natural place for auth-failure handling and rate limiting.
-- **`register` declares hostnames.** It is a standalone message so a client can re-register on a live connection (service added or removed) without re-sending its token.
-
-The local backend address is never sent to the server. The server's routing table is hostname → client only; the hostname → local backend mapping lives in the client's own configuration.
+- Server config holds **auth rules only** — no per-client entries, so new
+  stacks join with just a token (zero server reconfiguration):
+  `[[auth]] token = "..." allowed_hostnames = ["*.example.com", ...]`
+- Auth = the Bearer token, compared in constant time against all rules.
+  A token may appear in multiple rules only with identical grants.
+- `allowed_hostnames` grants are exact hosts or single-level wildcards
+  (`*.example.com` covers `toolb.example.com` but neither the apex nor
+  deeper subdomains).
+- Route registration checks, in order: `invalid_hostname`, `not_authorized`,
+  `conflict` (owned by a different client label).
 
 ## Tunneling
 
-After registration, the same connection multiplexes request streams. Each stream open carries the route hostname; the client looks the hostname up in its own config and speaks plain HTTP to the corresponding local backend.
+Each stream the server opens for an incoming request starts with one
+length-prefixed frame (u32 big-endian length + UTF-8 JSON string) carrying
+the route hostname, followed by the raw HTTP/1.1 request bytes; the client
+pipes the stream to the matching local backend and the response flows back
+on the same stream. The local backend address never leaves the client.
 
-## Conflict and authorization rules
+## Conflict & reconnect rules
 
-- A hostname may only be registered by the client that currently owns it (ownership bound to the authenticated client identity); a different client gets `reason: "conflict"`
-- A hostname outside the client's `allowed_hostnames` grants gets `reason: "not_authorized"`
-- Malformed hostnames get `reason: "invalid_hostname"`
-- A client re-registering a hostname it owns replaces its routing entry atomically
-- Reconnect: a client's new connection replaces its previous connection and routes (last connection wins per client)
-- Server restart: routing table is empty; clients reconnect with backoff and re-register
-
-## Authentication
-
-- Static pre-shared token per client (config file in the stack), compared in constant time
-- Each client credential carries `allowed_hostnames`: exact hosts (`toolb.example.com`) or single-level wildcards (`*.example.com`, which does not cover the apex or deeper subdomains)
-- No mTLS, no rotation, no PKI in the MVP
-
-## Versioning
-
-Messages carry no explicit version field in the MVP; the protocol is versioned by the server's minor version until it stabilizes. A `protocol_version` field is added before any public release.
+- Ownership is bound to the client-chosen `X-Jumar-Client` label: a new
+  connection with the same label replaces that label's routes (last wins
+  per owner); a different label registering an owned host gets `conflict`.
+- Server restart: routing table is empty except the control entry; clients
+  reconnect with backoff and re-register.
+- Graceful re-registration (soft-drain of the old connection) is tracked
+  as a GitHub issue.

@@ -22,9 +22,10 @@ jumar is only for **HTTP(S) traffic**. Mail, raw TCP, and any other non-HTTP pro
 Internet :443
    │
 jumar server (wildcard TLS, ACME DNS-01)
+   │  control channel: jumar.example.com (HTTP Upgrade + Bearer token)
    │  routes per Host header to the client that registered it
    │
-jumar clients (one per Docker stack, outbound connection)
+jumar clients (one per Docker stack, outbound TLS connection to :443)
    │
 local services
 ```

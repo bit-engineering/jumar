@@ -4,22 +4,22 @@
 
 **jumar server (edge)** — runs on a host with a public IP (or inside a VPN):
 - Terminates TLS on :443 using one or more wildcard certificates, selected by SNI — each is either a manually provisioned PEM file or obtained automatically via ACME DNS-01 (hook command publishes the TXT record; certs are cached on disk and renewed before expiry)
-- Accepts outbound control connections from clients
-- Keeps an in-memory routing table: hostname → client
-- Authorizes each registration against the client's `allowed_hostnames` grants (exact host or single-level wildcard)
+- Keeps an in-memory routing table: hostname → destination. The reserved `control_hostname` is pre-seeded with an internal destination for the control channel; all other entries point at clients
+- Control channel lives on :443 via HTTP Upgrade (Bearer token + route headers) — no separate control port
+- Authorizes each registration against the `[[auth]]` rules' `allowed_hostnames` grants (exact host or single-level wildcard)
 - Forwards incoming HTTP requests to the client that registered the hostname
 
 **jumar client (agent)** — runs once per Docker stack (or per host):
-- Dials out to the server (no inbound ports required)
-- Declares the hostnames it serves; the hostname → local backend mapping stays in the client's own config
+- Dials out to the server's :443 (no inbound ports required)
+- Authenticates with its bearer token and declares the hostnames it serves; the hostname → local backend mapping stays in the client's own config
 - Forwards tunneled requests to local containers
 
 ## Request flow
 
-1. Client connects to the server and authenticates with a pre-shared token
+1. Client connects to the server's :443 with TLS and performs the control handshake (Upgrade + Bearer + `X-Jumar-Route` headers)
 2. Client registers the hostnames it serves (e.g. `toolb.example.com`); the mapping to its local backend (`127.0.0.1:3000`) stays on the client
 3. Incoming request to :443 → server terminates TLS, reads the Host header
-4. Server looks up the routing table and forwards the request over the client's connection
+4. Server looks up the routing table and forwards the request over the client's yamux connection
 5. Client forwards to the local backend
 
 ## Deployment contexts
