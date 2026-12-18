@@ -5,6 +5,8 @@
 //! table (hostname → client) and forwards HTTP requests over the client's
 //! multiplexed connection. See docs/ARCHITECTURE.md and docs/PROTOCOL.md.
 
+mod acme;
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
@@ -13,6 +15,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify};
+use std::sync::RwLock;
 
 use jumar_common::{
     host_from_header, host_matches, is_authorized, is_valid_hostname, normalize_hostname,
@@ -61,15 +64,23 @@ struct Shared {
 // TLS: certificate selection by SNI
 // ---------------------------------------------------------------------------
 
+/// One swappable certificate slot: the ACME renewal task replaces the key
+/// in place when a renewal succeeds.
+#[derive(Debug)]
+struct CertSlot {
+    zone: String,
+    key: Arc<RwLock<Arc<CertifiedKey>>>,
+}
+
 #[derive(Debug)]
 struct SniResolver {
-    /// (zone pattern, certified key) pairs; first entry is the default.
-    certs: Vec<(String, Arc<CertifiedKey>)>,
+    /// Certificate slots; first entry is the default.
+    slots: Vec<CertSlot>,
 }
 
 impl SniResolver {
-    fn new(certs: Vec<(String, Arc<CertifiedKey>)>) -> Self {
-        Self { certs }
+    fn new(slots: Vec<CertSlot>) -> Self {
+        Self { slots }
     }
 }
 
@@ -77,13 +88,13 @@ impl ResolvesServerCert for SniResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let sni = client_hello.server_name()?;
         let name = normalize_hostname(sni);
-        for (zone, key) in &self.certs {
-            if host_matches(zone, &name) {
-                return Some(key.clone());
+        for slot in &self.slots {
+            if host_matches(&slot.zone, &name) {
+                return Some(slot.key.read().unwrap().clone());
             }
         }
         // No SNI or no matching zone: serve the default (first) certificate.
-        self.certs.first().map(|(_, key)| key.clone())
+        self.slots.first().map(|s| s.key.read().unwrap().clone())
     }
 }
 
@@ -111,15 +122,37 @@ fn load_certified_key(cert_file: &str, key_file: &str) -> std::io::Result<Arc<Ce
     Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
 }
 
-fn build_tls_config(config: &ServerConfig) -> std::io::Result<RustlsConfig> {
-    let mut certs = Vec::new();
+async fn build_tls_config(config: &ServerConfig) -> std::io::Result<RustlsConfig> {
+    let mut slots = Vec::new();
     for c in &config.certificates {
         validate_pattern(&c.zone).map_err(|e| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("zone: {e}"))
         })?;
-        certs.push((c.zone.clone(), load_certified_key(&c.cert_file, &c.key_file)?));
+        let key: Arc<RwLock<Arc<CertifiedKey>>> = match (&c.cert_file, &c.key_file, &c.acme) {
+            (Some(cf), Some(kf), None) => Arc::new(RwLock::new(load_certified_key(cf, kf)?)),
+            (None, None, Some(acme_cfg)) => {
+                let (certs, key) = acme::load_or_issue(acme_cfg, &c.zone).await?;
+                let ck = acme::certified_key(certs, key)?;
+                let slot = Arc::new(RwLock::new(ck));
+                acme::spawn_renewal(acme_cfg.clone(), c.zone.clone(), slot.clone());
+                slot
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "certificate {}: set exactly one of cert_file/key_file or acme",
+                        c.zone
+                    ),
+                ))
+            }
+        };
+        slots.push(CertSlot {
+            zone: c.zone.clone(),
+            key,
+        });
     }
-    if certs.is_empty() {
+    if slots.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "no certificates configured",
@@ -131,7 +164,7 @@ fn build_tls_config(config: &ServerConfig) -> std::io::Result<RustlsConfig> {
         .with_safe_default_protocol_versions()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(SniResolver::new(certs)));
+        .with_cert_resolver(Arc::new(SniResolver::new(slots)));
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(tls)
 }
@@ -429,13 +462,28 @@ async fn main() {
         std::process::exit(1);
     }
 
-    let tls_config = match build_tls_config(&config) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("cannot load certificates: {e}");
-            std::process::exit(1);
+    // instant-acme's HTTP client needs a process-level CryptoProvider.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    // ACME issuance can fail transiently (CA not reachable yet at startup);
+    // retry with backoff before giving up.
+    let mut tls_config = None;
+    let mut wait = Duration::from_secs(2);
+    for attempt in 1..=30 {
+        match build_tls_config(&config).await {
+            Ok(c) => {
+                tls_config = Some(c);
+                break;
+            }
+            Err(e) => {
+                eprintln!("cannot load certificates (attempt {attempt}/30): {e}");
+                tokio::time::sleep(wait).await;
+                wait = std::cmp::min(wait * 2, Duration::from_secs(60));
+            }
         }
-    };
+    }
+    let tls_config = tls_config.unwrap_or_else(|| std::process::exit(1));
 
     let shared = Arc::new(Shared {
         routes: Mutex::new(HashMap::new()),
@@ -451,7 +499,12 @@ async fn main() {
     println!("  https    : {}", config.https_addr);
     println!("  control  : {}", config.control_addr);
     for c in &config.certificates {
-        println!("  cert     : {} ({})", c.zone, c.cert_file);
+        let source = match (&c.cert_file, &c.acme) {
+            (Some(f), _) => f.clone(),
+            (None, Some(_)) => "acme".to_string(),
+            _ => "?".to_string(),
+        };
+        println!("  cert     : {} ({})", c.zone, source);
     }
     println!("  clients  : {}", config.clients.len());
 
