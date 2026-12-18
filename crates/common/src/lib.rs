@@ -121,11 +121,37 @@ pub struct RouteConfig {
     pub hostname: String,
     /// Local backend, e.g. "127.0.0.1:3000".
     pub backend: String,
+    /// Prepend a PROXY protocol v1 line (with the visitor address from the
+    /// stream frame) to the backend connection. Default false — backends
+    /// that don't expect it would reject the line with 400.
+    #[serde(default)]
+    pub proxy_protocol: bool,
 }
 
 // ---------------------------------------------------------------------------
 // Stream framing (see docs/PROTOCOL.md)
 // ---------------------------------------------------------------------------
+
+/// Control protocol version negotiated via the HTTP Upgrade header.
+/// v1: stream-open frame is a plain hostname string (no visitor metadata).
+/// v2: stream-open frame is a [`StreamHello`] object with the visitor address.
+pub const CONTROL_PROTOCOL_V1: &str = "jumar-control-v1";
+pub const CONTROL_PROTOCOL_V2: &str = "jumar-control-v2";
+
+/// Frame the server sends first on every request stream (protocol v2):
+/// the route hostname plus the visitor's address as seen by the edge.
+/// The visitor address is server-authoritative (TLS peer), never
+/// client-supplied — it feeds PROXY protocol / X-Forwarded-For at the client.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct StreamHello {
+    pub hostname: String,
+    /// Visitor address as "ip:port" (IPv6 bracketed), e.g. "203.0.113.7:51234".
+    pub peer: String,
+}
+
+/// Frame the server sends first on every request stream (protocol v1):
+/// just the route hostname. Kept for rolling upgrades from 0.1.x clients.
+pub type StreamHelloV1 = String;
 
 /// Maximum accepted frame size (1 MiB) — the per-stream hostname header is tiny.
 pub const MAX_FRAME_LEN: u32 = 1 << 20;
@@ -331,5 +357,14 @@ mod tests {
         write_frame(&mut buf, &"toolb.example.com".to_string()).await.unwrap();
         let back: String = read_frame(&mut &buf[..]).await.unwrap();
         assert_eq!(back, "toolb.example.com");
+
+        let hello = StreamHello {
+            hostname: "toolb.example.com".to_string(),
+            peer: "203.0.113.7:51234".to_string(),
+        };
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &hello).await.unwrap();
+        let back: StreamHello = read_frame(&mut &buf[..]).await.unwrap();
+        assert_eq!(back, hello);
     }
 }
