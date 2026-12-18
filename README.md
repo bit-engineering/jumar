@@ -1,5 +1,7 @@
 # jumar
 
+[![CI](https://github.com/bit-engineering/jumar/actions/workflows/ci.yml/badge.svg)](https://github.com/bit-engineering/jumar/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 Lightweight self-hosted reverse tunnel with automatic wildcard TLS — clients dial out and register their hostnames at runtime.
 
 **Status: working MVP.** The tunnel, multi-client routing, per-client authorization, multi-certificate TLS termination, and ACME DNS-01 issuance with renewal are implemented and covered by a local Docker e2e suite (`tests/e2e/run.sh`, including a Pebble-based ACME phase). See the [Roadmap](docs/ROADMAP.md) for what's next.
@@ -14,7 +16,7 @@ jumar connects services running behind NAT (e.g. Docker stacks) to the internet 
 
 ## Scope
 
-jumar is only for **HTTP(S) traffic**. Mail, raw TCP, and any other non-HTTP protocol are out of scope by design — see [Architecture](docs/ARCHITECTURE.md).
+jumar is only for **HTTP(S) traffic** (HTTP/1.1; no HTTP/2). Mail, raw TCP, and any other non-HTTP protocol are out of scope by design — see [Architecture](docs/ARCHITECTURE.md).
 
 ## How it works
 

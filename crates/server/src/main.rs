@@ -190,8 +190,15 @@ fn validate_config(config: &ServerConfig) -> Result<(), String> {
     if config.certificates.is_empty() {
         return Err("at least one [[certificates]] entry is required".into());
     }
+    let mut zones = std::collections::HashSet::new();
     for c in &config.certificates {
         validate_pattern(&c.zone)?;
+        // With single-level wildcard semantics, two distinct zones can only
+        // overlap by being identical — reject duplicate zones (SNI picks
+        // the first match, so duplicates would silently shadow).
+        if !zones.insert(normalize_hostname(&c.zone)) {
+            return Err(format!("duplicate certificate zone {:?}", c.zone));
+        }
     }
     let control = normalize_hostname(&config.control_hostname);
     if !is_valid_hostname(&control) {
