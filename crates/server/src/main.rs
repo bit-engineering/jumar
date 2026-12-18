@@ -495,7 +495,10 @@ async fn handle_control(
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
 ) {
-    let peer = tls.get_ref().0.peer_addr().ok().map(|a| a.to_string()).unwrap_or_default();
+    // #16: canonicalize (::ffff:a.b.c.d → a.b.c.d) so IPv4 visitors on a
+    // dual-stack listener appear as plain IPv4 — in logs and in the
+    // StreamHello frame's visitor address.
+    let peer = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port()).to_string();
     let ip = peer_addr.ip();
 
     // #3: per-IP handshake rate limit, before any auth work.
@@ -770,7 +773,10 @@ async fn handle_https(
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
 ) {
-    let peer = tls.get_ref().0.peer_addr().ok().map(|a| a.to_string()).unwrap_or_default();
+    // #16: canonicalize (::ffff:a.b.c.d → a.b.c.d) so IPv4 visitors on a
+    // dual-stack listener appear as plain IPv4 — in logs and in the
+    // StreamHello frame's visitor address.
+    let peer = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port()).to_string();
 
     // Read until the end of the HTTP request headers, then route by Host.
     // #13: the per-read timeout is bounded by one total deadline, so a
