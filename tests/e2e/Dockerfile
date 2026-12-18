@@ -2,6 +2,7 @@
 FROM rust:1-bookworm AS build
 WORKDIR /app
 COPY Cargo.toml ./Cargo.toml
+COPY Cargo.lock ./Cargo.lock
 COPY crates ./crates
 RUN cargo build --release --workspace
 
