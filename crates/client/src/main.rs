@@ -157,6 +157,10 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
             eprintln!("server rejected the token (401)");
             return false;
         }
+        Some(400) | Some(403) => {
+            eprintln!("server refused the control connection ({status:?}), rejected: {}", header("x-jumar-rejected").unwrap_or_default());
+            return false;
+        }
         other => {
             eprintln!("unexpected handshake status {other:?}");
             return false;

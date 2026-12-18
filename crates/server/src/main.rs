@@ -305,6 +305,7 @@ async fn handle_control(
     let client_id = client_id.to_string();
 
     // Register the requested routes.
+    let route_count = routes.len();
     let mut accepted: Vec<String> = Vec::new();
     let mut rejected: Vec<String> = Vec::new();
     {
@@ -323,6 +324,24 @@ async fn handle_control(
                 accepted.push(host);
             }
         }
+    }
+
+    // No acceptable routes → fail the handshake instead of upgrading into a
+    // dead tunnel: 400 if no routes were requested, 403 if all were rejected.
+    if accepted.is_empty() {
+        let (code, _reason) = if route_count == 0 {
+            ("400 Bad Request", "no X-Jumar-Route headers")
+        } else {
+            ("403 Forbidden", "all routes rejected")
+        };
+        let mut resp = format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: close\r\n");
+        if !rejected.is_empty() {
+            resp.push_str(&format!("X-Jumar-Rejected: {}\r\n", rejected.join(", ")));
+        }
+        resp.push_str("\r\n");
+        let _ = tls.write_all(resp.as_bytes()).await;
+        eprintln!("control {peer}: {client_id:?} rejected all routes ({code}): {rejected:?}");
+        return;
     }
 
     // Answer 101 with the per-route result headers.

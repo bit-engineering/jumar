@@ -27,6 +27,9 @@ client →  GET / HTTP/1.1
 
 server →  401 Unauthorized + WWW-Authenticate: Bearer   (bad/unknown token;
                                                        connection never upgrades)
+   or     400 Bad Request / 403 Forbidden + X-Jumar-Rejected  (no routes requested,
+                                                       or all routes rejected —
+                                                       no upgrade into a dead tunnel)
    or     101 Switching Protocols
           Upgrade: jumar-control-v1
           X-Jumar-Accepted: toolb.example.com
