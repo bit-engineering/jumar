@@ -25,19 +25,31 @@ client →  GET / HTTP/1.1
           X-Jumar-Client: <client-chosen ownership label>
           X-Jumar-Route: toolb.example.com        (repeatable)
           Connection: Upgrade
-          Upgrade: jumar-control-v1
+          Upgrade: jumar-control-v2
 
 server →  401 Unauthorized + WWW-Authenticate: Bearer   (bad/unknown token;
                                                        connection never upgrades)
    or     400 Bad Request                                 (missing/invalid X-Jumar-Client,
-                                                       or no X-Jumar-Route headers)
+                                                       no X-Jumar-Route headers, or
+                                                       unsupported Upgrade version)
    or     403 Forbidden + X-Jumar-Rejected              (all routes rejected —
                                                        no upgrade into a dead tunnel)
    or     101 Switching Protocols
-          Upgrade: jumar-control-v1
+          Upgrade: jumar-control-v2                      (echoes the negotiated version)
           X-Jumar-Accepted: toolb.example.com
           X-Jumar-Rejected: evil.example.com:not_authorized
 ```
+
+**Protocol versions.** The `Upgrade` header negotiates the stream-frame
+format so servers and clients can be upgraded independently:
+
+- `jumar-control-v2` (current): stream-open frames are `StreamHello`
+  objects carrying the visitor address (see *Tunneling*).
+- `jumar-control-v1` (0.1.x): legacy hostname-only frames. The server
+  still accepts v1 handshakes and serves v1 frames, so 0.1.x clients keep
+  working against a new server. A v2 client refuses a server that does not
+  echo `jumar-control-v2` in the `101` (upgrade the server first).
+- Any other `Upgrade` value gets `400`, no upgrade.
 
 After the `101`, the TLS connection becomes the **data plane**: a yamux
 multiplexed connection. The server opens one stream per incoming request;
@@ -59,10 +71,40 @@ clients never open streams.
 ## Tunneling
 
 Each stream the server opens for an incoming request starts with one
-length-prefixed frame (u32 big-endian length + UTF-8 JSON string) carrying
-the route hostname, followed by the raw HTTP/1.1 request bytes; the client
-pipes the stream to the matching local backend and the response flows back
-on the same stream. The local backend address never leaves the client.
+length-prefixed frame (u32 big-endian length + JSON), followed by the raw
+HTTP/1.1 request bytes; the client pipes the stream to the matching local
+backend and the response flows back on the same stream. The local backend
+address never leaves the client.
+
+- **v2 frame** — a `StreamHello` object:
+  `{"hostname": "toolb.example.com", "peer": "203.0.113.7:51234"}`.
+  `peer` is the visitor's address as observed by the server (the TLS peer
+  of the incoming connection) — server-authoritative, the visitor cannot
+  spoof it.
+- **v1 frame** — a plain JSON string with just the hostname (0.1.x
+  clients).
+
+### Visitor metadata (PROXY protocol, client-side opt-in)
+
+Backends often need the visitor's real IP (logs, fail2ban, rate limiting).
+Since the server pipes raw bytes and must stay simple, the visitor
+address is delivered in the v2 `StreamHello` frame and the **client**
+optionally prepends a PROXY protocol v1 line to the backend connection:
+
+```
+PROXY TCP4 203.0.113.7 192.0.2.10 51234 443\r\n
+```
+
+(source = visitor from the frame, destination = the edge address as
+connected by the client). This is **opt-in per route** in the client
+config — `proxy_protocol = true` — because the line breaks HTTP servers
+that do not expect it. Put a reverse proxy that speaks PROXY protocol in
+front of the backend (Caddy `listener_wrappers` `proxy_protocol`, nginx
+`proxy_protocol` on `listen`, HAProxy `accept-proxy`) and it translates
+the line into `X-Forwarded-For` & co. The proxy must only trust PROXY
+lines from the jumar client (its docker network), and it must overwrite —
+not append to — any `X-Forwarded-For` the visitor sent (Caddy ignores
+incoming XFF by default; verified by an e2e spoof test).
 
 ## Conflict & reconnect rules
 
