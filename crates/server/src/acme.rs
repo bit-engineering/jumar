@@ -1,4 +1,4 @@
-//! ACME DNS-01 certificate issuance, caching, and renewal (roadmap slice 3).
+//! ACME DNS-01 certificate issuance, caching, and renewal.
 //!
 //! DNS-01 is provider-agnostic: a configurable hook command publishes the
 //! TXT record (JUMAR_ACME_FQDN / JUMAR_ACME_VALUE environment variables),
@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-// (tokio AsyncWriteExt no longer needed; cache files are written synchronously)
 
 use instant_acme::{
     Account, AccountCredentials, ChallengeType, Identifier, NewAccount, NewOrder, OrderStatus,
@@ -21,6 +20,30 @@ use std::sync::RwLock;
 const DNS_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
 /// Renew at the later of: 30 days before expiry, or after 2/3 of the lifetime.
 const MAX_RENEW_BEFORE_EXPIRY: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// Write a cache file atomically (tmp + rename) so a crash can never leave
+/// a half-written cert/key pair; private files (keys, account) get 0600.
+#[cfg(unix)]
+fn write_cache_file(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    if private {
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    std::io::Write::write_all(&mut f, data)?;
+    drop(f);
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(not(unix))]
+fn write_cache_file(path: &Path, data: &[u8], _private: bool) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)
+}
 
 fn cache_paths(cache_dir: &str, zone: &str) -> (PathBuf, PathBuf, PathBuf) {
     let dir = Path::new(cache_dir);
@@ -135,9 +158,10 @@ async fn account(cfg: &AcmeConfig, acct_path: &Path) -> std::io::Result<Account>
     if let Some(dir) = acct_path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(
+    write_cache_file(
         acct_path,
-        serde_json::to_string(&creds).map_err(std::io::Error::other)?,
+        serde_json::to_string(&creds).map_err(std::io::Error::other)?.as_bytes(),
+        true,
     )?;
     Ok(account)
 }
@@ -241,8 +265,8 @@ async fn issue(
     if let Some(dir) = crt_path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(crt_path, &pem)?;
-    std::fs::write(key_path, key_pair.serialize_pem())?;
+    write_cache_file(crt_path, pem.as_bytes(), false)?;
+    write_cache_file(key_path, key_pair.serialize_pem().as_bytes(), true)?;
 
     eprintln!("acme: certificate for {zone} issued and cached");
     Ok((certs, key))
@@ -267,12 +291,16 @@ pub fn spawn_renewal(
     slot: Arc<RwLock<Arc<rustls::sign::CertifiedKey>>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        // Exponential backoff on failure (60s → 1h) so a broken DNS hook or
+        // CA outage doesn't hammer the CA's failed-validation rate limit.
+        let mut fail_backoff = Duration::from_secs(60);
         loop {
             match load_or_issue(&cfg, &zone).await {
                 Ok((certs, key)) => {
                     match certified_key(certs.clone(), key) {
                         Ok(ck) => {
                             *slot.write().unwrap() = ck;
+                            fail_backoff = Duration::from_secs(60);
                             let delay = certs
                                 .first()
                                 .map(renewal_delay)
@@ -281,14 +309,16 @@ pub fn spawn_renewal(
                             tokio::time::sleep(delay).await;
                         }
                         Err(e) => {
-                            eprintln!("acme: cannot install renewed cert for {zone}: {e}");
-                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            eprintln!("acme: cannot install renewed cert for {zone}: {e}; retrying in {fail_backoff:?}");
+                            tokio::time::sleep(fail_backoff).await;
+                            fail_backoff = (fail_backoff * 2).min(Duration::from_secs(3600));
                         }
                     }
                 }
                 Err(e) => {
-                    eprintln!("acme: issuance/renewal of {zone} failed: {e}; retrying in 60s");
-                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    eprintln!("acme: issuance/renewal of {zone} failed: {e}; retrying in {fail_backoff:?}");
+                    tokio::time::sleep(fail_backoff).await;
+                    fail_backoff = (fail_backoff * 2).min(Duration::from_secs(3600));
                 }
             }
         }

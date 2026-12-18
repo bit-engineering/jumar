@@ -50,7 +50,7 @@ pub struct CertificateConfig {
     pub cert_file: Option<String>,
     /// PEM private key file (manual source).
     pub key_file: Option<String>,
-    /// ACME DNS-01 source (roadmap slice 3).
+    /// ACME DNS-01 source.
     pub acme: Option<AcmeConfig>,
 }
 

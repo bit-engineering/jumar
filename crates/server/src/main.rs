@@ -135,8 +135,16 @@ fn load_certified_key(cert_file: &str, key_file: &str) -> std::io::Result<Arc<Ce
     Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
 }
 
-async fn build_tls_config(config: &ServerConfig) -> std::io::Result<RustlsConfig> {
+/// Pending renewal task: (acme config, zone, resolver slot). Spawned by main
+/// only after the TLS config builds successfully, so startup retries never
+/// spawn duplicate renewal tasks.
+type PendingRenewal = (jumar_common::AcmeConfig, String, Arc<RwLock<Arc<CertifiedKey>>>);
+
+async fn build_tls_config(
+    config: &ServerConfig,
+) -> std::io::Result<(RustlsConfig, Vec<PendingRenewal>)> {
     let mut slots = Vec::new();
+    let mut pending: Vec<PendingRenewal> = Vec::new();
     for c in &config.certificates {
         validate_pattern(&c.zone).map_err(|e| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("zone: {e}"))
@@ -147,7 +155,7 @@ async fn build_tls_config(config: &ServerConfig) -> std::io::Result<RustlsConfig
                 let (certs, key) = acme::load_or_issue(acme_cfg, &c.zone).await?;
                 let ck = acme::certified_key(certs, key)?;
                 let slot = Arc::new(RwLock::new(ck));
-                acme::spawn_renewal(acme_cfg.clone(), c.zone.clone(), slot.clone());
+                pending.push((acme_cfg.clone(), c.zone.clone(), slot.clone()));
                 slot
             }
             _ => {
@@ -179,7 +187,7 @@ async fn build_tls_config(config: &ServerConfig) -> std::io::Result<RustlsConfig
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(SniResolver::new(slots)));
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(tls)
+    Ok((tls, pending))
 }
 
 // ---------------------------------------------------------------------------
@@ -626,11 +634,13 @@ async fn main() {
     // ACME issuance can fail transiently (CA not reachable yet at startup);
     // retry with backoff before giving up.
     let mut tls_config = None;
+    let mut pending_renewals: Vec<PendingRenewal> = Vec::new();
     let mut wait = Duration::from_secs(2);
     for attempt in 1..=30 {
         match build_tls_config(&config).await {
-            Ok(c) => {
+            Ok((c, pending)) => {
                 tls_config = Some(c);
+                pending_renewals = pending;
                 break;
             }
             Err(e) => {
@@ -641,6 +651,10 @@ async fn main() {
         }
     }
     let tls_config = tls_config.unwrap_or_else(|| std::process::exit(1));
+    // Spawn renewal tasks exactly once, after startup succeeded.
+    for (acme_cfg, zone, slot) in pending_renewals {
+        acme::spawn_renewal(acme_cfg, zone, slot);
+    }
 
     let control = normalize_hostname(&config.control_hostname);
     let mut routes = HashMap::new();
