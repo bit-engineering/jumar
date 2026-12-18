@@ -12,6 +12,10 @@ jumar connects services running behind NAT (e.g. Docker stacks) to the internet 
 - **Zero server-side config changes.** Clients dial out and declare which hostnames they serve. Adding or removing a service — or moving an entire stack to different hardware — requires no changes on the server.
 - **Runs anywhere.** A client only needs outbound internet connectivity. A stack can be restored anywhere and re-attaches itself.
 
+## Scope
+
+jumar is only for **HTTP(S) traffic**. Mail, raw TCP, and any other non-HTTP protocol are out of scope by design — see [Architecture](docs/ARCHITECTURE.md).
+
 ## How it works
 
 ```

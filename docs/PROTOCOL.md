@@ -13,13 +13,20 @@ Status: design draft, not implemented.
 ```
 client → server : { "type": "hello", "client_id": "...", "token": "..." }
 server → client : { "type": "hello_ack" }
-client → server : { "type": "register", "routes": [ { "hostname": "toolb.example.com", "backend": "127.0.0.1:3000" } ] }
-server → client : { "type": "registered", "accepted": [...], "rejected": [...] }
+client → server : { "type": "register", "hostnames": ["toolb.example.com"] }
+server → client : { "type": "registered", "accepted": ["toolb.example.com"], "rejected": [] }
 ```
+
+The two messages are deliberately separate:
+
+- **`hello` authenticates.** On an unauthenticated connection it is the only valid message; anything else is rejected and the connection is closed. A bad token fails here, before any route state is touched — the natural place for auth-failure handling and rate limiting.
+- **`register` declares hostnames.** It is a standalone message so a client can re-register on a live connection (service added or removed) without re-sending its token.
+
+The local backend address is never sent to the server. The server's routing table is hostname → client only; the hostname → local backend mapping lives in the client's own configuration.
 
 ## Tunneling
 
-After registration, the same connection multiplexes request streams. Each stream open carries the route hostname; the client then speaks plain HTTP to its local backend.
+After registration, the same connection multiplexes request streams. Each stream open carries the route hostname; the client looks the hostname up in its own config and speaks plain HTTP to the corresponding local backend.
 
 ## Conflict rules
 

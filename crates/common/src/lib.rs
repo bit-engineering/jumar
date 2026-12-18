@@ -59,6 +59,9 @@ pub struct ClientConfig {
 }
 
 /// One route: a public hostname mapped to a local backend.
+///
+/// Client-side only — never sent over the wire. The server's routing table
+/// is hostname → client; the backend address stays in the client's config.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct RouteConfig {
@@ -82,7 +85,7 @@ pub enum ControlMessage {
     },
     HelloAck,
     Register {
-        routes: Vec<RouteConfig>,
+        hostnames: Vec<String>,
     },
     Registered {
         accepted: Vec<String>,
