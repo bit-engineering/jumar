@@ -604,7 +604,10 @@ async fn handle_control(
             // Last connection wins per owner: drop the previous connection
             // and its routes (owner None = control route never matches).
             if let Some(old) = conns.remove(&client_id) {
-                old.shutdown.notify_waiters();
+                // #23: notify_one stores a permit when no one is waiting,
+                // so the shutdown signal cannot be lost between the
+                // driver's select iterations (notify_waiters could be).
+                old.shutdown.notify_one();
             }
             routes_map.retain(|_, e| e.owner.as_deref() != Some(client_id.as_str()));
             conns.insert(
