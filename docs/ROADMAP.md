@@ -7,12 +7,12 @@ Guiding principles: KISS and YAGNI. Each slice must be independently useful befo
 1. **Throughput** — done: TLS termination with a manually provisioned wildcard certificate, one client, one hostname, HTTP end to end.
 2. **Multi-client** — done: routing table, multiple clients, registration protocol, reconnect with backoff, per-client authorization (`allowed_hostnames` with single-level wildcards), and multiple wildcard certificates selected by SNI.
 3. **ACME** — done: automatic wildcard certificates via DNS-01 (provider-agnostic hook command), disk cache, account reuse, renewal scheduling with live cert swap.
-4. **TCP passthrough:** additional ports for HTTP(S) (e.g. 8443), plain TCP forwarding with TLS left to the backend.
-5. **Hardening:** rate limiting, auth failure handling, structured logging.
+4. **Hardening:** rate limiting, auth failure handling, structured logging.
 
 ## Explicitly cut (unless operation demands otherwise)
 
 - QUIC transport
+- TCP passthrough on additional ports — the only motivation was mail (25/465/587/993), which is out of scope since jumar is HTTP(S)-only; HTTPS is served on :443
 - Per-service certificates (would re-expose hostnames via Certificate Transparency)
 - Server-side UI or API for managing routes (clients own their routes)
 - Persistence, clustering, multi-server federation
