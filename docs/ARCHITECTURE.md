@@ -57,6 +57,13 @@ protocol opt-in) even sees the real visitor IP. Per-IP tracker maps are
 bounded (cleared beyond 10k entries) so a botnet cannot grow memory
 without bound.
 
+**Docker networking note (#19):** all per-IP features depend on the server
+seeing the real visitor source address. In setups where Docker masquerades
+connections (userland-proxy, IPv6 NAT), every visitor appears as the
+gateway IP — limits collapse into one shared budget and the PROXY line
+names the gateway. Run the server container with `network_mode: host`
+(or equivalent) so per-IP features see real visitor addresses.
+
 ## Scope: HTTP(S) only
 
 jumar tunnels **HTTP(S) traffic only**. Anything that is not HTTP(S) — mail (SMTP/IMAP/POP), raw TCP on arbitrary ports, and any other non-HTTP protocol — is out of scope: it stays outside the tunnel and is handled by other infrastructure (e.g. the existing WireGuard setup), never by jumar.
