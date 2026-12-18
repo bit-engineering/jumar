@@ -55,35 +55,25 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
             return false;
         }
     };
-    let conn = yamux::Connection::new(
+    let mut conn = yamux::Connection::new(
         stream.compat(),
         yamux::Config::default(),
         yamux::Mode::Client,
     );
-    let mut control = conn.control();
 
-    // Drive the connection in the background: it must be polled for frames
-    // (including our outbound control-stream SYN) to reach the socket.
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<std::io::Result<yamux::Stream>>(64);
-    tokio::spawn(async move {
-        use futures::StreamExt;
-        let inbound = yamux::into_stream(conn);
-        futures::pin_mut!(inbound);
-        while let Some(item) = inbound.next().await {
-            if tx.send(item.map_err(std::io::Error::other)).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Open the control stream and authenticate.
-    let mut ctrl = match control.open_stream().await {
+    // Open the control stream (yamux 0.14 is poll-based: await the outbound
+    // poll directly — it drives the connection while pending).
+    let mut ctrl = match futures::future::poll_fn(|cx| conn.poll_new_outbound(cx)).await {
         Ok(s) => s.compat(),
         Err(e) => {
             eprintln!("cannot open control stream: {e}");
             return false;
         }
     };
+
+    // Handshake, then serve request streams. The inbound poll drives the
+    // connection (yamux 0.14 has no background driver task) and must be
+    // part of every phase, otherwise our own frames are never flushed.
     if write_frame(
         &mut ctrl,
         &ControlMessage::Hello {
@@ -96,55 +86,54 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
     {
         return false;
     }
-    match tokio::time::timeout(HELLO_TIMEOUT, read_frame::<_, ControlMessage>(&mut ctrl)).await {
-        Ok(Ok(ControlMessage::HelloAck)) => {}
-        Ok(Ok(ControlMessage::Error { reason })) => {
-            eprintln!("server rejected hello: {reason}");
-            return false; // retrying will not fix a bad token, but stay alive
-        }
-        Ok(Ok(_)) => {
-            eprintln!("unexpected message, expected hello_ack");
-            return false;
-        }
-        _ => {
-            eprintln!("no hello_ack within {HELLO_TIMEOUT:?}");
-            return false;
-        }
-    }
-
-    // Register the hostnames from our config (hostnames only — the backend
-    // addresses never leave this client).
     let hostnames: Vec<String> = routes.iter().map(|r| normalize_hostname(&r.hostname)).collect();
-    if write_frame(&mut ctrl, &ControlMessage::Register { hostnames }).await.is_err() {
-        return false;
-    }
-    match tokio::time::timeout(HELLO_TIMEOUT, read_frame::<_, ControlMessage>(&mut ctrl)).await {
-        Ok(Ok(ControlMessage::Registered { accepted, rejected })) => {
-            eprintln!("registered: {accepted:?}");
-            for r in &rejected {
-                eprintln!("rejected {r:?}: {}", r.reason);
-            }
-        }
-        _ => {
-            eprintln!("no registered response");
+    let mut awaiting_register = false;
+    let mut registered = false;
+    let deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
+
+    loop {
+        if !registered && tokio::time::Instant::now() > deadline {
+            eprintln!("no hello_ack/registered within {HELLO_TIMEOUT:?}");
             return false;
         }
-    }
-
-    // Serve request streams until the connection ends.
-    loop {
         tokio::select! {
-            next = rx.recv() => {
+            next = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)) => {
                 match next {
                     Some(Ok(stream)) => {
-                        tokio::spawn(handle_request(stream.compat(), routes.clone()));
+                        if registered {
+                            tokio::spawn(handle_request(stream.compat(), routes.clone()));
+                        }
+                        // streams before registration are a protocol violation
                     }
                     _ => break, // connection closed or failed
                 }
             }
             msg = read_frame::<_, ControlMessage>(&mut ctrl) => {
-                if msg.is_err() {
-                    break; // control channel closed
+                match msg {
+                    Ok(ControlMessage::HelloAck) if !registered => {
+                        // Register the hostnames from our config (hostnames only —
+                        // the backend addresses never leave this client).
+                        if write_frame(&mut ctrl, &ControlMessage::Register { hostnames: hostnames.clone() }).await.is_err() {
+                            break;
+                        }
+                        awaiting_register = true;
+                    }
+                    Ok(ControlMessage::Registered { accepted, rejected }) if awaiting_register => {
+                        eprintln!("registered: {accepted:?}");
+                        for r in &rejected {
+                            eprintln!("rejected {r:?}: {}", r.reason);
+                        }
+                        registered = true;
+                    }
+                    Ok(ControlMessage::Error { reason }) => {
+                        eprintln!("server rejected: {reason}");
+                        return false;
+                    }
+                    Ok(_) => {
+                        eprintln!("unexpected message during handshake");
+                        return false;
+                    }
+                    Err(_) => break, // control channel closed
                 }
             }
         }

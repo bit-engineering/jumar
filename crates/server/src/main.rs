@@ -7,14 +7,15 @@
 
 mod acme;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::BufReader;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use std::sync::RwLock;
 
 use jumar_common::{
@@ -32,6 +33,10 @@ use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Request to open a new stream on a client's connection; the driver task
+/// answers through the oneshot once the stream is established.
+type OpenRequest = oneshot::Sender<std::io::Result<yamux::Stream>>;
+
 // ---------------------------------------------------------------------------
 // Shared state
 // ---------------------------------------------------------------------------
@@ -39,15 +44,13 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// One registered route: which client owns it and how to reach that client.
 struct RouteEntry {
     owner: String,
-    control: yamux::Control,
+    open: mpsc::Sender<OpenRequest>,
 }
 
 /// A live control connection of a client.
 struct ConnHandle {
-    /// Kept so the connection's control channel stays alive; the routes in
-    /// the routing table hold their own clone for opening request streams.
     #[allow(dead_code)]
-    control: yamux::Control,
+    open: mpsc::Sender<OpenRequest>,
     shutdown: Arc<Notify>,
 }
 
@@ -212,112 +215,136 @@ async fn handle_control(stream: TcpStream, shared: Arc<Shared>) {
         yamux::Config::default(),
         yamux::Mode::Server,
     );
-    let control = conn.control();
-
-    // Drive the connection: forward inbound streams to a channel. The
-    // Connection must be polled for any frames (including outbound SYNs
-    // from `control.open_stream()`) to actually hit the socket.
-    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<yamux::Stream>>(8);
-    tokio::spawn(async move {
-        use futures::StreamExt;
-        let inbound = yamux::into_stream(conn);
-        futures::pin_mut!(inbound);
-        while let Some(item) = inbound.next().await {
-            if tx.send(item.map_err(std::io::Error::other)).await.is_err() {
-                break;
-            }
-        }
-    });
-    let mut rx = rx;
-
-    // First client-opened stream is the control channel; the client must
-    // authenticate on it before anything else.
-    let mut ctrl_stream = match tokio::time::timeout(HELLO_TIMEOUT, rx.recv()).await {
-        Ok(Some(Ok(s))) => s.compat(),
-        _ => {
-            eprintln!("control {peer}: no control stream within {HELLO_TIMEOUT:?}");
-            return;
-        }
-    };
-
-    let hello: ControlMessage = match tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut ctrl_stream)).await {
-        Ok(Ok(msg)) => msg,
-        _ => {
-            eprintln!("control {peer}: no hello within {HELLO_TIMEOUT:?}");
-            return;
-        }
-    };
-    let ControlMessage::Hello { client_id, token } = hello else {
-        let _ = write_frame(&mut ctrl_stream, &ControlMessage::Error { reason: "expected hello".into() }).await;
-        return;
-    };
-
-    let Some(cred) = shared.creds.get(&client_id) else {
-        let _ = write_frame(&mut ctrl_stream, &ControlMessage::Error { reason: "auth_failed".into() }).await;
-        eprintln!("control {peer}: unknown client_id {client_id:?}");
-        return;
-    };
-    // Constant-time token comparison.
-    if cred.token.as_bytes().ct_eq(token.as_bytes()).unwrap_u8() != 1 {
-        let _ = write_frame(&mut ctrl_stream, &ControlMessage::Error { reason: "auth_failed".into() }).await;
-        eprintln!("control {peer}: bad token for client_id {client_id:?}");
-        return;
-    }
-
-    let _ = write_frame(&mut ctrl_stream, &ControlMessage::HelloAck).await;
-    eprintln!("control {peer}: client {client_id:?} authenticated");
-
-    // Last connection wins: drop the previous connection and its routes.
-    {
-        let mut conns = shared.conns.lock().await;
-        if let Some(old) = conns.remove(&client_id) {
-            old.shutdown.notify_waiters();
-        }
-        let mut routes = shared.routes.lock().await;
-        routes.retain(|_, e| e.owner != client_id);
-    }
+    // Outbound stream opens are requested by the HTTPS handlers through this
+    // channel; the driver task below performs them on the connection.
+    let (out_tx, out_rx) = mpsc::channel::<OpenRequest>(64);
 
     let shutdown = Arc::new(Notify::new());
-    shared.conns.lock().await.insert(
-        client_id.clone(),
-        ConnHandle {
-            control: control.clone(),
-            shutdown: shutdown.clone(),
-        },
-    );
+    let client = drive_control(conn, out_rx, out_tx.clone(), shutdown.clone(), shared.clone(), peer.clone()).await;
 
-    // Serve the control channel; any further client-opened stream is a
-    // protocol violation.
-    let driver = serve_control(ctrl_stream, rx, control.clone(), client_id.clone(), cred.allowed_hostnames.clone(), shared.clone());
-    tokio::select! {
-        _ = shutdown.notified() => {}
-        _ = driver => {}
-    }
-
-    // When this connection ends, remove its routes and its registration.
-    {
+    // Connection ended (or was replaced): remove its registration and routes.
+    if let Some((client_id, _)) = &client {
         let mut conns = shared.conns.lock().await;
-        if conns.get(&client_id).is_some_and(|h| Arc::ptr_eq(&h.shutdown, &shutdown)) {
-            conns.remove(&client_id);
+        if conns.get(client_id).is_some_and(|h| Arc::ptr_eq(&h.shutdown, &shutdown)) {
+            conns.remove(client_id);
         }
+        drop(conns);
+        shared.routes.lock().await.retain(|_, e| e.owner != *client_id);
+        eprintln!("control {peer}: client {client_id:?} disconnected, routes removed");
     }
-    shared.routes.lock().await.retain(|_, e| e.owner != client_id);
-    eprintln!("control {peer}: client {client_id:?} disconnected, routes removed");
 }
 
-async fn serve_control(
-    mut ctrl_stream: tokio_util::compat::Compat<yamux::Stream>,
-    mut rx: tokio::sync::mpsc::Receiver<std::io::Result<yamux::Stream>>,
-    control: yamux::Control,
-    client_id: String,
-    allowed: Vec<String>,
+/// Drive one yamux connection: accept the control stream, authenticate,
+/// serve registrations, and open outbound streams on request.
+///
+/// yamux 0.14 is poll-based: the connection must be polled continuously to
+/// move bytes. A single `poll_fn` interleaves `poll_new_outbound` (pending
+/// stream opens) with `poll_next_inbound` (drives the socket and delivers
+/// inbound streams), so the one closure borrowing `conn` is the only one.
+/// Returns the authenticated client on clean shutdown.
+async fn drive_control(
+    mut conn: yamux::Connection<tokio_util::compat::Compat<TcpStream>>,
+    mut out_rx: mpsc::Receiver<OpenRequest>,
+    out_tx: mpsc::Sender<OpenRequest>,
+    shutdown: Arc<Notify>,
     shared: Arc<Shared>,
-) {
+    peer: String,
+) -> Option<(String, Vec<String>)> {
+    let mut ctrl: Option<tokio_util::compat::Compat<yamux::Stream>> = None;
+    let mut client: Option<(String, Vec<String>)> = None;
+    let mut pending_out: VecDeque<OpenRequest> = VecDeque::new();
+    // The client must authenticate within HELLO_TIMEOUT of connecting.
+    let auth_deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
+
     loop {
+        if client.is_none() && tokio::time::Instant::now() > auth_deadline {
+            eprintln!("control {peer}: no authenticated hello within {HELLO_TIMEOUT:?}");
+            break;
+        }
         tokio::select! {
-            msg = read_frame::<_, ControlMessage>(&mut ctrl_stream) => {
+            biased;
+            _ = shutdown.notified() => break,
+            req = out_rx.recv() => {
+                if let Some(r) = req {
+                    pending_out.push_back(r);
+                }
+            }
+            item = futures::future::poll_fn(|cx| {
+                if !pending_out.is_empty() {
+                    match conn.poll_new_outbound(cx) {
+                        Poll::Ready(Ok(s)) => {
+                            let r = pending_out.pop_front().unwrap();
+                            let _ = r.send(Ok(s));
+                        }
+                        Poll::Ready(Err(e)) => {
+                            let r = pending_out.pop_front().unwrap();
+                            let _ = r.send(Err(std::io::Error::other(e)));
+                        }
+                        Poll::Pending => {}
+                    }
+                }
+                conn.poll_next_inbound(cx)
+            }) => {
+                match item {
+                    Some(Ok(s)) => {
+                        if ctrl.is_none() {
+                            ctrl = Some(s.compat());
+                        } else {
+                            // Clients only ever open the control stream.
+                            eprintln!("control {peer}: unexpected extra stream, closing");
+                            break;
+                        }
+                    }
+                    Some(Err(e)) => {
+                        eprintln!("control {peer}: connection error: {e}");
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            msg = async {
+                match &mut ctrl {
+                    Some(c) => read_frame::<_, ControlMessage>(c).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(c) = &mut ctrl else { break };
                 match msg {
+                    Ok(ControlMessage::Hello { client_id, token }) if client.is_none() => {
+                        let Some(cred) = shared.creds.get(&client_id) else {
+                            let _ = write_frame(c, &ControlMessage::Error { reason: "auth_failed".into() }).await;
+                            eprintln!("control {peer}: unknown client_id {client_id:?}");
+                            break;
+                        };
+                        // Constant-time token comparison.
+                        if cred.token.as_bytes().ct_eq(token.as_bytes()).unwrap_u8() != 1 {
+                            let _ = write_frame(c, &ControlMessage::Error { reason: "auth_failed".into() }).await;
+                            eprintln!("control {peer}: bad token for client_id {client_id:?}");
+                            break;
+                        }
+                        let _ = write_frame(c, &ControlMessage::HelloAck).await;
+                        eprintln!("control {peer}: client {client_id:?} authenticated");
+
+                        // Last connection wins: drop the previous connection and its routes.
+                        {
+                            let mut conns = shared.conns.lock().await;
+                            if let Some(old) = conns.remove(&client_id) {
+                                old.shutdown.notify_waiters();
+                            }
+                            let mut routes = shared.routes.lock().await;
+                            routes.retain(|_, e| e.owner != client_id);
+                        }
+                        shared.conns.lock().await.insert(
+                            client_id.clone(),
+                            ConnHandle { open: out_tx.clone(), shutdown: shutdown.clone() },
+                        );
+                        client = Some((client_id, cred.allowed_hostnames.clone()));
+                    }
                     Ok(ControlMessage::Register { hostnames }) => {
+                        let Some((client_id, allowed)) = &client else {
+                            let _ = write_frame(c, &ControlMessage::Error { reason: "not_authenticated".into() }).await;
+                            break;
+                        };
                         let mut routes = shared.routes.lock().await;
                         let mut accepted = Vec::new();
                         let mut rejected = Vec::new();
@@ -325,38 +352,31 @@ async fn serve_control(
                             let host = normalize_hostname(&h);
                             if !is_valid_hostname(&host) {
                                 rejected.push(RejectedRoute { hostname: h, reason: "invalid_hostname".into() });
-                            } else if !is_authorized(&allowed, &host) {
+                            } else if !is_authorized(allowed, &host) {
                                 rejected.push(RejectedRoute { hostname: host, reason: "not_authorized".into() });
-                            } else if routes.get(&host).is_some_and(|e| e.owner != client_id) {
+                            } else if routes.get(&host).is_some_and(|e| e.owner != *client_id) {
                                 rejected.push(RejectedRoute { hostname: host, reason: "conflict".into() });
                             } else {
-                                routes.insert(host.clone(), RouteEntry { owner: client_id.clone(), control: control.clone() });
+                                routes.insert(host.clone(), RouteEntry { owner: client_id.clone(), open: out_tx.clone() });
                                 accepted.push(host);
                             }
                         }
                         drop(routes);
                         eprintln!("control: {client_id:?} registered {accepted:?}, rejected {rejected:?}");
-                        if write_frame(&mut ctrl_stream, &ControlMessage::Registered { accepted, rejected }).await.is_err() {
-                            return;
+                        if write_frame(c, &ControlMessage::Registered { accepted, rejected }).await.is_err() {
+                            break;
                         }
                     }
                     Ok(_) => {
-                        let _ = write_frame(&mut ctrl_stream, &ControlMessage::Error { reason: "unexpected_message".into() }).await;
-                        return;
+                        let _ = write_frame(c, &ControlMessage::Error { reason: "unexpected_message".into() }).await;
+                        break;
                     }
-                    Err(_) => return, // control channel closed
+                    Err(_) => break, // control channel closed
                 }
-            }
-            // Clients only ever open the control stream; anything else — or
-            // the connection ending — closes this handler.
-            extra = rx.recv() => {
-                if extra.is_some() {
-                    eprintln!("control: {client_id:?} opened unexpected extra stream, closing connection");
-                }
-                return;
             }
         }
     }
+    client
 }
 
 // ---------------------------------------------------------------------------
@@ -402,8 +422,8 @@ async fn handle_https(mut tls: tokio_rustls::server::TlsStream<TcpStream>, share
         return;
     };
 
-    let control = shared.routes.lock().await.get(&host).map(|e| e.control.clone());
-    let Some(mut control) = control else {
+    let entry = shared.routes.lock().await.get(&host).map(|e| e.open.clone());
+    let Some(open) = entry else {
         eprintln!("https {peer}: no route for {host:?}");
         let body = format!("no route for {host}");
         let _ = tls
@@ -419,11 +439,20 @@ async fn handle_https(mut tls: tokio_rustls::server::TlsStream<TcpStream>, share
         return;
     };
 
-    // Open a stream on the owning client's connection and forward raw HTTP.
-    let mut stream = match control.open_stream().await {
-        Ok(s) => s.compat(),
-        Err(e) => {
-            eprintln!("https {peer}: cannot open stream to {host:?} owner: {e}");
+    // Ask the owning client's driver task to open a stream, then forward raw HTTP.
+    let (resp_tx, resp_rx) = oneshot::channel();
+    let opened = open.send(resp_tx).await;
+    let mut stream = match opened {
+        Ok(()) => match resp_rx.await {
+            Ok(Ok(s)) => s.compat(),
+            _ => {
+                eprintln!("https {peer}: cannot open stream to owner of {host:?}");
+                let _ = tls.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                return;
+            }
+        },
+        Err(_) => {
+            eprintln!("https {peer}: owner of {host:?} is gone");
             let _ = tls.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
             return;
         }
