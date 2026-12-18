@@ -129,6 +129,22 @@ hs_after=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bea
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP' | head -1 | tr -d '\r')
 case "$hs_after" in *"101"*) ok "control channel intact after hijack attempt";; *) bad "control channel after hijack: $hs_after";; esac
 
+# #14 regression: a handshake that uses a victim's label but gets all routes
+# rejected (403) or sends no routes (400) must NOT evict the victim.
+hs_evict403=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-a\r\nX-Jumar-Client: stack-a\r\nX-Jumar-Route: evil2.vpn.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v2\r\n\r\n' \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP' | head -1 | tr -d '\r')
+case "$hs_evict403" in *"403"*) ok "rejected handshake with victim label gets 403";; *) bad "evict-403 handshake: $hs_evict403";; esac
+[ "$(body toolb.jumar.test)" = "hello from backend-a" ] \
+    && ok "victim routes survive a 403 handshake with their label (#14)" \
+    || bad "victim evicted by rejected handshake!"
+
+hz_evict400=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-a\r\nX-Jumar-Client: stack-a\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v2\r\n\r\n' \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP' | head -1 | tr -d '\r')
+case "$hz_evict400" in *"400"*) ok "routeless handshake with victim label gets 400";; *) bad "evict-400 handshake: $hz_evict400";; esac
+[ "$(body toolb.jumar.test)" = "hello from backend-a" ] \
+    && ok "victim routes survive a 400 handshake with their label (#14)" \
+    || bad "victim evicted by routeless handshake!"
+
 echo "== PROXY protocol phase =="
 
 # Fetch through the proxied route from the visitor container (fixed IP

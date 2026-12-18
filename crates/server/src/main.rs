@@ -577,12 +577,6 @@ async fn handle_control(
     {
         let mut conns = shared.conns.lock().await;
         let mut routes_map = shared.routes.lock().await;
-        // Last connection wins per owner: drop the previous connection and
-        // its routes (owner None = control route never matches).
-        if let Some(old) = conns.remove(&client_id) {
-            old.shutdown.notify_waiters();
-        }
-        routes_map.retain(|_, e| e.owner.as_deref() != Some(client_id.as_str()));
         for h in routes {
             let host = normalize_hostname(h);
             if !is_valid_hostname(&host) {
@@ -599,7 +593,17 @@ async fn handle_control(
                 accepted.push(host);
             }
         }
+        // #14: evict the previous connection of this label only when this
+        // handshake actually accepted routes. A rejected handshake (403) or
+        // one without routes (400) must not disturb the current owner —
+        // otherwise any valid token could DoS any client by name.
         if !accepted.is_empty() {
+            // Last connection wins per owner: drop the previous connection
+            // and its routes (owner None = control route never matches).
+            if let Some(old) = conns.remove(&client_id) {
+                old.shutdown.notify_waiters();
+            }
+            routes_map.retain(|_, e| e.owner.as_deref() != Some(client_id.as_str()));
             conns.insert(
                 client_id.clone(),
                 ConnHandle {
