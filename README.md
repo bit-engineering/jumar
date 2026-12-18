@@ -9,7 +9,7 @@ Lightweight self-hosted reverse tunnel with automatic wildcard TLS — clients d
 jumar connects services running behind NAT (e.g. Docker stacks) to the internet through a single public edge server:
 
 - **One wildcard certificate, one place.** The server obtains and terminates a wildcard certificate (`*.example.com`) via ACME DNS-01. No certificate distribution to clients, and no per-service entries in Certificate Transparency logs.
-- **Zero server-side config changes.** Clients dial out and declare which hostnames they serve. Adding or removing a service — or moving an entire stack to different hardware — requires no changes on the server.
+- **Zero server-side config changes — and zero DNS changes.** Clients dial out and declare which hostnames they serve; the wildcard DNS record already covers every subdomain. Adding a service means just starting its Docker stack (all config lives in the stack: server address, token, routes) — the new subdomain is immediately reachable. Same in the VPN scenario: start the stack, and the service's `*.vpn.example.com` name resolves for VPN users. Removing or moving a stack needs no changes anywhere else.
 - **Runs anywhere.** A client only needs outbound internet connectivity. A stack can be restored anywhere and re-attaches itself.
 
 ## Scope
