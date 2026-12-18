@@ -16,7 +16,7 @@ key_file = "certs/vpn.key"
 
 [[auth]]
 token = "e2e-secret-a"
-allowed_hostnames = ["toolb.jumar.test", "*.apps.jumar.test"]
+allowed_hostnames = ["toolb.jumar.test", "*.apps.jumar.test", "proxied.jumar.test"]
 
 [[auth]]
 token = "e2e-secret-b"

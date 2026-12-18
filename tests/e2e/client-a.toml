@@ -16,3 +16,11 @@ backend = "backend-a:3001"
 [[routes]]
 hostname = "evil.vpn.jumar.test"
 backend = "backend-a:3001"
+
+# PROXY protocol opt-in: the client prepends a PROXY v1 line carrying the
+# visitor address (from the v2 stream frame) before piping. Caddy terminates
+# it and sets X-Forwarded-For — asserted by run.sh incl. an XFF-spoof case.
+[[routes]]
+hostname = "proxied.jumar.test"
+backend = "caddy:3003"
+proxy_protocol = true

@@ -129,6 +129,48 @@ hs_after=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bea
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP' | head -1 | tr -d '\r')
 case "$hs_after" in *"101"*) ok "control channel intact after hijack attempt";; *) bad "control channel after hijack: $hs_after";; esac
 
+echo "== PROXY protocol phase =="
+
+# Fetch through the proxied route from the visitor container (fixed IP
+# 10.89.0.50 on the pinned proxynet, so assertions are deterministic).
+# Flow: visitor -> server (StreamHello carries 10.89.0.50) -> client-a
+# writes PROXY line -> Caddy terminates it, sets XFF -> backend-echo.
+vx() {
+    docker compose exec -T visitor curl -s --cacert /certs/ca.pem \
+        --resolve proxied.jumar.test:8443:10.89.0.10 \
+        "$@" https://proxied.jumar.test:8443/ 2>/dev/null
+}
+
+px_up=0
+i=0
+while [ $i -lt 60 ]; do
+    if [ "$(vx)" = "xff=10.89.0.50" ]; then px_up=1; break; fi
+    i=$((i+1)); sleep 1
+done
+[ $px_up -eq 1 ] \
+    && ok "PROXY v1: visitor IP reaches backend via Caddy (XFF=10.89.0.50)" \
+    || bad "PROXY route did not come up: $(vx)"
+
+# A spoofed X-Forwarded-For from the visitor must not win: Caddy ignores
+# incoming XFF and sets it from the PROXY line (server-authoritative IP).
+spoof=$(vx -H 'X-Forwarded-For: 6.6.6.6')
+[ "$spoof" = "xff=10.89.0.50" ] \
+    && ok "spoofed visitor XFF does not win ($spoof)" \
+    || bad "spoofed XFF won: $spoof"
+
+# Routes without the opt-in send no PROXY line — the plain python
+# http.server backends (toolb/nas/wiki above) would fail otherwise.
+
+# v2 handshake negotiation: server echoes the negotiated version in the 101.
+hs_v2=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-a\r\nX-Jumar-Client: curl-v2\r\nX-Jumar-Route: v2test.apps.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v2\r\n\r\n' \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^Upgrade' | tr -d '\r' | paste -sd' ')
+case "$hs_v2" in *"101"*"jumar-control-v2"*) ok "v2 handshake negotiated and echoed";; *) bad "v2 handshake: $hs_v2";; esac
+
+# Unknown protocol version -> 400, no upgrade.
+hs_v99=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-a\r\nX-Jumar-Client: curl-v99\r\nX-Jumar-Route: v99.apps.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v99\r\n\r\n' \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP' | head -1 | tr -d '\r')
+case "$hs_v99" in *"400"*) ok "unknown protocol version gets 400";; *) bad "unknown version: $hs_v99";; esac
+
 echo "== ACME phase =="
 ACME_PORT=18444
 

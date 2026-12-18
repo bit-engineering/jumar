@@ -1,0 +1,22 @@
+# e2e fixture — Caddy sidecar in stack-a, standing in for the reverse proxy
+# of a real docker stack (nginx/caddy/traefik in front of e.g. Vaultwarden).
+#
+# The proxy_protocol listener wrapper terminates the PROXY v1 line that the
+# jumar client prepends (route opt-in `proxy_protocol = true`) and makes the
+# visitor address the connection's remote address. reverse_proxy then sets
+# X-Forwarded-For from it — and ignores any XFF the visitor sent itself.
+{
+	servers {
+		listener_wrappers {
+			proxy_protocol {
+				# Only docker networks may send PROXY lines (the jumar
+				# client container is the immediate peer).
+				allow 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+			}
+		}
+	}
+}
+
+http://:3003 {
+	reverse_proxy backend-echo:3004
+}
