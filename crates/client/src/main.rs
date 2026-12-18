@@ -18,6 +18,55 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
+/// A stream that first yields `prefix` bytes, then delegates to the inner
+/// stream — used to hand bytes read past the 101 response headers to yamux
+/// instead of discarding them (issue #10).
+struct PrefixedStream<S> {
+    prefix: std::io::Cursor<Vec<u8>>,
+    inner: S,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let pos = self.prefix.position() as usize;
+        let total = self.prefix.get_ref().len();
+        if pos < total {
+            let take = (total - pos).min(buf.remaining());
+            let start = pos;
+            buf.put_slice(&self.prefix.get_ref()[start..start + take]);
+            self.prefix.set_position((pos + take) as u64);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// One inbound request stream: read the hostname frame, then pipe raw HTTP
 /// between the stream and the local backend.
 async fn handle_request(
@@ -76,6 +125,13 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
             return false;
         }
     };
+    // TCP keepalive (issue #8): detect silently dead peers (NAT idle
+    // timeouts, router reconnects) instead of waiting on poll_next_inbound
+    // forever. Best effort — ignore platforms that refuse the settings.
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
     let connector = match tls_connector(&config.ca_cert) {
         Ok(c) => c,
         Err(e) => {
@@ -111,9 +167,10 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
         return false;
     }
 
-    // Read the response headers.
+    // Read the response headers; keep any bytes past the header terminator
+    // — they may already be the server's first yamux frame (issue #10).
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
-    loop {
+    let header_end = loop {
         let mut tmp = [0u8; 4096];
         let n = match tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.read(&mut tmp)).await {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
@@ -123,10 +180,11 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
             Ok(Ok(n)) => n,
         };
         buf.extend_from_slice(&tmp[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p + 4;
         }
-    }
+    };
+    let leftover = buf[header_end..].to_vec();
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut resp = httparse::Response::new(&mut headers);
     let status = match resp.parse(&buf) {
@@ -167,10 +225,15 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
         }
     }
 
-    // Data plane: yamux over the TLS stream; the server opens one stream per
-    // incoming request. The inbound poll drives the connection (yamux 0.14
-    // has no background driver task).
-    let mut conn = yamux::Connection::new(tls.compat(), yamux::Config::default(), yamux::Mode::Client);
+    // Data plane: yamux over the TLS stream (with any leftover handshake
+    // bytes prepended); the server opens one stream per incoming request.
+    // The inbound poll drives the connection (yamux 0.14 has no background
+    // driver task).
+    let io = PrefixedStream {
+        prefix: std::io::Cursor::new(leftover),
+        inner: tls,
+    };
+    let mut conn = yamux::Connection::new(io.compat(), yamux::Config::default(), yamux::Mode::Client);
     loop {
         match futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await {
             Some(Ok(stream)) => {
@@ -213,7 +276,10 @@ async fn main() {
     let routes = Arc::new(config.routes.clone());
     let mut backoff = MIN_BACKOFF;
     loop {
-        run_connection(&config, routes.clone()).await;
+        let was_connected = run_connection(&config, routes.clone()).await;
+        if was_connected {
+            backoff = MIN_BACKOFF; // reset after a successful connection
+        }
         eprintln!("reconnecting in {backoff:?}");
         tokio::time::sleep(backoff).await;
         backoff = std::cmp::min(backoff * 2, MAX_BACKOFF);
