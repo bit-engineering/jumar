@@ -26,8 +26,8 @@
 
 The same binaries support multiple deployment scenarios without code changes — configuration only:
 
-- **Public:** server on a public IP, clients behind NAT (the primary use case)
-- **VPN:** a second server instance bound to a VPN IP with its own wildcard zone (`*.vpn.example.com`); clients reach it via WireGuard. Nothing leaves the VPN.
+- **Public:** server on a public IP, clients behind NAT (the primary use case) — see [public.svg](diagrams/public.svg)
+- **VPN:** a second server instance bound to a VPN IP with its own wildcard zone (`*.vpn.example.com`); clients reach it via WireGuard. Nothing leaves the VPN. Use this for high-security services (e.g. Vaultwarden) whose DNS record points at a private, VPN-only IP — see [vpn.svg](diagrams/vpn.svg)
 
 Design principle: **new use cases may only produce new configuration, never new code paths.**
 

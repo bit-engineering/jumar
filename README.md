@@ -30,6 +30,19 @@ jumar clients (one per Docker stack, outbound TLS connection to :443)
 local services
 ```
 
+### Use case: public edge server
+
+![Public server use case](docs/diagrams/public.svg)
+
+### Use case: server inside a VPN (high-security services)
+
+A second jumar instance bound to a VPN IP with its own wildcard zone
+(`*.vpn.example.com`) exposes services — e.g. Vaultwarden — over HTTPS to
+VPN users only; the DNS record points at a private IP that is unreachable
+from the public internet.
+
+![VPN server use case](docs/diagrams/vpn.svg)
+
 Multiple independent clients register their hostnames with the same server. The server keeps an in-memory routing table (hostname → client). Detailed design: [Architecture](docs/ARCHITECTURE.md), [Registration Protocol](docs/PROTOCOL.md).
 
 ## Quickstart
