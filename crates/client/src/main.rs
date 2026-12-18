@@ -1,21 +1,20 @@
 //! jumar client — agent component.
 //!
-//! Dials out to the server, authenticates with its pre-shared token,
-//! registers the hostnames from its config, and forwards tunneled
-//! requests to the local backends. Reconnects with backoff when the
-//! connection drops. See docs/ARCHITECTURE.md and docs/PROTOCOL.md.
+//! Connects to the edge's HTTPS port with TLS, performs the control
+//! handshake (HTTP Upgrade + Bearer token + X-Jumar-Route headers, see
+//! docs/PROTOCOL.md), then serves tunneled request streams by piping them
+//! to the local backends. Reconnects with backoff when the connection drops.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use jumar_common::{
-    is_valid_hostname, normalize_hostname, read_frame, write_frame, ClientConfig,
-    ControlMessage, RouteConfig,
-};
+use jumar_common::{normalize_hostname, parse_server_addr, read_frame, ClientConfig, RouteConfig};
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
-const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -45,100 +44,138 @@ async fn handle_request(
     }
 }
 
+fn tls_connector(ca_cert: &Option<String>) -> Result<tokio_rustls::TlsConnector, String> {
+    let mut roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = ca_cert {
+        let pem = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        let certs: Vec<_> = rustls_pemfile::certs(&mut pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("cannot parse {path}: {e}"))?;
+        for c in certs {
+            roots.add(c).map_err(|e| format!("bad root cert in {path}: {e}"))?;
+        }
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+}
+
 /// Run one control connection until it drops; returns when the client
 /// should reconnect.
 async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) -> bool {
-    let stream = match TcpStream::connect(&config.server_addr).await {
+    let (host, port) = parse_server_addr(&config.server_addr);
+    let stream = match TcpStream::connect((host.as_str(), port)).await {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("cannot connect to {}: {e}", config.server_addr);
+            eprintln!("cannot connect to {host}:{port}: {e}");
             return false;
         }
     };
-    let mut conn = yamux::Connection::new(
-        stream.compat(),
-        yamux::Config::default(),
-        yamux::Mode::Client,
-    );
-
-    // Open the control stream (yamux 0.14 is poll-based: await the outbound
-    // poll directly — it drives the connection while pending).
-    let mut ctrl = match futures::future::poll_fn(|cx| conn.poll_new_outbound(cx)).await {
-        Ok(s) => s.compat(),
+    let connector = match tls_connector(&config.ca_cert) {
+        Ok(c) => c,
         Err(e) => {
-            eprintln!("cannot open control stream: {e}");
+            eprintln!("tls setup failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    let server_name = match ServerName::try_from(host.clone()) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("invalid server name {host:?}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, stream)).await {
+        Ok(Ok(t)) => t,
+        _ => {
+            eprintln!("tls handshake with {host}:{port} failed");
             return false;
         }
     };
 
-    // Handshake, then serve request streams. The inbound poll drives the
-    // connection (yamux 0.14 has no background driver task) and must be
-    // part of every phase, otherwise our own frames are never flushed.
-    if write_frame(
-        &mut ctrl,
-        &ControlMessage::Hello {
-            client_id: config.client_id.clone(),
-            token: config.token.clone(),
-        },
-    )
-    .await
-    .is_err()
-    {
+    // Control handshake: HTTP/1.1 Upgrade with Bearer auth and route headers.
+    let mut request = format!(
+        "GET / HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\nX-Jumar-Client: {}\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n",
+        config.token, config.client_id
+    );
+    for r in routes.iter() {
+        request.push_str(&format!("X-Jumar-Route: {}\r\n", normalize_hostname(&r.hostname)));
+    }
+    request.push_str("\r\n");
+    if tls.write_all(request.as_bytes()).await.is_err() {
         return false;
     }
-    let hostnames: Vec<String> = routes.iter().map(|r| normalize_hostname(&r.hostname)).collect();
-    let mut awaiting_register = false;
-    let mut registered = false;
-    let deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
 
+    // Read the response headers.
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
     loop {
-        if !registered && tokio::time::Instant::now() > deadline {
-            eprintln!("no hello_ack/registered within {HELLO_TIMEOUT:?}");
-            return false;
-        }
-        tokio::select! {
-            next = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)) => {
-                match next {
-                    Some(Ok(stream)) => {
-                        if registered {
-                            tokio::spawn(handle_request(stream.compat(), routes.clone()));
-                        }
-                        // streams before registration are a protocol violation
-                    }
-                    _ => break, // connection closed or failed
-                }
+        let mut tmp = [0u8; 4096];
+        let n = match tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.read(&mut tmp)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                eprintln!("no handshake response from {host}:{port}");
+                return false;
             }
-            msg = read_frame::<_, ControlMessage>(&mut ctrl) => {
-                match msg {
-                    Ok(ControlMessage::HelloAck) if !registered => {
-                        // Register the hostnames from our config (hostnames only —
-                        // the backend addresses never leave this client).
-                        if write_frame(&mut ctrl, &ControlMessage::Register { hostnames: hostnames.clone() }).await.is_err() {
-                            break;
-                        }
-                        awaiting_register = true;
-                    }
-                    Ok(ControlMessage::Registered { accepted, rejected }) if awaiting_register => {
-                        eprintln!("registered: {accepted:?}");
-                        for r in &rejected {
-                            eprintln!("rejected {r:?}: {}", r.reason);
-                        }
-                        registered = true;
-                    }
-                    Ok(ControlMessage::Error { reason }) => {
-                        eprintln!("server rejected: {reason}");
-                        return false;
-                    }
-                    Ok(_) => {
-                        eprintln!("unexpected message during handshake");
-                        return false;
-                    }
-                    Err(_) => break, // control channel closed
-                }
-            }
+            Ok(Ok(n)) => n,
+        };
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
         }
     }
-    eprintln!("connection to {} lost", config.server_addr);
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut resp = httparse::Response::new(&mut headers);
+    let status = match resp.parse(&buf) {
+        Ok(httparse::Status::Complete(_)) => resp.code,
+        _ => {
+            eprintln!("malformed handshake response");
+            return false;
+        }
+    };
+    let header = |name: &str| -> Option<String> {
+        headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .and_then(|h| std::str::from_utf8(h.value).ok())
+            .map(str::to_string)
+    };
+    match status {
+        Some(101) => {
+            eprintln!("upgraded to jumar-control-v1");
+            if let Some(a) = header("x-jumar-accepted") {
+                eprintln!("registered: {a}");
+            }
+            if let Some(r) = header("x-jumar-rejected") {
+                eprintln!("rejected: {r}");
+            }
+        }
+        Some(401) => {
+            eprintln!("server rejected the token (401)");
+            return false;
+        }
+        other => {
+            eprintln!("unexpected handshake status {other:?}");
+            return false;
+        }
+    }
+
+    // Data plane: yamux over the TLS stream; the server opens one stream per
+    // incoming request. The inbound poll drives the connection (yamux 0.14
+    // has no background driver task).
+    let mut conn = yamux::Connection::new(tls.compat(), yamux::Config::default(), yamux::Mode::Client);
+    loop {
+        match futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await {
+            Some(Ok(stream)) => {
+                tokio::spawn(handle_request(stream.compat(), routes.clone()));
+            }
+            _ => break, // connection closed or failed
+        }
+    }
+    eprintln!("connection to {host}:{port} lost");
     true
 }
 
@@ -157,15 +194,14 @@ async fn main() {
         std::process::exit(1);
     });
     for r in &config.routes {
-        if !is_valid_hostname(&r.hostname) {
+        if !jumar_common::is_valid_hostname(&r.hostname) {
             eprintln!("invalid route hostname {:?}", r.hostname);
             std::process::exit(1);
         }
     }
 
     println!("jumar-client");
-    println!("  server   : {}", config.server_addr);
-    println!("  client_id: {}", config.client_id);
+    println!("  server   : {} ({})", config.server_addr, config.client_id);
     for route in &config.routes {
         println!("  route    : {} -> {}", route.hostname, route.backend);
     }
