@@ -12,8 +12,10 @@ Status: implemented; e2e-covered in `tests/e2e/run.sh`.
 ## Control channel (client → server)
 
 The reserved `control_hostname` (e.g. `jumar.example.com`, covered by a
-wildcard certificate) is pre-seeded in the server's routing table with an
-internal pseudo-owner, so clients can never register it (`conflict`).
+wildcard certificate) is pre-seeded in the server's routing table with
+owner `None` (internal). External clients always own routes under
+`Some(label)`, so the control route can never match an external owner —
+registering it always yields `conflict`.
 A request to it performs the control handshake:
 
 ```
@@ -27,8 +29,9 @@ client →  GET / HTTP/1.1
 
 server →  401 Unauthorized + WWW-Authenticate: Bearer   (bad/unknown token;
                                                        connection never upgrades)
-   or     400 Bad Request / 403 Forbidden + X-Jumar-Rejected  (no routes requested,
-                                                       or all routes rejected —
+   or     400 Bad Request                                 (missing/invalid X-Jumar-Client,
+                                                       or no X-Jumar-Route headers)
+   or     403 Forbidden + X-Jumar-Rejected              (all routes rejected —
                                                        no upgrade into a dead tunnel)
    or     101 Switching Protocols
           Upgrade: jumar-control-v1
@@ -63,9 +66,10 @@ on the same stream. The local backend address never leaves the client.
 
 ## Conflict & reconnect rules
 
-- Ownership is bound to the client-chosen `X-Jumar-Client` label: a new
-  connection with the same label replaces that label's routes (last wins
-  per owner); a different label registering an owned host gets `conflict`.
+- Ownership is bound to the client-chosen `X-Jumar-Client` label (any non-empty
+  value; the header is required): a new connection with the same label
+  replaces that label's routes (last wins per owner); a different label
+  registering an owned host gets `conflict`.
 - Server restart: routing table is empty except the control entry; clients
   reconnect with backoff and re-register.
 - Graceful re-registration (soft-drain of the old connection) is tracked

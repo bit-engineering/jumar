@@ -114,6 +114,21 @@ hs_res=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Beare
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^X-Jumar-Rejected' | tr -d '\r')
 case "$hs_res" in *edge.jumar.test:conflict*) ok "control hostname is conflict-protected";; *) bad "control host registration: $hs_res";; esac
 
+# Hijack attempt: any label trying to register the control host gets a
+# conflict (internal owner is None, never equal to an external Some(label)).
+hs_hijack=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-c\r\nX-Jumar-Client: __control__\r\nX-Jumar-Route: edge.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
+case "$hs_hijack" in *"403"*edge.jumar.test:conflict*) ok "control host hijack via label gets 403 conflict";; *) bad "hijack attempt: $hs_hijack";; esac
+
+# Missing X-Jumar-Client label → 400, no upgrade.
+hs_nolabel=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-a\r\nX-Jumar-Route: toolb.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP' | head -1 | tr -d '\r')
+case "$hs_nolabel" in *"400"*) ok "missing X-Jumar-Client label gets 400";; *) bad "missing label: $hs_nolabel";; esac
+# Control channel must still work afterwards.
+hs_after=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-a\r\nX-Jumar-Client: curl-after\r\nX-Jumar-Route: after.apps.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP' | head -1 | tr -d '\r')
+case "$hs_after" in *"101"*) ok "control channel intact after hijack attempt";; *) bad "control channel after hijack: $hs_after";; esac
+
 echo "== ACME phase =="
 ACME_PORT=18444
 

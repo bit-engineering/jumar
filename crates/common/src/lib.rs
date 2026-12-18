@@ -92,6 +92,14 @@ pub struct ClientConfig {
     pub routes: Vec<RouteConfig>,
 }
 
+/// A client-chosen ownership label (X-Jumar-Client). Any non-empty value is
+/// allowed — internal pseudo-owners are represented as `None` in the routing
+/// table, so they can never collide with an external label. Only header
+/// safety is enforced: no CR/LF or other control characters.
+pub fn is_valid_client_label(label: &str) -> bool {
+    !label.is_empty() && !label.chars().any(|c| c.is_control())
+}
+
 /// Split a `host[:port]` server address; the port defaults to 443.
 pub fn parse_server_addr(addr: &str) -> (String, u16) {
     match addr.rsplit_once(':') {
@@ -299,6 +307,15 @@ mod tests {
         // two labels in front of the zone do not match a single-level wildcard
         assert!(!is_authorized(&allowed, "x.deep.apps.example.com"));
         assert!(!is_authorized(&allowed, "evil.other.com"));
+    }
+
+    #[test]
+    fn client_labels() {
+        assert!(is_valid_client_label("stack-a"));
+        assert!(is_valid_client_label("__control__")); // allowed — None owner can never collide
+        assert!(is_valid_client_label("anything at all"));
+        assert!(!is_valid_client_label(""));
+        assert!(!is_valid_client_label("bad\r\nheader"));
     }
 
     #[test]

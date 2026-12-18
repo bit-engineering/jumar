@@ -20,8 +20,8 @@ use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use std::sync::RwLock;
 
 use jumar_common::{
-    host_from_header, host_matches, is_authorized, is_valid_hostname, normalize_hostname,
-    validate_pattern, write_frame, AuthRule, ServerConfig,
+    host_from_header, host_matches, is_authorized, is_valid_client_label, is_valid_hostname,
+    normalize_hostname, validate_pattern, write_frame, AuthRule, ServerConfig,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -31,8 +31,6 @@ use subtle::ConstantTimeEq;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
-/// Owner label of the built-in control route — clients can never own it.
-const CONTROL_OWNER: &str = "__control__";
 const UPGRADE_PROTOCOL: &str = "jumar-control-v1";
 
 /// Request to open a new stream on a client's connection; the driver task
@@ -51,9 +49,11 @@ enum Dest {
     Client(mpsc::Sender<OpenRequest>),
 }
 
-/// One registered route.
+/// One registered route. `owner: None` marks the internal control route —
+/// external clients always have `Some(label)`, so it can never be claimed,
+/// conflict-matched, or cleaned up by a client.
 struct RouteEntry {
-    owner: String,
+    owner: Option<String>,
     dest: Dest,
 }
 
@@ -301,12 +301,12 @@ async fn handle_control(
         return;
     }
     let rule = rule.unwrap();
-    if client_id.is_empty()
-        || !client_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-    {
-        send_401(&mut tls, "missing or invalid x-jumar-client").await;
+    if !is_valid_client_label(client_id) {
+        // 400, not 401: the token was fine, the label is malformed/missing.
+        let _ = tls
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        eprintln!("control {peer}: missing or invalid x-jumar-client");
         return;
     }
     let client_id = client_id.to_string();
@@ -323,9 +323,11 @@ async fn handle_control(
                 rejected.push(format!("{h}:invalid_hostname"));
             } else if !is_authorized(&rule.allowed_hostnames, &host) {
                 rejected.push(format!("{host}:not_authorized"));
-            } else if routes_map.get(&host).is_some_and(|e| e.owner != client_id) {
-                // owned by anyone else (including the built-in control
-                // route) → conflict
+            } else if routes_map.get(&host).is_some_and(|e| {
+                // The internal control route has owner None, which never
+                // equals an external Some(label) → always a conflict.
+                e.owner.as_deref() != Some(client_id.as_str())
+            }) {
                 rejected.push(format!("{host}:conflict"));
             } else {
                 accepted.push(host);
@@ -384,12 +386,13 @@ async fn handle_control(
             },
         );
         let mut routes_map = shared.routes.lock().await;
-        routes_map.retain(|_, e| e.owner != client_id);
+        // owner None (control route) never equals Some(label) → survives.
+        routes_map.retain(|_, e| e.owner.as_deref() != Some(client_id.as_str()));
         for host in &accepted {
             routes_map.insert(
                 host.clone(),
                 RouteEntry {
-                    owner: client_id.clone(),
+                    owner: Some(client_id.clone()),
                     dest: Dest::Client(out_tx.clone()),
                 },
             );
@@ -413,7 +416,11 @@ async fn handle_control(
     }
     drop(conns);
     if still_current {
-        shared.routes.lock().await.retain(|_, e| e.owner != client_id);
+        shared
+            .routes
+            .lock()
+            .await
+            .retain(|_, e| e.owner.as_deref() != Some(client_id.as_str()));
     }
     eprintln!("control {peer}: client {client_id:?} disconnected, routes removed: {still_current}");
 }
@@ -627,7 +634,7 @@ async fn main() {
     routes.insert(
         control.clone(),
         RouteEntry {
-            owner: CONTROL_OWNER.to_string(),
+            owner: None, // internal control route — unclaimable by clients
             dest: Dest::Control,
         },
     );
