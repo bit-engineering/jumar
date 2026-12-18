@@ -1,0 +1,60 @@
+# Threat model
+
+Short overview of what jumar protects, against whom, and which limitations
+are accepted design decisions (so they are not re-reported as findings).
+
+## Assets
+
+- **Bearer tokens** in the server config — grant hostname registration.
+- **The routing table** — which client serves which hostname.
+- **Visitor traffic** — piped raw between visitors and client backends.
+- **ACME account key and certificate private keys** on the server.
+
+## Actors
+
+- **Visitors** (anonymous internet clients) — reach the edge on :443.
+- **Token holders** — operate client stacks; tokens are shared per auth
+  rule, one token may serve several stacks.
+- **Network attackers** — passive observation is prevented by TLS;
+  active probing is met by the edge limits.
+
+## Protections
+
+- TLS everywhere (edge terminates wildcard certs; clients verify the
+  server against webpki roots plus an optional private CA).
+- Tokens compared in constant time; never logged.
+- The control hostname is owned internally (`None`) and can never be
+  claimed, conflict-matched or cleaned up by an external label.
+- Visitor addresses in the v2 `StreamHello` frame are observed by the
+  server — visitors cannot spoof them; the PROXY line carries them to
+  the stack, where the reverse proxy must overwrite (not append) any
+  visitor-supplied `X-Forwarded-For`.
+- Edge limits: header/TLS-handshake deadlines (slowloris), per-IP
+  connection and rate limits, per-client stream limit, auth-failure
+  throttling (401 → 429; a successful auth resets the counter so
+  legitimate clients behind the same IP are never locked out).
+- ACME cache writes are atomic (tmp + rename), key/account files 0600,
+  renewal with backoff and live cert swap.
+
+## Accepted limitations (design decisions)
+
+- **Routing is per connection, not per request.** The first Host header
+  of a keep-alive connection selects the backend; the edge never parses
+  individual requests. Consequence: request-level rate limiting is
+  impossible at the edge — it is the stack's reverse proxy job.
+- **Route ownership is last-wins per client-chosen label.**
+  `X-Jumar-Client` is an ownership label for reconnects, not an
+  identity bound to the token. Any token holder can take over a label
+  whose routes their token grants; a rejected handshake never evicts
+  (#14). Choose labels carefully; treat tokens as trusted operators.
+- **Per-IP limits key on the full address** — an IPv6 host can rotate
+  addresses within its /64 (#20 tracks keying by prefix).
+- **Per-IP tracker maps clear beyond 10k entries** — a deliberate
+  bounded-memory tradeoff.
+- **No idle timeout on piped connections by default** — long-lived
+  streams (WebSockets, downloads) are legitimate (#22 tracks an opt-in).
+- **Tokens are plaintext in the TOML** (the server must compare them);
+  config file permissions are the operator's responsibility (#31 tracks
+  a minimum length).
+- **No clustering, persistence or UI** — server restart means clients
+  reconnect and re-register.

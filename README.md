@@ -63,8 +63,10 @@ The server and client take a TOML config path as their first argument (`jumar-se
 
 - [Architecture](docs/ARCHITECTURE.md) — components, deployment contexts, design principles
 - [Registration Protocol](docs/PROTOCOL.md) — client authentication, hostname registration, conflict rules
+- [Threat model](docs/THREAT-MODEL.md) — protections and accepted limitations
 - [Roadmap](docs/ROADMAP.md) — MVP slices and explicit non-goals
 - [Dependency policy](docs/DEPENDENCIES.md) — newest-stable dependencies, Dependabot, cargo audit in CI
+- [Security policy](SECURITY.md) — vulnerability reporting, supported versions
 
 ## License
 
