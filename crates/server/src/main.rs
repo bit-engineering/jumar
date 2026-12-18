@@ -21,7 +21,8 @@ use std::sync::RwLock;
 
 use jumar_common::{
     host_from_header, host_matches, is_authorized, is_valid_client_label, is_valid_hostname,
-    normalize_hostname, validate_pattern, write_frame, AuthRule, ServerConfig,
+    normalize_hostname, validate_pattern, write_frame, AuthRule, ServerConfig, StreamHello,
+    CONTROL_PROTOCOL_V1, CONTROL_PROTOCOL_V2,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -31,7 +32,15 @@ use subtle::ConstantTimeEq;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
-const UPGRADE_PROTOCOL: &str = "jumar-control-v1";
+/// One registered route. `owner: None` marks the internal control route —
+/// external clients always have `Some(label)`, so it can never be claimed,
+/// conflict-matched, or cleaned up by a client. `v2` records which stream
+/// frame version this route's connection negotiated.
+struct RouteEntry {
+    owner: Option<String>,
+    dest: Dest,
+    v2: bool,
+}
 
 /// Request to open a new stream on a client's connection; the driver task
 /// answers through the oneshot once the stream is established.
@@ -49,13 +58,7 @@ enum Dest {
     Client(mpsc::Sender<OpenRequest>),
 }
 
-/// One registered route. `owner: None` marks the internal control route —
-/// external clients always have `Some(label)`, so it can never be claimed,
-/// conflict-matched, or cleaned up by a client.
-struct RouteEntry {
-    owner: Option<String>,
-    dest: Dest,
-}
+
 
 /// A live control connection (one per authenticated client_id; last wins).
 struct ConnHandle {
@@ -296,6 +299,27 @@ async fn handle_control(
     let client_id = header(headers, "x-jumar-client").map(str::trim).unwrap_or("");
     let routes: Vec<&str> = header_all(headers, "x-jumar-route");
 
+    // Protocol version negotiation (rolling upgrades from 0.1.x clients):
+    // v1 clients get the legacy hostname-only stream frame, v2 clients get
+    // StreamHello objects with the visitor address.
+    let v2 = match header(headers, "upgrade") {
+        Some(CONTROL_PROTOCOL_V2) => true,
+        Some(CONTROL_PROTOCOL_V1) => false,
+        other => {
+            let _ = tls
+                .write_all(
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\nX-Jumar-Error: unsupported protocol version {:?}\r\n\r\n",
+                        other
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            eprintln!("control {peer}: unsupported protocol version {other:?}");
+            return;
+        }
+    };
+
     // Authenticate: the token alone identifies the auth rule (constant-time).
     let rule = token.and_then(|t| {
         shared
@@ -366,6 +390,7 @@ async fn handle_control(
                     RouteEntry {
                         owner: Some(client_id.clone()),
                         dest: Dest::Client(out_tx.clone()),
+                        v2,
                     },
                 );
             }
@@ -390,9 +415,11 @@ async fn handle_control(
         return;
     }
 
-    // Answer 101 with the per-route result headers.
+    // Answer 101 with the per-route result headers, echoing the negotiated
+    // protocol version so the client can verify it.
+    let protocol = if v2 { CONTROL_PROTOCOL_V2 } else { CONTROL_PROTOCOL_V1 };
     let mut resp = String::from("HTTP/1.1 101 Switching Protocols\r\n");
-    resp.push_str(&format!("Upgrade: {UPGRADE_PROTOCOL}\r\nConnection: Upgrade\r\n"));
+    resp.push_str(&format!("Upgrade: {protocol}\r\nConnection: Upgrade\r\n"));
     resp.push_str(&format!("X-Jumar-Accepted: {}\r\n", accepted.join(", ")));
     if !rejected.is_empty() {
         resp.push_str(&format!("X-Jumar-Rejected: {}\r\n", rejected.join(", ")));
@@ -545,14 +572,16 @@ async fn handle_https(mut tls: tokio_rustls::server::TlsStream<TcpStream>, share
 
     enum Action {
         Control,
-        Forward(mpsc::Sender<OpenRequest>),
+        Forward(mpsc::Sender<OpenRequest>, bool),
         NotFound,
     }
     let action = {
         let routes = shared.routes.lock().await;
         match routes.get(&host) {
             Some(RouteEntry { dest: Dest::Control, .. }) => Action::Control,
-            Some(RouteEntry { dest: Dest::Client(open), .. }) => Action::Forward(open.clone()),
+            Some(RouteEntry { dest: Dest::Client(open), v2, .. }) => {
+                Action::Forward(open.clone(), *v2)
+            }
             None => Action::NotFound,
         }
     };
@@ -574,7 +603,13 @@ async fn handle_https(mut tls: tokio_rustls::server::TlsStream<TcpStream>, share
                 )
                 .await;
         }
-        Action::Forward(open) => {
+        Action::Forward(open, v2) => {
+            let peer = tls
+                .get_ref()
+                .0
+                .peer_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_default();
             let (resp_tx, resp_rx) = oneshot::channel();
             let opened = open.send(resp_tx).await;
             let mut stream = match opened {
@@ -591,7 +626,22 @@ async fn handle_https(mut tls: tokio_rustls::server::TlsStream<TcpStream>, share
                     return;
                 }
             };
-            if write_frame(&mut stream, &host).await.is_err() {
+            // Stream-open frame: v2 carries the visitor address (server-
+            // authoritative) for PROXY protocol / XFF at the client; v1
+            // keeps the legacy hostname-only frame for 0.1.x clients.
+            let frame_sent = if v2 {
+                write_frame(
+                    &mut stream,
+                    &StreamHello {
+                        hostname: host.clone(),
+                        peer,
+                    },
+                )
+                .await
+            } else {
+                write_frame(&mut stream, &host).await
+            };
+            if frame_sent.is_err() {
                 return;
             }
             // Forward the bytes we already read (request line + headers +
@@ -663,6 +713,7 @@ async fn main() {
         RouteEntry {
             owner: None, // internal control route — unclaimable by clients
             dest: Dest::Control,
+            v2: false,   // unused for the control destination
         },
     );
     let shared = Arc::new(Shared {
