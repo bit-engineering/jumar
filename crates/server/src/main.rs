@@ -311,12 +311,23 @@ async fn handle_control(
     }
     let client_id = client_id.to_string();
 
-    // Register the requested routes.
+    // Register the requested routes atomically: check + replace-own + insert
+    // under one hold of both locks (lock order everywhere: conns → routes),
+    // so two racing clients can never both pass a conflict check.
     let route_count = routes.len();
+    let shutdown = Arc::new(Notify::new());
+    let (out_tx, out_rx) = mpsc::channel::<OpenRequest>(64);
     let mut accepted: Vec<String> = Vec::new();
     let mut rejected: Vec<String> = Vec::new();
     {
-        let routes_map = shared.routes.lock().await;
+        let mut conns = shared.conns.lock().await;
+        let mut routes_map = shared.routes.lock().await;
+        // Last connection wins per owner: drop the previous connection and
+        // its routes (owner None = control route never matches).
+        if let Some(old) = conns.remove(&client_id) {
+            old.shutdown.notify_waiters();
+        }
+        routes_map.retain(|_, e| e.owner.as_deref() != Some(client_id.as_str()));
         for h in routes {
             let host = normalize_hostname(h);
             if !is_valid_hostname(&host) {
@@ -331,6 +342,24 @@ async fn handle_control(
                 rejected.push(format!("{host}:conflict"));
             } else {
                 accepted.push(host);
+            }
+        }
+        if !accepted.is_empty() {
+            conns.insert(
+                client_id.clone(),
+                ConnHandle {
+                    open: out_tx.clone(),
+                    shutdown: shutdown.clone(),
+                },
+            );
+            for host in &accepted {
+                routes_map.insert(
+                    host.clone(),
+                    RouteEntry {
+                        owner: Some(client_id.clone()),
+                        dest: Dest::Client(out_tx.clone()),
+                    },
+                );
             }
         }
     }
@@ -356,48 +385,32 @@ async fn handle_control(
     // Answer 101 with the per-route result headers.
     let mut resp = String::from("HTTP/1.1 101 Switching Protocols\r\n");
     resp.push_str(&format!("Upgrade: {UPGRADE_PROTOCOL}\r\nConnection: Upgrade\r\n"));
-    if !accepted.is_empty() {
-        resp.push_str(&format!("X-Jumar-Accepted: {}\r\n", accepted.join(", ")));
-    }
+    resp.push_str(&format!("X-Jumar-Accepted: {}\r\n", accepted.join(", ")));
     if !rejected.is_empty() {
         resp.push_str(&format!("X-Jumar-Rejected: {}\r\n", rejected.join(", ")));
     }
     resp.push_str("\r\n");
     if tls.write_all(resp.as_bytes()).await.is_err() {
+        // Roll back the registration we just made (guarded: a newer
+        // connection may already have taken over in the meantime).
+        let mut conns = shared.conns.lock().await;
+        let still_current = conns
+            .get(&client_id)
+            .is_some_and(|h| Arc::ptr_eq(&h.shutdown, &shutdown));
+        if still_current {
+            conns.remove(&client_id);
+            drop(conns);
+            shared
+                .routes
+                .lock()
+                .await
+                .retain(|_, e| e.owner.as_deref() != Some(client_id.as_str()));
+        }
         return;
     }
     eprintln!(
         "control {peer}: {client_id:?} accepted {accepted:?} rejected {rejected:?}"
     );
-
-    // Last connection wins per owner: drop the previous connection and routes.
-    let shutdown = Arc::new(Notify::new());
-    let (out_tx, out_rx) = mpsc::channel::<OpenRequest>(64);
-    {
-        let mut conns = shared.conns.lock().await;
-        if let Some(old) = conns.remove(&client_id) {
-            old.shutdown.notify_waiters();
-        }
-        conns.insert(
-            client_id.clone(),
-            ConnHandle {
-                open: out_tx.clone(),
-                shutdown: shutdown.clone(),
-            },
-        );
-        let mut routes_map = shared.routes.lock().await;
-        // owner None (control route) never equals Some(label) → survives.
-        routes_map.retain(|_, e| e.owner.as_deref() != Some(client_id.as_str()));
-        for host in &accepted {
-            routes_map.insert(
-                host.clone(),
-                RouteEntry {
-                    owner: Some(client_id.clone()),
-                    dest: Dest::Client(out_tx.clone()),
-                },
-            );
-        }
-    }
 
     // Data plane: yamux over the TLS stream. The server only opens outbound
     // streams (one per incoming request); the client never opens any.
@@ -667,6 +680,12 @@ async fn main() {
     loop {
         match https_listener.accept().await {
             Ok((stream, _)) => {
+                // TCP keepalive so silently dead control/data connections
+                // are noticed (issue #8). Best effort.
+                let keepalive = socket2::TcpKeepalive::new()
+                    .with_time(Duration::from_secs(60))
+                    .with_interval(Duration::from_secs(15));
+                let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
                 let acceptor = acceptor.clone();
                 let shared = shared.clone();
                 tokio::spawn(async move {
