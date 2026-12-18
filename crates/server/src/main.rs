@@ -11,18 +11,19 @@ mod acme;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::BufReader;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify, Semaphore};
 use std::sync::RwLock;
 
 use jumar_common::{
     host_from_header, host_matches, is_authorized, is_valid_client_label, is_valid_hostname,
-    normalize_hostname, validate_pattern, write_frame, AuthRule, ServerConfig, StreamHello,
-    CONTROL_PROTOCOL_V1, CONTROL_PROTOCOL_V2,
+    normalize_hostname, validate_pattern, write_frame, AuthRule, LimitsConfig, ServerConfig,
+    StreamHello, CONTROL_PROTOCOL_V1, CONTROL_PROTOCOL_V2,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -31,14 +32,34 @@ use rustls::ServerConfig as RustlsConfig;
 use subtle::ConstantTimeEq;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
-const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound for per-IP tracker maps (rate buckets, failure windows) so a
+/// botnet cannot grow memory without bound. Cleared wholesale when exceeded:
+/// a brief, one-time reset of limits is acceptable at that scale.
+const MAX_TRACKED_IPS: usize = 10_000;
 /// One registered route. `owner: None` marks the internal control route —
-/// external clients always have `Some(label)`, so it can never be claimed,
-/// conflict-matched, or cleaned up by a client. `v2` records which stream
-/// frame version this route's connection negotiated.
+/// external clients always own routes under `Some(label)`, so the control
+/// route can never match an external owner — conflict-matched, or cleaned
+/// up by a client.
 struct RouteEntry {
     owner: Option<String>,
     dest: Dest,
+}
+
+/// Where a registered hostname's traffic goes.
+enum Dest {
+    /// The built-in control channel (the reserved control hostname).
+    Control,
+    /// A client's yamux connection: open a stream per incoming request.
+    Client(ClientDest),
+}
+
+/// A client connection as a routing destination. `v2` records which stream
+/// frame version the connection negotiated; `streams` bounds the number of
+/// concurrent request streams (issue #13).
+#[derive(Clone)]
+struct ClientDest {
+    open: mpsc::Sender<OpenRequest>,
+    streams: Arc<Semaphore>,
     v2: bool,
 }
 
@@ -47,18 +68,149 @@ struct RouteEntry {
 type OpenRequest = oneshot::Sender<std::io::Result<yamux::Stream>>;
 
 // ---------------------------------------------------------------------------
-// Shared state
+// Edge limiters (issues #13, #3, #5)
 // ---------------------------------------------------------------------------
 
-/// Where a registered hostname's traffic goes.
-enum Dest {
-    /// The built-in control channel (the reserved control hostname).
-    Control,
-    /// A client's yamux connection: open a stream per request.
-    Client(mpsc::Sender<OpenRequest>),
+/// Per-source-IP concurrent connection limit. The guard decrements on drop,
+/// so a connection slot is held for exactly the connection's lifetime.
+struct ConnLimiter {
+    max: usize,
+    counts: std::sync::Mutex<HashMap<IpAddr, usize>>,
 }
 
+struct ConnGuard {
+    ip: IpAddr,
+    limiter: Arc<ConnLimiter>,
+}
 
+impl ConnLimiter {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            counts: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
+        let mut counts = self.counts.lock().unwrap();
+        let c = counts.entry(ip).or_insert(0);
+        if *c >= self.max {
+            return None;
+        }
+        *c += 1;
+        Some(ConnGuard {
+            ip,
+            limiter: Arc::clone(self),
+        })
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        let mut counts = self.limiter.counts.lock().unwrap();
+        if let Some(c) = counts.get_mut(&self.ip) {
+            *c -= 1;
+            if *c == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// Per-source-IP token bucket. `burst` is ten seconds of rate (min 5), so
+/// short legitimate bursts (a browser opening connections, a stack
+/// restarting) pass while sustained floods are held to the configured rate.
+struct RateLimiter {
+    rate_per_sec: f64,
+    burst: f64,
+    buckets: std::sync::Mutex<HashMap<IpAddr, Bucket>>,
+}
+
+struct Bucket {
+    tokens: f64,
+    last: Instant,
+}
+
+impl RateLimiter {
+    fn new(rate_per_sec: f64) -> Self {
+        Self {
+            rate_per_sec,
+            burst: (rate_per_sec * 10.0).max(5.0),
+            buckets: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn allow(&self, ip: IpAddr) -> bool {
+        let mut buckets = self.buckets.lock().unwrap();
+        if buckets.len() > MAX_TRACKED_IPS {
+            buckets.clear();
+        }
+        let b = buckets.entry(ip).or_insert_with(|| Bucket {
+            tokens: self.burst,
+            last: Instant::now(),
+        });
+        let now = Instant::now();
+        b.tokens = (b.tokens + now.duration_since(b.last).as_secs_f64() * self.rate_per_sec)
+            .min(self.burst);
+        b.last = now;
+        if b.tokens >= 1.0 {
+            b.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Per-source-IP bad-token failure counter over a fixed window (issue #5).
+/// Over the threshold, bad-token handshakes get 429 instead of 401; valid
+/// tokens are never affected (a successful auth resets the counter).
+struct FailureTracker {
+    threshold: u32,
+    window: Duration,
+    inner: std::sync::Mutex<HashMap<IpAddr, FailWindow>>,
+}
+
+struct FailWindow {
+    count: u32,
+    start: Instant,
+}
+
+impl FailureTracker {
+    fn new(threshold: u32, window: Duration) -> Self {
+        Self {
+            threshold,
+            window,
+            inner: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Record a failure; returns true when the IP is over the threshold.
+    fn record(&self, ip: IpAddr) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.len() > MAX_TRACKED_IPS {
+            inner.clear();
+        }
+        let w = inner.entry(ip).or_insert_with(|| FailWindow {
+            count: 0,
+            start: Instant::now(),
+        });
+        if w.start.elapsed() > self.window {
+            w.count = 0;
+            w.start = Instant::now();
+        }
+        w.count += 1;
+        w.count > self.threshold
+    }
+
+    fn reset(&self, ip: IpAddr) {
+        self.inner.lock().unwrap().remove(&ip);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared state
+// ---------------------------------------------------------------------------
 
 /// A live control connection (one per authenticated client_id; last wins).
 struct ConnHandle {
@@ -74,6 +226,12 @@ struct Shared {
     auth: Vec<AuthRule>,
     /// client_id → live control connection (last connection wins per owner).
     conns: Mutex<HashMap<String, ConnHandle>>,
+    /// Edge hardening limits and their per-IP trackers.
+    limits: LimitsConfig,
+    conn_limiter: Arc<ConnLimiter>,
+    conn_rate: RateLimiter,
+    control_rate: RateLimiter,
+    auth_failures: FailureTracker,
 }
 
 // ---------------------------------------------------------------------------
@@ -247,6 +405,35 @@ fn validate_config(config: &ServerConfig) -> Result<(), String> {
             }
         }
     }
+    // Limits of zero would lock the edge down completely — reject them as
+    // config errors instead of silently bricking the server.
+    let l = &config.limits;
+    for (name, v) in [
+        ("header_timeout_secs", l.header_timeout_secs),
+        ("tls_handshake_timeout_secs", l.tls_handshake_timeout_secs),
+        ("auth_fail_window_secs", l.auth_fail_window_secs),
+    ] {
+        if v == 0 {
+            return Err(format!("limits.{name} must be > 0"));
+        }
+    }
+    for (name, v) in [
+        ("max_connections_per_ip", l.max_connections_per_ip),
+        ("max_streams_per_client", l.max_streams_per_client),
+    ] {
+        if v == 0 {
+            return Err(format!("limits.{name} must be > 0"));
+        }
+    }
+    for (name, v) in [
+        ("control_rate_per_min", l.control_rate_per_min),
+        ("conn_rate_per_sec", l.conn_rate_per_sec),
+        ("auth_fail_threshold", l.auth_fail_threshold),
+    ] {
+        if v == 0 {
+            return Err(format!("limits.{name} must be > 0"));
+        }
+    }
     Ok(())
 }
 
@@ -283,6 +470,22 @@ async fn send_401(tls: &mut tokio_rustls::server::TlsStream<TcpStream>, msg: &st
     let _ = tls.write_all(body).await;
 }
 
+/// Minimal error response with optional extra headers (e.g. Retry-After).
+async fn send_simple(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    status: &str,
+    extra_headers: &str,
+) {
+    let _ = tls
+        .write_all(
+            format!(
+                "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+}
+
 /// Handle a request to the reserved control hostname: authenticate via
 /// Bearer token, register the X-Jumar-Route headers, answer 101, then run
 /// the yamux data plane on the TLS stream.
@@ -290,8 +493,17 @@ async fn handle_control(
     mut tls: tokio_rustls::server::TlsStream<TcpStream>,
     headers: &[httparse::Header<'_>],
     shared: Arc<Shared>,
+    peer_addr: SocketAddr,
 ) {
     let peer = tls.get_ref().0.peer_addr().ok().map(|a| a.to_string()).unwrap_or_default();
+    let ip = peer_addr.ip();
+
+    // #3: per-IP handshake rate limit, before any auth work.
+    if !shared.control_rate.allow(ip) {
+        eprintln!("control {peer}: handshake rate limit exceeded");
+        send_simple(&mut tls, "429 Too Many Requests", "Retry-After: 60\r\n").await;
+        return;
+    }
 
     let token = header(headers, "authorization")
         .and_then(|v| v.strip_prefix("Bearer "))
@@ -328,11 +540,20 @@ async fn handle_control(
             .find(|r| r.token.as_bytes().ct_eq(t.as_bytes()).unwrap_u8() == 1)
     });
     if rule.is_none() {
-        eprintln!("control {peer}: bad or missing bearer token");
-        send_401(&mut tls, "unauthorized").await;
+        // #5: count bad-token failures per source IP; over the threshold
+        // the response changes from 401 to 429. Valid tokens are unaffected.
+        if shared.auth_failures.record(ip) {
+            eprintln!("control {peer}: bad token, over failure threshold -> 429");
+            send_simple(&mut tls, "429 Too Many Requests", "Retry-After: 60\r\n").await;
+        } else {
+            eprintln!("control {peer}: bad or missing bearer token");
+            send_401(&mut tls, "unauthorized").await;
+        }
         return;
     }
     let rule = rule.unwrap();
+    // Auth succeeded: reset the failure counter for this source IP.
+    shared.auth_failures.reset(ip);
     if !is_valid_client_label(client_id) {
         // 400, not 401: the token was fine, the label is malformed/missing.
         let _ = tls
@@ -349,6 +570,8 @@ async fn handle_control(
     let route_count = routes.len();
     let shutdown = Arc::new(Notify::new());
     let (out_tx, out_rx) = mpsc::channel::<OpenRequest>(64);
+    // #13: bounds concurrent request streams on this connection.
+    let streams = Arc::new(Semaphore::new(shared.limits.max_streams_per_client));
     let mut accepted: Vec<String> = Vec::new();
     let mut rejected: Vec<String> = Vec::new();
     {
@@ -389,8 +612,11 @@ async fn handle_control(
                     host.clone(),
                     RouteEntry {
                         owner: Some(client_id.clone()),
-                        dest: Dest::Client(out_tx.clone()),
-                        v2,
+                        dest: Dest::Client(ClientDest {
+                            open: out_tx.clone(),
+                            streams: streams.clone(),
+                            v2,
+                        }),
                     },
                 );
             }
@@ -532,14 +758,26 @@ async fn drive_control(
 // HTTPS edge
 // ---------------------------------------------------------------------------
 
-async fn handle_https(mut tls: tokio_rustls::server::TlsStream<TcpStream>, shared: Arc<Shared>) {
+async fn handle_https(
+    mut tls: tokio_rustls::server::TlsStream<TcpStream>,
+    shared: Arc<Shared>,
+    peer_addr: SocketAddr,
+) {
     let peer = tls.get_ref().0.peer_addr().ok().map(|a| a.to_string()).unwrap_or_default();
 
     // Read until the end of the HTTP request headers, then route by Host.
+    // #13: the per-read timeout is bounded by one total deadline, so a
+    // slowloris drip-feeding bytes cannot hold the connection open forever.
+    let deadline = Instant::now() + shared.limits.header_timeout();
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     loop {
         let mut tmp = [0u8; 8192];
-        let n = match tokio::time::timeout(HEADER_TIMEOUT, tls.read(&mut tmp)).await {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            eprintln!("https {peer}: total header deadline exceeded");
+            return;
+        }
+        let n = match tokio::time::timeout(remaining, tls.read(&mut tmp)).await {
             Ok(Ok(n)) => n,
             _ => return, // client went away, errored, or timed out
         };
@@ -572,22 +810,23 @@ async fn handle_https(mut tls: tokio_rustls::server::TlsStream<TcpStream>, share
 
     enum Action {
         Control,
-        Forward(mpsc::Sender<OpenRequest>, bool),
+        Forward(ClientDest),
         NotFound,
     }
     let action = {
         let routes = shared.routes.lock().await;
         match routes.get(&host) {
             Some(RouteEntry { dest: Dest::Control, .. }) => Action::Control,
-            Some(RouteEntry { dest: Dest::Client(open), v2, .. }) => {
-                Action::Forward(open.clone(), *v2)
-            }
+            Some(RouteEntry {
+                dest: Dest::Client(c),
+                ..
+            }) => Action::Forward(c.clone()),
             None => Action::NotFound,
         }
     };
     match action {
         Action::Control => {
-            handle_control(tls, &headers, shared).await;
+            handle_control(tls, &headers, shared, peer_addr).await;
         }
         Action::NotFound => {
             eprintln!("https {peer}: no route for {host:?}");
@@ -603,15 +842,20 @@ async fn handle_https(mut tls: tokio_rustls::server::TlsStream<TcpStream>, share
                 )
                 .await;
         }
-        Action::Forward(open, v2) => {
-            let peer = tls
-                .get_ref()
-                .0
-                .peer_addr()
-                .map(|a| a.to_string())
-                .unwrap_or_default();
+        Action::Forward(dest) => {
+            // #13: bound concurrent streams per client connection; a visitor
+            // opening idle connections must not exhaust a stack's streams.
+            let Ok(_permit) = dest.streams.clone().try_acquire_owned() else {
+                eprintln!("https {peer}: stream limit reached for {host:?}");
+                let _ = tls
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                return;
+            };
             let (resp_tx, resp_rx) = oneshot::channel();
-            let opened = open.send(resp_tx).await;
+            let opened = dest.open.send(resp_tx).await;
             let mut stream = match opened {
                 Ok(()) => match resp_rx.await {
                     Ok(Ok(s)) => s.compat(),
@@ -629,7 +873,7 @@ async fn handle_https(mut tls: tokio_rustls::server::TlsStream<TcpStream>, share
             // Stream-open frame: v2 carries the visitor address (server-
             // authoritative) for PROXY protocol / XFF at the client; v1
             // keeps the legacy hostname-only frame for 0.1.x clients.
-            let frame_sent = if v2 {
+            let frame_sent = if dest.v2 {
                 write_frame(
                     &mut stream,
                     &StreamHello {
@@ -713,13 +957,18 @@ async fn main() {
         RouteEntry {
             owner: None, // internal control route — unclaimable by clients
             dest: Dest::Control,
-            v2: false,   // unused for the control destination
         },
     );
+    let limits = config.limits.clone();
     let shared = Arc::new(Shared {
         routes: Mutex::new(routes),
         auth: config.auth.clone(),
         conns: Mutex::new(HashMap::new()),
+        conn_limiter: Arc::new(ConnLimiter::new(limits.max_connections_per_ip)),
+        conn_rate: RateLimiter::new(limits.conn_rate_per_sec as f64),
+        control_rate: RateLimiter::new(limits.control_rate_per_min as f64 / 60.0),
+        auth_failures: FailureTracker::new(limits.auth_fail_threshold, limits.auth_fail_window()),
+        limits,
     });
 
     println!("jumar-server");
@@ -744,7 +993,20 @@ async fn main() {
     println!("listening.");
     loop {
         match https_listener.accept().await {
-            Ok((stream, _)) => {
+            Ok((stream, peer_addr)) => {
+                let ip = peer_addr.ip();
+                // #3: connection-rate limit per source IP — before TLS, the
+                // most expensive part. Excess connections are dropped.
+                if !shared.conn_rate.allow(ip) {
+                    eprintln!("edge {ip}: connection rate limit exceeded");
+                    continue;
+                }
+                // #13: concurrent connection limit per source IP. The guard
+                // lives as long as the connection task.
+                let Some(guard) = shared.conn_limiter.try_acquire(ip) else {
+                    eprintln!("edge {ip}: concurrent connection limit exceeded");
+                    continue;
+                };
                 // TCP keepalive so silently dead control/data connections
                 // are noticed (issue #8). Best effort.
                 let keepalive = socket2::TcpKeepalive::new()
@@ -753,14 +1015,101 @@ async fn main() {
                 let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
                 let acceptor = acceptor.clone();
                 let shared = shared.clone();
+                let handshake_timeout = shared.limits.tls_handshake_timeout();
                 tokio::spawn(async move {
-                    match acceptor.accept(stream).await {
-                        Ok(tls) => handle_https(tls, shared).await,
-                        Err(e) => eprintln!("tls handshake failed: {e}"),
+                    let _guard = guard;
+                    // #13: deadline for the TLS handshake itself.
+                    match tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await {
+                        Ok(Ok(tls)) => handle_https(tls, shared, peer_addr).await,
+                        Ok(Err(e)) => eprintln!("tls handshake failed: {e}"),
+                        Err(_) => eprintln!("edge {ip}: tls handshake timeout"),
                     }
                 });
             }
             Err(e) => eprintln!("accept failed: {e}"),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(octet: u8) -> IpAddr {
+        IpAddr::from([10, 0, 0, octet])
+    }
+
+    #[test]
+    fn conn_limiter_bounds_concurrent_connections_per_ip() {
+        let limiter = Arc::new(ConnLimiter::new(2));
+        let g1 = limiter.try_acquire(ip(1)).unwrap();
+        let g2 = limiter.try_acquire(ip(1)).unwrap();
+        assert!(limiter.try_acquire(ip(1)).is_none(), "third concurrent conn refused");
+        // A different IP is unaffected.
+        assert!(limiter.try_acquire(ip(2)).is_some());
+        // Dropping a guard frees the slot.
+        drop(g1);
+        assert!(limiter.try_acquire(ip(1)).is_some());
+        drop(g2);
+    }
+
+    #[test]
+    fn conn_limiter_removes_empty_entries() {
+        let limiter = Arc::new(ConnLimiter::new(1));
+        let g = limiter.try_acquire(ip(1)).unwrap();
+        drop(g);
+        assert!(limiter.counts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rate_limiter_allows_burst_then_throttles() {
+        // 0.1 tokens/sec -> burst = max(5, 0.1*10) = 5.
+        let limiter = RateLimiter::new(0.1);
+        for _ in 0..5 {
+            assert!(limiter.allow(ip(1)), "burst token should be available");
+        }
+        assert!(!limiter.allow(ip(1)), "burst exhausted -> throttled");
+        // Another IP has its own bucket.
+        assert!(limiter.allow(ip(2)));
+    }
+
+    #[test]
+    fn rate_limiter_refills_over_time() {
+        // 1 token/sec -> burst = max(5, 1*10) = 10.
+        let limiter = RateLimiter::new(1.0);
+        for _ in 0..10 {
+            assert!(limiter.allow(ip(1)));
+        }
+        assert!(!limiter.allow(ip(1)));
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(limiter.allow(ip(1)), "one token refilled after ~1s");
+        assert!(!limiter.allow(ip(1)));
+    }
+
+    #[test]
+    fn failure_tracker_thresholds_and_resets() {
+        let tracker = FailureTracker::new(2, Duration::from_secs(60));
+        assert!(!tracker.record(ip(1)), "failure 1: under threshold");
+        assert!(!tracker.record(ip(1)), "failure 2: at threshold, still 401");
+        assert!(tracker.record(ip(1)), "failure 3: over threshold -> 429");
+        assert!(tracker.record(ip(1)), "further failures stay over");
+        // A successful auth resets the counter.
+        tracker.reset(ip(1));
+        assert!(!tracker.record(ip(1)));
+        // Other IPs are unaffected.
+        assert!(!tracker.record(ip(2)));
+    }
+
+    #[test]
+    fn failure_tracker_window_expires() {
+        let tracker = FailureTracker::new(1, Duration::from_millis(50));
+        assert!(!tracker.record(ip(1)));
+        assert!(tracker.record(ip(1)));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!tracker.record(ip(1)), "window expired -> counter reset");
     }
 }
