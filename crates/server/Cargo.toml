@@ -1,0 +1,15 @@
+[package]
+name = "jumar-server"
+description = "jumar edge server: wildcard TLS termination and hostname routing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "jumar-server"
+path = "src/main.rs"
+
+[dependencies]
+jumar-common = { path = "../common" }
+tokio = { version = "1", features = ["full"] }

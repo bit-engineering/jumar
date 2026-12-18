@@ -1,0 +1,15 @@
+[package]
+name = "jumar-client"
+description = "jumar client: dials out and registers its routes at the edge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "jumar-client"
+path = "src/main.rs"
+
+[dependencies]
+jumar-common = { path = "../common" }
+tokio = { version = "1", features = ["full"] }
