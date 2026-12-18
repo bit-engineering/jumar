@@ -14,17 +14,28 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
-    /// Address the HTTPS edge listens on, e.g. "0.0.0.0:443".
+    /// Address the HTTPS edge listens on, e.g. "0.0.0.0:443". The control
+    /// channel is served on the same port (see `control_hostname`).
     pub https_addr: String,
-    /// Address clients dial to establish their control connection,
-    /// e.g. "0.0.0.0:7100".
-    pub control_addr: String,
+    /// Reserved hostname that dispatches to the control channel, e.g.
+    /// "jumar.example.com". Must be covered by one of the certificate zones.
+    pub control_hostname: String,
     /// Certificates the edge terminates TLS with. Each entry covers one
     /// wildcard zone and is selected by SNI name; the first entry is the
     /// default when no SNI name matches.
     pub certificates: Vec<CertificateConfig>,
-    /// Credentials of the clients allowed to register routes.
-    pub clients: Vec<ClientCredential>,
+    /// Authentication rules: token → allowed hostnames. No per-client
+    /// entries — new stacks join with just a token.
+    pub auth: Vec<AuthRule>,
+}
+
+/// One authentication rule: a bearer token and the hostnames it may
+/// register (exact hosts or single-level wildcards).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthRule {
+    pub token: String,
+    pub allowed_hostnames: Vec<String>,
 }
 
 /// One certificate: a wildcard zone plus its source — either manually
@@ -61,27 +72,34 @@ pub struct AcmeConfig {
     pub cache_dir: String,
 }
 
-/// A single client credential plus its authorization scope.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClientCredential {
-    pub client_id: String,
-    pub token: String,
-    /// Hostnames this client may register: exact hosts ("toolb.example.com")
-    /// or single-level wildcards ("*.example.com").
-    pub allowed_hostnames: Vec<String>,
-}
-
 /// Client-side configuration (`jumar client`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
-    /// The server's control address, e.g. "edge.example.com:7100".
+    /// The server's address, e.g. "jumar.example.com" (port defaults to
+    /// 443) or "jumar.example.com:8443". The host part is used for DNS,
+    /// TCP, TLS SNI and the Host header of the control handshake.
     pub server_addr: String,
+    /// This client's ownership label (sent as X-Jumar-Client). Chosen by the
+    /// client; only used for route ownership on reconnect.
     pub client_id: String,
+    /// Bearer token authenticating against the server's [[auth]] rules.
     pub token: String,
+    /// Optional extra root CA PEM to trust the server's certificate
+    /// (needed for private/test CAs; public CAs use the built-in roots).
+    pub ca_cert: Option<String>,
     /// Routes this client serves.
     pub routes: Vec<RouteConfig>,
+}
+
+/// Split a `host[:port]` server address; the port defaults to 443.
+pub fn parse_server_addr(addr: &str) -> (String, u16) {
+    match addr.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host.to_string(), port.parse().unwrap_or(443))
+        }
+        _ => (addr.to_string(), 443),
+    }
 }
 
 /// One route: a public hostname mapped to a local backend.
@@ -98,33 +116,10 @@ pub struct RouteConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Control protocol messages (see docs/PROTOCOL.md)
+// Stream framing (see docs/PROTOCOL.md)
 // ---------------------------------------------------------------------------
 
-/// Length-prefixed JSON control message between client and server.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ControlMessage {
-    Hello { client_id: String, token: String },
-    HelloAck,
-    /// Sent when the server rejects a message (e.g. bad token); the server
-    /// closes the connection right after.
-    Error { reason: String },
-    Register { hostnames: Vec<String> },
-    Registered {
-        accepted: Vec<String>,
-        rejected: Vec<RejectedRoute>,
-    },
-}
-
-/// A route the server refused to register.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RejectedRoute {
-    pub hostname: String,
-    pub reason: String,
-}
-
-/// Maximum accepted frame size (1 MiB) — control messages are tiny.
+/// Maximum accepted frame size (1 MiB) — the per-stream hostname header is tiny.
 pub const MAX_FRAME_LEN: u32 = 1 << 20;
 
 /// Write one length-prefixed JSON frame (u32 big-endian length + UTF-8 JSON).
@@ -306,19 +301,18 @@ mod tests {
         assert!(!is_authorized(&allowed, "evil.other.com"));
     }
 
+    #[test]
+    fn server_addr_defaults_to_443() {
+        assert_eq!(parse_server_addr("jumar.example.com"), ("jumar.example.com".to_string(), 443));
+        assert_eq!(parse_server_addr("jumar.example.com:8443"), ("jumar.example.com".to_string(), 8443));
+        assert_eq!(parse_server_addr("127.0.0.1:17100"), ("127.0.0.1".to_string(), 17100));
+    }
+
     #[tokio::test]
     async fn frame_roundtrip() {
-        let msg = ControlMessage::Register {
-            hostnames: vec!["toolb.example.com".to_string()],
-        };
         let mut buf = Vec::new();
-        write_frame(&mut buf, &msg).await.unwrap();
-        let back: ControlMessage = read_frame(&mut &buf[..]).await.unwrap();
-        match back {
-            ControlMessage::Register { hostnames } => {
-                assert_eq!(hostnames, vec!["toolb.example.com".to_string()])
-            }
-            other => panic!("wrong variant: {other:?}"),
-        }
+        write_frame(&mut buf, &"toolb.example.com".to_string()).await.unwrap();
+        let back: String = read_frame(&mut &buf[..]).await.unwrap();
+        assert_eq!(back, "toolb.example.com");
     }
 }
