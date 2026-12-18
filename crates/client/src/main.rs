@@ -8,7 +8,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use jumar_common::{normalize_hostname, parse_server_addr, read_frame, ClientConfig, RouteConfig};
+use jumar_common::{
+    normalize_hostname, parse_server_addr, read_frame, ClientConfig, RouteConfig, StreamHello,
+    CONTROL_PROTOCOL_V2,
+};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -67,29 +70,71 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixedStream<
     }
 }
 
-/// One inbound request stream: read the hostname frame, then pipe raw HTTP
-/// between the stream and the local backend.
+/// One inbound request stream: read the StreamHello frame, then pipe raw
+/// HTTP between the stream and the local backend. If the route opted in,
+/// prepend a PROXY protocol v1 line carrying the visitor address.
 async fn handle_request(
     mut stream: tokio_util::compat::Compat<yamux::Stream>,
     routes: Arc<Vec<RouteConfig>>,
+    server_peer: String,
 ) {
-    let hostname: String = match read_frame(&mut stream).await {
+    let hello: StreamHello = match read_frame(&mut stream).await {
         Ok(h) => h,
         Err(_) => return,
     };
-    let backend = routes
+    let route = routes
         .iter()
-        .find(|r| normalize_hostname(&r.hostname) == normalize_hostname(&hostname))
-        .map(|r| r.backend.clone());
-    let Some(backend) = backend else {
-        eprintln!("request for {hostname:?}: no local route, dropping stream");
+        .find(|r| normalize_hostname(&r.hostname) == normalize_hostname(&hello.hostname))
+        .cloned();
+    let Some(route) = route else {
+        eprintln!("request for {:?}: no local route, dropping stream", hello.hostname);
         return;
     };
-    match TcpStream::connect(&backend).await {
+    match TcpStream::connect(&route.backend).await {
         Ok(mut backend_stream) => {
+            if route.proxy_protocol {
+                if let Err(e) = write_proxy_line(&mut backend_stream, &hello.peer, &server_peer).await {
+                    eprintln!("request for {:?}: cannot write PROXY line: {e}", hello.hostname);
+                    return;
+                }
+            }
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut backend_stream).await;
         }
-        Err(e) => eprintln!("request for {hostname:?}: cannot reach backend {backend}: {e}"),
+        Err(e) => eprintln!("request for {:?}: cannot reach backend {}: {e}", hello.hostname, route.backend),
+    }
+}
+
+/// Write a PROXY protocol v1 line: `PROXY TCP4 <src-ip> <dst-ip> <src-port> <dst-port>\r\n`.
+/// Source = visitor (from the stream frame, server-authoritative), dest =
+/// the edge server address as connected by this client.
+async fn write_proxy_line(
+    backend: &mut TcpStream,
+    visitor: &str,
+    server_peer: &str,
+) -> std::io::Result<()> {
+    let (src_ip, src_port) = split_host_port(visitor);
+    let (dst_ip, dst_port) = split_host_port(server_peer);
+    if src_ip.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty visitor address",
+        ));
+    }
+    let family = if src_ip.contains(':') { "TCP6" } else { "TCP4" };
+    let line = format!("PROXY {family} {src_ip} {dst_ip} {src_port} {dst_port}\r\n");
+    backend.write_all(line.as_bytes()).await
+}
+
+/// Split "ip:port" (IPv6 bracketed) into (ip, port); missing port → 0.
+fn split_host_port(addr: &str) -> (String, String) {
+    if let Some(rest) = addr.strip_prefix('[') {
+        if let Some((ip, port)) = rest.split_once("]:") {
+            return (ip.to_string(), port.to_string());
+        }
+    }
+    match addr.rsplit_once(':') {
+        Some((ip, port)) => (ip.to_string(), port.to_string()),
+        None => (addr.to_string(), "0".to_string()),
     }
 }
 
@@ -155,8 +200,9 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
     };
 
     // Control handshake: HTTP/1.1 Upgrade with Bearer auth and route headers.
+    // Protocol v2: stream frames carry the visitor address (StreamHello).
     let mut request = format!(
-        "GET / HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\nX-Jumar-Client: {}\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n",
+        "GET / HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\nX-Jumar-Client: {}\r\nConnection: Upgrade\r\nUpgrade: {CONTROL_PROTOCOL_V2}\r\n",
         config.token, config.client_id
     );
     for r in routes.iter() {
@@ -203,7 +249,15 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
     };
     match status {
         Some(101) => {
-            eprintln!("upgraded to jumar-control-v1");
+            // Verify the server echoed our protocol version — a v1 server
+            // would send hostname-only frames we cannot parse.
+            match header("upgrade").as_deref() {
+                Some(CONTROL_PROTOCOL_V2) => eprintln!("upgraded to {CONTROL_PROTOCOL_V2}"),
+                other => {
+                    eprintln!("server did not negotiate {CONTROL_PROTOCOL_V2} (got {other:?}) — upgrade the server first");
+                    return false;
+                }
+            }
             if let Some(a) = header("x-jumar-accepted") {
                 eprintln!("registered: {a}");
             }
@@ -233,11 +287,19 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
         prefix: std::io::Cursor::new(leftover),
         inner: tls,
     };
+    // The edge address as connected (for the PROXY line destination).
+    let server_peer = io
+        .inner
+        .get_ref()
+        .0
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_default();
     let mut conn = yamux::Connection::new(io.compat(), yamux::Config::default(), yamux::Mode::Client);
     loop {
         match futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await {
             Some(Ok(stream)) => {
-                tokio::spawn(handle_request(stream.compat(), routes.clone()));
+                tokio::spawn(handle_request(stream.compat(), routes.clone(), server_peer.clone()));
             }
             _ => break, // connection closed or failed
         }
