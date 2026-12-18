@@ -1,0 +1,49 @@
+# ACME e2e topology: Pebble (local ACME server) + challtestsrv (mock DNS with
+# HTTP API for DNS-01 TXT records), plus a jumar server that obtains its
+# wildcard cert via ACME and a client stack. Run together with the base
+# docker-compose.yml (different host ports).
+services:
+  pebble:
+    build:
+      dockerfile: tests/e2e/images/pebble.Dockerfile
+      context: ../..
+    command: ["-dnsserver", "challtestsrv:8053", "-strict"]
+    environment:
+      PEBBLE_VA_NOSLEEP: "1"
+    ports:
+      - "127.0.0.1:14000:14000"
+
+  challtestsrv:
+    build:
+      dockerfile: tests/e2e/images/pebble.Dockerfile
+      context: ../..
+    entrypoint: ["pebble-challtestsrv"]
+
+  server-acme:
+    build:
+      context: ../..
+      dockerfile: tests/e2e/Dockerfile
+    command: ["jumar-server", "server.acme.toml"]
+    working_dir: /etc/jumar
+    volumes:
+      - ./server.acme.toml:/etc/jumar/server.acme.toml:ro
+      - ./dns-hook.sh:/etc/jumar/dns-hook.sh:ro
+      - ./certs:/etc/jumar/certs:ro
+    ports:
+      - "127.0.0.1:18444:8444"
+      - "127.0.0.1:17101:7101"
+    depends_on:
+      - pebble
+      - challtestsrv
+
+  client-acme:
+    build:
+      context: ../..
+      dockerfile: tests/e2e/Dockerfile
+    command: ["jumar-client", "client-acme.toml"]
+    working_dir: /etc/jumar
+    volumes:
+      - ./client-acme.toml:/etc/jumar/client-acme.toml:ro
+    depends_on:
+      - server-acme
+      - backend-a

@@ -1,0 +1,8 @@
+# e2e fixture — one route on the ACME-issued zone.
+server_addr = "server-acme:7101"
+client_id = "stack-a"
+token = "e2e-secret-a"
+
+[[routes]]
+hostname = "www.acme.jumar.test"
+backend = "backend-a:3001"

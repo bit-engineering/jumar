@@ -6,7 +6,7 @@ COPY crates ./crates
 RUN cargo build --release --workspace
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/target/release/jumar-server /usr/local/bin/jumar-server
 COPY --from=build /app/target/release/jumar-client /usr/local/bin/jumar-client
