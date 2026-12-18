@@ -1,0 +1,10 @@
+# e2e fixture — client stack for the stream-limit test: registers one route
+# whose backend holds requests open for 5s, so concurrent streams overlap.
+server_addr = "edge-limits.jumar.test:8443"
+client_id = "stack-limits"
+token = "e2e-secret-a"
+ca_cert = "certs/ca.pem"
+
+[[routes]]
+hostname = "slow.apps.jumar.test"
+backend = "backend-slow:3005"

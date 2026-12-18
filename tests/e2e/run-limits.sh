@@ -1,0 +1,155 @@
+#!/bin/sh
+# Edge-limits e2e test (issues #13, #3, #5): brings up two jumar servers
+# with aggressive limits (docker-compose.limits.yml, self-contained) and
+# asserts slowloris deadlines, per-IP connection limits, per-client stream
+# limits, auth-failure throttling, and token-bucket rate limits.
+# Run standalone: sh run-limits.sh  (do not run concurrently with run.sh)
+set -u
+cd "$(dirname "$0")"
+
+CA=certs/ca.pem
+PASS=0
+FAIL=0
+
+ok()   { PASS=$((PASS+1)); echo "PASS: $1"; }
+bad()  { FAIL=$((FAIL+1)); echo "FAIL: $1"; }
+
+# handshake <port> <servername> <token> <client-label> [extra-headers]
+# Prints the first HTTP status line of the control handshake response.
+handshake() {
+    printf 'GET / HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: %s\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v2\r\n%b\r\n' \
+        "$2" "$3" "$4" "${5:-}" \
+    | timeout 5 openssl s_client -connect "127.0.0.1:$1" -servername "$2" -CAfile "$CA" -quiet 2>/dev/null \
+    | grep -a -E '^HTTP' | head -1 | tr -d '\r'
+}
+
+sh gen-certs.sh
+COMPOSE="docker compose -f docker-compose.limits.yml"
+
+echo "== building and starting limits topology =="
+$COMPOSE down >/dev/null 2>&1
+$COMPOSE up -d --build || { echo "compose up failed"; exit 1; }
+
+echo "== waiting for client-limits to register =="
+up=0
+i=0
+while [ $i -lt 60 ]; do
+    if $COMPOSE logs client-limits 2>/dev/null | grep -q 'registered: slow.apps.jumar.test'; then up=1; break; fi
+    i=$((i+1)); sleep 1
+done
+[ $up -eq 1 ] && ok "limits topology up, client-limits route registered" || { bad "client-limits did not register"; echo "== result: $PASS passed, $FAIL failed =="; exit 1; }
+
+LIM=18445   # server-limits: connection/stream/deadline/auth-failure limits
+RAT=18446   # server-ratelimit: token-bucket rate limits
+
+echo "== assertions: server-limits =="
+
+# A. Slowloris header deadline: drip-feed headers, pause past the 3s total
+# deadline, then complete them. The server must have closed the connection
+# (no 404 response), not waited for the complete headers.
+slow_resp=$( { printf 'GET / HTTP/1.1\r\nHost: nope.jumar.test\r\n'; sleep 5; printf 'X-A: b\r\n\r\n'; sleep 1; } \
+    | timeout 8 openssl s_client -connect 127.0.0.1:$LIM -servername nope.jumar.test -CAfile "$CA" -quiet 2>/dev/null )
+[ -z "$slow_resp" ] \
+    && ok "slowloris drip cut at the total header deadline" \
+    || bad "slowloris connection survived the deadline: $slow_resp"
+
+# B. TLS handshake timeout: stall the handshake with a partial ClientHello;
+# the server must close the connection after tls_handshake_timeout_secs (3s).
+tls_stall=$(python3 - << 'EOF'
+import socket, time
+s = socket.create_connection(("127.0.0.1", 18445), timeout=5)
+s.send(b"\x16\x03\x01\x00\x2f")  # partial TLS record
+time.sleep(4)                     # server deadline is 3s
+s.settimeout(2)
+try:
+    closed = s.recv(1) == b""
+except (ConnectionResetError, BrokenPipeError):
+    closed = True
+except socket.timeout:
+    closed = False
+print("closed" if closed else "open")
+EOF
+)
+[ "$tls_stall" = "closed" ] \
+    && ok "stalled TLS handshake closed at the handshake deadline" \
+    || bad "stalled TLS handshake still open: $tls_stall"
+
+# C. Per-IP concurrent connection limit (max 5): hold 5 connections open
+# with partial headers, then a 6th must be dropped before TLS (no response).
+for i in 1 2 3 4 5; do
+    ( { printf 'GET / HTTP/1.1\r\nHost: nope.jumar.test\r\n'; sleep 6; } \
+      | timeout 8 openssl s_client -connect 127.0.0.1:$LIM -servername nope.jumar.test -CAfile "$CA" -quiet >/dev/null 2>&1 ) &
+done
+sleep 2
+sixth=$(curl -s --max-time 4 --cacert "$CA" --resolve "nope.jumar.test:$LIM:127.0.0.1" "https://nope.jumar.test:$LIM/" 2>/dev/null)
+wait
+[ -z "$sixth" ] \
+    && ok "6th concurrent connection from one IP dropped" \
+    || bad "6th concurrent connection got through: $sixth"
+
+# D. Per-client stream limit (max 2): three concurrent requests to the slow
+# backend (5s each) — two succeed, one gets 503.
+rm -f /tmp/jumar-lim-*.out /tmp/jumar-lim-*.code
+for i in 1 2 3; do
+    curl -s --max-time 15 --cacert "$CA" --resolve "slow.apps.jumar.test:$LIM:127.0.0.1" \
+        -o "/tmp/jumar-lim-$i.out" -w '%{http_code}' "https://slow.apps.jumar.test:$LIM/" \
+        > "/tmp/jumar-lim-$i.code" 2>/dev/null &
+done
+wait
+ok_count=$(grep -l 'slow ok' /tmp/jumar-lim-*.out 2>/dev/null | wc -l)
+code_503=$(grep -l 503 /tmp/jumar-lim-*.code 2>/dev/null | wc -l)
+[ "$ok_count" -eq 2 ] && [ "$code_503" -eq 1 ] \
+    && ok "stream limit: 2 of 3 concurrent requests served, 1 got 503" \
+    || bad "stream limit: ok=$ok_count 503=$code_503 (codes: $(cat /tmp/jumar-lim-*.code 2>/dev/null | tr '\n' ' '))"
+rm -f /tmp/jumar-lim-*.out /tmp/jumar-lim-*.code
+
+# E. Auth-failure throttling (threshold 2 / 300s): bad tokens get 401, 401,
+# then 429; a valid token is still processed normally (101).
+e1=$(handshake $LIM edge-limits.jumar.test wrong-token curl-lim1)
+e2=$(handshake $LIM edge-limits.jumar.test wrong-token curl-lim2)
+e3=$(handshake $LIM edge-limits.jumar.test wrong-token curl-lim3)
+case "$e1" in *401*) ok "bad token 1 -> 401";; *) bad "bad token 1: $e1";; esac
+case "$e2" in *401*) ok "bad token 2 -> 401";; *) bad "bad token 2: $e2";; esac
+case "$e3" in *429*) ok "bad token 3 over threshold -> 429";; *) bad "bad token 3: $e3";; esac
+e4=$(handshake $LIM edge-limits.jumar.test e2e-secret-a curl-lim-good 'X-Jumar-Route: limittest.apps.jumar.test\r\n')
+case "$e4" in *101*) ok "valid token unaffected by failure throttle (101)";; *) bad "valid token after failures: $e4";; esac
+
+echo "== assertions: server-ratelimit =="
+
+# F. Control handshake rate limit (6/min, burst 5): 8 rapid valid-token
+# handshakes without routes -> some 400 (allowed), some 429 (throttled).
+f400=0; f429=0; fother=0
+i=0
+while [ $i -lt 8 ]; do
+    code=$(handshake $RAT edge-ratelimit.jumar.test e2e-secret-a "curl-rate-$i")
+    case "$code" in
+        *400*) f400=$((f400+1));;
+        *429*) f429=$((f429+1));;
+        *) fother=$((fother+1));;
+    esac
+    i=$((i+1))
+done
+[ "$f429" -ge 1 ] && [ "$f400" -ge 1 ] && [ "$fother" -eq 0 ] \
+    && ok "control handshake rate limit: $f400 allowed (400), $f429 throttled (429)" \
+    || bad "control rate limit: 400=$f400 429=$f429 other=$fother"
+
+# G. Connection rate limit (2/s, burst 20): 60 rapid sequential requests ->
+# some get the normal 404, some are dropped at accept (curl fails, no body).
+g404=0; gdrop=0
+i=0
+while [ $i -lt 60 ]; do
+    body=$(curl -s --max-time 4 --cacert "$CA" --resolve "nope.jumar.test:$RAT:127.0.0.1" "https://nope.jumar.test:$RAT/" 2>/dev/null)
+    case "$body" in
+        *"no route"*) g404=$((g404+1));;
+        "") gdrop=$((gdrop+1));;
+        *) :;;
+    esac
+    i=$((i+1))
+done
+[ "$gdrop" -ge 1 ] && [ "$g404" -ge 1 ] \
+    && ok "connection rate limit: $g404 served (404), $gdrop dropped at accept" \
+    || bad "connection rate limit: 404=$g404 dropped=$gdrop"
+
+echo
+echo "== result: $PASS passed, $FAIL failed =="
+[ $FAIL -eq 0 ]

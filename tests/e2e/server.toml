@@ -27,3 +27,10 @@ allowed_hostnames = ["*.vpn.jumar.test"]
 [[auth]]
 token = "e2e-secret-c"
 allowed_hostnames = ["edge.jumar.test"]
+
+# Functional suite: rate limits relaxed so the many scripted handshakes and
+# connections don't trip them. The limits themselves are tested separately
+# in run-limits.sh (docker-compose.limits.yml).
+[limits]
+control_rate_per_min = 600
+conn_rate_per_sec = 100

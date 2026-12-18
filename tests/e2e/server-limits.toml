@@ -1,0 +1,25 @@
+# e2e fixture — server with aggressive edge limits for run-limits.sh.
+# Test tokens only, not real secrets. Rate limits are effectively disabled
+# on this instance (tested on server-ratelimit.toml instead); the connection,
+# stream, header-deadline and auth-failure limits are set low on purpose.
+https_addr = "0.0.0.0:8443"
+control_hostname = "edge-limits.jumar.test"
+
+[[certificates]]
+zone = "*.jumar.test"
+cert_file = "certs/wildcard.pem"
+key_file = "certs/wildcard.key"
+
+[[auth]]
+token = "e2e-secret-a"
+allowed_hostnames = ["*.apps.jumar.test"]
+
+[limits]
+header_timeout_secs = 3
+tls_handshake_timeout_secs = 3
+max_connections_per_ip = 5
+max_streams_per_client = 2
+control_rate_per_min = 6000 # effectively off (rate limiting tested elsewhere)
+conn_rate_per_sec = 6000    # effectively off
+auth_fail_threshold = 2
+auth_fail_window_secs = 300
