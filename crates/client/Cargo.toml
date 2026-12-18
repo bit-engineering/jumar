@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 jumar-common = { path = "../common" }
 tokio = { version = "1", features = ["full"] }
-toml = "0.8"
+toml = "1.2"
 serde_json = "1"
 # TODO(2027-06-01): move to yamux 0.13+ (futures-based API) and drop tokio-util compat
 yamux = "0.10"
