@@ -31,6 +31,32 @@ The same binaries support multiple deployment scenarios without code changes —
 
 Design principle: **new use cases may only produce new configuration, never new code paths.**
 
+## Edge limits (abuse resistance)
+
+The public edge is protected by per-source-IP limits, all configured in the
+optional `[limits]` section of the server config (defaults in
+`crates/common/src/lib.rs`, `LimitsConfig`):
+
+- **Deadlines:** total header-read deadline and TLS-handshake deadline
+  (slowloris protection — a drip-feeding client cannot hold a connection
+  open indefinitely).
+- **Concurrent connections per IP** and **concurrent streams per client
+  connection** (a visitor opening idle connections cannot exhaust a stack's
+  yamux streams; excess gets `503`).
+- **Token-bucket rate limits** for new edge connections and for control
+  handshakes per source IP (excess handshakes get `429`).
+- **Auth-failure throttling:** repeated bad tokens per source IP change the
+  response from `401` to `429` after a configurable threshold; a successful
+  auth resets the counter, so legitimate clients behind the same IP
+  (NAT, docker gateway) are never locked out.
+
+Deliberate limitation: **request-level** rate limiting is not possible at
+the edge — the server pipes raw bytes and routes per connection, never per
+request. That belongs to the stack's reverse proxy, which (with the PROXY
+protocol opt-in) even sees the real visitor IP. Per-IP tracker maps are
+bounded (cleared beyond 10k entries) so a botnet cannot grow memory
+without bound.
+
 ## Scope: HTTP(S) only
 
 jumar tunnels **HTTP(S) traffic only**. Anything that is not HTTP(S) — mail (SMTP/IMAP/POP), raw TCP on arbitrary ports, and any other non-HTTP protocol — is out of scope: it stays outside the tunnel and is handled by other infrastructure (e.g. the existing WireGuard setup), never by jumar.

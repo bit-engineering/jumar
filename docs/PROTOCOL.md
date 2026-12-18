@@ -28,12 +28,18 @@ client →  GET / HTTP/1.1
           Upgrade: jumar-control-v2
 
 server →  401 Unauthorized + WWW-Authenticate: Bearer   (bad/unknown token;
-                                                       connection never upgrades)
+                                                       connection never upgrades;
+                                                       repeated bad tokens per
+                                                       source IP change to 429
+                                                       after a threshold)
    or     400 Bad Request                                 (missing/invalid X-Jumar-Client,
                                                        no X-Jumar-Route headers, or
                                                        unsupported Upgrade version)
    or     403 Forbidden + X-Jumar-Rejected              (all routes rejected —
                                                        no upgrade into a dead tunnel)
+   or     429 Too Many Requests + Retry-After            (handshake rate limit or
+                                                       auth-failure threshold
+                                                       exceeded for this source IP)
    or     101 Switching Protocols
           Upgrade: jumar-control-v2                      (echoes the negotiated version)
           X-Jumar-Accepted: toolb.example.com
@@ -83,6 +89,10 @@ address never leaves the client.
   spoof it.
 - **v1 frame** — a plain JSON string with just the hostname (0.1.x
   clients).
+
+If the client connection has reached its concurrent stream limit
+(`limits.max_streams_per_client`), the server answers `503 Service
+Unavailable` + `Retry-After` instead of opening a stream.
 
 ### Visitor metadata (PROXY protocol, client-side opt-in)
 
