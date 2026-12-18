@@ -89,8 +89,46 @@ while [ $i -lt 30 ]; do
 done
 [ $re -eq 1 ] && ok "client reconnect re-registers routes" || bad "client reconnect"
 
+# Control handshake on :443 — bad token must get 401 (no upgrade).
+hs_bad=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer wrong\r\nX-Jumar-Client: curl-bad\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | head -1)
+case "$hs_bad" in *"401"*) ok "control handshake rejects bad token (401)";; *) bad "bad token handshake: $hs_bad";; esac
+
+# Good token + authorized route header → 101 with X-Jumar-Accepted.
+hs_ok=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-a\r\nX-Jumar-Client: curl-ok\r\nX-Jumar-Route: curltest.apps.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar' | tr -d '\r' | paste -sd' ')
+case "$hs_ok" in *"101"*X-Jumar-Accepted*curltest.apps.jumar.test*) ok "control handshake upgrades (101) and accepts route";; *) bad "good token handshake: $hs_ok";; esac
+
+# A route already owned by another client → conflict.
+hs_conf=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-a\r\nX-Jumar-Client: curl-conflict\r\nX-Jumar-Route: toolb.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^X-Jumar-Rejected' | tr -d '\r')
+case "$hs_conf" in *toolb.jumar.test:conflict*) ok "owned route is conflict-protected across clients";; *) bad "conflict test: $hs_conf";; esac
+
+# Reserved control hostname cannot be registered even when granted.
+hs_res=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-c\r\nX-Jumar-Client: curl-res\r\nX-Jumar-Route: edge.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^X-Jumar-Rejected' | tr -d '\r')
+case "$hs_res" in *edge.jumar.test:conflict*) ok "control hostname is conflict-protected";; *) bad "control host registration: $hs_res";; esac
+
 echo "== ACME phase =="
 ACME_PORT=18444
+
+# Wait for the ACME server to serve its cert, then build a CA bundle
+# (pebble root + served intermediate) that the client can verify.
+i=0; served=0
+while [ $i -lt 60 ]; do
+    if echo | timeout 5 openssl s_client -connect 127.0.0.1:$ACME_PORT -servername www.acme.jumar.test -showcerts 2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then
+        served=1; break
+    fi
+    i=$((i+1)); sleep 1
+done
+[ $served -eq 1 ] && ok "ACME server is serving a certificate" || bad "ACME server never served a cert"
+if [ $served -eq 1 ]; then
+    echo | timeout 5 openssl s_client -connect 127.0.0.1:$ACME_PORT -servername www.acme.jumar.test -showcerts 2>/dev/null \
+        | awk '/BEGIN CERTIFICATE/{n++} n{print > ("served" n ".pem")}'
+    cat certs/pebble-root.pem served2.pem > certs/acme-ca.pem 2>/dev/null || cp certs/pebble-root.pem certs/acme-ca.pem
+    rm -f served1.pem served2.pem
+fi
+
 acme_up=0
 i=0
 while [ $i -lt 90 ]; do

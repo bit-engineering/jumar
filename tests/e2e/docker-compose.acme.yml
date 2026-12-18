@@ -31,7 +31,10 @@ services:
       - ./certs:/etc/jumar/certs:ro
     ports:
       - "127.0.0.1:18444:8444"
-      - "127.0.0.1:17101:7101"
+    networks:
+      default:
+        aliases:
+          - edge.acme.jumar.test
     depends_on:
       - pebble
       - challtestsrv
@@ -44,6 +47,7 @@ services:
     working_dir: /etc/jumar
     volumes:
       - ./client-acme.toml:/etc/jumar/client-acme.toml:ro
+      - ./certs:/etc/jumar/certs:ro
     depends_on:
       - server-acme
       - backend-a

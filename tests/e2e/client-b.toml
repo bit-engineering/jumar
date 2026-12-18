@@ -1,7 +1,8 @@
-# e2e fixture — stack-b is only authorized for the vpn zone.
-server_addr = "server:7100"
+# e2e fixture — stack-b uses the vpn-zone auth rule.
+server_addr = "edge.jumar.test:8443"
 client_id = "stack-b"
 token = "e2e-secret-b"
+ca_cert = "certs/ca.pem"
 
 [[routes]]
 hostname = "nas.vpn.jumar.test"

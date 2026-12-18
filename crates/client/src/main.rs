@@ -80,14 +80,14 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
         Ok(c) => c,
         Err(e) => {
             eprintln!("tls setup failed: {e}");
-            std::process::exit(1);
+            return false; // retry with backoff (ca_cert may appear later)
         }
     };
     let server_name = match ServerName::try_from(host.clone()) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("invalid server name {host:?}: {e}");
-            std::process::exit(1);
+            return false;
         }
     };
     let mut tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, stream)).await {

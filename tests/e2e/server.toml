@@ -1,7 +1,8 @@
-# e2e fixture — two wildcard certificates (SNI-selected), two clients with
-# different authorization scopes. Test tokens only, not real secrets.
+# e2e fixture — two wildcard certificates (SNI-selected), auth rules (no
+# per-client entries), reserved control hostname on the HTTPS port.
+# Test tokens only, not real secrets.
 https_addr = "0.0.0.0:8443"
-control_addr = "0.0.0.0:7100"
+control_hostname = "edge.jumar.test"
 
 [[certificates]]
 zone = "*.jumar.test"
@@ -13,12 +14,16 @@ zone = "*.vpn.jumar.test"
 cert_file = "certs/vpn.pem"
 key_file = "certs/vpn.key"
 
-[[clients]]
-client_id = "stack-a"
+[[auth]]
 token = "e2e-secret-a"
 allowed_hostnames = ["toolb.jumar.test", "*.apps.jumar.test"]
 
-[[clients]]
-client_id = "stack-b"
+[[auth]]
 token = "e2e-secret-b"
 allowed_hostnames = ["*.vpn.jumar.test"]
+
+# Grants the reserved control hostname on purpose: registering it must
+# still fail with conflict (pseudo-owner), tested by run.sh.
+[[auth]]
+token = "e2e-secret-c"
+allowed_hostnames = ["edge.jumar.test"]

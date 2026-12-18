@@ -1,7 +1,7 @@
 # e2e fixture — ACME-issued wildcard certificate via a local Pebble server,
 # DNS-01 solved through the challtestsrv mock DNS.
 https_addr = "0.0.0.0:8444"
-control_addr = "0.0.0.0:7101"
+control_hostname = "edge.acme.jumar.test"
 
 [[certificates]]
 zone = "*.acme.jumar.test"
@@ -12,7 +12,6 @@ ca_root_cert = "certs/pebble-root.pem"
 dns_command = "/etc/jumar/dns-hook.sh"
 cache_dir = "/tmp/acme-cache"
 
-[[clients]]
-client_id = "stack-a"
+[[auth]]
 token = "e2e-secret-a"
 allowed_hostnames = ["*.acme.jumar.test"]
