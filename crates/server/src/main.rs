@@ -394,13 +394,21 @@ async fn handle_control(
     let conn = yamux::Connection::new(tls.compat(), yamux::Config::default(), yamux::Mode::Server);
     drive_control(conn, out_rx, shutdown.clone(), shared.clone(), client_id.clone(), peer.clone()).await;
 
+    // Only clean up if this connection is still the registered one — a
+    // newer connection with the same client label may have replaced it, and
+    // its routes must survive.
     let mut conns = shared.conns.lock().await;
-    if conns.get(&client_id).is_some_and(|h| Arc::ptr_eq(&h.shutdown, &shutdown)) {
+    let still_current = conns
+        .get(&client_id)
+        .is_some_and(|h| Arc::ptr_eq(&h.shutdown, &shutdown));
+    if still_current {
         conns.remove(&client_id);
     }
     drop(conns);
-    shared.routes.lock().await.retain(|_, e| e.owner != client_id);
-    eprintln!("control {peer}: client {client_id:?} disconnected, routes removed");
+    if still_current {
+        shared.routes.lock().await.retain(|_, e| e.owner != client_id);
+    }
+    eprintln!("control {peer}: client {client_id:?} disconnected, routes removed: {still_current}");
 }
 
 /// Drive the yamux data plane of one control connection. yamux 0.14 is
