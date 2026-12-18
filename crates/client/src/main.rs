@@ -104,14 +104,23 @@ async fn handle_request(
     }
 }
 
-/// Write a PROXY protocol v1 line: `PROXY TCP4 <src-ip> <dst-ip> <src-port> <dst-port>\r\n`.
-/// Source = visitor (from the stream frame, server-authoritative), dest =
-/// the edge server address as connected by this client.
+/// Write a PROXY protocol v1 line to the backend before piping.
 async fn write_proxy_line(
     backend: &mut TcpStream,
     visitor: &str,
     server_peer: &str,
 ) -> std::io::Result<()> {
+    let line = proxy_line(visitor, server_peer)?;
+    backend.write_all(line.as_bytes()).await
+}
+
+/// Build a PROXY protocol v1 line:
+/// `PROXY TCP4|TCP6 <src-ip> <dst-ip> <src-port> <dst-port>\r\n`.
+/// Source = visitor (from the stream frame, server-authoritative), dest =
+/// the edge address as connected by this client. The PROXY spec requires
+/// both addresses in one line to share a family; on mismatch a same-family
+/// placeholder destination is used (#16) — receivers care about the source.
+fn proxy_line(visitor: &str, server_peer: &str) -> std::io::Result<String> {
     let (src_ip, src_port) = split_host_port(visitor);
     let (dst_ip, dst_port) = split_host_port(server_peer);
     if src_ip.is_empty() {
@@ -120,9 +129,25 @@ async fn write_proxy_line(
             "empty visitor address",
         ));
     }
-    let family = if src_ip.contains(':') { "TCP6" } else { "TCP4" };
-    let line = format!("PROXY {family} {src_ip} {dst_ip} {src_port} {dst_port}\r\n");
-    backend.write_all(line.as_bytes()).await
+    // Canonicalize (::ffff:a.b.c.d → a.b.c.d) so family detection and the
+    // emitted line never use mapped forms (#16).
+    let src_ip = canonical_ip(&src_ip);
+    let dst_ip = canonical_ip(&dst_ip);
+    let (family, dst_ip) = match (src_ip.contains(':'), dst_ip.contains(':')) {
+        (false, false) => ("TCP4", dst_ip),
+        (true, true) => ("TCP6", dst_ip),
+        (false, true) => ("TCP4", "0.0.0.0".to_string()),
+        (true, false) => ("TCP6", "::".to_string()),
+    };
+    Ok(format!("PROXY {family} {src_ip} {dst_ip} {src_port} {dst_port}\r\n"))
+}
+
+/// Parse and canonicalize an IP string; unparseable input passes through.
+fn canonical_ip(ip: &str) -> String {
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(addr) => addr.to_canonical().to_string(),
+        Err(_) => ip.to_string(),
+    }
 }
 
 /// Split "ip:port" (IPv6 bracketed) into (ip, port); missing port → 0.
@@ -345,5 +370,58 @@ async fn main() {
         eprintln!("reconnecting in {backoff:?}");
         tokio::time::sleep(backoff).await;
         backoff = std::cmp::min(backoff * 2, MAX_BACKOFF);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_line_ipv4_both() {
+        assert_eq!(
+            proxy_line("203.0.113.7:51234", "192.0.2.10:443").unwrap(),
+            "PROXY TCP4 203.0.113.7 192.0.2.10 51234 443\r\n"
+        );
+    }
+
+    #[test]
+    fn proxy_line_ipv6_both() {
+        assert_eq!(
+            proxy_line("[2001:db8::7]:51234", "[2001:db8::10]:443").unwrap(),
+            "PROXY TCP6 2001:db8::7 2001:db8::10 51234 443\r\n"
+        );
+    }
+
+    #[test]
+    fn proxy_line_family_mismatch_uses_placeholder() {
+        // IPv4 visitor, IPv6 edge uplink -> TCP4 with placeholder dst (#16).
+        assert_eq!(
+            proxy_line("203.0.113.7:51234", "[2001:db8::10]:443").unwrap(),
+            "PROXY TCP4 203.0.113.7 0.0.0.0 51234 443\r\n"
+        );
+        // IPv6 visitor, IPv4 edge uplink -> TCP6 with placeholder dst.
+        assert_eq!(
+            proxy_line("[2001:db8::7]:51234", "192.0.2.10:443").unwrap(),
+            "PROXY TCP6 2001:db8::7 :: 51234 443\r\n"
+        );
+    }
+
+    #[test]
+    fn proxy_line_canonicalizes_mapped_addresses() {
+        // Dual-stack listener shows IPv4 visitors as ::ffff:a.b.c.d (#16).
+        assert_eq!(
+            proxy_line("[::ffff:203.0.113.7]:51234", "192.0.2.10:443").unwrap(),
+            "PROXY TCP4 203.0.113.7 192.0.2.10 51234 443\r\n"
+        );
+    }
+
+    #[test]
+    fn proxy_line_rejects_empty_visitor() {
+        assert!(proxy_line("", "192.0.2.10:443").is_err());
     }
 }
