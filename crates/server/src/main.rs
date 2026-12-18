@@ -664,7 +664,9 @@ async fn handle_control(
             .is_some_and(|h| Arc::ptr_eq(&h.shutdown, &shutdown));
         if still_current {
             conns.remove(&client_id);
-            drop(conns);
+            // #17: purge routes while still holding conns (lock order
+            // conns → routes) — a reconnect registering in between must
+            // not lose its fresh routes.
             shared
                 .routes
                 .lock()
@@ -691,15 +693,16 @@ async fn handle_control(
         .is_some_and(|h| Arc::ptr_eq(&h.shutdown, &shutdown));
     if still_current {
         conns.remove(&client_id);
-    }
-    drop(conns);
-    if still_current {
+        // #17: purge routes under the same lock hold (lock order
+        // conns → routes), so a reconnect cannot register in between and
+        // then have its fresh routes deleted by this cleanup.
         shared
             .routes
             .lock()
             .await
             .retain(|_, e| e.owner.as_deref() != Some(client_id.as_str()));
     }
+    drop(conns);
     eprintln!("control {peer}: client {client_id:?} disconnected, routes removed: {still_current}");
 }
 
