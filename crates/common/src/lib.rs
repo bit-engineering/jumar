@@ -27,6 +27,62 @@ pub struct ServerConfig {
     /// Authentication rules: token → allowed hostnames. No per-client
     /// entries — new stacks join with just a token.
     pub auth: Vec<AuthRule>,
+    /// Edge hardening limits (abuse resistance). All optional — defaults
+    /// suit a typical single-host setup and can be overridden per deployment.
+    #[serde(default)]
+    pub limits: LimitsConfig,
+}
+
+/// Edge hardening limits. Request-level rate limiting is intentionally NOT
+/// here: the edge pipes raw bytes and routes per connection, so it never
+/// sees individual requests — that is the stack's reverse proxy job.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LimitsConfig {
+    /// Total deadline for reading request headers (slowloris protection).
+    pub header_timeout_secs: u64,
+    /// Deadline for the TLS handshake itself (slowloris at the TLS layer).
+    pub tls_handshake_timeout_secs: u64,
+    /// Max concurrent edge connections per source IP.
+    pub max_connections_per_ip: usize,
+    /// Max concurrent streams per client control connection.
+    pub max_streams_per_client: usize,
+    /// Control handshakes allowed per source IP per minute (token bucket).
+    pub control_rate_per_min: u32,
+    /// New edge connections allowed per source IP per second (token bucket).
+    pub conn_rate_per_sec: u32,
+    /// Bad-token failures per source IP within the window before the
+    /// response changes from 401 to 429.
+    pub auth_fail_threshold: u32,
+    /// Window for auth-failure counting, in seconds.
+    pub auth_fail_window_secs: u64,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            header_timeout_secs: 10,
+            tls_handshake_timeout_secs: 10,
+            max_connections_per_ip: 64,
+            max_streams_per_client: 256,
+            control_rate_per_min: 30,
+            conn_rate_per_sec: 20,
+            auth_fail_threshold: 5,
+            auth_fail_window_secs: 60,
+        }
+    }
+}
+
+impl LimitsConfig {
+    pub fn header_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.header_timeout_secs)
+    }
+    pub fn tls_handshake_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.tls_handshake_timeout_secs)
+    }
+    pub fn auth_fail_window(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.auth_fail_window_secs)
+    }
 }
 
 /// One authentication rule: a bearer token and the hostnames it may
