@@ -84,6 +84,14 @@ fn renewal_delay(cert: &CertificateDer<'_>) -> Duration {
     }
 }
 
+/// True when the cached certificate stays valid for longer than the renew
+/// threshold. Compares in i64: an already-expired certificate has a
+/// negative remaining lifetime, which must NOT wrap around to a huge u64
+/// and count as "still valid" (#15).
+fn cert_valid_long_enough(not_after: i64, now: i64, threshold_secs: u64) -> bool {
+    not_after - now > threshold_secs as i64
+}
+
 /// Load a cached certificate if it is still valid long enough; otherwise
 /// issue a new one via ACME DNS-01 and cache it.
 pub async fn load_or_issue(
@@ -96,7 +104,7 @@ pub async fn load_or_issue(
         if let Some((not_before, not_after)) = certs.first().and_then(cert_validity) {
             let lifetime = (not_after - not_before).max(1) as u64;
             let threshold = MAX_RENEW_BEFORE_EXPIRY.min(Duration::from_secs(lifetime / 3)).as_secs();
-            if (not_after - now) as u64 > threshold {
+            if cert_valid_long_enough(not_after, now, threshold) {
                 return Ok((certs, key));
             }
         }
@@ -323,4 +331,27 @@ pub fn spawn_renewal(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_cert_is_not_valid() {
+        // #15: negative remaining lifetime must not wrap via `as u64`.
+        assert!(!cert_valid_long_enough(1_000, 2_000, 60));
+        assert!(!cert_valid_long_enough(2_000, 2_000, 0));
+    }
+
+    #[test]
+    fn cert_within_threshold_is_not_valid() {
+        assert!(!cert_valid_long_enough(2_000, 1_000, 2_000));
+        assert!(!cert_valid_long_enough(2_000, 1_000, 1_000));
+    }
+
+    #[test]
+    fn cert_beyond_threshold_is_valid() {
+        assert!(cert_valid_long_enough(10_000, 1_000, 60));
+    }
 }
