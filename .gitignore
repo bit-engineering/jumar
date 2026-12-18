@@ -14,3 +14,9 @@ Thumbs.db
 # Local secrets / dev configs
 *.local.toml
 .env
+
+# e2e test fixtures (throwaway certs)
+tests/e2e/certs/
+
+# logs
+*.log

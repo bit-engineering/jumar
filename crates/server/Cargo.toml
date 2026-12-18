@@ -13,3 +13,13 @@ path = "src/main.rs"
 [dependencies]
 jumar-common = { path = "../common" }
 tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+serde_json = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2"
+tokio-rustls = "0.26"
+yamux = "0.10"
+tokio-util = { version = "0.7", features = ["compat"] }
+futures = "0.3"
+httparse = "1"
+subtle = "2"

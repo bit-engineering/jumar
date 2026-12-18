@@ -3,9 +3,10 @@
 ## Components
 
 **jumar server (edge)** — runs on a host with a public IP (or inside a VPN):
-- Terminates TLS on :443 using a wildcard certificate obtained via ACME DNS-01 challenge
+- Terminates TLS on :443 using one or more wildcard certificates, selected by SNI (MVP: manually provisioned files; ACME DNS-01 is roadmap slice 3)
 - Accepts outbound control connections from clients
 - Keeps an in-memory routing table: hostname → client
+- Authorizes each registration against the client's `allowed_hostnames` grants (exact host or single-level wildcard)
 - Forwards incoming HTTP requests to the client that registered the hostname
 
 **jumar client (agent)** — runs once per Docker stack (or per host):

@@ -4,9 +4,9 @@ Guiding principles: KISS and YAGNI. Each slice must be independently useful befo
 
 ## MVP slices
 
-1. **Throughput** (2-3 weeks hard cap): server terminates TLS with a manually provisioned wildcard certificate, one client connects, registers one hostname, one HTTP request flows end to end.
-2. **Multi-client:** routing table, multiple simultaneous clients, registration protocol, reconnect handling (client restart re-registers, server restart re-establishes all).
-3. **ACME:** automatic wildcard certificate via DNS-01, renewal scheduling.
+1. **Throughput** — done: TLS termination with a manually provisioned wildcard certificate, one client, one hostname, HTTP end to end.
+2. **Multi-client** — done: routing table, multiple clients, registration protocol, reconnect with backoff, per-client authorization (`allowed_hostnames` with single-level wildcards), and multiple wildcard certificates selected by SNI.
+3. **ACME:** automatic wildcard certificate via DNS-01, renewal scheduling. *Next slice.*
 4. **TCP passthrough:** additional ports for HTTP(S) (e.g. 8443), plain TCP forwarding with TLS left to the backend.
 5. **Hardening:** rate limiting, auth failure handling, structured logging.
 

@@ -1,0 +1,24 @@
+# e2e fixture — two wildcard certificates (SNI-selected), two clients with
+# different authorization scopes. Test tokens only, not real secrets.
+https_addr = "0.0.0.0:8443"
+control_addr = "0.0.0.0:7100"
+
+[[certificates]]
+zone = "*.jumar.test"
+cert_file = "certs/wildcard.pem"
+key_file = "certs/wildcard.key"
+
+[[certificates]]
+zone = "*.vpn.jumar.test"
+cert_file = "certs/vpn.pem"
+key_file = "certs/vpn.key"
+
+[[clients]]
+client_id = "stack-a"
+token = "e2e-secret-a"
+allowed_hostnames = ["toolb.jumar.test", "*.apps.jumar.test"]
+
+[[clients]]
+client_id = "stack-b"
+token = "e2e-secret-b"
+allowed_hostnames = ["*.vpn.jumar.test"]

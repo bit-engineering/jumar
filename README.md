@@ -2,7 +2,7 @@
 
 Lightweight self-hosted reverse tunnel with automatic wildcard TLS — clients dial out and register their hostnames at runtime.
 
-**Status: early planning.** The repository currently contains the project design and a Rust workspace skeleton. No working tunnel yet — see the [Roadmap](docs/ROADMAP.md).
+**Status: working MVP.** The tunnel, multi-client routing, per-client authorization, and multi-certificate TLS termination are implemented and covered by a local Docker e2e suite (`tests/e2e/run.sh`). ACME automation is the remaining roadmap item — see the [Roadmap](docs/ROADMAP.md).
 
 ## Why
 
@@ -33,21 +33,22 @@ Multiple independent clients register their hostnames with the same server. The 
 
 ## Quickstart
 
-Not functional yet. Building the workspace skeleton:
-
 ```bash
 git clone https://github.com/bit-engineering/jumar.git
 cd jumar
 cargo build
+cargo test            # unit tests (hostname matching, protocol frames)
+sh tests/e2e/run.sh   # full e2e: docker-compose topology + curl assertions
 ```
 
-`jumar-server` and `jumar-client` currently parse and print their configuration, and exit.
+The server and client take a TOML config path as their first argument (`jumar-server server.toml`, `jumar-client client.toml`); see `tests/e2e/` for working examples.
 
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md) — components, deployment contexts, design principles
 - [Registration Protocol](docs/PROTOCOL.md) — client authentication, hostname registration, conflict rules
 - [Roadmap](docs/ROADMAP.md) — MVP slices and explicit non-goals
+- [Dependency policy](docs/DEPENDENCIES.md) — newest-stable dependencies, Dependabot, cargo audit in CI
 
 ## License
 

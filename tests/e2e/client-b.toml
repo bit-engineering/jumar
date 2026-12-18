@@ -1,0 +1,8 @@
+# e2e fixture — stack-b is only authorized for the vpn zone.
+server_addr = "server:7100"
+client_id = "stack-b"
+token = "e2e-secret-b"
+
+[[routes]]
+hostname = "nas.vpn.jumar.test"
+backend = "backend-b:3002"
