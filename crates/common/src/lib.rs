@@ -31,7 +31,7 @@ pub struct ServerConfig {
 
 /// One authentication rule: a bearer token and the hostnames it may
 /// register (exact hosts or single-level wildcards).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthRule {
     pub token: String,
