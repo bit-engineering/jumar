@@ -90,6 +90,46 @@ sni_cn2=$(echo | openssl s_client -connect 127.0.0.1:$PORT -servername toolb.jum
     | openssl x509 -noout -subject 2>/dev/null)
 case "$sni_cn2" in *"*.jumar.test"*) ok "SNI selects main wildcard cert ($sni_cn2)";; *) bad "SNI cert: $sni_cn2";; esac
 
+# #55: PEM file-watch reload. Replace the main wildcard pair on the host
+# (the certs volume is rw); the server must serve the new cert on new
+# connections without a restart. A fresh pair is generated each run so the
+# test is repeatable; it is signed by the same test CA, so --cacert still
+# verifies. The poll interval is 60 s and a poll that lands between the two
+# file replacements fails validation once and is retried on the next poll,
+# so allow ~2.5 intervals.
+echo "== PEM reload phase (#55) =="
+ser_before=$(echo | openssl s_client -connect 127.0.0.1:$PORT -servername toolb.jumar.test -CAfile "$CA" 2>/dev/null \
+    | openssl x509 -noout -serial 2>/dev/null)
+mkdir -p certs/.reload
+openssl req -newkey rsa:2048 -keyout certs/.reload/next.key -out certs/.reload/next.csr -nodes \
+    -subj "/CN=*.jumar.test" 2>/dev/null
+printf "subjectAltName=DNS:*.jumar.test,DNS:*.apps.jumar.test\n" > certs/.reload/san.ext
+openssl x509 -req -in certs/.reload/next.csr -CA certs/ca.pem -CAkey certs/ca.key -CAcreateserial \
+    -out certs/.reload/next.pem -days 2 -extfile certs/.reload/san.ext 2>/dev/null
+ser_new=$(openssl x509 -in certs/.reload/next.pem -noout -serial 2>/dev/null)
+cp certs/.reload/next.key certs/wildcard.key
+cp certs/.reload/next.pem certs/wildcard.pem
+reloaded=0
+i=0
+while [ $i -lt 150 ]; do
+    ser_now=$(echo | openssl s_client -connect 127.0.0.1:$PORT -servername toolb.jumar.test -CAfile "$CA" 2>/dev/null \
+        | openssl x509 -noout -serial 2>/dev/null)
+    if [ -n "$ser_now" ] && [ "$ser_now" = "$ser_new" ] && [ "$ser_now" != "$ser_before" ]; then
+        reloaded=1; break
+    fi
+    i=$((i+1)); sleep 1
+done
+[ $reloaded -eq 1 ] \
+    && ok "PEM reload: new cert served without restart (#55)" \
+    || bad "PEM reload did not pick up new cert (before: $ser_before, want: $ser_new, now: $ser_now)"
+[ "$(body toolb.jumar.test)" = "hello from backend-a" ] \
+    && ok "routing still works after PEM reload" \
+    || bad "routing broken after PEM reload"
+sni_vpn=$(echo | openssl s_client -connect 127.0.0.1:$PORT -servername nas.vpn.jumar.test -CAfile "$CA" 2>/dev/null \
+    | openssl x509 -noout -subject 2>/dev/null)
+case "$sni_vpn" in *"*.vpn.jumar.test"*) ok "other cert slot unaffected by PEM reload";; *) bad "vpn slot after reload: $sni_vpn";; esac
+rm -rf certs/.reload
+
 # Reconnect: restarting a client must re-register its routes.
 docker compose restart client-a >/dev/null 2>&1
 i=0; re=0
@@ -210,6 +250,13 @@ while [ $i -lt 60 ]; do
     i=$((i+1)); sleep 1
 done
 [ $served -eq 1 ] && ok "ACME server is serving a certificate" || bad "ACME server never served a cert"
+
+# #55: a native ACME config must log the deprecation warning at startup.
+if $COMPOSE logs server-acme 2>/dev/null | grep -q 'deprecated'; then
+    ok "native ACME config logs deprecation warning (#55)"
+else
+    bad "no deprecation warning in server-acme logs"
+fi
 if [ $served -eq 1 ]; then
     echo | timeout 5 openssl s_client -connect 127.0.0.1:$ACME_PORT -servername www.acme.jumar.test -showcerts 2>/dev/null \
         | awk '/BEGIN CERTIFICATE/{n++} n{print > ("served" n ".pem")}'

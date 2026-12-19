@@ -33,7 +33,7 @@ use jumar_common::{
 use limits::{ConnLimiter, FailureTracker, RateLimiter};
 use state::{ClientDest, ConnHandle, Dest, OpenRequest, RouteEntry, Shared};
 use subtle::ConstantTimeEq;
-use tls::{build_tls_config, PendingRenewal};
+use tls::{build_tls_config, spawn_pem_watcher, PendingReload, PendingRenewal};
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
 // ---------------------------------------------------------------------------
@@ -336,6 +336,15 @@ async fn main() {
         std::process::exit(1);
     }
 
+    // #55/#56: native ACME is deprecated and will be removed in 0.3.0.
+    // The config keeps working until then; the warning points to the
+    // replacement path (external ACME client writing PEM files, which the
+    // file watcher reloads at runtime).
+    if config.certificates.iter().any(|c| c.acme.is_some()) {
+        eprintln!("WARNING: native ACME ([certificates.acme] / dns_command hook) is deprecated and will be removed in the 0.3.0 release");
+        eprintln!("WARNING: use an external ACME client (acme.sh, lego, certbot) writing PEM files — cert_file/key_file certificates are reloaded automatically at runtime");
+    }
+
     // #25/#35: graceful shutdown on SIGTERM/SIGINT — installed early,
     // before the ACME retry loop, so docker stop does not wait out the
     // SIGKILL grace period even while certificates are still loading.
@@ -357,12 +366,14 @@ async fn main() {
     // retry with backoff before giving up.
     let mut tls_config = None;
     let mut pending_renewals: Vec<PendingRenewal> = Vec::new();
+    let mut pending_reloads: Vec<PendingReload> = Vec::new();
     let mut wait = Duration::from_secs(2);
     for attempt in 1..=30 {
         match build_tls_config(&config).await {
-            Ok((c, pending)) => {
+            Ok((c, pending, reloads)) => {
                 tls_config = Some(c);
                 pending_renewals = pending;
+                pending_reloads = reloads;
                 break;
             }
             Err(e) => {
@@ -377,6 +388,9 @@ async fn main() {
     for (acme_cfg, zone, slot) in pending_renewals {
         acme::spawn_renewal(acme_cfg, zone, slot);
     }
+    // #55: watch PEM certificate files so externally renewed certificates
+    // are picked up without a restart.
+    let _ = spawn_pem_watcher(pending_reloads);
 
     let control = normalize_hostname(&config.control_hostname);
     let mut routes = HashMap::new();
