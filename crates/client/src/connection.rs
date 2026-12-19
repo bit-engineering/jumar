@@ -1,0 +1,174 @@
+//! One control connection: TCP + TLS setup, the control handshake, then
+//! the yamux data plane until the connection drops.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use jumar_common::{parse_server_addr, ClientConfig, RouteConfig, CONTROL_PROTOCOL_V2};
+use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+
+use crate::backend::handle_request;
+use crate::handshake::{build_handshake_request, parse_handshake_response, HandshakeOutcome};
+use crate::stream::PrefixedStream;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn tls_connector(ca_cert: &Option<String>) -> Result<tokio_rustls::TlsConnector, String> {
+    let mut roots =
+        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = ca_cert {
+        let pem = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile (#42).
+        let certs: Vec<_> = CertificateDer::pem_slice_iter(pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("cannot parse {path}: {e}"))?;
+        for c in certs {
+            roots
+                .add(c)
+                .map_err(|e| format!("bad root cert in {path}: {e}"))?;
+        }
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+}
+
+/// Run one control connection until it drops; returns when the client
+/// should reconnect.
+/// One connection attempt. Returns (was_connected, server_retry_after):
+/// the second element is the server-directed reconnect delay from a
+/// Retry-After header on 429/503 (#21), if any.
+pub async fn run_connection(
+    config: &ClientConfig,
+    routes: Arc<Vec<RouteConfig>>,
+) -> (bool, Option<Duration>) {
+    let (host, port) = parse_server_addr(&config.server_addr);
+    let stream = match TcpStream::connect((host.as_str(), port)).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("cannot connect to {host}:{port}: {e}");
+            return (false, None);
+        }
+    };
+    // TCP keepalive (issue #8): detect silently dead peers (NAT idle
+    // timeouts, router reconnects) instead of waiting on poll_next_inbound
+    // forever. Best effort — ignore platforms that refuse the settings.
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
+    let connector = match tls_connector(&config.ca_cert) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("tls setup failed: {e}");
+            return (false, None); // retry with backoff (ca_cert may appear later)
+        }
+    };
+    let server_name = match ServerName::try_from(host.clone()) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("invalid server name {host:?}: {e}");
+            return (false, None);
+        }
+    };
+    let mut tls =
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, stream)).await
+        {
+            Ok(Ok(t)) => t,
+            _ => {
+                eprintln!("tls handshake with {host}:{port} failed");
+                return (false, None);
+            }
+        };
+
+    // Control handshake: HTTP/1.1 Upgrade with Bearer auth and route headers.
+    // Protocol v2: stream frames carry the visitor address (StreamHello).
+    let request = build_handshake_request(&host, &config.token, &config.client_id, &routes);
+    if tls.write_all(request.as_bytes()).await.is_err() {
+        return (false, None);
+    }
+
+    // Read the response headers; keep any bytes past the header terminator
+    // — they may already be the server's first yamux frame (issue #10).
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let header_end = loop {
+        let mut tmp = [0u8; 4096];
+        let n = match tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.read(&mut tmp)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                eprintln!("no handshake response from {host}:{port}");
+                return (false, None);
+            }
+            Ok(Ok(n)) => n,
+        };
+        buf.extend_from_slice(&tmp[..n]);
+        // #33: total byte cap on the handshake response, mirroring the
+        // server's header cap — a malicious/buggy server must not grow
+        // this buffer without bound.
+        if buf.len() > 64 * 1024 {
+            eprintln!("handshake response headers too large from {host}:{port}");
+            return (false, None);
+        }
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p + 4;
+        }
+    };
+    let leftover = buf[header_end..].to_vec();
+    match parse_handshake_response(&buf) {
+        Ok(HandshakeOutcome::Upgraded { accepted, rejected }) => {
+            eprintln!("upgraded to {CONTROL_PROTOCOL_V2}");
+            if let Some(a) = accepted {
+                eprintln!("registered: {a}");
+            }
+            if let Some(r) = rejected {
+                eprintln!("rejected: {r}");
+            }
+        }
+        Ok(HandshakeOutcome::Throttled {
+            status,
+            retry_after,
+        }) => {
+            eprintln!("server throttled the handshake ({status:?}), retry-after: {retry_after:?}");
+            return (false, retry_after);
+        }
+        Err(msg) => {
+            eprintln!("{msg}");
+            return (false, None);
+        }
+    }
+
+    // Data plane: yamux over the TLS stream (with any leftover handshake
+    // bytes prepended); the server opens one stream per incoming request.
+    // The inbound poll drives the connection (yamux 0.14 has no background
+    // driver task).
+    let io = PrefixedStream {
+        prefix: std::io::Cursor::new(leftover),
+        inner: tls,
+    };
+    // The edge address as connected (for the PROXY line destination).
+    let server_peer = io
+        .inner
+        .get_ref()
+        .0
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_default();
+    let mut conn =
+        yamux::Connection::new(io.compat(), yamux::Config::default(), yamux::Mode::Client);
+    while let Some(Ok(stream)) = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await {
+        tokio::spawn(handle_request(
+            stream.compat(),
+            routes.clone(),
+            server_peer.clone(),
+        ));
+    }
+    eprintln!("connection to {host}:{port} lost");
+    (true, None)
+}

@@ -211,7 +211,6 @@ async fn handle_control(
         conn,
         out_rx,
         shutdown.clone(),
-        shared.clone(),
         client_id.clone(),
         peer.clone(),
     )
@@ -239,7 +238,6 @@ async fn drive_control(
     >,
     mut out_rx: mpsc::Receiver<OpenRequest>,
     shutdown: Arc<Notify>,
-    _shared: Arc<Shared>,
     client_id: String,
     peer: String,
 ) {
