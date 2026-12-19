@@ -132,12 +132,16 @@ fn proxy_line(visitor: &str, server_peer: &str) -> std::io::Result<String> {
     // Canonicalize (::ffff:a.b.c.d → a.b.c.d) so family detection and the
     // emitted line never use mapped forms (#16).
     let src_ip = canonical_ip(&src_ip);
-    let dst_ip = canonical_ip(&dst_ip);
-    let (family, dst_ip) = match (src_ip.contains(':'), dst_ip.contains(':')) {
-        (false, false) => ("TCP4", dst_ip),
-        (true, true) => ("TCP6", dst_ip),
-        (false, true) => ("TCP4", "0.0.0.0".to_string()),
-        (true, false) => ("TCP6", "::".to_string()),
+    let src_v6 = src_ip.contains(':');
+    // #32: parse the destination; an empty or unparseable one (e.g.
+    // peer_addr() failed) is treated like a family mismatch and gets the
+    // same-family placeholder instead of producing a malformed line.
+    let dst = dst_ip.parse::<std::net::IpAddr>().ok().map(|a| a.to_canonical());
+    let (family, dst_ip) = match (src_v6, dst) {
+        (false, Some(std::net::IpAddr::V4(d))) => ("TCP4", d.to_string()),
+        (true, Some(std::net::IpAddr::V6(d))) => ("TCP6", d.to_string()),
+        (false, _) => ("TCP4", "0.0.0.0".to_string()),
+        (true, _) => ("TCP6", "::".to_string()),
     };
     Ok(format!("PROXY {family} {src_ip} {dst_ip} {src_port} {dst_port}\r\n"))
 }
@@ -440,5 +444,23 @@ mod tests {
     #[test]
     fn proxy_line_rejects_empty_visitor() {
         assert!(proxy_line("", "192.0.2.10:443").is_err());
+    }
+
+    #[test]
+    fn proxy_line_empty_or_garbage_destination_uses_placeholder() {
+        // #32: peer_addr() failed -> empty server_peer; must not emit a
+        // malformed line with an empty destination address.
+        assert_eq!(
+            proxy_line("203.0.113.7:51234", "").unwrap(),
+            "PROXY TCP4 203.0.113.7 0.0.0.0 51234 0\r\n"
+        );
+        assert_eq!(
+            proxy_line("203.0.113.7:51234", "garbage").unwrap(),
+            "PROXY TCP4 203.0.113.7 0.0.0.0 51234 0\r\n"
+        );
+        assert_eq!(
+            proxy_line("[2001:db8::7]:51234", "").unwrap(),
+            "PROXY TCP6 2001:db8::7 :: 51234 0\r\n"
+        );
     }
 }
