@@ -3,6 +3,7 @@
 //! connection keeps serving in-flight streams until the server's
 //! soft-drain retires it.
 
+use jumar_common::logging::{info, warn};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -74,12 +75,12 @@ pub fn spawn_config_watcher(
             match poll_config(&path, &mut state) {
                 WatchOutcome::Unchanged => {}
                 WatchOutcome::Reload(cfg) => {
-                    eprintln!("config file changed, reloading (#6)");
+                    info!("config file changed, reloading (#6)");
                     // Sending fails only if the main loop is gone.
                     let _ = tx.send(cfg);
                 }
                 WatchOutcome::Invalid(e) => {
-                    eprintln!("config reload failed, keeping previous config: {e}")
+                    warn!("config reload failed, keeping previous config: {e}")
                 }
             }
         }

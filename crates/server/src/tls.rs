@@ -1,5 +1,6 @@
 //! TLS: certificate slots, SNI-based selection, and config building.
 
+use jumar_common::logging::{info, warn};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -142,7 +143,7 @@ fn poll_pem_slot(state: &mut PemSlot) -> PollOutcome {
         Ok(ck) => {
             *state.slot.write() = ck;
             state.last_ok = cur;
-            eprintln!(
+            info!(
                 "tls: {} reloaded from {} (file change detected)",
                 state.zone, state.cert_file
             );
@@ -151,7 +152,7 @@ fn poll_pem_slot(state: &mut PemSlot) -> PollOutcome {
         Err(e) => {
             // Keep the previous certificate; last_ok stays unchanged so the
             // next poll retries.
-            eprintln!(
+            warn!(
                 "tls: reload of {} from {} failed: {e}; keeping previous certificate",
                 state.zone, state.cert_file
             );

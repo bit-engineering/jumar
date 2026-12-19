@@ -16,6 +16,7 @@ mod register;
 mod state;
 mod tls;
 
+use jumar_common::logging::{error, info, warn};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -58,7 +59,7 @@ async fn handle_control(
 
     // #3: per-IP handshake rate limit, before any auth work.
     if !shared.control_rate.allow(ip) {
-        eprintln!("control {peer}: handshake rate limit exceeded");
+        warn!("control {peer}: handshake rate limit exceeded");
         send_simple(&mut tls, "429 Too Many Requests", "Retry-After: 60\r\n").await;
         return;
     }
@@ -87,7 +88,7 @@ async fn handle_control(
                     .as_bytes(),
                 )
                 .await;
-            eprintln!("control {peer}: unsupported protocol version {other:?}");
+            warn!("control {peer}: unsupported protocol version {other:?}");
             return;
         }
     };
@@ -103,10 +104,10 @@ async fn handle_control(
         // #5: count bad-token failures per source IP; over the threshold
         // the response changes from 401 to 429. Valid tokens are unaffected.
         if shared.auth_failures.record(ip) {
-            eprintln!("control {peer}: bad token, over failure threshold -> 429");
+            warn!("control {peer}: bad token, over failure threshold -> 429");
             send_simple(&mut tls, "429 Too Many Requests", "Retry-After: 60\r\n").await;
         } else {
-            eprintln!("control {peer}: bad or missing bearer token");
+            warn!("control {peer}: bad or missing bearer token");
             send_401(&mut tls, "unauthorized").await;
         }
         return;
@@ -120,7 +121,7 @@ async fn handle_control(
                 b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             )
             .await;
-        eprintln!("control {peer}: missing or invalid x-jumar-client");
+        warn!("control {peer}: missing or invalid x-jumar-client");
         return;
     }
     let client_id = client_id.to_string();
@@ -175,7 +176,7 @@ async fn handle_control(
         }
         resp.push_str("\r\n");
         let _ = tls.write_all(resp.as_bytes()).await;
-        eprintln!("control {peer}: {client_id:?} rejected all routes ({code}): {rejected:?}");
+        warn!("control {peer}: {client_id:?} rejected all routes ({code}): {rejected:?}");
         return;
     }
 
@@ -201,7 +202,7 @@ async fn handle_control(
         register::unregister_if_current(&mut conns, &mut routes_map, &client_id, &shutdown);
         return;
     }
-    eprintln!("control {peer}: {client_id:?} accepted {accepted:?} rejected {rejected:?}");
+    info!("control {peer}: {client_id:?} accepted {accepted:?} rejected {rejected:?}");
 
     // Data plane: yamux over the TLS stream. The server only opens outbound
     // streams (one per incoming request); the client never opens any.
@@ -224,7 +225,7 @@ async fn handle_control(
         let mut routes_map = shared.routes.lock().await;
         register::unregister_if_current(&mut conns, &mut routes_map, &client_id, &shutdown)
     };
-    eprintln!("control {peer}: client {client_id:?} disconnected, routes removed: {still_current}");
+    warn!("control {peer}: client {client_id:?} disconnected, routes removed: {still_current}");
 }
 
 /// Drive the yamux data plane of one control connection. yamux 0.14 is
@@ -270,11 +271,11 @@ async fn drive_control(
                 match item {
                     Some(Ok(_)) => {
                         // Clients never open streams on the control connection.
-                        eprintln!("control {peer}: {client_id:?} opened unexpected stream, closing");
+                        warn!("control {peer}: {client_id:?} opened unexpected stream, closing");
                         break;
                     }
                     Some(Err(e)) => {
-                        eprintln!("control {peer}: connection error: {e}");
+                        warn!("control {peer}: connection error: {e}");
                         break;
                     }
                     None => break,
@@ -329,21 +330,24 @@ async fn main() {
         jumar_common::startup::Action::Config(p) => p,
     };
     let config: ServerConfig = jumar_common::startup::load_config(&path).unwrap_or_else(|e| {
-        eprintln!("{e}");
+        error!("{e}");
         std::process::exit(1);
     });
     if let Err(e) = validate_config(&config) {
-        eprintln!("invalid config {path}: {e}");
+        error!("invalid config {path}: {e}");
         std::process::exit(1);
     }
+
+    // #4: structured logging — installed once the config is known.
+    jumar_common::logging::init(&config.log);
 
     // #55/#56: native ACME is deprecated and will be removed in 0.3.0.
     // The config keeps working until then; the warning points to the
     // replacement path (external ACME client writing PEM files, which the
     // file watcher reloads at runtime).
     if config.certificates.iter().any(|c| c.acme.is_some()) {
-        eprintln!("WARNING: native ACME ([certificates.acme] / dns_command hook) is deprecated and will be removed in the 0.3.0 release");
-        eprintln!("WARNING: use an external ACME client (acme.sh, lego, certbot) writing PEM files — cert_file/key_file certificates are reloaded automatically at runtime");
+        warn!("WARNING: native ACME ([certificates.acme] / dns_command hook) is deprecated and will be removed in the 0.3.0 release");
+        warn!("WARNING: use an external ACME client (acme.sh, lego, certbot) writing PEM files — cert_file/key_file certificates are reloaded automatically at runtime");
     }
 
     // #25/#35: graceful shutdown on SIGTERM/SIGINT — installed early,
@@ -357,8 +361,8 @@ async fn main() {
         let mut term = signal(SignalKind::terminate()).expect("cannot install SIGTERM handler");
         let mut int = signal(SignalKind::interrupt()).expect("cannot install SIGINT handler");
         tokio::select! {
-            _ = term.recv() => eprintln!("SIGTERM received, shutting down"),
-            _ = int.recv() => eprintln!("SIGINT received, shutting down"),
+            _ = term.recv() => info!("SIGTERM received, shutting down"),
+            _ = int.recv() => info!("SIGINT received, shutting down"),
         }
         std::process::exit(0);
     });
@@ -378,7 +382,7 @@ async fn main() {
                 break;
             }
             Err(e) => {
-                eprintln!("cannot load certificates (attempt {attempt}/30): {e}");
+                warn!("cannot load certificates (attempt {attempt}/30): {e}");
                 tokio::time::sleep(wait).await;
                 wait = std::cmp::min(wait * 2, Duration::from_secs(60));
             }
@@ -414,28 +418,28 @@ async fn main() {
         limits,
     });
 
-    println!("jumar-server");
-    println!("  https    : {}", config.https_addr);
-    println!("  control  : {control} (on the HTTPS port)");
+    info!("jumar-server");
+    info!("  https    : {}", config.https_addr);
+    info!("  control  : {control} (on the HTTPS port)");
     for c in &config.certificates {
         let source = match (&c.cert_file, &c.acme) {
             (Some(f), _) => f.clone(),
             (None, Some(_)) => "acme".to_string(),
             _ => "?".to_string(),
         };
-        println!("  cert     : {} ({})", c.zone, source);
+        info!("  cert     : {} ({})", c.zone, source);
     }
-    println!("  auth     : {} rule(s)", config.auth.len());
+    info!("  auth     : {} rule(s)", config.auth.len());
 
     let https_listener = TcpListener::bind(&config.https_addr)
         .await
         .unwrap_or_else(|e| {
-            eprintln!("cannot bind https {}: {e}", config.https_addr);
+            error!("cannot bind https {}: {e}", config.https_addr);
             std::process::exit(1);
         });
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
 
-    println!("listening.");
+    info!("listening.");
 
     loop {
         match https_listener.accept().await {
@@ -444,13 +448,13 @@ async fn main() {
                 // #3: connection-rate limit per source IP — before TLS, the
                 // most expensive part. Excess connections are dropped.
                 if !shared.conn_rate.allow(ip) {
-                    eprintln!("edge {ip}: connection rate limit exceeded");
+                    warn!("edge {ip}: connection rate limit exceeded");
                     continue;
                 }
                 // #13: concurrent connection limit per source IP. The guard
                 // lives as long as the connection task.
                 let Some(guard) = shared.conn_limiter.try_acquire(ip) else {
-                    eprintln!("edge {ip}: concurrent connection limit exceeded");
+                    warn!("edge {ip}: concurrent connection limit exceeded");
                     continue;
                 };
                 // TCP keepalive so silently dead control/data connections
@@ -467,12 +471,12 @@ async fn main() {
                     // #13: deadline for the TLS handshake itself.
                     match tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await {
                         Ok(Ok(tls)) => edge::handle_https(tls, shared, peer_addr).await,
-                        Ok(Err(e)) => eprintln!("tls handshake failed: {e}"),
-                        Err(_) => eprintln!("edge {ip}: tls handshake timeout"),
+                        Ok(Err(e)) => warn!("tls handshake failed: {e}"),
+                        Err(_) => warn!("edge {ip}: tls handshake timeout"),
                     }
                 });
             }
-            Err(e) => eprintln!("accept failed: {e}"),
+            Err(e) => warn!("accept failed: {e}"),
         }
     }
 }

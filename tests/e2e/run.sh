@@ -332,6 +332,19 @@ if $COMPOSE logs server-acme 2>/dev/null | grep -q 'deprecated'; then
 else
     bad "no deprecation warning in server-acme logs"
 fi
+
+# #4: JSON log format — server-acme and client-acme run with
+# [log] format = "json"; both must emit structured JSON lines.
+if $COMPOSE logs server-acme 2>/dev/null | grep -q '"level":"INFO"'; then
+    ok "server emits JSON logs when configured (#4)"
+else
+    bad "no JSON log lines from server-acme"
+fi
+if $COMPOSE logs client-acme 2>/dev/null | grep -q '"level":"INFO"'; then
+    ok "client emits JSON logs when configured (#4)"
+else
+    bad "no JSON log lines from client-acme"
+fi
 if [ $served -eq 1 ]; then
     echo | timeout 5 openssl s_client -connect 127.0.0.1:$ACME_PORT -servername www.acme.jumar.test -showcerts 2>/dev/null \
         | awk '/BEGIN CERTIFICATE/{n++} n{print > ("served" n ".pem")}'

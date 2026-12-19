@@ -15,3 +15,7 @@ cache_dir = "/tmp/acme-cache"
 [[auth]]
 token = "e2e-secret-a-0123456789abcdef0123456789"
 allowed_hostnames = ["*.acme.jumar.test"]
+
+# #4: JSON logging — asserted in run.sh via docker logs.
+[log]
+format = "json"

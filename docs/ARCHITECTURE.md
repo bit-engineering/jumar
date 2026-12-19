@@ -70,6 +70,20 @@ gateway IP — limits collapse into one shared budget and the PROXY line
 names the gateway. Run the server container with `network_mode: host`
 (or equivalent) so per-IP features see real visitor addresses.
 
+## Logging (#4)
+
+Both binaries log through a structured facade (tracing) to stderr, with an
+optional `[log]` section in the config (server and client):
+
+- `format = "human"` (default) — plain text lines, journald/docker-logs
+  friendly; `format = "json"` — one JSON object per line for aggregators.
+- `level = "error" | "warn" | "info" (default) | "debug" | "trace"`.
+
+Lifecycle events (startup banner, handshakes, registrations, reloads,
+renewals) log at `info`; limit hits, auth failures and connection errors
+at `warn`; fatal startup errors at `error`. CLI output (`--version`,
+`--self-update`) is not logging and stays on stdout.
+
 ## Scope
 
 jumar tunnels **HTTP(S) traffic only** today. Inbound raw TCP on dedicated, configured ports (mail: SMTP/IMAP) is planned for 0.3 as port-based routing (#51) — not arbitrary passthrough. Any other non-HTTP protocol stays out of scope: it is handled by other infrastructure (e.g. your VPN/overlay network), never by jumar.

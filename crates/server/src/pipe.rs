@@ -1,5 +1,6 @@
 //! Bidirectional piping with an optional idle timeout (#22).
 
+use jumar_common::logging::info;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,7 +44,7 @@ where
                     .elapsed()
                     .saturating_sub(Duration::from_millis(last.load(Ordering::Relaxed)));
                 if silent >= idle {
-                    eprintln!("pipe: no traffic for {silent:?}, tearing down (#22)");
+                    info!("pipe: no traffic for {silent:?}, tearing down (#22)");
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "idle timeout"));
                 }
             }

@@ -2,6 +2,7 @@
 //! header, and either hand the connection to the control channel or forward
 //! it raw over the owning client's yamux connection.
 
+use jumar_common::logging::warn;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -32,7 +33,7 @@ pub async fn handle_https(
     let (buf, _) = match read_headers(&mut tls, shared.limits.header_timeout(), 64 * 1024).await {
         Ok(r) => r,
         Err(HeaderReadError::Deadline) => {
-            eprintln!("https {peer}: total header deadline exceeded");
+            warn!("https {peer}: total header deadline exceeded");
             return;
         }
         Err(HeaderReadError::TooLarge) => {
@@ -80,14 +81,14 @@ pub async fn handle_https(
             crate::handle_control(tls, &headers, shared, peer_addr).await;
         }
         Action::NotFound => {
-            eprintln!("https {peer}: no route for {host:?}");
+            warn!("https {peer}: no route for {host:?}");
             respond_not_found(&mut tls).await;
         }
         Action::Forward(dest) => {
             // #13: bound concurrent streams per client connection; a visitor
             // opening idle connections must not exhaust a stack's streams.
             let Ok(_permit) = dest.streams.clone().try_acquire_owned() else {
-                eprintln!("https {peer}: stream limit reached for {host:?}");
+                warn!("https {peer}: stream limit reached for {host:?}");
                 let _ = tls.write_all(RESP_503).await;
                 return;
             };
@@ -102,7 +103,7 @@ pub async fn handle_https(
                     }
                 },
                 Err(_) => {
-                    eprintln!("https {peer}: owner of {host:?} is gone");
+                    warn!("https {peer}: owner of {host:?} is gone");
                     let _ = tls.write_all(RESP_502).await;
                     return;
                 }

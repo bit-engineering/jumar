@@ -8,6 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod config;
 pub mod headers;
+pub mod logging;
 pub mod self_update;
 pub mod startup;
 
@@ -40,6 +41,9 @@ pub struct ServerConfig {
     /// suit a typical single-host setup and can be overridden per deployment.
     #[serde(default)]
     pub limits: LimitsConfig,
+    /// Logging format and level (#4). Optional — human/info by default.
+    #[serde(default)]
+    pub log: crate::logging::LogConfig,
 }
 
 /// Edge hardening limits. Request-level rate limiting is intentionally NOT
@@ -165,6 +169,9 @@ pub struct ClientConfig {
     /// Timeout for connecting to a local backend (#22). Must be > 0.
     #[serde(default = "default_backend_connect_timeout_secs")]
     pub backend_connect_timeout_secs: u64,
+    /// Logging format and level (#4). Optional — human/info by default.
+    #[serde(default)]
+    pub log: crate::logging::LogConfig,
     /// Routes this client serves.
     pub routes: Vec<RouteConfig>,
 }

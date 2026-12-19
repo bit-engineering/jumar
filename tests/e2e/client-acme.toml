@@ -10,3 +10,7 @@ ca_cert = "certs/acme-ca.pem"
 [[routes]]
 hostname = "www.acme.jumar.test"
 backend = "backend-a:3001"
+
+# #4: JSON logging — asserted in run.sh via docker logs.
+[log]
+format = "json"

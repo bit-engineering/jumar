@@ -4,6 +4,7 @@
 //! TXT record (JUMAR_ACME_FQDN / JUMAR_ACME_VALUE environment variables),
 //! e.g. wrapping a DNS provider CLI.
 
+use jumar_common::logging::{info, warn};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -233,7 +234,7 @@ async fn issue(
     key_path: &Path,
     acct_path: &Path,
 ) -> std::io::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    eprintln!("acme: requesting certificate for {zone}");
+    info!("acme: requesting certificate for {zone}");
     let account = account(cfg, acct_path).await?;
 
     let mut order = account
@@ -307,7 +308,7 @@ async fn issue(
     write_cache_file(crt_path, pem.as_bytes(), false)?;
     write_cache_file(key_path, key_pair.serialize_pem().as_bytes(), true)?;
 
-    eprintln!("acme: certificate for {zone} issued and cached");
+    info!("acme: certificate for {zone} issued and cached");
     Ok((certs, key))
 }
 
@@ -349,17 +350,17 @@ pub fn spawn_renewal(
                             .first()
                             .map(renewal_delay)
                             .unwrap_or(Duration::from_secs(3600));
-                        eprintln!("acme: {zone} loaded, next renewal in {delay:?}");
+                        info!("acme: {zone} loaded, next renewal in {delay:?}");
                         tokio::time::sleep(delay).await;
                     }
                     Err(e) => {
-                        eprintln!("acme: cannot install renewed cert for {zone}: {e}; retrying in {fail_backoff:?}");
+                        warn!("acme: cannot install renewed cert for {zone}: {e}; retrying in {fail_backoff:?}");
                         tokio::time::sleep(fail_backoff).await;
                         fail_backoff = (fail_backoff * 2).min(Duration::from_secs(3600));
                     }
                 },
                 Err(e) => {
-                    eprintln!("acme: issuance/renewal of {zone} failed: {e}; retrying in {fail_backoff:?}");
+                    warn!("acme: issuance/renewal of {zone} failed: {e}; retrying in {fail_backoff:?}");
                     tokio::time::sleep(fail_backoff).await;
                     fail_backoff = (fail_backoff * 2).min(Duration::from_secs(3600));
                 }

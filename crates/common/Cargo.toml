@@ -11,6 +11,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.2"
 tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
+# Structured logging facade (#4): macros re-exported via logging.rs so the
+# binaries need no direct tracing dependency.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json"] }
 # Self-update (#38): small blocking HTTP client + SHA-256 for checksum
 # verification of downloaded release binaries. No crypto provider feature:
 # ureq uses the process-default rustls provider (ring), which both

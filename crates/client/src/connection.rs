@@ -1,6 +1,7 @@
 //! One control connection: TCP + TLS setup, the control handshake, then
 //! the yamux data plane until the connection drops.
 
+use jumar_common::logging::{info, warn};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,14 +54,14 @@ pub async fn run_connection(
         Ok(hp) => hp,
         Err(e) => {
             // Unreachable after startup validation; fail the attempt honestly.
-            eprintln!("{e}");
+            warn!("{e}");
             return (false, None);
         }
     };
     let stream = match TcpStream::connect((host.as_str(), port)).await {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("cannot connect to {host}:{port}: {e}");
+            warn!("cannot connect to {host}:{port}: {e}");
             return (false, None);
         }
     };
@@ -74,14 +75,14 @@ pub async fn run_connection(
     let connector = match tls_connector(&config.ca_cert) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("tls setup failed: {e}");
+            warn!("tls setup failed: {e}");
             return (false, None); // retry with backoff (ca_cert may appear later)
         }
     };
     let server_name = match ServerName::try_from(host.clone()) {
         Ok(n) => n,
         Err(e) => {
-            eprintln!("invalid server name {host:?}: {e}");
+            warn!("invalid server name {host:?}: {e}");
             return (false, None);
         }
     };
@@ -90,7 +91,7 @@ pub async fn run_connection(
         {
             Ok(Ok(t)) => t,
             _ => {
-                eprintln!("tls handshake with {host}:{port} failed");
+                warn!("tls handshake with {host}:{port} failed");
                 return (false, None);
             }
         };
@@ -111,34 +112,34 @@ pub async fn run_connection(
     let (buf, header_end) = match read_headers(&mut tls, HANDSHAKE_TIMEOUT, 64 * 1024).await {
         Ok(r) => r,
         Err(HeaderReadError::TooLarge) => {
-            eprintln!("handshake response headers too large from {host}:{port}");
+            warn!("handshake response headers too large from {host}:{port}");
             return (false, None);
         }
         Err(_) => {
-            eprintln!("no handshake response from {host}:{port}");
+            warn!("no handshake response from {host}:{port}");
             return (false, None);
         }
     };
     let leftover = buf[header_end..].to_vec();
     match parse_handshake_response(&buf) {
         Ok(HandshakeOutcome::Upgraded { accepted, rejected }) => {
-            eprintln!("upgraded to {CONTROL_PROTOCOL_V2}");
+            info!("upgraded to {CONTROL_PROTOCOL_V2}");
             if let Some(a) = accepted {
-                eprintln!("registered: {a}");
+                info!("registered: {a}");
             }
             if let Some(r) = rejected {
-                eprintln!("rejected: {r}");
+                info!("rejected: {r}");
             }
         }
         Ok(HandshakeOutcome::Throttled {
             status,
             retry_after,
         }) => {
-            eprintln!("server throttled the handshake ({status:?}), retry-after: {retry_after:?}");
+            warn!("server throttled the handshake ({status:?}), retry-after: {retry_after:?}");
             return (false, retry_after);
         }
         Err(msg) => {
-            eprintln!("{msg}");
+            warn!("{msg}");
             return (false, None);
         }
     }
@@ -169,6 +170,6 @@ pub async fn run_connection(
             config.backend_connect_timeout(),
         ));
     }
-    eprintln!("connection to {host}:{port} lost");
+    warn!("connection to {host}:{port} lost");
     (true, None)
 }

@@ -11,6 +11,7 @@ mod handshake;
 mod reload;
 mod stream;
 
+use jumar_common::logging::{error, info};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,13 +41,16 @@ async fn main() {
         jumar_common::startup::Action::Config(p) => p,
     };
     let mut config: ClientConfig = jumar_common::startup::load_config(&path).unwrap_or_else(|e| {
-        eprintln!("{e}");
+        error!("{e}");
         std::process::exit(1);
     });
     if let Err(e) = jumar_common::config::validate_client_config(&config) {
-        eprintln!("invalid config {path}: {e}");
+        error!("invalid config {path}: {e}");
         std::process::exit(1);
     }
+
+    // #4: structured logging — installed once the config is known.
+    jumar_common::logging::init(&config.log);
 
     // #34: graceful shutdown on SIGTERM/SIGINT. The client usually runs as
     // PID 1 in its container, and the kernel only delivers signals to PID 1
@@ -59,16 +63,16 @@ async fn main() {
         let mut term = signal(SignalKind::terminate()).expect("cannot install SIGTERM handler");
         let mut int = signal(SignalKind::interrupt()).expect("cannot install SIGINT handler");
         tokio::select! {
-            _ = term.recv() => eprintln!("SIGTERM received, shutting down"),
-            _ = int.recv() => eprintln!("SIGINT received, shutting down"),
+            _ = term.recv() => info!("SIGTERM received, shutting down"),
+            _ = int.recv() => info!("SIGINT received, shutting down"),
         }
         std::process::exit(0);
     });
 
-    println!("jumar-client");
-    println!("  server   : {} ({})", config.server_addr, config.client_id);
+    info!("jumar-client");
+    info!("  server   : {} ({})", config.server_addr, config.client_id);
     for route in &config.routes {
-        println!("  route    : {} -> {}", route.hostname, route.backend);
+        info!("  route    : {} -> {}", route.hostname, route.backend);
     }
 
     // #6: live config reload. The watcher pushes validated new configs on
@@ -101,7 +105,7 @@ async fn main() {
                     Some(d) => d.clamp(MIN_BACKOFF, MAX_RETRY_AFTER),
                     None => backoff,
                 };
-                eprintln!("reconnecting in {delay:?}");
+                info!("reconnecting in {delay:?}");
                 tokio::time::sleep(delay).await;
                 backoff = if retry_after.is_some() {
                     MIN_BACKOFF
@@ -118,7 +122,7 @@ async fn main() {
                     config = reload_rx.borrow_and_update().clone();
                     routes = Arc::new(config.routes.clone());
                     backoff = MIN_BACKOFF;
-                    eprintln!("config reloaded, reconnecting with new routes (#6)");
+                    info!("config reloaded, reconnecting with new routes (#6)");
                 }
             }
         }

@@ -2,6 +2,7 @@
 //! raw HTTP piped to the local backend — with the opt-in PROXY protocol
 //! v1 line carrying the visitor address.
 
+use jumar_common::logging::warn;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ pub async fn handle_request(
         .find(|r| normalize_hostname(&r.hostname) == normalize_hostname(&hello.hostname))
         .cloned();
     let Some(route) = route else {
-        eprintln!(
+        warn!(
             "request for {:?}: no local route, dropping stream",
             hello.hostname
         );
@@ -47,7 +48,7 @@ pub async fn handle_request(
                 )
                 .await
                 {
-                    eprintln!(
+                    warn!(
                         "request for {:?}: cannot write PROXY header: {e}",
                         hello.hostname
                     );
@@ -56,11 +57,11 @@ pub async fn handle_request(
             }
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut backend_stream).await;
         }
-        Ok(Err(e)) => eprintln!(
+        Ok(Err(e)) => warn!(
             "request for {:?}: cannot reach backend {}: {e}",
             hello.hostname, route.backend
         ),
-        Err(_) => eprintln!(
+        Err(_) => warn!(
             "request for {:?}: backend {} connect timed out after {connect_timeout:?}",
             hello.hostname, route.backend
         ),

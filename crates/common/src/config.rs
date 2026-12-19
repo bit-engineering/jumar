@@ -64,6 +64,7 @@ mod tests {
             token: "0123456789abcdef0123456789abcdef".to_string(),
             ca_cert: None,
             backend_connect_timeout_secs: 10,
+            log: crate::logging::LogConfig::default(),
             routes: vec![RouteConfig {
                 hostname: "app.example.com".to_string(),
                 backend: "127.0.0.1:3000".to_string(),
@@ -145,6 +146,31 @@ backend = "127.0.0.1:3000"
         let c: ClientConfig = toml::from_str(toml).unwrap();
         assert_eq!(c.backend_connect_timeout_secs, 10);
         assert!(validate_client_config(&c).is_ok());
+    }
+
+    #[test]
+    fn log_config_parses_and_defaults() {
+        // #4: [log] section optional; human/info defaults; bad values rejected.
+        let base = r#"
+server_addr = "jumar.example.com"
+client_id = "stack-a"
+token = "0123456789abcdef0123456789abcdef"
+
+[[routes]]
+hostname = "app.example.com"
+backend = "127.0.0.1:3000"
+"#;
+        let c: ClientConfig = toml::from_str(base).unwrap();
+        assert_eq!(c.log.format, crate::logging::LogFormat::Human);
+        assert_eq!(c.log.level, crate::logging::LogLevel::Info);
+
+        let json = format!("{base}\n[log]\nformat = \"json\"\nlevel = \"debug\"\n");
+        let c: ClientConfig = toml::from_str(&json).unwrap();
+        assert_eq!(c.log.format, crate::logging::LogFormat::Json);
+        assert_eq!(c.log.level, crate::logging::LogLevel::Debug);
+
+        let bad = format!("{base}\n[log]\nformat = \"xml\"\n");
+        assert!(toml::from_str::<ClientConfig>(&bad).is_err());
     }
 
     #[test]
