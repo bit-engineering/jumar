@@ -241,6 +241,26 @@ spoof=$(vx -H 'X-Forwarded-For: 6.6.6.6')
     && ok "spoofed visitor XFF does not win ($spoof)" \
     || bad "spoofed XFF won: $spoof"
 
+# #52: PROXY v2 / v2-ssl — binary header to a parsing backend. Same
+# visitor flow as v1 (fixed IP 10.89.0.50 on the pinned proxynet).
+vx2() {
+    docker compose exec -T visitor curl -s --cacert /certs/ca.pem \
+        --resolve "$1:8443:10.89.0.10" \
+        "https://$1:8443/" 2>/dev/null
+}
+v2_up=0
+i=0
+while [ $i -lt 60 ]; do
+    if [ "$(vx2 proxied2.jumar.test)" = "src=10.89.0.50 fam=4 ssl=0" ]; then v2_up=1; break; fi
+    i=$((i+1)); sleep 1
+done
+[ $v2_up -eq 1 ] \
+    && ok "PROXY v2: binary header carries visitor IP (src=10.89.0.50 fam=4)" \
+    || bad "PROXY v2 route did not come up: $(vx2 proxied2.jumar.test)"
+[ "$(vx2 proxied2ssl.jumar.test)" = "src=10.89.0.50 fam=4 ssl=1" ] \
+    && ok "PROXY v2-ssl: PP2_CLIENT_SSL flag set (ssl=1)" \
+    || bad "PROXY v2-ssl: $(vx2 proxied2ssl.jumar.test)"
+
 # Routes without the opt-in send no PROXY line — the plain python
 # http.server backends (toolb/nas/wiki above) would fail otherwise.
 

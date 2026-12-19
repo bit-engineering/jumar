@@ -67,7 +67,7 @@ mod tests {
             routes: vec![RouteConfig {
                 hostname: "app.example.com".to_string(),
                 backend: "127.0.0.1:3000".to_string(),
-                proxy_protocol: false,
+                proxy_protocol: crate::ProxyMode::Off,
             }],
         }
     }
@@ -145,6 +145,53 @@ backend = "127.0.0.1:3000"
         let c: ClientConfig = toml::from_str(toml).unwrap();
         assert_eq!(c.backend_connect_timeout_secs, 10);
         assert!(validate_client_config(&c).is_ok());
+    }
+
+    #[test]
+    fn proxy_mode_parses_legacy_bool_and_strings() {
+        // #52: backward compatible — existing `proxy_protocol = true`
+        // configs keep meaning v1.
+        fn mode(toml_field: &str) -> Result<crate::ProxyMode, String> {
+            let toml = format!(
+                r#"
+server_addr = "jumar.example.com"
+client_id = "stack-a"
+token = "0123456789abcdef0123456789abcdef"
+
+[[routes]]
+hostname = "app.example.com"
+backend = "127.0.0.1:3000"
+{toml_field}
+"#
+            );
+            toml::from_str::<ClientConfig>(&toml)
+                .map(|c| c.routes[0].proxy_protocol)
+                .map_err(|e| e.to_string())
+        }
+        assert_eq!(mode("proxy_protocol = true").unwrap(), crate::ProxyMode::V1);
+        assert_eq!(
+            mode("proxy_protocol = false").unwrap(),
+            crate::ProxyMode::Off
+        );
+        assert_eq!(
+            mode("proxy_protocol = \"off\"").unwrap(),
+            crate::ProxyMode::Off
+        );
+        assert_eq!(
+            mode("proxy_protocol = \"v1\"").unwrap(),
+            crate::ProxyMode::V1
+        );
+        assert_eq!(
+            mode("proxy_protocol = \"v2\"").unwrap(),
+            crate::ProxyMode::V2
+        );
+        assert_eq!(
+            mode("proxy_protocol = \"v2-ssl\"").unwrap(),
+            crate::ProxyMode::V2Ssl
+        );
+        // Absent field defaults to off.
+        assert_eq!(mode("").unwrap(), crate::ProxyMode::Off);
+        assert!(mode("proxy_protocol = \"bogus\"").is_err());
     }
 
     #[test]

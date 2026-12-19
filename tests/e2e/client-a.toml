@@ -29,3 +29,16 @@ proxy_protocol = true
 [[routes]]
 hostname = "silent.jumar.test"
 backend = "backend-silent:3005"
+
+# #52 PROXY v2 / v2-ssl: binary header to a parsing backend. The v1 route
+# above keeps the legacy `proxy_protocol = true` form on purpose — it is
+# the backward-compatibility regression test.
+[[routes]]
+hostname = "proxied2.jumar.test"
+backend = "backend-proxyv2:3006"
+proxy_protocol = "v2"
+
+[[routes]]
+hostname = "proxied2ssl.jumar.test"
+backend = "backend-proxyv2:3006"
+proxy_protocol = "v2-ssl"

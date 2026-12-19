@@ -99,22 +99,27 @@ Unavailable` + `Retry-After` instead of opening a stream.
 Backends often need the visitor's real IP (logs, fail2ban, rate limiting).
 Since the server pipes raw bytes and must stay simple, the visitor
 address is delivered in the v2 `StreamHello` frame and the **client**
-optionally prepends a PROXY protocol v1 line to the backend connection:
+optionally prepends a PROXY protocol header to the backend connection
+(#52). Per route, `proxy_protocol` selects the mode:
 
-```
-PROXY TCP4 203.0.113.7 192.0.2.10 51234 443\r\n
-```
+| Mode | Header | Notes |
+|---|---|---|
+| `off` (default) | none | backends that don't expect a PROXY line would reject it |
+| `v1` | `PROXY TCP4 203.0.113.7 192.0.2.10 51234 443\r\n` | text line; legacy `proxy_protocol = true` means v1 |
+| `v2` | binary header (signature, family, src/dst addr+ports) | compact, binary-safe |
+| `v2-ssl` | v2 + PP2_CLIENT_SSL TLV | marks "visitor→edge was TLS, edge→backend is plaintext" — accurate for all current HTTPS routes |
 
 (source = visitor from the frame, destination = the edge address as
-connected by the client). This is **opt-in per route** in the client
-config — `proxy_protocol = true` — because the line breaks HTTP servers
-that do not expect it. Put a reverse proxy that speaks PROXY protocol in
-front of the backend (Caddy `listener_wrappers` `proxy_protocol`, nginx
-`proxy_protocol` on `listen`, HAProxy `accept-proxy`) and it translates
-the line into `X-Forwarded-For` & co. The proxy must only trust PROXY
-lines from the jumar client (its docker network), and it must overwrite —
-not append to — any `X-Forwarded-For` the visitor sent (Caddy ignores
-incoming XFF by default; verified by an e2e spoof test).
+connected by the client; on address-family mismatch the destination is a
+same-family placeholder). This is **opt-in per route** in the client
+config because the header breaks HTTP servers that do not expect it. Put
+a reverse proxy that speaks PROXY protocol in front of the backend
+(Caddy `listener_wrappers` `proxy_protocol`, nginx `proxy_protocol` on
+`listen`, HAProxy `accept-proxy`) and it translates the header into
+`X-Forwarded-For` & co. The proxy must only trust PROXY headers from the
+jumar client (its docker network), and it must overwrite — not append
+to — any `X-Forwarded-For` the visitor sent (Caddy ignores incoming XFF
+by default; verified by an e2e spoof test).
 
 ## Conflict & reconnect rules
 

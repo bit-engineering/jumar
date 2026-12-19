@@ -77,6 +77,16 @@ services:
     expose:
       - "3005"
 
+  # #52 PROXY v2 test backend: parses the binary v2 header and reports
+  # src IP, family, and the PP2_CLIENT_SSL flag.
+  backend-proxyv2:
+    image: python:3.12-alpine
+    command: ["python3", "/proxyv2.py"]
+    volumes:
+      - ./backend-proxyv2/proxyv2.py:/proxyv2.py:ro
+    expose:
+      - "3006"
+
   # Test visitor with a fixed IP on the pinned proxynet, so the server sees
   # a deterministic source address (10.89.0.50) for PROXY-line assertions.
   visitor:

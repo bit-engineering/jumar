@@ -102,7 +102,7 @@ mod tests {
         RouteConfig {
             hostname: hostname.to_string(),
             backend: "127.0.0.1:3000".to_string(),
-            proxy_protocol: false,
+            proxy_protocol: jumar_common::ProxyMode::Off,
         }
     }
 

@@ -231,11 +231,67 @@ pub struct RouteConfig {
     pub hostname: String,
     /// Local backend, e.g. "127.0.0.1:3000".
     pub backend: String,
-    /// Prepend a PROXY protocol v1 line (with the visitor address from the
-    /// stream frame) to the backend connection. Default false — backends
-    /// that don't expect it would reject the line with 400.
+    /// PROXY protocol header prepended to the backend connection (#52):
+    /// off | v1 | v2 | v2-ssl. The legacy bool keeps working:
+    /// `proxy_protocol = true` means v1. Default off — backends that don't
+    /// expect a PROXY line would reject it with 400.
     #[serde(default)]
-    pub proxy_protocol: bool,
+    pub proxy_protocol: ProxyMode,
+}
+
+/// Per-route PROXY protocol emission mode (#52). Client→backend interface
+/// only — not part of the server↔client wire protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProxyMode {
+    #[default]
+    Off,
+    V1,
+    V2,
+    /// v2 with the PP2_CLIENT_SSL TLV: "visitor→edge was TLS, edge→backend
+    /// is plaintext" — accurate for all current HTTPS routes.
+    V2Ssl,
+}
+
+impl ProxyMode {
+    pub fn is_off(&self) -> bool {
+        matches!(self, ProxyMode::Off)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProxyMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Bool(bool),
+            Str(String),
+        }
+        match Repr::deserialize(d)? {
+            // Legacy configs: the bool opt-in meant v1.
+            Repr::Bool(false) => Ok(ProxyMode::Off),
+            Repr::Bool(true) => Ok(ProxyMode::V1),
+            Repr::Str(s) => match s.as_str() {
+                "off" => Ok(ProxyMode::Off),
+                "v1" => Ok(ProxyMode::V1),
+                "v2" => Ok(ProxyMode::V2),
+                "v2-ssl" => Ok(ProxyMode::V2Ssl),
+                _ => Err(serde::de::Error::custom(format!(
+                    "invalid proxy_protocol {s:?}: expected off|v1|v2|v2-ssl (or legacy true/false)"
+                ))),
+            },
+        }
+    }
+}
+
+impl Serialize for ProxyMode {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(match self {
+            ProxyMode::Off => "off",
+            ProxyMode::V1 => "v1",
+            ProxyMode::V2 => "v2",
+            ProxyMode::V2Ssl => "v2-ssl",
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
