@@ -20,6 +20,9 @@ use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Upper bound for a server-directed Retry-After delay (#21), so a
+/// malicious server cannot park the client indefinitely.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 
 /// A stream that first yields `prefix` bytes, then delegates to the inner
 /// stream — used to hand bytes read past the 101 response headers to yamux
@@ -190,13 +193,19 @@ fn tls_connector(ca_cert: &Option<String>) -> Result<tokio_rustls::TlsConnector,
 
 /// Run one control connection until it drops; returns when the client
 /// should reconnect.
-async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) -> bool {
+/// One connection attempt. Returns (was_connected, server_retry_after):
+/// the second element is the server-directed reconnect delay from a
+/// Retry-After header on 429/503 (#21), if any.
+async fn run_connection(
+    config: &ClientConfig,
+    routes: Arc<Vec<RouteConfig>>,
+) -> (bool, Option<Duration>) {
     let (host, port) = parse_server_addr(&config.server_addr);
     let stream = match TcpStream::connect((host.as_str(), port)).await {
         Ok(s) => s,
         Err(e) => {
             eprintln!("cannot connect to {host}:{port}: {e}");
-            return false;
+            return (false, None);
         }
     };
     // TCP keepalive (issue #8): detect silently dead peers (NAT idle
@@ -210,21 +219,21 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
         Ok(c) => c,
         Err(e) => {
             eprintln!("tls setup failed: {e}");
-            return false; // retry with backoff (ca_cert may appear later)
+            return (false, None); // retry with backoff (ca_cert may appear later)
         }
     };
     let server_name = match ServerName::try_from(host.clone()) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("invalid server name {host:?}: {e}");
-            return false;
+            return (false, None);
         }
     };
     let mut tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, stream)).await {
         Ok(Ok(t)) => t,
         _ => {
             eprintln!("tls handshake with {host}:{port} failed");
-            return false;
+            return (false, None);
         }
     };
 
@@ -239,7 +248,7 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
     }
     request.push_str("\r\n");
     if tls.write_all(request.as_bytes()).await.is_err() {
-        return false;
+        return (false, None);
     }
 
     // Read the response headers; keep any bytes past the header terminator
@@ -250,7 +259,7 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
         let n = match tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.read(&mut tmp)).await {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
                 eprintln!("no handshake response from {host}:{port}");
-                return false;
+                return (false, None);
             }
             Ok(Ok(n)) => n,
         };
@@ -260,7 +269,7 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
         // this buffer without bound.
         if buf.len() > 64 * 1024 {
             eprintln!("handshake response headers too large from {host}:{port}");
-            return false;
+            return (false, None);
         }
         if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break p + 4;
@@ -273,7 +282,7 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
         Ok(httparse::Status::Complete(_)) => resp.code,
         _ => {
             eprintln!("malformed handshake response");
-            return false;
+            return (false, None);
         }
     };
     let header = |name: &str| -> Option<String> {
@@ -291,7 +300,7 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
                 Some(CONTROL_PROTOCOL_V2) => eprintln!("upgraded to {CONTROL_PROTOCOL_V2}"),
                 other => {
                     eprintln!("server did not negotiate {CONTROL_PROTOCOL_V2} (got {other:?}) — upgrade the server first");
-                    return false;
+                    return (false, None);
                 }
             }
             if let Some(a) = header("x-jumar-accepted") {
@@ -303,15 +312,24 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
         }
         Some(401) => {
             eprintln!("server rejected the token (401)");
-            return false;
+            return (false, None);
         }
         Some(400) | Some(403) => {
             eprintln!("server refused the control connection ({status:?}), rejected: {}", header("x-jumar-rejected").unwrap_or_default());
-            return false;
+            return (false, None);
+        }
+        Some(429) | Some(503) => {
+            // #21: honor the server's Retry-After (seconds) as the
+            // reconnect delay instead of the exponential backoff.
+            let retry_after = header("retry-after")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(Duration::from_secs);
+            eprintln!("server throttled the handshake ({status:?}), retry-after: {retry_after:?}");
+            return (false, retry_after);
         }
         other => {
             eprintln!("unexpected handshake status {other:?}");
-            return false;
+            return (false, None);
         }
     }
 
@@ -341,7 +359,7 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
         }
     }
     eprintln!("connection to {host}:{port} lost");
-    true
+    (true, None)
 }
 
 #[tokio::main]
@@ -391,13 +409,23 @@ async fn main() {
     let routes = Arc::new(config.routes.clone());
     let mut backoff = MIN_BACKOFF;
     loop {
-        let was_connected = run_connection(&config, routes.clone()).await;
+        let (was_connected, retry_after) = run_connection(&config, routes.clone()).await;
         if was_connected {
             backoff = MIN_BACKOFF; // reset after a successful connection
         }
-        eprintln!("reconnecting in {backoff:?}");
-        tokio::time::sleep(backoff).await;
-        backoff = std::cmp::min(backoff * 2, MAX_BACKOFF);
+        // #21: a server-directed Retry-After wins over the exponential
+        // backoff (clamped to a sane range); otherwise back off exponentially.
+        let delay = match retry_after {
+            Some(d) => d.clamp(MIN_BACKOFF, MAX_RETRY_AFTER),
+            None => backoff,
+        };
+        eprintln!("reconnecting in {delay:?}");
+        tokio::time::sleep(delay).await;
+        backoff = if retry_after.is_some() {
+            MIN_BACKOFF
+        } else {
+            std::cmp::min(backoff * 2, MAX_BACKOFF)
+        };
     }
 }
 
