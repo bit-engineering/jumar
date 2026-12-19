@@ -27,7 +27,7 @@
 The same binaries support multiple deployment scenarios without code changes — configuration only:
 
 - **Public:** server on a public IP, clients behind NAT (the primary use case) — see [public.svg](diagrams/public.svg)
-- **VPN:** a second server instance bound to a VPN IP with its own wildcard zone (`*.vpn.example.com`); clients reach it via WireGuard. Nothing leaves the VPN. Use this for high-security services (e.g. Vaultwarden) whose DNS record points at a private, VPN-only IP — see [vpn.svg](diagrams/vpn.svg)
+- **VPN:** a second server instance bound to a VPN IP with its own wildcard zone (`*.vpn.example.com`); clients reach it via your VPN/overlay network. Nothing leaves the VPN. Use this for high-security services (e.g. Vaultwarden) whose DNS record points at a private, VPN-only IP — see [vpn.svg](diagrams/vpn.svg)
 
 Design principle: **new use cases may only produce new configuration, never new code paths.**
 
@@ -66,9 +66,9 @@ names the gateway. Run the server container with `network_mode: host`
 
 ## Scope
 
-jumar tunnels **HTTP(S) traffic only** today. Inbound raw TCP on dedicated, configured ports (mail: SMTP/IMAP) is planned for 0.3 as port-based routing (#51) — not arbitrary passthrough. Any other non-HTTP protocol stays out of scope: it is handled by other infrastructure (e.g. the existing WireGuard setup), never by jumar.
+jumar tunnels **HTTP(S) traffic only** today. Inbound raw TCP on dedicated, configured ports (mail: SMTP/IMAP) is planned for 0.3 as port-based routing (#51) — not arbitrary passthrough. Any other non-HTTP protocol stays out of scope: it is handled by other infrastructure (e.g. your VPN/overlay network), never by jumar.
 
-- **Client-to-client traffic** between locations: direct via WireGuard, not relayed through the edge server.
+- **Client-to-client traffic** between locations: direct via your VPN/overlay network, not relayed through the edge server.
 
 ## Non-goals (YAGNI)
 
