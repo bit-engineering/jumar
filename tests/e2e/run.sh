@@ -62,6 +62,16 @@ echo "== assertions =="
 [ "$(status unknown.jumar.test)" = "404" ] \
     && ok "unknown hostname -> 404" || bad "unknown hostname status: $(status unknown.jumar.test)"
 
+# #46: the 404 body is the branded static jumar page (project link, no
+# version info, no hostname echo).
+page=$(body unknown.jumar.test)
+case "$page" in
+    *"github.com/bit-engineering/jumar"*)
+        ok "unknown hostname -> branded jumar 404 page (#46)";;
+    *)
+        bad "unknown hostname 404 page not branded: $page";;
+esac
+
 # stack-a tried to register evil.vpn.jumar.test, which is outside its grant
 if docker compose logs client-a 2>/dev/null | grep -q 'not_authorized'; then
     ok "unauthorized hostname rejected (not_authorized)"

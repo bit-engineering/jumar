@@ -13,7 +13,7 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 use jumar_common::headers::{read_headers, HeaderReadError};
 use jumar_common::{host_from_header, write_frame, StreamHello};
 
-use crate::http::{header, respond_text, RESP_400, RESP_431, RESP_502, RESP_503};
+use crate::http::{header, respond_not_found, RESP_400, RESP_431, RESP_502, RESP_503};
 use crate::state::{ClientDest, Dest, RouteEntry, Shared};
 
 pub async fn handle_https(
@@ -81,7 +81,7 @@ pub async fn handle_https(
         }
         Action::NotFound => {
             eprintln!("https {peer}: no route for {host:?}");
-            respond_text(&mut tls, "404 Not Found", &format!("no route for {host}")).await;
+            respond_not_found(&mut tls).await;
         }
         Action::Forward(dest) => {
             // #13: bound concurrent streams per client connection; a visitor
