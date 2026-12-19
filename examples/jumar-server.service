@@ -1,0 +1,47 @@
+# Example systemd unit for jumar-server on a host install (no Docker).
+#
+# Destination path: /etc/systemd/system/jumar-server.service
+#
+# Install:
+#   1. Download jumar-server-<target> from the releases page and install it:
+#        sudo install -m 0755 jumar-server-<target> /usr/local/bin/jumar-server
+#   2. Config + certificates (private keys chmod 600):
+#        sudo mkdir -p /etc/jumar/certs
+#        sudo cp server.toml /etc/jumar/server.toml
+#        # point cert_file/key_file in server.toml at /etc/jumar/certs/*.pem
+#   3. Install this unit and start the service:
+#        sudo cp jumar-server.service /etc/systemd/system/jumar-server.service
+#        sudo systemctl daemon-reload
+#        sudo systemctl enable --now jumar-server
+#
+# Renewing certificates: an external ACME client (acme.sh, lego, certbot)
+# writes new PEM files under /etc/jumar/certs/; the server picks them up
+# automatically within ~60 s (PEM file-watch reload, #55) — no restart and
+# no reload command needed.
+#
+# Updating: jumar-server --self-update downloads and installs the latest
+# release; then systemctl restart jumar-server.
+
+[Unit]
+Description=jumar edge server (reverse tunnel, wildcard TLS termination)
+Documentation=https://github.com/bit-engineering/jumar
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/jumar-server /etc/jumar/server.toml
+# Relative cert_file/key_file paths in server.toml resolve against this
+# directory.
+WorkingDirectory=/etc/jumar
+# The server binds :443 and reads certificate private keys, so it runs as
+# root — the same trust position as the Docker image. Hardening option: a
+# dedicated user with AmbientCapabilities=CAP_NET_BIND_SERVICE and
+# group-read access to /etc/jumar/certs.
+Restart=on-failure
+RestartSec=5
+# jumar handles SIGTERM/SIGINT itself and exits promptly (#25), so the
+# default stop timeout is never waited out.
+
+[Install]
+WantedBy=multi-user.target

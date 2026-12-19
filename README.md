@@ -83,6 +83,10 @@ jumar-server --self-update   # download+verify+install the latest release
 `--self-update` is for bare-metal installs; Docker images update by
 pulling a newer tag.
 
+Running the server as a systemd service on a host install? See
+[examples/jumar-server.service](examples/jumar-server.service) — install
+steps, destination path, and automatic pickup of renewed certificates.
+
 ## Quickstart
 
 ```bash
