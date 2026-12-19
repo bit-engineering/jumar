@@ -132,3 +132,23 @@ incoming XFF by default; verified by an e2e spoof test).
   reconnect with backoff and re-register.
 - Graceful re-registration (soft-drain of the old connection) is tracked
   as a GitHub issue.
+
+## Versioning & compatibility
+
+Wire-protocol changes — control-channel headers, stream frames, routing
+semantics — happen only at **minor version bumps** (0.x.0). Patch
+releases (0.x.y) are wire-protocol stable.
+
+What does not count as a protocol change: visitor-facing edge behavior
+(the edge's responses to arbitrary HTTP clients are not part of this
+protocol), additive optional configuration knobs (backward compatible,
+defaults unchanged), and internal behavior or bug fixes.
+
+Compatibility is enforced mechanically, not just by policy: the control
+handshake negotiates the protocol version via the `Upgrade` header
+(`jumar-control-v1`, `jumar-control-v2`, ...), so a newer server keeps
+serving older clients and rolling upgrades work across version bounds.
+New frame semantics must be introduced as a negotiated version, never as
+a silent change to an existing one.
+
+Open work is labeled by target release on GitHub (`v0.2`, `v0.3`).
