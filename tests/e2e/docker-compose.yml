@@ -87,6 +87,16 @@ services:
     expose:
       - "3006"
 
+  # #6 live-reload test backend: drip-feeds the response body one byte per
+  # second (~11 s), so its request is mid-flight across a config reload.
+  backend-drip:
+    image: python:3.12-alpine
+    command: ["python3", "/drip.py"]
+    volumes:
+      - ./backend-drip/drip.py:/drip.py:ro
+    expose:
+      - "3007"
+
   # Test visitor with a fixed IP on the pinned proxynet, so the server sees
   # a deterministic source address (10.89.0.50) for PROXY-line assertions.
   visitor:
@@ -105,7 +115,9 @@ services:
     command: ["jumar-client", "client-a.toml"]
     working_dir: /etc/jumar
     volumes:
-      - ./client-a.toml:/etc/jumar/client-a.toml:ro
+      # rw (not ro): the #6 live-reload phase rewrites this file from the
+      # host and expects the client to pick it up.
+      - ./client-a.toml:/etc/jumar/client-a.toml
       - ./certs:/etc/jumar/certs:ro
     depends_on:
       - server

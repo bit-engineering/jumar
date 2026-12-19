@@ -147,7 +147,7 @@ pub struct AcmeConfig {
 }
 
 /// Client-side configuration (`jumar client`).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
     /// The server's address, e.g. "jumar.example.com" (port defaults to

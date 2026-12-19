@@ -8,6 +8,7 @@
 mod backend;
 mod connection;
 mod handshake;
+mod reload;
 mod stream;
 
 use std::sync::Arc;
@@ -38,7 +39,7 @@ async fn main() {
         jumar_common::startup::Action::Exit => return,
         jumar_common::startup::Action::Config(p) => p,
     };
-    let config: ClientConfig = jumar_common::startup::load_config(&path).unwrap_or_else(|e| {
+    let mut config: ClientConfig = jumar_common::startup::load_config(&path).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });
@@ -70,25 +71,56 @@ async fn main() {
         println!("  route    : {} -> {}", route.hostname, route.backend);
     }
 
-    let routes = Arc::new(config.routes.clone());
+    // #6: live config reload. The watcher pushes validated new configs on
+    // the watch channel; this loop reconnects with them immediately while
+    // the previous connection task keeps running (detached) and serving
+    // its in-flight streams until the server's soft-drain retires it
+    // (60 s grace backstop server-side).
+    let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(config.clone());
+    reload::spawn_config_watcher(std::path::PathBuf::from(&path), reload_tx);
+
+    let mut routes = Arc::new(config.routes.clone());
     let mut backoff = MIN_BACKOFF;
     loop {
-        let (was_connected, retry_after) = run_connection(&config, routes.clone()).await;
-        if was_connected {
-            backoff = MIN_BACKOFF; // reset after a successful connection
+        // Pick up reloads that arrived while backing off.
+        if reload_rx.has_changed().unwrap_or(false) {
+            config = reload_rx.borrow_and_update().clone();
+            routes = Arc::new(config.routes.clone());
+            backoff = MIN_BACKOFF;
         }
-        // #21: a server-directed Retry-After wins over the exponential
-        // backoff (clamped to a sane range); otherwise back off exponentially.
-        let delay = match retry_after {
-            Some(d) => d.clamp(MIN_BACKOFF, MAX_RETRY_AFTER),
-            None => backoff,
-        };
-        eprintln!("reconnecting in {delay:?}");
-        tokio::time::sleep(delay).await;
-        backoff = if retry_after.is_some() {
-            MIN_BACKOFF
-        } else {
-            std::cmp::min(backoff * 2, MAX_BACKOFF)
-        };
+        let mut task = tokio::spawn(run_connection(config.clone(), routes.clone()));
+        tokio::select! {
+            res = &mut task => {
+                let (was_connected, retry_after) = res.unwrap_or((false, None));
+                if was_connected {
+                    backoff = MIN_BACKOFF; // reset after a successful connection
+                }
+                // #21: a server-directed Retry-After wins over the exponential
+                // backoff (clamped to a sane range); otherwise back off exponentially.
+                let delay = match retry_after {
+                    Some(d) => d.clamp(MIN_BACKOFF, MAX_RETRY_AFTER),
+                    None => backoff,
+                };
+                eprintln!("reconnecting in {delay:?}");
+                tokio::time::sleep(delay).await;
+                backoff = if retry_after.is_some() {
+                    MIN_BACKOFF
+                } else {
+                    std::cmp::min(backoff * 2, MAX_BACKOFF)
+                };
+            }
+            res = reload_rx.changed() => {
+                if res.is_ok() {
+                    // New valid config: adopt it and reconnect now. The old
+                    // connection task is detached (dropping the JoinHandle
+                    // does not cancel it) and keeps serving in-flight
+                    // streams until the server drain retires it (#6).
+                    config = reload_rx.borrow_and_update().clone();
+                    routes = Arc::new(config.routes.clone());
+                    backoff = MIN_BACKOFF;
+                    eprintln!("config reloaded, reconnecting with new routes (#6)");
+                }
+            }
+        }
     }
 }

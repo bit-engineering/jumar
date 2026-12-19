@@ -136,8 +136,11 @@ by default; verified by an e2e spoof test).
 - Server restart: routing table is empty except the control entry; clients
   reconnect with backoff and re-register.
 - Graceful re-registration: the server soft-drains the evicted connection
-  (in-flight streams finish, 60s grace backstop, #6); client-side config
-  monitoring with live reconnect is still tracked as a GitHub issue (#6).
+  (in-flight streams finish, 60s grace backstop, #6). Clients watch their
+  config file and re-dial on change (live reload, #6): the new connection
+  registers the new route set while the old one keeps serving in-flight
+  streams until the drain retires it. An invalid edit is logged and the
+  previous config keeps running.
 
 ## Versioning & compatibility
 

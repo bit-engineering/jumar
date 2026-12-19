@@ -156,6 +156,44 @@ while [ $i -lt 30 ]; do
 done
 [ $re -eq 1 ] && ok "client reconnect re-registers routes" || bad "client reconnect"
 
+# #6: live config reload — rewriting client-a.toml (mounted rw) registers
+# new routes without a client restart, and in-flight requests survive: the
+# drip backend answers one byte per second for ~11 s, so its request is
+# mid-flight across the reload; the server soft-drain (60 s grace) keeps
+# the evicted connection alive for it.
+echo "== live config reload phase (#6) =="
+[ "$(status newroute.jumar.test)" = "404" ] \
+    && ok "newroute not registered before reload" \
+    || bad "newroute unexpectedly routable before reload"
+
+cp client-a.toml /tmp/client-a.toml.orig
+curl -s --cacert "$CA" --resolve "drip.jumar.test:$PORT:127.0.0.1" \
+    "https://drip.jumar.test:$PORT/" > /tmp/drip.out 2>/dev/null &
+drip_pid=$!
+sleep 2 # let the drip request get mid-flight
+cat >> client-a.toml << 'EOF'
+
+[[routes]]
+hostname = "newroute.jumar.test"
+backend = "backend-a:3001"
+EOF
+up=0
+i=0
+while [ $i -lt 40 ]; do
+    if [ "$(body newroute.jumar.test)" = "hello from backend-a" ]; then up=1; break; fi
+    i=$((i+1)); sleep 1
+done
+[ $up -eq 1 ] \
+    && ok "live reload registers new route without client restart (#6)" \
+    || bad "live reload did not register newroute"
+wait $drip_pid 2>/dev/null
+[ "$(cat /tmp/drip.out)" = "hello drip" ] \
+    && ok "in-flight request survived the live reload (#6)" \
+    || bad "in-flight request disturbed by reload: $(cat /tmp/drip.out)"
+cp /tmp/client-a.toml.orig client-a.toml
+rm -f /tmp/client-a.toml.orig /tmp/drip.out
+sleep 7 # let the client pick up the restored config before later phases
+
 # Control handshake on :443 — bad token must get 401 (no upgrade).
 hs_bad=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer wrong\r\nX-Jumar-Client: curl-bad\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | head -1)

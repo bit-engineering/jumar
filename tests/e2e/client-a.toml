@@ -42,3 +42,9 @@ proxy_protocol = "v2"
 hostname = "proxied2ssl.jumar.test"
 backend = "backend-proxyv2:3006"
 proxy_protocol = "v2-ssl"
+
+# #6 live-reload test: drip-feed backend; the reload phase adds
+# newroute.jumar.test to this file at runtime (mounted rw).
+[[routes]]
+hostname = "drip.jumar.test"
+backend = "backend-drip:3007"

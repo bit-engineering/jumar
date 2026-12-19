@@ -42,13 +42,11 @@ fn tls_connector(ca_cert: &Option<String>) -> Result<tokio_rustls::TlsConnector,
     Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
 }
 
-/// Run one control connection until it drops; returns when the client
-/// should reconnect.
 /// One connection attempt. Returns (was_connected, server_retry_after):
 /// the second element is the server-directed reconnect delay from a
 /// Retry-After header on 429/503 (#21), if any.
 pub async fn run_connection(
-    config: &ClientConfig,
+    config: ClientConfig,
     routes: Arc<Vec<RouteConfig>>,
 ) -> (bool, Option<Duration>) {
     let (host, port) = match parse_server_addr(&config.server_addr) {
