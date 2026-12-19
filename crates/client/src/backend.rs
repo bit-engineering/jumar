@@ -3,6 +3,7 @@
 //! v1 line carrying the visitor address.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -16,6 +17,7 @@ pub async fn handle_request(
     mut stream: tokio_util::compat::Compat<yamux::Stream>,
     routes: Arc<Vec<RouteConfig>>,
     server_peer: String,
+    connect_timeout: Duration,
 ) {
     let hello: StreamHello = match read_frame(&mut stream).await {
         Ok(h) => h,
@@ -32,8 +34,10 @@ pub async fn handle_request(
         );
         return;
     };
-    match TcpStream::connect(&route.backend).await {
-        Ok(mut backend_stream) => {
+    // #22: bound the backend connect so a dead backend cannot hold the
+    // stream (and the visitor) indefinitely.
+    match tokio::time::timeout(connect_timeout, TcpStream::connect(&route.backend)).await {
+        Ok(Ok(mut backend_stream)) => {
             if route.proxy_protocol {
                 if let Err(e) =
                     write_proxy_line(&mut backend_stream, &hello.peer, &server_peer).await
@@ -47,8 +51,12 @@ pub async fn handle_request(
             }
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut backend_stream).await;
         }
-        Err(e) => eprintln!(
+        Ok(Err(e)) => eprintln!(
             "request for {:?}: cannot reach backend {}: {e}",
+            hello.hostname, route.backend
+        ),
+        Err(_) => eprintln!(
+            "request for {:?}: backend {} connect timed out after {connect_timeout:?}",
             hello.hostname, route.backend
         ),
     }

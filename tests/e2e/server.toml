@@ -16,7 +16,7 @@ key_file = "certs/vpn.key"
 
 [[auth]]
 token = "e2e-secret-a-0123456789abcdef0123456789"
-allowed_hostnames = ["toolb.jumar.test", "*.apps.jumar.test", "proxied.jumar.test"]
+allowed_hostnames = ["toolb.jumar.test", "*.apps.jumar.test", "proxied.jumar.test", "silent.jumar.test"]
 
 [[auth]]
 token = "e2e-secret-b-0123456789abcdef0123456789"
@@ -34,3 +34,6 @@ allowed_hostnames = ["edge.jumar.test"]
 [limits]
 control_rate_per_min = 600
 conn_rate_per_sec = 100
+# #22: idle timeout enabled for the e2e idle-phase test (default is 0/off).
+# All other suite requests are fast, so 2 s does not disturb them.
+stream_idle_timeout_secs = 2

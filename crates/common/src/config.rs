@@ -40,6 +40,9 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
     if config.routes.is_empty() {
         return Err("at least one [[routes]] entry is required".to_string());
     }
+    if config.backend_connect_timeout_secs == 0 {
+        return Err("backend_connect_timeout_secs must be > 0".to_string());
+    }
     for r in &config.routes {
         if !is_valid_hostname(&r.hostname) {
             return Err(format!("invalid route hostname {:?}", r.hostname));
@@ -60,6 +63,7 @@ mod tests {
             client_id: "stack-a".to_string(),
             token: "0123456789abcdef0123456789abcdef".to_string(),
             ca_cert: None,
+            backend_connect_timeout_secs: 10,
             routes: vec![RouteConfig {
                 hostname: "app.example.com".to_string(),
                 backend: "127.0.0.1:3000".to_string(),
@@ -115,6 +119,32 @@ mod tests {
         let mut c = valid();
         c.routes.clear();
         assert!(validate_client_config(&c).unwrap_err().contains("routes"));
+    }
+
+    #[test]
+    fn rejects_zero_backend_connect_timeout() {
+        let mut c = valid();
+        c.backend_connect_timeout_secs = 0;
+        assert!(validate_client_config(&c)
+            .unwrap_err()
+            .contains("backend_connect_timeout_secs"));
+    }
+
+    #[test]
+    fn backend_connect_timeout_defaults_to_10s() {
+        // #22: TOML without the knob must deserialize with the default.
+        let toml = r#"
+server_addr = "jumar.example.com"
+client_id = "stack-a"
+token = "0123456789abcdef0123456789abcdef"
+
+[[routes]]
+hostname = "app.example.com"
+backend = "127.0.0.1:3000"
+"#;
+        let c: ClientConfig = toml::from_str(toml).unwrap();
+        assert_eq!(c.backend_connect_timeout_secs, 10);
+        assert!(validate_client_config(&c).is_ok());
     }
 
     #[test]

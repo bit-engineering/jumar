@@ -65,6 +65,11 @@ pub struct LimitsConfig {
     pub auth_fail_threshold: u32,
     /// Window for auth-failure counting, in seconds.
     pub auth_fail_window_secs: u64,
+    /// Idle timeout for piped streams: no traffic in either direction for
+    /// this many seconds tears the pipe down (#22). 0 disables it (the
+    /// default) — long-lived streams (WebSockets, downloads, SSE) are
+    /// legitimate.
+    pub stream_idle_timeout_secs: u64,
 }
 
 impl Default for LimitsConfig {
@@ -78,6 +83,7 @@ impl Default for LimitsConfig {
             conn_rate_per_sec: 20,
             auth_fail_threshold: 5,
             auth_fail_window_secs: 60,
+            stream_idle_timeout_secs: 0,
         }
     }
 }
@@ -91,6 +97,9 @@ impl LimitsConfig {
     }
     pub fn auth_fail_window(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.auth_fail_window_secs)
+    }
+    pub fn stream_idle_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stream_idle_timeout_secs)
     }
 }
 
@@ -153,8 +162,21 @@ pub struct ClientConfig {
     /// Optional extra root CA PEM to trust the server's certificate
     /// (needed for private/test CAs; public CAs use the built-in roots).
     pub ca_cert: Option<String>,
+    /// Timeout for connecting to a local backend (#22). Must be > 0.
+    #[serde(default = "default_backend_connect_timeout_secs")]
+    pub backend_connect_timeout_secs: u64,
     /// Routes this client serves.
     pub routes: Vec<RouteConfig>,
+}
+
+fn default_backend_connect_timeout_secs() -> u64 {
+    10
+}
+
+impl ClientConfig {
+    pub fn backend_connect_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.backend_connect_timeout_secs)
+    }
 }
 
 /// A client-chosen ownership label (X-Jumar-Client). Any non-empty value is

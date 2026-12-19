@@ -1,0 +1,183 @@
+//! Bidirectional piping with an optional idle timeout (#22).
+
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+/// Pipe `a` <-> `b` bidirectionally. If `idle` is zero this is a plain
+/// copy_bidirectional. Otherwise the pipe is torn down when no bytes have
+/// moved in either direction for `idle` (#22): idle connections must not
+/// hold the per-client stream budget forever. Off by default because
+/// long-lived streams (WebSockets, downloads, SSE) are legitimate.
+pub async fn pipe_with_idle_timeout<A, B>(
+    mut a: A,
+    mut b: B,
+    idle: Duration,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    if idle.is_zero() {
+        return tokio::io::copy_bidirectional(&mut a, &mut b).await;
+    }
+    let last = Arc::new(AtomicU64::new(0));
+    let base = Instant::now();
+    let mut a = ActivityStream::new(a, Arc::clone(&last), base);
+    let mut b = ActivityStream::new(b, Arc::clone(&last), base);
+    let copy = tokio::io::copy_bidirectional(&mut a, &mut b);
+    tokio::pin!(copy);
+    // Check at most once per second and at least four times per idle
+    // period; detection latency is bounded by one check interval.
+    let check = (idle / 4).clamp(Duration::from_millis(50), Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            r = &mut copy => return r,
+            _ = tokio::time::sleep(check) => {
+                let silent = base
+                    .elapsed()
+                    .saturating_sub(Duration::from_millis(last.load(Ordering::Relaxed)));
+                if silent >= idle {
+                    eprintln!("pipe: no traffic for {silent:?}, tearing down (#22)");
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "idle timeout"));
+                }
+            }
+        }
+    }
+}
+
+/// Stream wrapper that records the last activity (any byte read or
+/// written) as milliseconds since `base`.
+struct ActivityStream<S> {
+    inner: S,
+    last: Arc<AtomicU64>,
+    base: Instant,
+}
+
+impl<S> ActivityStream<S> {
+    fn new(inner: S, last: Arc<AtomicU64>, base: Instant) -> Self {
+        Self { inner, last, base }
+    }
+
+    fn touch(&self) {
+        self.last
+            .store(self.base.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ActivityStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(&r, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.touch();
+        }
+        r
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let r = Pin::new(&mut self.inner).poll_write(cx, data);
+        if let Poll::Ready(Ok(n)) = &r {
+            if *n > 0 {
+                self.touch();
+            }
+        }
+        r
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Two duplex pairs wired through the pipe; returns the outer ends.
+    fn wired(
+        idle: Duration,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<io::Result<(u64, u64)>>,
+    ) {
+        let (a_outer, a_inner) = tokio::io::duplex(64);
+        let (b_inner, b_outer) = tokio::io::duplex(64);
+        let handle = tokio::spawn(pipe_with_idle_timeout(a_inner, b_inner, idle));
+        (a_outer, b_outer, handle)
+    }
+
+    #[tokio::test]
+    async fn zero_idle_is_plain_copy() {
+        let (mut a, mut b, handle) = wired(Duration::ZERO);
+        a.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        b.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        b.write_all(b"pong").await.unwrap();
+        a.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+        drop(a);
+        drop(b);
+        assert!(handle.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_fires_without_traffic() {
+        let (a, b, handle) = wired(Duration::from_millis(100));
+        let start = Instant::now();
+        let r = handle.await.unwrap();
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "idle timeout took too long: {:?}",
+            start.elapsed()
+        );
+        drop(a);
+        drop(b);
+    }
+
+    #[tokio::test]
+    async fn activity_keeps_the_pipe_alive() {
+        let (mut a, _b, handle) = wired(Duration::from_millis(200));
+        // Traffic every 50 ms for 500 ms — well past the 200 ms idle limit.
+        let writer = tokio::spawn(async move {
+            for _ in 0..10 {
+                a.write_all(b"x").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            a
+        });
+        // While traffic flows the pipe must not have timed out.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!handle.is_finished(), "pipe died despite regular traffic");
+        // After the writer stops, the idle timeout fires.
+        let _a = writer.await.unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("pipe did not time out after traffic stopped")
+            .unwrap();
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+}

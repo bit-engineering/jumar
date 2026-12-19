@@ -130,6 +130,23 @@ sni_vpn=$(echo | openssl s_client -connect 127.0.0.1:$PORT -servername nas.vpn.j
 case "$sni_vpn" in *"*.vpn.jumar.test"*) ok "other cert slot unaffected by PEM reload";; *) bad "vpn slot after reload: $sni_vpn";; esac
 rm -rf certs/.reload
 
+# #22: idle timeout — a connected but silent backend must not hold the pipe
+# (and the per-client stream slot) forever. server.toml sets
+# stream_idle_timeout_secs = 2; without the feature this curl would hang
+# until --max-time.
+start=$(date +%s)
+out=$(curl -s --max-time 15 --cacert "$CA" --resolve "silent.jumar.test:$PORT:127.0.0.1" "https://silent.jumar.test:$PORT/" 2>&1)
+rc=$?
+elapsed=$(($(date +%s) - start))
+if [ $rc -ne 0 ] && [ "$elapsed" -lt 12 ]; then
+    ok "idle pipe torn down after stream_idle_timeout_secs=2 (${elapsed}s, rc=$rc)"
+else
+    bad "idle timeout did not fire (elapsed ${elapsed}s, rc=$rc, out: $out)"
+fi
+[ "$(body toolb.jumar.test)" = "hello from backend-a" ] \
+    && ok "normal routes unaffected by idle timeout" \
+    || bad "normal route broken after idle test"
+
 # Reconnect: restarting a client must re-register its routes.
 docker compose restart client-a >/dev/null 2>&1
 i=0; re=0

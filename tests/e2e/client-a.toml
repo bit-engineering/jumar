@@ -24,3 +24,8 @@ backend = "backend-a:3001"
 hostname = "proxied.jumar.test"
 backend = "caddy:3003"
 proxy_protocol = true
+
+# #22 idle-timeout test: backend accepts but never sends a byte.
+[[routes]]
+hostname = "silent.jumar.test"
+backend = "backend-silent:3005"

@@ -49,6 +49,12 @@ optional `[limits]` section of the server config (defaults in
   response from `401` to `429` after a configurable threshold; a successful
   auth resets the counter, so legitimate clients behind the same IP
   (NAT, docker gateway) are never locked out.
+- **Optional idle timeout for piped streams** (`stream_idle_timeout_secs`,
+  default 0 = off): no traffic in either direction for N seconds tears the
+  pipe down, so idle connections cannot hold a stack's stream budget
+  forever. Off by default because long-lived streams (WebSockets,
+  downloads, SSE) are legitimate. The client similarly bounds its backend
+  connect (`backend_connect_timeout_secs`, default 10 s).
 
 Deliberate limitation: **request-level** rate limiting is not possible at
 the edge — the server pipes raw bytes and routes per connection, never per

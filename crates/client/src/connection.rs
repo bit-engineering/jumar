@@ -168,6 +168,7 @@ pub async fn run_connection(
             stream.compat(),
             routes.clone(),
             server_peer.clone(),
+            config.backend_connect_timeout(),
         ));
     }
     eprintln!("connection to {host}:{port} lost");

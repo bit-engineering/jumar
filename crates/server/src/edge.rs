@@ -126,11 +126,17 @@ pub async fn handle_https(
                 return;
             }
             // Forward the bytes we already read (request line + headers +
-            // any body bytes), then pipe both directions.
+            // any body bytes), then pipe both directions — with the
+            // optional idle timeout (#22, off by default).
             if stream.write_all(&buf).await.is_err() {
                 return;
             }
-            let _ = tokio::io::copy_bidirectional(&mut tls, &mut stream).await;
+            let _ = crate::pipe::pipe_with_idle_timeout(
+                &mut tls,
+                &mut stream,
+                shared.limits.stream_idle_timeout(),
+            )
+            .await;
         }
     }
 }

@@ -64,6 +64,19 @@ services:
     depends_on:
       - backend-echo
 
+  # #22 idle-timeout test backend: accepts connections (listen backlog)
+  # but never accepts or sends a byte.
+  backend-silent:
+    image: python:3.12-alpine
+    command:
+      [
+        "python3",
+        "-c",
+        "import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('0.0.0.0', 3005)); s.listen(8); time.sleep(3600)",
+      ]
+    expose:
+      - "3005"
+
   # Test visitor with a fixed IP on the pinned proxynet, so the server sees
   # a deterministic source address (10.89.0.50) for PROXY-line assertions.
   visitor:
