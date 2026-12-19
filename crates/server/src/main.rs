@@ -9,6 +9,8 @@
 mod acme;
 mod config;
 mod limits;
+mod register;
+mod state;
 mod tls;
 
 use std::collections::{HashMap, VecDeque};
@@ -22,70 +24,14 @@ use tokio::sync::{mpsc, oneshot, Mutex, Notify, Semaphore};
 
 use config::validate_config;
 use jumar_common::{
-    host_from_header, is_authorized, is_valid_client_label, is_valid_hostname, normalize_hostname,
-    write_frame, AuthRule, LimitsConfig, ServerConfig, StreamHello, CONTROL_PROTOCOL_V1,
-    CONTROL_PROTOCOL_V2,
+    host_from_header, is_valid_client_label, normalize_hostname, write_frame, ServerConfig,
+    StreamHello, CONTROL_PROTOCOL_V1, CONTROL_PROTOCOL_V2,
 };
 use limits::{ConnLimiter, FailureTracker, RateLimiter};
+use state::{ClientDest, ConnHandle, Dest, OpenRequest, RouteEntry, Shared};
 use subtle::ConstantTimeEq;
 use tls::{build_tls_config, PendingRenewal};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
-
-/// external clients always own routes under `Some(label)`, so the control
-/// route can never match an external owner — conflict-matched, or cleaned
-/// up by a client.
-struct RouteEntry {
-    owner: Option<String>,
-    dest: Dest,
-}
-
-/// Where a registered hostname's traffic goes.
-enum Dest {
-    /// The built-in control channel (the reserved control hostname).
-    Control,
-    /// A client's yamux connection: open a stream per incoming request.
-    Client(ClientDest),
-}
-
-/// A client connection as a routing destination. `v2` records which stream
-/// frame version the connection negotiated; `streams` bounds the number of
-/// concurrent request streams (issue #13).
-#[derive(Clone)]
-struct ClientDest {
-    open: mpsc::Sender<OpenRequest>,
-    streams: Arc<Semaphore>,
-    v2: bool,
-}
-
-/// Request to open a new stream on a client's connection; the driver task
-/// answers through the oneshot once the stream is established.
-type OpenRequest = oneshot::Sender<std::io::Result<yamux::Stream>>;
-
-// ---------------------------------------------------------------------------
-// Shared state
-// ---------------------------------------------------------------------------
-
-/// A live control connection (one per authenticated client_id; last wins).
-struct ConnHandle {
-    #[allow(dead_code)]
-    open: mpsc::Sender<OpenRequest>,
-    shutdown: Arc<Notify>,
-}
-
-struct Shared {
-    /// hostname → destination. Pre-seeded with the control hostname.
-    routes: Mutex<HashMap<String, RouteEntry>>,
-    /// auth rules from config.
-    auth: Vec<AuthRule>,
-    /// client_id → live control connection (last connection wins per owner).
-    conns: Mutex<HashMap<String, ConnHandle>>,
-    /// Edge hardening limits and their per-IP trackers.
-    limits: LimitsConfig,
-    conn_limiter: Arc<ConnLimiter>,
-    conn_rate: RateLimiter,
-    control_rate: RateLimiter,
-    auth_failures: FailureTracker,
-}
 
 // ---------------------------------------------------------------------------
 // Control channel (on :443, via HTTP Upgrade)
@@ -229,79 +175,34 @@ async fn handle_control(
     let (out_tx, out_rx) = mpsc::channel::<OpenRequest>(64);
     // #13: bounds concurrent request streams on this connection.
     let streams = Arc::new(Semaphore::new(shared.limits.max_streams_per_client));
-    let mut accepted: Vec<String> = Vec::new();
-    let mut rejected: Vec<String> = Vec::new();
-    {
+    let registration = {
         let mut conns = shared.conns.lock().await;
         let mut routes_map = shared.routes.lock().await;
-        for h in routes {
-            let host = normalize_hostname(h);
-            if !is_valid_hostname(&host) {
-                rejected.push(format!("{h}:invalid_hostname"));
-            } else if !is_authorized(&rule.allowed_hostnames, &host) {
-                rejected.push(format!("{host}:not_authorized"));
-            } else if routes_map.get(&host).is_some_and(|e| {
-                // The internal control route has owner None, which never
-                // equals an external Some(label) → always a conflict.
-                e.owner.as_deref() != Some(client_id.as_str())
-            }) {
-                rejected.push(format!("{host}:conflict"));
-            } else {
-                accepted.push(host);
-            }
-        }
-        // #14: evict the previous connection of this label only when this
-        // handshake actually accepted routes. A rejected handshake (403) or
-        // one without routes (400) must not disturb the current owner —
-        // otherwise any valid token could DoS any client by name.
-        if !accepted.is_empty() {
-            // ── LAST ONE WINS — this is by design, not a bug ────────────
-            // Route ownership is the client-chosen X-Jumar-Client label,
-            // NOT the token. A new connection with the same label replaces
-            // the previous connection and ALL of its routes. This is what
-            // makes reconnects and route changes work with zero server-side
-            // configuration: a stack simply dials again with its label and
-            // its (possibly new) route set.
-            //
-            // Accepted tradeoff (documented in docs/THREAT-MODEL.md): any
-            // token that can register at least one hostname can evict ANY
-            // label by naming it — eviction removes all of that label's
-            // routes, including ones the attacker's token does not grant.
-            // Tokens are therefore trusted operators, not isolated
-            // principals. Binding ownership to (auth rule, label) would
-            // isolate tokens from each other; deliberately not done (KISS).
-            // A handshake that accepts no route never evicts (#14).
-            // Drop the previous connection and its routes (owner None =
-            // the internal control route never matches an external label).
-            if let Some(old) = conns.remove(&client_id) {
-                // #23: notify_one stores a permit when no one is waiting,
-                // so the shutdown signal cannot be lost between the
-                // driver's select iterations (notify_waiters could be).
-                old.shutdown.notify_one();
-            }
-            routes_map.retain(|_, e| e.owner.as_deref() != Some(client_id.as_str()));
-            conns.insert(
-                client_id.clone(),
-                ConnHandle {
-                    open: out_tx.clone(),
-                    shutdown: shutdown.clone(),
-                },
-            );
-            for host in &accepted {
-                routes_map.insert(
-                    host.clone(),
-                    RouteEntry {
-                        owner: Some(client_id.clone()),
-                        dest: Dest::Client(ClientDest {
-                            open: out_tx.clone(),
-                            streams: streams.clone(),
-                            v2,
-                        }),
-                    },
-                );
-            }
-        }
+        register::register(
+            &mut conns,
+            &mut routes_map,
+            &rule.allowed_hostnames,
+            &client_id,
+            &routes,
+            ConnHandle {
+                shutdown: shutdown.clone(),
+            },
+            ClientDest {
+                open: out_tx.clone(),
+                streams: streams.clone(),
+                v2,
+            },
+        )
+    };
+    // #23: notify_one stores a permit when no one is waiting, so the
+    // shutdown signal cannot be lost between the driver's select
+    // iterations (notify_waiters could be). Notify after releasing the
+    // locks.
+    if let Some(old) = registration.evicted {
+        old.shutdown.notify_one();
     }
+    let accepted = registration.accepted;
+    let rejected = registration.rejected;
 
     // No acceptable routes → fail the handshake instead of upgrading into a
     // dead tunnel: 400 if no routes were requested, 403 if all were rejected.
@@ -336,23 +237,11 @@ async fn handle_control(
     }
     resp.push_str("\r\n");
     if tls.write_all(resp.as_bytes()).await.is_err() {
-        // Roll back the registration we just made (guarded: a newer
-        // connection may already have taken over in the meantime).
+        // Roll back the registration we just made (guarded inside:
+        // a newer connection may already have taken over in the meantime).
         let mut conns = shared.conns.lock().await;
-        let still_current = conns
-            .get(&client_id)
-            .is_some_and(|h| Arc::ptr_eq(&h.shutdown, &shutdown));
-        if still_current {
-            conns.remove(&client_id);
-            // #17: purge routes while still holding conns (lock order
-            // conns → routes) — a reconnect registering in between must
-            // not lose its fresh routes.
-            shared
-                .routes
-                .lock()
-                .await
-                .retain(|_, e| e.owner.as_deref() != Some(client_id.as_str()));
-        }
+        let mut routes_map = shared.routes.lock().await;
+        register::unregister_if_current(&mut conns, &mut routes_map, &client_id, &shutdown);
         return;
     }
     eprintln!("control {peer}: {client_id:?} accepted {accepted:?} rejected {rejected:?}");
@@ -372,23 +261,13 @@ async fn handle_control(
 
     // Only clean up if this connection is still the registered one — a
     // newer connection with the same client label may have replaced it, and
-    // its routes must survive.
-    let mut conns = shared.conns.lock().await;
-    let still_current = conns
-        .get(&client_id)
-        .is_some_and(|h| Arc::ptr_eq(&h.shutdown, &shutdown));
-    if still_current {
-        conns.remove(&client_id);
-        // #17: purge routes under the same lock hold (lock order
-        // conns → routes), so a reconnect cannot register in between and
-        // then have its fresh routes deleted by this cleanup.
-        shared
-            .routes
-            .lock()
-            .await
-            .retain(|_, e| e.owner.as_deref() != Some(client_id.as_str()));
-    }
-    drop(conns);
+    // its routes must survive (guarded inside unregister_if_current; #17:
+    // the purge happens while still holding the conns lock).
+    let still_current = {
+        let mut conns = shared.conns.lock().await;
+        let mut routes_map = shared.routes.lock().await;
+        register::unregister_if_current(&mut conns, &mut routes_map, &client_id, &shutdown)
+    };
     eprintln!("control {peer}: client {client_id:?} disconnected, routes removed: {still_current}");
 }
 
