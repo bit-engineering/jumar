@@ -14,7 +14,7 @@ use instant_acme::{
     RetryPolicy,
 };
 use jumar_common::AcmeConfig;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use std::sync::RwLock;
 
 const DNS_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -118,16 +118,11 @@ fn load_cached(
     crt_path: &Path,
     key_path: &Path,
 ) -> std::io::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    let crt_pem = std::fs::read(crt_path)?;
-    let key_pem = std::fs::read(key_path)?;
-    let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut &crt_pem[..]).collect::<Result<_, _>>()?;
-    let key = rustls_pemfile::private_key(&mut &key_pem[..])?.ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "cached key file has no private key",
-        )
-    })?;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(crt_path)
+        .map_err(std::io::Error::other)?
+        .collect::<Result<_, _>>()
+        .map_err(std::io::Error::other)?;
+    let key = PrivateKeyDer::from_pem_file(key_path).map_err(std::io::Error::other)?;
     if certs.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -270,8 +265,9 @@ async fn issue(
         .await
         .map_err(std::io::Error::other)?;
 
-    let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut pem.as_bytes()).collect::<Result<_, _>>()?;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(pem.as_bytes())
+        .collect::<Result<_, _>>()
+        .map_err(std::io::Error::other)?;
     if certs.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

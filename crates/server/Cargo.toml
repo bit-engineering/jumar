@@ -16,7 +16,7 @@ tokio = { version = "1", features = ["full"] }
 toml = "1.2"
 serde_json = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-rustls-pemfile = "2"
+rustls-pki-types = { version = "1", features = ["std"] }
 tokio-rustls = "0.26"
 yamux = "0.14"
 tokio-util = { version = "0.7", features = ["compat"] }

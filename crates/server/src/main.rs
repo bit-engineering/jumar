@@ -9,8 +9,6 @@
 mod acme;
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
-use std::io::BufReader;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::RwLock;
@@ -25,7 +23,7 @@ use jumar_common::{
     normalize_hostname, validate_pattern, write_frame, AuthRule, LimitsConfig, ServerConfig,
     StreamHello, CONTROL_PROTOCOL_V1, CONTROL_PROTOCOL_V2,
 };
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::ServerConfig as RustlsConfig;
@@ -273,24 +271,19 @@ impl ResolvesServerCert for SniResolver {
 }
 
 fn load_certified_key(cert_file: &str, key_file: &str) -> std::io::Result<Arc<CertifiedKey>> {
-    let certs: Vec<CertificateDer> =
-        rustls_pemfile::certs(&mut BufReader::new(File::open(cert_file)?))
-            .collect::<Result<_, _>>()?;
+    // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile (#42).
+    let certs: Vec<CertificateDer> = CertificateDer::pem_file_iter(cert_file)
+        .map_err(std::io::Error::other)?
+        .collect::<Result<_, _>>()
+        .map_err(std::io::Error::other)?;
     if certs.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("no certificates in {cert_file}"),
         ));
     }
-    let key: PrivateKeyDer = rustls_pemfile::private_key(&mut BufReader::new(File::open(
-        key_file,
-    )?))?
-    .ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("no private key in {key_file}"),
-        )
-    })?;
+    let key: PrivateKeyDer =
+        PrivateKeyDer::from_pem_file(key_file).map_err(std::io::Error::other)?;
     let signing_key = rustls::crypto::ring::sign::any_supported_type(&key).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,

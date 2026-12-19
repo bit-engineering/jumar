@@ -12,7 +12,7 @@ use jumar_common::{
     normalize_hostname, parse_server_addr, read_frame, ClientConfig, RouteConfig, StreamHello,
     CONTROL_PROTOCOL_V2,
 };
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
@@ -191,7 +191,8 @@ fn tls_connector(ca_cert: &Option<String>) -> Result<tokio_rustls::TlsConnector,
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(path) = ca_cert {
         let pem = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-        let certs: Vec<_> = rustls_pemfile::certs(&mut pem.as_bytes())
+        // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile (#42).
+        let certs: Vec<_> = CertificateDer::pem_slice_iter(pem.as_bytes())
             .collect::<Result<_, _>>()
             .map_err(|e| format!("cannot parse {path}: {e}"))?;
         for c in certs {
