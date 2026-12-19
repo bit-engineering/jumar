@@ -354,6 +354,23 @@ async fn main() {
         }
     }
 
+    // #34: graceful shutdown on SIGTERM/SIGINT. The client usually runs as
+    // PID 1 in its container, and the kernel only delivers signals to PID 1
+    // when a handler is installed — without this, docker stop waits out the
+    // full SIGKILL grace period. Direct exit is fine: the client is
+    // stateless and simply redials on the next start.
+    #[cfg(unix)]
+    tokio::spawn(async {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("cannot install SIGTERM handler");
+        let mut int = signal(SignalKind::interrupt()).expect("cannot install SIGINT handler");
+        tokio::select! {
+            _ = term.recv() => eprintln!("SIGTERM received, shutting down"),
+            _ = int.recv() => eprintln!("SIGINT received, shutting down"),
+        }
+        std::process::exit(0);
+    });
+
     println!("jumar-client");
     println!("  server   : {} ({})", config.server_addr, config.client_id);
     for route in &config.routes {
