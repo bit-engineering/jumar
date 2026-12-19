@@ -975,9 +975,12 @@ async fn handle_https(
 
 #[tokio::main]
 async fn main() {
-    let path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "server.toml".to_string());
+    let arg = std::env::args().nth(1);
+    if arg.as_deref() == Some("--version") {
+        println!("jumar-server {}", jumar_common::VERSION);
+        return;
+    }
+    let path = arg.unwrap_or_else(|| "server.toml".to_string());
 
     let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| {
         eprintln!("cannot read config {path}: {e}");
