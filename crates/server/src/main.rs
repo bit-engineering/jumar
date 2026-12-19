@@ -953,6 +953,23 @@ async fn main() {
         std::process::exit(1);
     }
 
+    // #25/#35: graceful shutdown on SIGTERM/SIGINT — installed early,
+    // before the ACME retry loop, so docker stop does not wait out the
+    // SIGKILL grace period even while certificates are still loading.
+    // Exiting directly is fine: the routing table is in-memory and
+    // clients re-register on reconnect.
+    #[cfg(unix)]
+    tokio::spawn(async {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("cannot install SIGTERM handler");
+        let mut int = signal(SignalKind::interrupt()).expect("cannot install SIGINT handler");
+        tokio::select! {
+            _ = term.recv() => eprintln!("SIGTERM received, shutting down"),
+            _ = int.recv() => eprintln!("SIGINT received, shutting down"),
+        }
+        std::process::exit(0);
+    });
+
     // instant-acme's HTTP client needs a process-level CryptoProvider.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -1023,21 +1040,6 @@ async fn main() {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
 
     println!("listening.");
-
-    // #25: graceful shutdown on SIGTERM/SIGINT — docker stop should not
-    // wait out the SIGKILL grace period. Exiting directly is fine: the
-    // routing table is in-memory and clients re-register on reconnect.
-    #[cfg(unix)]
-    tokio::spawn(async {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut term = signal(SignalKind::terminate()).expect("cannot install SIGTERM handler");
-        let mut int = signal(SignalKind::interrupt()).expect("cannot install SIGINT handler");
-        tokio::select! {
-            _ = term.recv() => eprintln!("SIGTERM received, shutting down"),
-            _ = int.recv() => eprintln!("SIGINT received, shutting down"),
-        }
-        std::process::exit(0);
-    });
 
     loop {
         match https_listener.accept().await {
