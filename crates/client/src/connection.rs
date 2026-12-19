@@ -4,9 +4,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use jumar_common::headers::{read_headers, HeaderReadError};
 use jumar_common::{parse_server_addr, ClientConfig, RouteConfig, CONTROL_PROTOCOL_V2};
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
@@ -98,26 +99,19 @@ pub async fn run_connection(
 
     // Read the response headers; keep any bytes past the header terminator
     // — they may already be the server's first yamux frame (issue #10).
-    let mut buf: Vec<u8> = Vec::with_capacity(4096);
-    let header_end = loop {
-        let mut tmp = [0u8; 4096];
-        let n = match tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.read(&mut tmp)).await {
-            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
-                eprintln!("no handshake response from {host}:{port}");
-                return (false, None);
-            }
-            Ok(Ok(n)) => n,
-        };
-        buf.extend_from_slice(&tmp[..n]);
-        // #33: total byte cap on the handshake response, mirroring the
-        // server's header cap — a malicious/buggy server must not grow
-        // this buffer without bound.
-        if buf.len() > 64 * 1024 {
+    // #33: total byte cap, mirroring the server's header cap — a
+    // malicious/buggy server must not grow this buffer without bound.
+    // One total deadline for the whole response (like the server edge since
+    // #13); previously each read got a fresh HANDSHAKE_TIMEOUT.
+    let (buf, header_end) = match read_headers(&mut tls, HANDSHAKE_TIMEOUT, 64 * 1024).await {
+        Ok(r) => r,
+        Err(HeaderReadError::TooLarge) => {
             eprintln!("handshake response headers too large from {host}:{port}");
             return (false, None);
         }
-        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break p + 4;
+        Err(_) => {
+            eprintln!("no handshake response from {host}:{port}");
+            return (false, None);
         }
     };
     let leftover = buf[header_end..].to_vec();

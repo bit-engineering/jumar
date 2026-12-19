@@ -50,6 +50,31 @@ pub async fn send_simple(
         .await;
 }
 
+/// Pre-built minimal responses, byte-identical to the literals they
+/// replace, so every edge status line lives in one place.
+pub const RESP_400: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+pub const RESP_431: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+pub const RESP_502: &[u8] =
+    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+pub const RESP_503: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// Plain-text error response with a body (e.g. the 404 no-route page).
+pub async fn respond_text(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    status: &str,
+    body: &str,
+) {
+    let _ = tls
+        .write_all(
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

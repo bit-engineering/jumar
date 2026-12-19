@@ -1,0 +1,116 @@
+//! Reading HTTP/1.1 header blocks off a stream, shared by the server edge
+//! (visitor requests) and the client (control handshake response). One
+//! implementation so the deadline and byte-cap hardening cannot drift
+//! apart between the two sides (#33 added the cap on one side only).
+
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+/// Why reading the header block failed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HeaderReadError {
+    /// Peer closed the connection or the read errored.
+    Closed,
+    /// The total deadline expired before the terminator arrived.
+    Deadline,
+    /// More than `cap` bytes without a complete header block.
+    TooLarge,
+}
+
+/// Read until the `\r\n\r\n` header terminator, within one total
+/// `timeout` and at most `cap` bytes. Returns the buffer and the offset
+/// just past the terminator (bytes after it belong to the next protocol
+/// layer — e.g. the first yamux frame, #10).
+///
+/// The cap is checked before the terminator, so an over-long block is
+/// rejected even when the terminator arrives in the same chunk.
+pub async fn read_headers<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    timeout: Duration,
+    cap: usize,
+) -> Result<(Vec<u8>, usize), HeaderReadError> {
+    let deadline = Instant::now() + timeout;
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(HeaderReadError::Deadline);
+        }
+        let mut tmp = [0u8; 8192];
+        let n = match tokio::time::timeout(remaining, stream.read(&mut tmp)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) => return Err(HeaderReadError::Closed),
+            Err(_) => return Err(HeaderReadError::Deadline),
+        };
+        if n == 0 {
+            return Err(HeaderReadError::Closed);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > cap {
+            return Err(HeaderReadError::TooLarge);
+        }
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            return Ok((buf, p + 4));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn clean_terminator_returns_buffer_and_offset() {
+        let (mut a, mut b) = tokio::io::duplex(256);
+        b.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nEXTRA")
+            .await
+            .unwrap();
+        let (buf, end) = read_headers(&mut a, Duration::from_secs(5), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(&buf[..end], b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(&buf[end..], b"EXTRA");
+    }
+
+    #[tokio::test]
+    async fn terminator_split_across_reads() {
+        let (mut a, mut b) = tokio::io::duplex(256);
+        b.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n").await.unwrap();
+        b.write_all(b"\r\n").await.unwrap();
+        let (buf, end) = read_headers(&mut a, Duration::from_secs(5), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(&buf[..end], b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    }
+
+    #[tokio::test]
+    async fn cap_exceeded_is_too_large() {
+        let (mut a, mut b) = tokio::io::duplex(256);
+        b.write_all(&[b'x'; 64]).await.unwrap();
+        let err = read_headers(&mut a, Duration::from_secs(5), 32)
+            .await
+            .unwrap_err();
+        assert_eq!(err, HeaderReadError::TooLarge);
+    }
+
+    #[tokio::test]
+    async fn no_data_before_deadline_is_deadline() {
+        let (mut a, _b) = tokio::io::duplex(256);
+        let err = read_headers(&mut a, Duration::from_millis(50), 64 * 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(err, HeaderReadError::Deadline);
+    }
+
+    #[tokio::test]
+    async fn closed_peer_is_closed() {
+        let (mut a, b) = tokio::io::duplex(256);
+        drop(b);
+        let err = read_headers(&mut a, Duration::from_secs(5), 64 * 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(err, HeaderReadError::Closed);
+    }
+}

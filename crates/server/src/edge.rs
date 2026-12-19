@@ -4,16 +4,16 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
+use jumar_common::headers::{read_headers, HeaderReadError};
 use jumar_common::{host_from_header, write_frame, StreamHello};
 
-use crate::http::header;
+use crate::http::{header, respond_text, RESP_400, RESP_431, RESP_502, RESP_503};
 use crate::state::{ClientDest, Dest, RouteEntry, Shared};
 
 pub async fn handle_https(
@@ -27,33 +27,20 @@ pub async fn handle_https(
     let peer = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port()).to_string();
 
     // Read until the end of the HTTP request headers, then route by Host.
-    // #13: the per-read timeout is bounded by one total deadline, so a
-    // slowloris drip-feeding bytes cannot hold the connection open forever.
-    let deadline = Instant::now() + shared.limits.header_timeout();
-    let mut buf: Vec<u8> = Vec::with_capacity(8192);
-    loop {
-        let mut tmp = [0u8; 8192];
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+    // #13: one total deadline, so a slowloris drip-feeding bytes cannot
+    // hold the connection open forever.
+    let (buf, _) = match read_headers(&mut tls, shared.limits.header_timeout(), 64 * 1024).await {
+        Ok(r) => r,
+        Err(HeaderReadError::Deadline) => {
             eprintln!("https {peer}: total header deadline exceeded");
             return;
         }
-        let n = match tokio::time::timeout(remaining, tls.read(&mut tmp)).await {
-            Ok(Ok(n)) => n,
-            _ => return, // client went away, errored, or timed out
-        };
-        if n == 0 {
+        Err(HeaderReadError::TooLarge) => {
+            let _ = tls.write_all(RESP_431).await;
             return;
         }
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-        if buf.len() > 64 * 1024 {
-            let _ = tls.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-            return;
-        }
-    }
+        Err(HeaderReadError::Closed) => return,
+    };
 
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let host = {
@@ -65,9 +52,7 @@ pub async fn handle_https(
         }
     };
     let Some(host) = host else {
-        let _ = tls
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-            .await;
+        let _ = tls.write_all(RESP_400).await;
         return;
     };
 
@@ -96,28 +81,14 @@ pub async fn handle_https(
         }
         Action::NotFound => {
             eprintln!("https {peer}: no route for {host:?}");
-            let body = format!("no route for {host}");
-            let _ = tls
-                .write_all(
-                    format!(
-                        "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    )
-                    .as_bytes(),
-                )
-                .await;
+            respond_text(&mut tls, "404 Not Found", &format!("no route for {host}")).await;
         }
         Action::Forward(dest) => {
             // #13: bound concurrent streams per client connection; a visitor
             // opening idle connections must not exhaust a stack's streams.
             let Ok(_permit) = dest.streams.clone().try_acquire_owned() else {
                 eprintln!("https {peer}: stream limit reached for {host:?}");
-                let _ = tls
-                    .write_all(
-                        b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
+                let _ = tls.write_all(RESP_503).await;
                 return;
             };
             let (resp_tx, resp_rx) = oneshot::channel();
@@ -126,13 +97,13 @@ pub async fn handle_https(
                 Ok(()) => match resp_rx.await {
                     Ok(Ok(s)) => s.compat(),
                     _ => {
-                        let _ = tls.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        let _ = tls.write_all(RESP_502).await;
                         return;
                     }
                 },
                 Err(_) => {
                     eprintln!("https {peer}: owner of {host:?} is gone");
-                    let _ = tls.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    let _ = tls.write_all(RESP_502).await;
                     return;
                 }
             };
