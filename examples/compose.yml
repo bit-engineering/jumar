@@ -1,8 +1,13 @@
-# Minimal example: configure the jumar client entirely in this file.
-# The client config is inlined below (top-level `configs`) and mounted
+# Example: jumar client + a demo web server, configured entirely in this
+# file. The client config is inlined below (top-level `configs`) and mounted
 # into the container — no separate config file to maintain, and a backup
 # of this one file restores the whole setup. Replace the placeholder
 # values with your own and keep this file private (it contains the token).
+#
+# Assumes the server uses a publicly trusted certificate (README quickstart:
+# Let's Encrypt via certbot), so the client needs no CA configuration.
+# For a private/self-signed CA, add `ca_cert = "/etc/jumar/ca.pem"` to the
+# client config below and mount the CA PEM into the container.
 #
 # The values can also be moved to a .env file next to this one and
 # referenced as ${VAR} — compose interpolates them automatically.
@@ -10,18 +15,25 @@
 configs:
   jumar_client:
     content: |
-      server_addr = "edge.example.com"
+      server_addr = "edge.example.com:443"
       client_id = "stack-a"
-      token = "change-me-please-use-a-long-random-token"
+      token = "change-me-please-use-a-long-random-token"  # must match the server's [[auth]] token
+
       [[routes]]
       hostname = "app.example.com"
-      backend = "myapp:3000"   # another container on this compose network
+      backend = "web:80"                                  # the demo web server below
 
 services:
+  web:
+    image: nginx:alpine                                   # any HTTP service works; nginx needs no config
+    restart: unless-stopped
+
   client:
     image: ghcr.io/bit-engineering/jumar/jumar-client:latest
-    command: ["/etc/jumar/client.toml"]   # config path = first argument
+    command: ["/etc/jumar/client.toml"]                   # config path = first argument
     configs:
       - source: jumar_client
         target: /etc/jumar/client.toml
     restart: unless-stopped
+    depends_on:
+      - web
