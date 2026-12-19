@@ -975,9 +975,31 @@ async fn handle_https(
 
 #[tokio::main]
 async fn main() {
+    // Process-level rustls provider (ring) — needed by the TLS stack, by
+    // instant-acme, and by ureq for the self-update download (#38).
+    // Must be installed before any TLS use, including the flags below.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     let arg = std::env::args().nth(1);
     if arg.as_deref() == Some("--version") {
         println!("jumar-server {}", jumar_common::VERSION);
+        return;
+    }
+    if arg.as_deref() == Some("--self-update") {
+        match jumar_common::self_update::self_update("jumar-server") {
+            Ok(jumar_common::self_update::UpdateOutcome::AlreadyLatest) => println!(
+                "jumar-server {} is already the latest release",
+                jumar_common::VERSION
+            ),
+            Ok(jumar_common::self_update::UpdateOutcome::Updated { from, to }) => {
+                println!("updated jumar-server {from} -> {to}; restart to run the new version")
+            }
+            Err(e) => {
+                eprintln!("self-update failed: {e}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
     let path = arg.unwrap_or_else(|| "server.toml".to_string());
@@ -1011,10 +1033,6 @@ async fn main() {
         }
         std::process::exit(0);
     });
-
-    // instant-acme's HTTP client needs a process-level CryptoProvider.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
 
     // ACME issuance can fail transiently (CA not reachable yet at startup);
     // retry with backoff before giving up.
