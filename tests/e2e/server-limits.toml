@@ -11,7 +11,7 @@ cert_file = "certs/wildcard.pem"
 key_file = "certs/wildcard.key"
 
 [[auth]]
-token = "e2e-secret-a"
+token = "e2e-secret-a-0123456789abcdef0123456789"
 allowed_hostnames = ["*.apps.jumar.test"]
 
 [limits]

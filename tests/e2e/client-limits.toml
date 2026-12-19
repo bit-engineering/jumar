@@ -2,7 +2,7 @@
 # whose backend holds requests open for 5s, so concurrent streams overlap.
 server_addr = "edge-limits.jumar.test:8443"
 client_id = "stack-limits"
-token = "e2e-secret-a"
+token = "e2e-secret-a-0123456789abcdef0123456789"
 ca_cert = "certs/ca.pem"
 
 [[routes]]

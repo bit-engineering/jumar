@@ -387,6 +387,13 @@ fn validate_config(config: &ServerConfig) -> Result<(), String> {
         if rule.token.is_empty() {
             return Err("auth rule with empty token".into());
         }
+        // #31: short tokens are brute-forceable within the rate limits.
+        if rule.token.len() < 32 {
+            return Err(format!(
+                "auth rule token too short ({} chars, minimum 32)",
+                rule.token.len()
+            ));
+        }
         if rule.allowed_hostnames.is_empty() {
             return Err("auth rule with no allowed_hostnames".into());
         }

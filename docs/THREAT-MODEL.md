@@ -58,7 +58,7 @@ are accepted design decisions (so they are not re-reported as findings).
 - **No idle timeout on piped connections by default** — long-lived
   streams (WebSockets, downloads) are legitimate (#22 tracks an opt-in).
 - **Tokens are plaintext in the TOML** (the server must compare them);
-  config file permissions are the operator's responsibility (#31 tracks
-  a minimum length).
+  config file permissions are the operator's responsibility. Minimum
+  length 32 characters is enforced at config validation (#31).
 - **No clustering, persistence or UI** — server restart means clients
   reconnect and re-register.

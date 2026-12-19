@@ -1,7 +1,7 @@
 # e2e fixture — stack-b uses the vpn-zone auth rule.
 server_addr = "edge.jumar.test:8443"
 client_id = "stack-b"
-token = "e2e-secret-b"
+token = "e2e-secret-b-0123456789abcdef0123456789"
 ca_cert = "certs/ca.pem"
 
 [[routes]]

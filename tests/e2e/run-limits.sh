@@ -111,7 +111,7 @@ e3=$(handshake $LIM edge-limits.jumar.test wrong-token curl-lim3)
 case "$e1" in *401*) ok "bad token 1 -> 401";; *) bad "bad token 1: $e1";; esac
 case "$e2" in *401*) ok "bad token 2 -> 401";; *) bad "bad token 2: $e2";; esac
 case "$e3" in *429*) ok "bad token 3 over threshold -> 429";; *) bad "bad token 3: $e3";; esac
-e4=$(handshake $LIM edge-limits.jumar.test e2e-secret-a curl-lim-good 'X-Jumar-Route: limittest.apps.jumar.test\r\n')
+e4=$(handshake $LIM edge-limits.jumar.test e2e-secret-a-0123456789abcdef0123456789 curl-lim-good 'X-Jumar-Route: limittest.apps.jumar.test\r\n')
 case "$e4" in *101*) ok "valid token unaffected by failure throttle (101)";; *) bad "valid token after failures: $e4";; esac
 
 echo "== assertions: server-ratelimit =="
@@ -121,7 +121,7 @@ echo "== assertions: server-ratelimit =="
 f400=0; f429=0; fother=0
 i=0
 while [ $i -lt 8 ]; do
-    code=$(handshake $RAT edge-ratelimit.jumar.test e2e-secret-a "curl-rate-$i")
+    code=$(handshake $RAT edge-ratelimit.jumar.test e2e-secret-a-0123456789abcdef0123456789 "curl-rate-$i")
     case "$code" in
         *400*) f400=$((f400+1));;
         *429*) f429=$((f429+1));;

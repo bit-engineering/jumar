@@ -1,7 +1,7 @@
 # e2e fixture — one route on the ACME-issued zone.
 server_addr = "edge.acme.jumar.test:8444"
 client_id = "stack-a"
-token = "e2e-secret-a"
+token = "e2e-secret-a-0123456789abcdef0123456789"
 # Bundle built by run.sh: pebble root + served intermediate (pebble
 # regenerates its root at startup, so the shipped minica file alone
 # does not verify).

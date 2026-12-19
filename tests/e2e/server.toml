@@ -15,17 +15,17 @@ cert_file = "certs/vpn.pem"
 key_file = "certs/vpn.key"
 
 [[auth]]
-token = "e2e-secret-a"
+token = "e2e-secret-a-0123456789abcdef0123456789"
 allowed_hostnames = ["toolb.jumar.test", "*.apps.jumar.test", "proxied.jumar.test"]
 
 [[auth]]
-token = "e2e-secret-b"
+token = "e2e-secret-b-0123456789abcdef0123456789"
 allowed_hostnames = ["*.vpn.jumar.test"]
 
 # Grants the reserved control hostname on purpose: registering it must
 # still fail with conflict (pseudo-owner), tested by run.sh.
 [[auth]]
-token = "e2e-secret-c"
+token = "e2e-secret-c-0123456789abcdef0123456789"
 allowed_hostnames = ["edge.jumar.test"]
 
 # Functional suite: rate limits relaxed so the many scripted handshakes and

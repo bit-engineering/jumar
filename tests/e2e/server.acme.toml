@@ -13,5 +13,5 @@ dns_command = "/etc/jumar/dns-hook.sh"
 cache_dir = "/tmp/acme-cache"
 
 [[auth]]
-token = "e2e-secret-a"
+token = "e2e-secret-a-0123456789abcdef0123456789"
 allowed_hostnames = ["*.acme.jumar.test"]
