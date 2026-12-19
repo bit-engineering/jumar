@@ -16,7 +16,7 @@ jumar connects services running behind NAT (e.g. Docker stacks) to the internet 
 
 ## Scope
 
-jumar is only for **HTTP(S) traffic** (HTTP/1.1; no HTTP/2). Mail, raw TCP, and any other non-HTTP protocol are out of scope by design — see [Architecture](docs/ARCHITECTURE.md).
+jumar is only for **HTTP(S) traffic** today (HTTP/1.1; no HTTP/2). Inbound raw TCP for mail is planned for 0.3 (#51); any other non-HTTP protocol remains out of scope by design — see [Architecture](docs/ARCHITECTURE.md).
 
 ## How it works
 

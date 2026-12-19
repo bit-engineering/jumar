@@ -130,8 +130,9 @@ incoming XFF by default; verified by an e2e spoof test).
   owned host gets `conflict`.
 - Server restart: routing table is empty except the control entry; clients
   reconnect with backoff and re-register.
-- Graceful re-registration (soft-drain of the old connection) is tracked
-  as a GitHub issue.
+- Graceful re-registration: the server soft-drains the evicted connection
+  (in-flight streams finish, 60s grace backstop, #6); client-side config
+  monitoring with live reconnect is still tracked as a GitHub issue (#6).
 
 ## Versioning & compatibility
 

@@ -64,16 +64,16 @@ gateway IP — limits collapse into one shared budget and the PROXY line
 names the gateway. Run the server container with `network_mode: host`
 (or equivalent) so per-IP features see real visitor addresses.
 
-## Scope: HTTP(S) only
+## Scope
 
-jumar tunnels **HTTP(S) traffic only**. Anything that is not HTTP(S) — mail (SMTP/IMAP/POP), raw TCP on arbitrary ports, and any other non-HTTP protocol — is out of scope: it stays outside the tunnel and is handled by other infrastructure (e.g. the existing WireGuard setup), never by jumar.
+jumar tunnels **HTTP(S) traffic only** today. Inbound raw TCP on dedicated, configured ports (mail: SMTP/IMAP) is planned for 0.3 as port-based routing (#51) — not arbitrary passthrough. Any other non-HTTP protocol stays out of scope: it is handled by other infrastructure (e.g. the existing WireGuard setup), never by jumar.
 
 - **Client-to-client traffic** between locations: direct via WireGuard, not relayed through the edge server.
 
 ## Non-goals (YAGNI)
 
 - QUIC transport (TCP + multiplexing is sufficient)
-- Raw TCP passthrough for arbitrary ports (jumar is HTTP(S)-only)
+- Raw TCP passthrough for arbitrary ports — inbound TCP on dedicated, configured ports is planned for 0.3 (#51); arbitrary passthrough remains out
 - Load balancing, health checks, metrics, plugin systems
 - Persistence or clustering of the routing table (server restart = clients reconnect and re-register)
 
