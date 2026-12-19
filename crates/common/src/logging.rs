@@ -51,18 +51,20 @@ pub struct LogConfig {
 }
 
 /// Install the global subscriber. Call once per process, after the config
-/// is loaded and validated. Logs go to stderr (journald and docker logs
-/// capture both streams).
+/// is loaded and validated. Logs go to stderr without ANSI colors
+/// (journald and docker logs capture both streams and show raw escapes).
 pub fn init(log: &LogConfig) {
     let level: tracing::Level = log.level.into();
     match log.format {
         LogFormat::Human => tracing_subscriber::fmt()
             .with_max_level(level)
+            .with_ansi(false)
             .with_writer(std::io::stderr)
             .init(),
         LogFormat::Json => tracing_subscriber::fmt()
             .json()
             .with_max_level(level)
+            .with_ansi(false)
             .with_writer(std::io::stderr)
             .init(),
     }
