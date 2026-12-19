@@ -7,6 +7,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod self_update;
+pub mod startup;
 
 /// The workspace version (bumped in the root Cargo.toml before tagging a
 /// release). Used by --version and the self-update check (#37, #38).

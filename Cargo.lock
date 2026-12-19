@@ -667,7 +667,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
- "toml",
  "webpki-roots",
  "yamux",
 ]
@@ -680,6 +679,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "toml",
  "ureq",
 ]
 

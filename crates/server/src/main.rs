@@ -296,35 +296,16 @@ async fn main() {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let arg = std::env::args().nth(1);
-    if arg.as_deref() == Some("--version") {
-        println!("jumar-server {}", jumar_common::VERSION);
-        return;
-    }
-    if arg.as_deref() == Some("--self-update") {
-        match jumar_common::self_update::self_update("jumar-server") {
-            Ok(jumar_common::self_update::UpdateOutcome::AlreadyLatest) => println!(
-                "jumar-server {} is already the latest release",
-                jumar_common::VERSION
-            ),
-            Ok(jumar_common::self_update::UpdateOutcome::Updated { from, to }) => {
-                println!("updated jumar-server {from} -> {to}; restart to run the new version")
-            }
-            Err(e) => {
-                eprintln!("self-update failed: {e}");
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    let path = arg.unwrap_or_else(|| "server.toml".to_string());
-
-    let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-        eprintln!("cannot read config {path}: {e}");
-        std::process::exit(1);
-    });
-    let config: ServerConfig = toml::from_str(&raw).unwrap_or_else(|e| {
-        eprintln!("invalid config {path}: {e}");
+    let path = match jumar_common::startup::parse_arg(
+        "jumar-server",
+        std::env::args().nth(1),
+        "server.toml",
+    ) {
+        jumar_common::startup::Action::Exit => return,
+        jumar_common::startup::Action::Config(p) => p,
+    };
+    let config: ServerConfig = jumar_common::startup::load_config(&path).unwrap_or_else(|e| {
+        eprintln!("{e}");
         std::process::exit(1);
     });
     if let Err(e) = validate_config(&config) {
