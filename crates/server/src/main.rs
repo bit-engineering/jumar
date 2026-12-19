@@ -247,8 +247,9 @@ async fn drive_control(
             biased;
             _ = shutdown.notified() => break,
             req = out_rx.recv() => {
-                if let Some(r) = req {
-                    pending_out.push_back(r);
+                match req {
+                    Some(r) => pending_out.push_back(r),
+                    None => break,
                 }
             }
             item = futures::future::poll_fn(|cx| {
