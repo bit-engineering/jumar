@@ -1,5 +1,6 @@
-# Image build context is only the staged binaries in out/ (see
-# Dockerfile and .github/workflows/release.yml). Everything else —
-# sources, target/, .git — stays out of the context.
-*
-!out
+# Keep docker build contexts small: VCS data and cargo artifacts stay
+# out. Sources stay in — tests/e2e/Dockerfile builds from them with the
+# repo root as context. out/ holds the staged binaries for the root
+# Dockerfile (see .github/workflows/release.yml).
+.git
+target
