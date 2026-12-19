@@ -92,16 +92,13 @@ docker compose up -d
 ### 3. Try it
 
 ```bash
-# quick test without DNS: map the names to the server IP on the client machine
-echo "<server-ip> edge.example.com app.example.com" | sudo tee -a /etc/hosts
-
-curl https://app.example.com/    # "Welcome to nginx" — publicly trusted cert, no --cacert needed
+curl https://app.example.com/    # "Welcome to nginx" from the demo web server
 ```
 
 ## Good to know
 
 - **Other ACME clients work identically** — acme.sh (150+ DNS providers), lego (single static binary), or anything that writes PEM files: point `cert_file`/`key_file` at its output and renewals are picked up automatically within a minute.
-- **No domain for a quick test?** Any self-signed PEM pair works locally — expect certificate warnings, or pass `--cacert` to curl.
+- **No domain for a quick test?** Any self-signed PEM pair works locally — map the names in `/etc/hosts`, expect certificate warnings, or pass `--cacert` to curl.
 - **Server in Docker instead of systemd:**
 
   ```bash
