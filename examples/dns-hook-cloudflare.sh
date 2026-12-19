@@ -16,10 +16,10 @@
 #     an existing TXT record at the FQDN is replaced, so each renewal
 #     overwrites the previous value instead of accumulating records.
 #
-# Requirements inside the server container:
-#   - curl and jq — included in the published image since #53; if you build
-#     a custom minimal image, add them yourself
-#     (apt-get install -y --no-install-recommends curl jq)
+# Requirements inside the server container (all included in the published
+# image since #53/#54; add them yourself if you build a custom minimal
+# image): curl, jq, dnsutils (dig)
+#   apt-get install -y --no-install-recommends curl jq dnsutils
 #   - this script mounted e.g. to /etc/jumar/dns-hook.sh (chmod +x)
 #   - a root-only credentials file (chmod 600, mounted read-only) so the
 #     token stays out of `docker inspect`:
@@ -66,3 +66,41 @@ if ! echo "$resp" | jq -e '.success' >/dev/null; then
     echo "cloudflare api error: $(echo "$resp" | jq -r '[.errors[]?.message] | join("; ")')" >&2
     exit 1
 fi
+
+# ---------------------------------------------------------------------------
+# Provider-independent part: wait until an authoritative nameserver serves
+# the new TXT value. This block only speaks DNS (dig), not the provider
+# API — copy it verbatim into any other provider's hook script; only the
+# upsert above is provider-specific.
+# Budget: jumar kills the hook after 60 s (DNS_HOOK_TIMEOUT), so the wait
+# loop below is bounded to ~40 s on top of the upsert.
+# ---------------------------------------------------------------------------
+
+# Find an authoritative NS by walking up the DNS tree from the FQDN until
+# a zone with NS records is found (the FQDN's parent is not always the
+# zone cut, e.g. _acme-challenge.sub.example.com in zone example.com).
+name="$JUMAR_ACME_FQDN"
+ns=""
+while [ "$name" != "${name#*.}" ]; do
+    name="${name#*.}"
+    ns=$(dig +short NS "$name" 2>/dev/null | head -n 1)
+    if [ -n "$ns" ]; then
+        break
+    fi
+done
+: "${ns:?no authoritative nameserver found for $JUMAR_ACME_FQDN}"
+
+# Poll the authoritative NS directly — this bypasses recursive caches, so
+# the record TTL does not affect this wait. dig quotes TXT answers; strip
+# the quotes and compare whole lines. If the value is still not visible
+# when the budget runs out, fail loudly: jumar's retry backoff re-attempts
+# the issuance later, by which time propagation has completed.
+tries=0
+until dig +short @"$ns" TXT "$JUMAR_ACME_FQDN" 2>/dev/null | tr -d '"' | grep -qxF "$JUMAR_ACME_VALUE"; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 20 ]; then
+        echo "TXT $JUMAR_ACME_FQDN not visible on $ns after ~40 s" >&2
+        exit 1
+    fi
+    sleep 2
+done

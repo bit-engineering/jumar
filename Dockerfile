@@ -20,8 +20,10 @@ FROM ubuntu:24.04
 # ca-certificates: TLS for ACME and provider APIs.
 # curl + jq: so ACME DNS-01 hook scripts (dns_command) can talk to a
 # provider's REST/JSON API out of the box (#53).
+# dnsutils (dig): so hook scripts can wait until a published TXT record
+# is served by the authoritative nameservers (#54).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl jq \
+    ca-certificates curl jq dnsutils \
     && rm -rf /var/lib/apt/lists/*
 ARG BINARY=jumar-server
 COPY out/${BINARY} /usr/local/bin/jumar
