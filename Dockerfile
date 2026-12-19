@@ -17,7 +17,11 @@
 # of the prebuilt binary always matches the image. Release binaries
 # likewise require glibc 2.39+ (Ubuntu 24.04+, Debian 13+).
 FROM ubuntu:24.04
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+# ca-certificates: TLS for ACME and provider APIs.
+# curl + jq: so ACME DNS-01 hook scripts (dns_command) can talk to a
+# provider's REST/JSON API out of the box (#53).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl jq \
     && rm -rf /var/lib/apt/lists/*
 ARG BINARY=jumar-server
 COPY out/${BINARY} /usr/local/bin/jumar

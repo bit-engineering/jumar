@@ -17,8 +17,9 @@
 #     overwrites the previous value instead of accumulating records.
 #
 # Requirements inside the server container:
-#   - curl and jq (NOT in the stock ubuntu:24.04 base image — add to the
-#     Dockerfile:  apt-get install -y --no-install-recommends curl jq)
+#   - curl and jq — included in the published image since #53; if you build
+#     a custom minimal image, add them yourself
+#     (apt-get install -y --no-install-recommends curl jq)
 #   - this script mounted e.g. to /etc/jumar/dns-hook.sh (chmod +x)
 #   - a root-only credentials file (chmod 600, mounted read-only) so the
 #     token stays out of `docker inspect`:
