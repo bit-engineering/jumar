@@ -71,25 +71,55 @@ fn cert_validity(cert: &CertificateDer<'_>) -> Option<(i64, i64)> {
 
 /// How long to wait before the next renewal of this certificate.
 fn renewal_delay(cert: &CertificateDer<'_>) -> Duration {
-    let now = time_now();
     match cert_validity(cert) {
         Some((not_before, not_after)) => {
-            let lifetime = (not_after - not_before).max(1) as u64;
-            let left = (not_after - now).max(0) as u64;
-            let threshold = MAX_RENEW_BEFORE_EXPIRY.min(Duration::from_secs(lifetime / 3));
-            let wait = (not_after - now).max(0) as u64 - threshold.as_secs().min(left);
-            Duration::from_secs(wait.max(60))
+            Duration::from_secs(renewal_delay_secs(not_before, not_after, time_now()))
         }
         None => Duration::from_secs(3600),
     }
 }
 
-/// True when the cached certificate stays valid for longer than the renew
-/// threshold. Compares in i64: an already-expired certificate has a
-/// negative remaining lifetime, which must NOT wrap around to a huge u64
-/// and count as "still valid" (#15).
-fn cert_valid_long_enough(not_after: i64, now: i64, threshold_secs: u64) -> bool {
-    not_after - now > threshold_secs as i64
+/// Renewal threshold in seconds: the smaller of 30 days and a third of
+/// the certificate's lifetime.
+fn renew_threshold_secs(lifetime_secs: u64) -> u64 {
+    MAX_RENEW_BEFORE_EXPIRY.as_secs().min(lifetime_secs / 3)
+}
+
+/// Verdict for a certificate with the given validity window, evaluated at
+/// `now` (all seconds since epoch). Pure: no clock, no filesystem.
+#[derive(Debug, PartialEq, Eq)]
+enum CertStatus {
+    /// Valid beyond the renewal threshold: load and serve.
+    Valid,
+    /// Still valid but inside the renewal window: reissue.
+    Renew,
+    /// Expired: reissue.
+    Expired,
+}
+
+/// Decide what to do with a certificate. Compares in i64 throughout: an
+/// already-expired certificate has a negative remaining lifetime, which
+/// must NOT wrap around to a huge u64 and count as "still valid" (#15).
+fn cert_status(not_before: i64, not_after: i64, now: i64) -> CertStatus {
+    let lifetime = (not_after - not_before).max(1) as u64;
+    let remaining = not_after - now;
+    if remaining <= 0 {
+        CertStatus::Expired
+    } else if remaining <= renew_threshold_secs(lifetime) as i64 {
+        CertStatus::Renew
+    } else {
+        CertStatus::Valid
+    }
+}
+
+/// Seconds to wait before the next renewal of a certificate with this
+/// validity window, evaluated at `now`. At least 60s so a failed renewal
+/// retries at most once a minute.
+fn renewal_delay_secs(not_before: i64, not_after: i64, now: i64) -> u64 {
+    let lifetime = (not_after - not_before).max(1) as u64;
+    let left = (not_after - now).max(0) as u64;
+    let wait = left - renew_threshold_secs(lifetime).min(left);
+    wait.max(60)
 }
 
 /// Load a cached certificate if it is still valid long enough; otherwise
@@ -100,13 +130,8 @@ pub async fn load_or_issue(
 ) -> std::io::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
     let (crt_path, key_path, acct_path) = cache_paths(&cfg.cache_dir, zone);
     if let Ok((certs, key)) = load_cached(&crt_path, &key_path) {
-        let now = time_now();
         if let Some((not_before, not_after)) = certs.first().and_then(cert_validity) {
-            let lifetime = (not_after - not_before).max(1) as u64;
-            let threshold = MAX_RENEW_BEFORE_EXPIRY
-                .min(Duration::from_secs(lifetime / 3))
-                .as_secs();
-            if cert_valid_long_enough(not_after, now, threshold) {
+            if cert_status(not_before, not_after, time_now()) == CertStatus::Valid {
                 return Ok((certs, key));
             }
         }
@@ -347,21 +372,48 @@ pub fn spawn_renewal(
 mod tests {
     use super::*;
 
+    const DAY: i64 = 24 * 3600;
+
     #[test]
-    fn expired_cert_is_not_valid() {
+    fn expired_cert_is_expired() {
         // #15: negative remaining lifetime must not wrap via `as u64`.
-        assert!(!cert_valid_long_enough(1_000, 2_000, 60));
-        assert!(!cert_valid_long_enough(2_000, 2_000, 0));
+        assert_eq!(cert_status(1_000, 2_000, 3_000), CertStatus::Expired);
+        // Exactly at not_after is already expired.
+        assert_eq!(cert_status(1_000, 2_000, 2_000), CertStatus::Expired);
     }
 
     #[test]
-    fn cert_within_threshold_is_not_valid() {
-        assert!(!cert_valid_long_enough(2_000, 1_000, 2_000));
-        assert!(!cert_valid_long_enough(2_000, 1_000, 1_000));
+    fn cert_inside_renewal_window_is_renew() {
+        // 1000s lifetime -> threshold is a third of it (333s).
+        assert_eq!(cert_status(1_000, 2_000, 1_800), CertStatus::Renew);
+        // Exactly at the threshold still counts as inside the window.
+        assert_eq!(cert_status(1_000, 2_000, 1_667), CertStatus::Renew);
     }
 
     #[test]
     fn cert_beyond_threshold_is_valid() {
-        assert!(cert_valid_long_enough(10_000, 1_000, 60));
+        assert_eq!(cert_status(1_000, 2_000, 1_000), CertStatus::Valid);
+        // 90-day cert: threshold is 30 days.
+        let (nb, na) = (1_000_000, 1_000_000 + 90 * DAY);
+        assert_eq!(cert_status(nb, na, na - 31 * DAY), CertStatus::Valid);
+        assert_eq!(cert_status(nb, na, na - 30 * DAY), CertStatus::Renew);
+        // 2-day cert (like the e2e test certs): threshold is a third (16h).
+        let (nb, na) = (1_000_000, 1_000_000 + 2 * DAY);
+        assert_eq!(cert_status(nb, na, nb), CertStatus::Valid);
+        assert_eq!(cert_status(nb, na, na - 17 * 3600), CertStatus::Valid);
+        assert_eq!(cert_status(nb, na, na - 15 * 3600), CertStatus::Renew);
+    }
+
+    #[test]
+    fn renewal_delay_waits_until_the_threshold() {
+        // 90-day cert, fresh: wait 60 days (until 30 days before expiry).
+        let (nb, na) = (1_000_000, 1_000_000 + 90 * DAY);
+        assert_eq!(renewal_delay_secs(nb, na, nb), (60 * DAY) as u64);
+        // Inside the window and expired: recheck every 60s.
+        assert_eq!(renewal_delay_secs(nb, na, na - 10 * DAY), 60);
+        assert_eq!(renewal_delay_secs(nb, na, na + 1000), 60);
+        // 2-day cert, fresh: wait 32h (until 16h before expiry).
+        let (nb, na) = (1_000_000, 1_000_000 + 2 * DAY);
+        assert_eq!(renewal_delay_secs(nb, na, nb), 32 * 3600);
     }
 }
