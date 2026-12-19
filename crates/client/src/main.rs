@@ -255,6 +255,13 @@ async fn run_connection(config: &ClientConfig, routes: Arc<Vec<RouteConfig>>) ->
             Ok(Ok(n)) => n,
         };
         buf.extend_from_slice(&tmp[..n]);
+        // #33: total byte cap on the handshake response, mirroring the
+        // server's header cap — a malicious/buggy server must not grow
+        // this buffer without bound.
+        if buf.len() > 64 * 1024 {
+            eprintln!("handshake response headers too large from {host}:{port}");
+            return false;
+        }
         if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break p + 4;
         }
