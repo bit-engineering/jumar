@@ -286,9 +286,7 @@ pub fn is_valid_hostname(host: &str) -> bool {
     }
     host.split('.').all(|label| {
         !label.is_empty()
-            && label
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
             && !label.starts_with('-')
             && !label.ends_with('-')
     })
@@ -371,7 +369,10 @@ mod tests {
 
     #[test]
     fn host_header_strips_port() {
-        assert_eq!(host_from_header("toolb.jumar.test:18443"), "toolb.jumar.test");
+        assert_eq!(
+            host_from_header("toolb.jumar.test:18443"),
+            "toolb.jumar.test"
+        );
         assert_eq!(host_from_header("ToolB.Jumar.Test."), "toolb.jumar.test");
         assert_eq!(host_from_header("[::1]:8443"), "::1");
         assert_eq!(host_from_header("toolb.jumar.test"), "toolb.jumar.test");
@@ -402,15 +403,26 @@ mod tests {
 
     #[test]
     fn server_addr_defaults_to_443() {
-        assert_eq!(parse_server_addr("jumar.example.com"), ("jumar.example.com".to_string(), 443));
-        assert_eq!(parse_server_addr("jumar.example.com:8443"), ("jumar.example.com".to_string(), 8443));
-        assert_eq!(parse_server_addr("127.0.0.1:17100"), ("127.0.0.1".to_string(), 17100));
+        assert_eq!(
+            parse_server_addr("jumar.example.com"),
+            ("jumar.example.com".to_string(), 443)
+        );
+        assert_eq!(
+            parse_server_addr("jumar.example.com:8443"),
+            ("jumar.example.com".to_string(), 8443)
+        );
+        assert_eq!(
+            parse_server_addr("127.0.0.1:17100"),
+            ("127.0.0.1".to_string(), 17100)
+        );
     }
 
     #[tokio::test]
     async fn frame_roundtrip() {
         let mut buf = Vec::new();
-        write_frame(&mut buf, &"toolb.example.com".to_string()).await.unwrap();
+        write_frame(&mut buf, &"toolb.example.com".to_string())
+            .await
+            .unwrap();
         let back: String = read_frame(&mut &buf[..]).await.unwrap();
         assert_eq!(back, "toolb.example.com");
 

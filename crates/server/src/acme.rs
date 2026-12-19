@@ -103,7 +103,9 @@ pub async fn load_or_issue(
         let now = time_now();
         if let Some((not_before, not_after)) = certs.first().and_then(cert_validity) {
             let lifetime = (not_after - not_before).max(1) as u64;
-            let threshold = MAX_RENEW_BEFORE_EXPIRY.min(Duration::from_secs(lifetime / 3)).as_secs();
+            let threshold = MAX_RENEW_BEFORE_EXPIRY
+                .min(Duration::from_secs(lifetime / 3))
+                .as_secs();
             if cert_valid_long_enough(not_after, now, threshold) {
                 return Ok((certs, key));
             }
@@ -121,7 +123,10 @@ fn load_cached(
     let certs: Vec<CertificateDer<'static>> =
         rustls_pemfile::certs(&mut &crt_pem[..]).collect::<Result<_, _>>()?;
     let key = rustls_pemfile::private_key(&mut &key_pem[..])?.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "cached key file has no private key")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "cached key file has no private key",
+        )
     })?;
     if certs.is_empty() {
         return Err(std::io::Error::new(
@@ -168,7 +173,9 @@ async fn account(cfg: &AcmeConfig, acct_path: &Path) -> std::io::Result<Account>
     }
     write_cache_file(
         acct_path,
-        serde_json::to_string(&creds).map_err(std::io::Error::other)?.as_bytes(),
+        serde_json::to_string(&creds)
+            .map_err(std::io::Error::other)?
+            .as_bytes(),
         true,
     )?;
     Ok(account)
@@ -226,7 +233,10 @@ async fn issue(
             }
         };
         let mut ch = authz.challenge(ChallengeType::Dns01).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "no dns-01 challenge offered")
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "no dns-01 challenge offered",
+            )
         })?;
         let key_auth = ch.key_authorization();
         run_dns_hook(cfg, &fqdn, &key_auth.dns_value()).await?;
@@ -260,8 +270,8 @@ async fn issue(
         .await
         .map_err(std::io::Error::other)?;
 
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut pem.as_bytes())
-        .collect::<Result<_, _>>()?;
+    let certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut pem.as_bytes()).collect::<Result<_, _>>()?;
     if certs.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -286,9 +296,15 @@ pub fn certified_key(
     key: PrivateKeyDer<'static>,
 ) -> std::io::Result<Arc<rustls::sign::CertifiedKey>> {
     let signing_key = rustls::crypto::ring::sign::any_supported_type(&key).map_err(|e| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, format!("unsupported key: {e}"))
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unsupported key: {e}"),
+        )
     })?;
-    Ok(Arc::new(rustls::sign::CertifiedKey::new(certs, signing_key)))
+    Ok(Arc::new(rustls::sign::CertifiedKey::new(
+        certs,
+        signing_key,
+    )))
 }
 
 /// Background task: keep the certificate for `zone` fresh, swapping it
@@ -304,25 +320,23 @@ pub fn spawn_renewal(
         let mut fail_backoff = Duration::from_secs(60);
         loop {
             match load_or_issue(&cfg, &zone).await {
-                Ok((certs, key)) => {
-                    match certified_key(certs.clone(), key) {
-                        Ok(ck) => {
-                            *slot.write().unwrap() = ck;
-                            fail_backoff = Duration::from_secs(60);
-                            let delay = certs
-                                .first()
-                                .map(renewal_delay)
-                                .unwrap_or(Duration::from_secs(3600));
-                            eprintln!("acme: {zone} loaded, next renewal in {delay:?}");
-                            tokio::time::sleep(delay).await;
-                        }
-                        Err(e) => {
-                            eprintln!("acme: cannot install renewed cert for {zone}: {e}; retrying in {fail_backoff:?}");
-                            tokio::time::sleep(fail_backoff).await;
-                            fail_backoff = (fail_backoff * 2).min(Duration::from_secs(3600));
-                        }
+                Ok((certs, key)) => match certified_key(certs.clone(), key) {
+                    Ok(ck) => {
+                        *slot.write().unwrap() = ck;
+                        fail_backoff = Duration::from_secs(60);
+                        let delay = certs
+                            .first()
+                            .map(renewal_delay)
+                            .unwrap_or(Duration::from_secs(3600));
+                        eprintln!("acme: {zone} loaded, next renewal in {delay:?}");
+                        tokio::time::sleep(delay).await;
                     }
-                }
+                    Err(e) => {
+                        eprintln!("acme: cannot install renewed cert for {zone}: {e}; retrying in {fail_backoff:?}");
+                        tokio::time::sleep(fail_backoff).await;
+                        fail_backoff = (fail_backoff * 2).min(Duration::from_secs(3600));
+                    }
+                },
                 Err(e) => {
                     eprintln!("acme: issuance/renewal of {zone} failed: {e}; retrying in {fail_backoff:?}");
                     tokio::time::sleep(fail_backoff).await;

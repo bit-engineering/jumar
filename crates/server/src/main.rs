@@ -13,12 +13,12 @@ use std::fs::File;
 use std::io::BufReader;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Mutex, Notify, Semaphore};
-use std::sync::RwLock;
 
 use jumar_common::{
     host_from_header, host_matches, is_authorized, is_valid_client_label, is_valid_hostname,
@@ -273,25 +273,29 @@ impl ResolvesServerCert for SniResolver {
 }
 
 fn load_certified_key(cert_file: &str, key_file: &str) -> std::io::Result<Arc<CertifiedKey>> {
-    let certs: Vec<CertificateDer> = rustls_pemfile::certs(&mut BufReader::new(File::open(
-        cert_file,
-    )?))
-    .collect::<Result<_, _>>()?;
+    let certs: Vec<CertificateDer> =
+        rustls_pemfile::certs(&mut BufReader::new(File::open(cert_file)?))
+            .collect::<Result<_, _>>()?;
     if certs.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("no certificates in {cert_file}"),
         ));
     }
-    let key: PrivateKeyDer = rustls_pemfile::private_key(&mut BufReader::new(File::open(key_file)?))?
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("no private key in {key_file}"),
-            )
-        })?;
+    let key: PrivateKeyDer = rustls_pemfile::private_key(&mut BufReader::new(File::open(
+        key_file,
+    )?))?
+    .ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("no private key in {key_file}"),
+        )
+    })?;
     let signing_key = rustls::crypto::ring::sign::any_supported_type(&key).map_err(|e| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, format!("unsupported key: {e}"))
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unsupported key: {e}"),
+        )
     })?;
     Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
 }
@@ -299,7 +303,11 @@ fn load_certified_key(cert_file: &str, key_file: &str) -> std::io::Result<Arc<Ce
 /// Pending renewal task: (acme config, zone, resolver slot). Spawned by main
 /// only after the TLS config builds successfully, so startup retries never
 /// spawn duplicate renewal tasks.
-type PendingRenewal = (jumar_common::AcmeConfig, String, Arc<RwLock<Arc<CertifiedKey>>>);
+type PendingRenewal = (
+    jumar_common::AcmeConfig,
+    String,
+    Arc<RwLock<Arc<CertifiedKey>>>,
+);
 
 async fn build_tls_config(
     config: &ServerConfig,
@@ -371,7 +379,10 @@ fn validate_config(config: &ServerConfig) -> Result<(), String> {
     }
     let control = normalize_hostname(&config.control_hostname);
     if !is_valid_hostname(&control) {
-        return Err(format!("invalid control_hostname {:?}", config.control_hostname));
+        return Err(format!(
+            "invalid control_hostname {:?}",
+            config.control_hostname
+        ));
     }
     if !config
         .certificates
@@ -404,7 +415,7 @@ fn validate_config(config: &ServerConfig) -> Result<(), String> {
         // identical grants.
         match by_token.get(rule.token.as_str()) {
             Some(existing) if *existing != &rule.allowed_hostnames => {
-                return Err(format!("token used with different allowed_hostnames"));
+                return Err("token used with different allowed_hostnames".to_string());
             }
             Some(_) => {}
             None => {
@@ -518,7 +529,9 @@ async fn handle_control(
     let token = header(headers, "authorization")
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim);
-    let client_id = header(headers, "x-jumar-client").map(str::trim).unwrap_or("");
+    let client_id = header(headers, "x-jumar-client")
+        .map(str::trim)
+        .unwrap_or("");
     let routes: Vec<&str> = header_all(headers, "x-jumar-route");
 
     // Protocol version negotiation (rolling upgrades from 0.1.x clients):
@@ -567,7 +580,9 @@ async fn handle_control(
     if !is_valid_client_label(client_id) {
         // 400, not 401: the token was fine, the label is malformed/missing.
         let _ = tls
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
             .await;
         eprintln!("control {peer}: missing or invalid x-jumar-client");
         return;
@@ -676,7 +691,11 @@ async fn handle_control(
 
     // Answer 101 with the per-route result headers, echoing the negotiated
     // protocol version so the client can verify it.
-    let protocol = if v2 { CONTROL_PROTOCOL_V2 } else { CONTROL_PROTOCOL_V1 };
+    let protocol = if v2 {
+        CONTROL_PROTOCOL_V2
+    } else {
+        CONTROL_PROTOCOL_V1
+    };
     let mut resp = String::from("HTTP/1.1 101 Switching Protocols\r\n");
     resp.push_str(&format!("Upgrade: {protocol}\r\nConnection: Upgrade\r\n"));
     resp.push_str(&format!("X-Jumar-Accepted: {}\r\n", accepted.join(", ")));
@@ -704,14 +723,20 @@ async fn handle_control(
         }
         return;
     }
-    eprintln!(
-        "control {peer}: {client_id:?} accepted {accepted:?} rejected {rejected:?}"
-    );
+    eprintln!("control {peer}: {client_id:?} accepted {accepted:?} rejected {rejected:?}");
 
     // Data plane: yamux over the TLS stream. The server only opens outbound
     // streams (one per incoming request); the client never opens any.
     let conn = yamux::Connection::new(tls.compat(), yamux::Config::default(), yamux::Mode::Server);
-    drive_control(conn, out_rx, shutdown.clone(), shared.clone(), client_id.clone(), peer.clone()).await;
+    drive_control(
+        conn,
+        out_rx,
+        shutdown.clone(),
+        shared.clone(),
+        client_id.clone(),
+        peer.clone(),
+    )
+    .await;
 
     // Only clean up if this connection is still the registered one — a
     // newer connection with the same client label may have replaced it, and
@@ -740,7 +765,9 @@ async fn handle_control(
 /// opens) with poll_next_inbound (drives the socket), so only one closure
 /// borrows the connection.
 async fn drive_control(
-    mut conn: yamux::Connection<tokio_util::compat::Compat<tokio_rustls::server::TlsStream<TcpStream>>>,
+    mut conn: yamux::Connection<
+        tokio_util::compat::Compat<tokio_rustls::server::TlsStream<TcpStream>>,
+    >,
     mut out_rx: mpsc::Receiver<OpenRequest>,
     shutdown: Arc<Notify>,
     _shared: Arc<Shared>,
@@ -843,7 +870,9 @@ async fn handle_https(
         }
     };
     let Some(host) = host else {
-        let _ = tls.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await;
+        let _ = tls
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .await;
         return;
     };
 
@@ -855,7 +884,10 @@ async fn handle_https(
     let action = {
         let routes = shared.routes.lock().await;
         match routes.get(&host) {
-            Some(RouteEntry { dest: Dest::Control, .. }) => Action::Control,
+            Some(RouteEntry {
+                dest: Dest::Control,
+                ..
+            }) => Action::Control,
             Some(RouteEntry {
                 dest: Dest::Client(c),
                 ..
@@ -1040,10 +1072,12 @@ async fn main() {
     }
     println!("  auth     : {} rule(s)", config.auth.len());
 
-    let https_listener = TcpListener::bind(&config.https_addr).await.unwrap_or_else(|e| {
-        eprintln!("cannot bind https {}: {e}", config.https_addr);
-        std::process::exit(1);
-    });
+    let https_listener = TcpListener::bind(&config.https_addr)
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("cannot bind https {}: {e}", config.https_addr);
+            std::process::exit(1);
+        });
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
 
     println!("listening.");
@@ -1105,7 +1139,10 @@ mod tests {
         let limiter = Arc::new(ConnLimiter::new(2));
         let g1 = limiter.try_acquire(ip(1)).unwrap();
         let g2 = limiter.try_acquire(ip(1)).unwrap();
-        assert!(limiter.try_acquire(ip(1)).is_none(), "third concurrent conn refused");
+        assert!(
+            limiter.try_acquire(ip(1)).is_none(),
+            "third concurrent conn refused"
+        );
         // A different IP is unaffected.
         assert!(limiter.try_acquire(ip(2)).is_some());
         // Dropping a guard frees the slot.

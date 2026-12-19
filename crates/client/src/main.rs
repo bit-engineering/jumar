@@ -90,20 +90,31 @@ async fn handle_request(
         .find(|r| normalize_hostname(&r.hostname) == normalize_hostname(&hello.hostname))
         .cloned();
     let Some(route) = route else {
-        eprintln!("request for {:?}: no local route, dropping stream", hello.hostname);
+        eprintln!(
+            "request for {:?}: no local route, dropping stream",
+            hello.hostname
+        );
         return;
     };
     match TcpStream::connect(&route.backend).await {
         Ok(mut backend_stream) => {
             if route.proxy_protocol {
-                if let Err(e) = write_proxy_line(&mut backend_stream, &hello.peer, &server_peer).await {
-                    eprintln!("request for {:?}: cannot write PROXY line: {e}", hello.hostname);
+                if let Err(e) =
+                    write_proxy_line(&mut backend_stream, &hello.peer, &server_peer).await
+                {
+                    eprintln!(
+                        "request for {:?}: cannot write PROXY line: {e}",
+                        hello.hostname
+                    );
                     return;
                 }
             }
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut backend_stream).await;
         }
-        Err(e) => eprintln!("request for {:?}: cannot reach backend {}: {e}", hello.hostname, route.backend),
+        Err(e) => eprintln!(
+            "request for {:?}: cannot reach backend {}: {e}",
+            hello.hostname, route.backend
+        ),
     }
 }
 
@@ -139,14 +150,19 @@ fn proxy_line(visitor: &str, server_peer: &str) -> std::io::Result<String> {
     // #32: parse the destination; an empty or unparseable one (e.g.
     // peer_addr() failed) is treated like a family mismatch and gets the
     // same-family placeholder instead of producing a malformed line.
-    let dst = dst_ip.parse::<std::net::IpAddr>().ok().map(|a| a.to_canonical());
+    let dst = dst_ip
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|a| a.to_canonical());
     let (family, dst_ip) = match (src_v6, dst) {
         (false, Some(std::net::IpAddr::V4(d))) => ("TCP4", d.to_string()),
         (true, Some(std::net::IpAddr::V6(d))) => ("TCP6", d.to_string()),
         (false, _) => ("TCP4", "0.0.0.0".to_string()),
         (true, _) => ("TCP6", "::".to_string()),
     };
-    Ok(format!("PROXY {family} {src_ip} {dst_ip} {src_port} {dst_port}\r\n"))
+    Ok(format!(
+        "PROXY {family} {src_ip} {dst_ip} {src_port} {dst_port}\r\n"
+    ))
 }
 
 /// Parse and canonicalize an IP string; unparseable input passes through.
@@ -171,14 +187,17 @@ fn split_host_port(addr: &str) -> (String, String) {
 }
 
 fn tls_connector(ca_cert: &Option<String>) -> Result<tokio_rustls::TlsConnector, String> {
-    let mut roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut roots =
+        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(path) = ca_cert {
         let pem = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
         let certs: Vec<_> = rustls_pemfile::certs(&mut pem.as_bytes())
             .collect::<Result<_, _>>()
             .map_err(|e| format!("cannot parse {path}: {e}"))?;
         for c in certs {
-            roots.add(c).map_err(|e| format!("bad root cert in {path}: {e}"))?;
+            roots
+                .add(c)
+                .map_err(|e| format!("bad root cert in {path}: {e}"))?;
         }
     }
     #[allow(deprecated)]
@@ -229,13 +248,15 @@ async fn run_connection(
             return (false, None);
         }
     };
-    let mut tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, stream)).await {
-        Ok(Ok(t)) => t,
-        _ => {
-            eprintln!("tls handshake with {host}:{port} failed");
-            return (false, None);
-        }
-    };
+    let mut tls =
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, stream)).await
+        {
+            Ok(Ok(t)) => t,
+            _ => {
+                eprintln!("tls handshake with {host}:{port} failed");
+                return (false, None);
+            }
+        };
 
     // Control handshake: HTTP/1.1 Upgrade with Bearer auth and route headers.
     // Protocol v2: stream frames carry the visitor address (StreamHello).
@@ -244,7 +265,10 @@ async fn run_connection(
         config.token, config.client_id
     );
     for r in routes.iter() {
-        request.push_str(&format!("X-Jumar-Route: {}\r\n", normalize_hostname(&r.hostname)));
+        request.push_str(&format!(
+            "X-Jumar-Route: {}\r\n",
+            normalize_hostname(&r.hostname)
+        ));
     }
     request.push_str("\r\n");
     if tls.write_all(request.as_bytes()).await.is_err() {
@@ -315,7 +339,10 @@ async fn run_connection(
             return (false, None);
         }
         Some(400) | Some(403) => {
-            eprintln!("server refused the control connection ({status:?}), rejected: {}", header("x-jumar-rejected").unwrap_or_default());
+            eprintln!(
+                "server refused the control connection ({status:?}), rejected: {}",
+                header("x-jumar-rejected").unwrap_or_default()
+            );
             return (false, None);
         }
         Some(429) | Some(503) => {
@@ -349,14 +376,14 @@ async fn run_connection(
         .peer_addr()
         .map(|a| a.to_string())
         .unwrap_or_default();
-    let mut conn = yamux::Connection::new(io.compat(), yamux::Config::default(), yamux::Mode::Client);
-    loop {
-        match futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await {
-            Some(Ok(stream)) => {
-                tokio::spawn(handle_request(stream.compat(), routes.clone(), server_peer.clone()));
-            }
-            _ => break, // connection closed or failed
-        }
+    let mut conn =
+        yamux::Connection::new(io.compat(), yamux::Config::default(), yamux::Mode::Client);
+    while let Some(Ok(stream)) = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await {
+        tokio::spawn(handle_request(
+            stream.compat(),
+            routes.clone(),
+            server_peer.clone(),
+        ));
     }
     eprintln!("connection to {host}:{port} lost");
     (true, None)
