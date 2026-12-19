@@ -1,0 +1,145 @@
+//! Client config validation (pure function, unit-tested in this file).
+//! Mirrors the server's validate_config: config errors fail fast at
+//! startup with a clear message instead of looping forever at runtime.
+
+use crate::{
+    is_valid_client_label, is_valid_hostname, parse_port, parse_server_addr, ClientConfig,
+};
+
+/// Validate a backend `host:port` address (bracketed IPv6 hosts allowed).
+fn validate_backend(backend: &str) -> Result<(), String> {
+    match backend.rsplit_once(':') {
+        Some((host, port)) => {
+            let host = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host);
+            if host.is_empty() {
+                return Err(format!("invalid backend {backend:?}: empty host"));
+            }
+            parse_port(backend, port)?;
+            Ok(())
+        }
+        None => Err(format!("invalid backend {backend:?}: expected host:port")),
+    }
+}
+
+pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
+    // Strict address parsing: a typo'd port fails here, not after
+    // reconnecting forever.
+    parse_server_addr(&config.server_addr)?;
+    if !is_valid_client_label(&config.client_id) {
+        return Err(format!(
+            "invalid client_id {:?}: must be non-empty and free of control characters",
+            config.client_id
+        ));
+    }
+    if config.token.is_empty() {
+        return Err("auth token must not be empty".to_string());
+    }
+    if config.routes.is_empty() {
+        return Err("at least one [[routes]] entry is required".to_string());
+    }
+    for r in &config.routes {
+        if !is_valid_hostname(&r.hostname) {
+            return Err(format!("invalid route hostname {:?}", r.hostname));
+        }
+        validate_backend(&r.backend)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RouteConfig;
+
+    fn valid() -> ClientConfig {
+        ClientConfig {
+            server_addr: "jumar.example.com".to_string(),
+            client_id: "stack-a".to_string(),
+            token: "0123456789abcdef0123456789abcdef".to_string(),
+            ca_cert: None,
+            routes: vec![RouteConfig {
+                hostname: "app.example.com".to_string(),
+                backend: "127.0.0.1:3000".to_string(),
+                proxy_protocol: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn valid_config_passes() {
+        assert!(validate_client_config(&valid()).is_ok());
+        // Explicit port and bracketed IPv6 backend are fine too.
+        let mut c = valid();
+        c.server_addr = "jumar.example.com:8443".to_string();
+        c.routes[0].backend = "[::1]:3000".to_string();
+        assert!(validate_client_config(&c).is_ok());
+    }
+
+    #[test]
+    fn rejects_bad_server_addr() {
+        for bad in [
+            "jumar.example.com:99999",
+            "jumar.example.com:44m",
+            "jumar.example.com:0",
+            "jumar.example.com:",
+            ":443",
+            "",
+        ] {
+            let mut c = valid();
+            c.server_addr = bad.to_string();
+            assert!(
+                validate_client_config(&c).is_err(),
+                "server_addr {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_empty_client_id_and_token() {
+        let mut c = valid();
+        c.client_id = String::new();
+        assert!(validate_client_config(&c)
+            .unwrap_err()
+            .contains("client_id"));
+
+        let mut c = valid();
+        c.token = String::new();
+        assert!(validate_client_config(&c).unwrap_err().contains("token"));
+    }
+
+    #[test]
+    fn rejects_empty_routes() {
+        let mut c = valid();
+        c.routes.clear();
+        assert!(validate_client_config(&c).unwrap_err().contains("routes"));
+    }
+
+    #[test]
+    fn rejects_invalid_route_hostname() {
+        let mut c = valid();
+        c.routes[0].hostname = "bad host!".to_string();
+        assert!(validate_client_config(&c).unwrap_err().contains("hostname"));
+    }
+
+    #[test]
+    fn rejects_bad_backends() {
+        for bad in [
+            "127.0.0.1",       // no port
+            "127.0.0.1:",      // empty port
+            "127.0.0.1:3000O", // non-numeric port
+            "127.0.0.1:0",     // port zero
+            "127.0.0.1:99999", // out of range
+            ":3000",           // empty host
+        ] {
+            let mut c = valid();
+            c.routes[0].backend = bad.to_string();
+            assert!(
+                validate_client_config(&c).is_err(),
+                "backend {bad:?} must be rejected"
+            );
+        }
+    }
+}

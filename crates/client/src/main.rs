@@ -42,11 +42,9 @@ async fn main() {
         eprintln!("{e}");
         std::process::exit(1);
     });
-    for r in &config.routes {
-        if !jumar_common::is_valid_hostname(&r.hostname) {
-            eprintln!("invalid route hostname {:?}", r.hostname);
-            std::process::exit(1);
-        }
+    if let Err(e) = jumar_common::config::validate_client_config(&config) {
+        eprintln!("invalid config {path}: {e}");
+        std::process::exit(1);
     }
 
     // #34: graceful shutdown on SIGTERM/SIGINT. The client usually runs as

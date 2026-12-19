@@ -6,6 +6,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub mod config;
 pub mod headers;
 pub mod self_update;
 pub mod startup;
@@ -164,13 +165,36 @@ pub fn is_valid_client_label(label: &str) -> bool {
     !label.is_empty() && !label.chars().any(|c| c.is_control())
 }
 
+/// Parse a numeric port string; must be 1-65535. `addr` is the full
+/// address, used for the error message.
+pub(crate) fn parse_port(addr: &str, port: &str) -> Result<u16, String> {
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid address {addr:?}: port must be numeric"));
+    }
+    match port.parse::<u16>() {
+        Ok(0) | Err(_) => Err(format!("invalid address {addr:?}: port must be 1-65535")),
+        Ok(p) => Ok(p),
+    }
+}
+
 /// Split a `host[:port]` server address; the port defaults to 443.
-pub fn parse_server_addr(addr: &str) -> (String, u16) {
+/// Strict: a malformed port is an error, never a silent fallback — a
+/// typo'd port must fail at startup, not connect to the wrong port or
+/// loop on DNS errors forever.
+pub fn parse_server_addr(addr: &str) -> Result<(String, u16), String> {
     match addr.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
-            (host.to_string(), port.parse().unwrap_or(443))
+        Some((host, port)) => {
+            if host.is_empty() {
+                return Err(format!("invalid server_addr {addr:?}: empty host"));
+            }
+            Ok((host.to_string(), parse_port(addr, port)?))
         }
-        _ => (addr.to_string(), 443),
+        None => {
+            if addr.is_empty() {
+                return Err("invalid server_addr: empty address".to_string());
+            }
+            Ok((addr.to_string(), 443))
+        }
     }
 }
 
@@ -410,19 +434,33 @@ mod tests {
     }
 
     #[test]
-    fn server_addr_defaults_to_443() {
+    fn server_addr_parses_and_defaults_to_443() {
         assert_eq!(
-            parse_server_addr("jumar.example.com"),
+            parse_server_addr("jumar.example.com").unwrap(),
             ("jumar.example.com".to_string(), 443)
         );
         assert_eq!(
-            parse_server_addr("jumar.example.com:8443"),
+            parse_server_addr("jumar.example.com:8443").unwrap(),
             ("jumar.example.com".to_string(), 8443)
         );
         assert_eq!(
-            parse_server_addr("127.0.0.1:17100"),
+            parse_server_addr("127.0.0.1:17100").unwrap(),
             ("127.0.0.1".to_string(), 17100)
         );
+    }
+
+    #[test]
+    fn server_addr_rejects_malformed_ports() {
+        for bad in [
+            "jumar.example.com:99999", // out of u16 range — no silent 443 fallback
+            "jumar.example.com:44m",   // non-numeric
+            "jumar.example.com:0",     // port zero
+            "jumar.example.com:",      // empty port
+            ":443",                    // empty host
+            "",                        // empty address
+        ] {
+            assert!(parse_server_addr(bad).is_err(), "{bad:?} must be rejected");
+        }
     }
 
     #[tokio::test]

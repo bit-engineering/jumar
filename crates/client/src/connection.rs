@@ -51,7 +51,14 @@ pub async fn run_connection(
     config: &ClientConfig,
     routes: Arc<Vec<RouteConfig>>,
 ) -> (bool, Option<Duration>) {
-    let (host, port) = parse_server_addr(&config.server_addr);
+    let (host, port) = match parse_server_addr(&config.server_addr) {
+        Ok(hp) => hp,
+        Err(e) => {
+            // Unreachable after startup validation; fail the attempt honestly.
+            eprintln!("{e}");
+            return (false, None);
+        }
+    };
     let stream = match TcpStream::connect((host.as_str(), port)).await {
         Ok(s) => s,
         Err(e) => {
