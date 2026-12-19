@@ -36,6 +36,8 @@ impl SniResolver {
 
 impl ResolvesServerCert for SniResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        // No SNI at all: refuse the handshake (return None) rather than
+        // serve a certificate to a connection that named no host.
         let sni = client_hello.server_name()?;
         let name = normalize_hostname(sni);
         for slot in &self.slots {
@@ -43,7 +45,8 @@ impl ResolvesServerCert for SniResolver {
                 return Some(slot.key.read().unwrap().clone());
             }
         }
-        // No SNI or no matching zone: serve the default (first) certificate.
+        // SNI present but matched no zone: serve the default (first)
+        // certificate.
         self.slots.first().map(|s| s.key.read().unwrap().clone())
     }
 }
