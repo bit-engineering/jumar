@@ -64,6 +64,8 @@ docker run -d --name jumar-client --restart unless-stopped \
   ghcr.io/bit-engineering/jumar/jumar-client:latest /etc/jumar/client.toml
 ```
 
+Compose instead of `docker run`? See [examples/compose.yml](examples/compose.yml) — minimal all-in-one setup with the client config inlined (no mounted file).
+
 Images update by pulling a newer tag. Tags: `vX.Y.Z` and `latest` on
 releases, `main` for edge builds.
 

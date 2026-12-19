@@ -1,0 +1,27 @@
+# Minimal example: configure the jumar client entirely in this file.
+# The client config is inlined below (top-level `configs`) and mounted
+# into the container — no separate config file to maintain, and a backup
+# of this one file restores the whole setup. Replace the placeholder
+# values with your own and keep this file private (it contains the token).
+#
+# The values can also be moved to a .env file next to this one and
+# referenced as ${VAR} — compose interpolates them automatically.
+
+configs:
+  jumar_client:
+    content: |
+      server_addr = "edge.example.com"
+      client_id = "stack-a"
+      token = "change-me-please-use-a-long-random-token"
+      [[routes]]
+      hostname = "app.example.com"
+      backend = "myapp:3000"   # another container on this compose network
+
+services:
+  client:
+    image: ghcr.io/bit-engineering/jumar/jumar-client:latest
+    command: ["/etc/jumar/client.toml"]   # config path = first argument
+    configs:
+      - source: jumar_client
+        target: /etc/jumar/client.toml
+    restart: unless-stopped
