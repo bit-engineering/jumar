@@ -98,7 +98,7 @@ async fn handle_control(
             .iter()
             .find(|r| r.token.as_bytes().ct_eq(t.as_bytes()).unwrap_u8() == 1)
     });
-    if rule.is_none() {
+    let Some(rule) = rule else {
         // #5: count bad-token failures per source IP; over the threshold
         // the response changes from 401 to 429. Valid tokens are unaffected.
         if shared.auth_failures.record(ip) {
@@ -109,8 +109,7 @@ async fn handle_control(
             send_401(&mut tls, "unauthorized").await;
         }
         return;
-    }
-    let rule = rule.unwrap();
+    };
     // Auth succeeded: reset the failure counter for this source IP.
     shared.auth_failures.reset(ip);
     if !is_valid_client_label(client_id) {
