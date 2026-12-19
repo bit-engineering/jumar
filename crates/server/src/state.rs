@@ -43,6 +43,10 @@ pub type OpenRequest = oneshot::Sender<std::io::Result<yamux::Stream>>;
 /// A live control connection (one per authenticated client_id; last wins).
 pub struct ConnHandle {
     pub shutdown: Arc<Notify>,
+    /// Request-stream budget of this connection — the same semaphore its
+    /// ClientDest clones hand to edge tasks. Used to detect when the
+    /// connection's in-flight streams have drained after eviction (#6).
+    pub streams: Arc<Semaphore>,
 }
 
 pub struct Shared {

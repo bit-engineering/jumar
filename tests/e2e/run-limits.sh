@@ -150,6 +150,23 @@ done
     && ok "connection rate limit: $g404 served (404), $gdrop dropped at accept" \
     || bad "connection rate limit: 404=$g404 dropped=$gdrop"
 
+# H. Soft-drain on re-registration (#6): an in-flight request on the old
+# connection must finish undisturbed when the same label re-registers.
+# Without the drain the evicted connection is killed instantly and the
+# in-flight request dies mid-response.
+rm -f /tmp/jumar-drain.out
+curl -s --max-time 20 --cacert "$CA" --resolve "slow.apps.jumar.test:$LIM:127.0.0.1" \
+    -o /tmp/jumar-drain.out "https://slow.apps.jumar.test:$LIM/" &
+drain_pid=$!
+sleep 2 # let the request open its stream on the old connection
+h1=$(handshake $LIM edge-limits.jumar.test e2e-secret-a-0123456789abcdef0123456789 stack-limits 'X-Jumar-Route: slow.apps.jumar.test\r\n')
+case "$h1" in *101*) ok "same-label re-registration accepted (101)";; *) bad "re-registration: $h1";; esac
+wait $drain_pid
+[ "$(cat /tmp/jumar-drain.out 2>/dev/null)" = "slow ok" ] \
+    && ok "soft-drain: in-flight request on the evicted connection finished undisturbed" \
+    || bad "soft-drain: in-flight request disturbed: '$(cat /tmp/jumar-drain.out 2>/dev/null)'"
+rm -f /tmp/jumar-drain.out
+
 echo
 echo "== result: $PASS passed, $FAIL failed =="
 [ $FAIL -eq 0 ]

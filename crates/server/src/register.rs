@@ -137,8 +137,13 @@ mod tests {
     use tokio::sync::{mpsc, Semaphore};
 
     fn handle() -> ConnHandle {
+        conn(Arc::new(Notify::new()))
+    }
+
+    fn conn(shutdown: Arc<Notify>) -> ConnHandle {
         ConnHandle {
-            shutdown: Arc::new(Notify::new()),
+            shutdown,
+            streams: Arc::new(Semaphore::new(4)),
         }
     }
 
@@ -263,12 +268,7 @@ mod tests {
         let mut conns = HashMap::new();
         let mut routes = HashMap::new();
         let old_shutdown = Arc::new(Notify::new());
-        conns.insert(
-            "stack-a".to_string(),
-            ConnHandle {
-                shutdown: old_shutdown.clone(),
-            },
-        );
+        conns.insert("stack-a".to_string(), conn(old_shutdown.clone()));
         routes.insert("old.example.com".to_string(), seeded_route(Some("stack-a")));
 
         let new_shutdown = Arc::new(Notify::new());
@@ -278,9 +278,7 @@ mod tests {
             &grants(),
             "stack-a",
             &["new.example.com"],
-            ConnHandle {
-                shutdown: new_shutdown.clone(),
-            },
+            conn(new_shutdown.clone()),
             dest(),
         );
 
@@ -305,12 +303,7 @@ mod tests {
         let mut conns = HashMap::new();
         let mut routes = HashMap::new();
         let old_shutdown = Arc::new(Notify::new());
-        conns.insert(
-            "stack-a".to_string(),
-            ConnHandle {
-                shutdown: old_shutdown.clone(),
-            },
-        );
+        conns.insert("stack-a".to_string(), conn(old_shutdown.clone()));
         routes.insert("app.example.com".to_string(), seeded_route(Some("stack-a")));
 
         let reg = register(
@@ -384,12 +377,7 @@ mod tests {
         let mut conns = HashMap::new();
         let mut routes = HashMap::new();
         let shutdown = Arc::new(Notify::new());
-        conns.insert(
-            "stack-a".to_string(),
-            ConnHandle {
-                shutdown: shutdown.clone(),
-            },
-        );
+        conns.insert("stack-a".to_string(), conn(shutdown.clone()));
         routes.insert("app.example.com".to_string(), seeded_route(Some("stack-a")));
 
         assert!(unregister_if_current(

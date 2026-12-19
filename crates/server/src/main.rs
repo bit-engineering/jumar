@@ -19,7 +19,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
@@ -143,6 +143,7 @@ async fn handle_control(
             &routes,
             ConnHandle {
                 shutdown: shutdown.clone(),
+                streams: streams.clone(),
             },
             ClientDest {
                 open: out_tx.clone(),
@@ -151,12 +152,10 @@ async fn handle_control(
             },
         )
     };
-    // #23: notify_one stores a permit when no one is waiting, so the
-    // shutdown signal cannot be lost between the driver's select
-    // iterations (notify_waiters could be). Notify after releasing the
-    // locks.
     if let Some(old) = registration.evicted {
-        old.shutdown.notify_one();
+        // #6: soft-drain — new requests already route to the new
+        // connection; let the old one's in-flight streams finish first.
+        spawn_drain(old, shared.limits.max_streams_per_client);
     }
     let accepted = registration.accepted;
     let rejected = registration.rejected;
@@ -282,6 +281,30 @@ async fn drive_control(
             }
         }
     }
+}
+
+/// Grace backstop for soft-drain (#6): a stuck in-flight stream must not
+/// hold an evicted connection forever.
+const DRAIN_GRACE: Duration = Duration::from_secs(60);
+
+/// Shut down an evicted connection once its in-flight request streams have
+/// finished (#6): waits until all stream permits are returned (zero
+/// in-flight) or the grace backstop hits, then signals shutdown. Runs in
+/// its own task so the new connection's handshake is never delayed.
+fn spawn_drain(old: ConnHandle, max_streams: usize) {
+    tokio::spawn(async move {
+        let deadline = Instant::now() + DRAIN_GRACE;
+        loop {
+            if old.streams.available_permits() >= max_streams || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // #23: notify_one stores a permit when no one is waiting, so the
+        // shutdown signal cannot be lost between the driver's select
+        // iterations (notify_waiters could be).
+        old.shutdown.notify_one();
+    });
 }
 
 // ---------------------------------------------------------------------------
