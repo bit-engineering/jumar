@@ -601,8 +601,24 @@ async fn handle_control(
         // one without routes (400) must not disturb the current owner —
         // otherwise any valid token could DoS any client by name.
         if !accepted.is_empty() {
-            // Last connection wins per owner: drop the previous connection
-            // and its routes (owner None = control route never matches).
+            // ── LAST ONE WINS — this is by design, not a bug ────────────
+            // Route ownership is the client-chosen X-Jumar-Client label,
+            // NOT the token. A new connection with the same label replaces
+            // the previous connection and ALL of its routes. This is what
+            // makes reconnects and route changes work with zero server-side
+            // configuration: a stack simply dials again with its label and
+            // its (possibly new) route set.
+            //
+            // Accepted tradeoff (documented in docs/THREAT-MODEL.md): any
+            // token that can register at least one hostname can evict ANY
+            // label by naming it — eviction removes all of that label's
+            // routes, including ones the attacker's token does not grant.
+            // Tokens are therefore trusted operators, not isolated
+            // principals. Binding ownership to (auth rule, label) would
+            // isolate tokens from each other; deliberately not done (KISS).
+            // A handshake that accepts no route never evicts (#14).
+            // Drop the previous connection and its routes (owner None =
+            // the internal control route never matches an external label).
             if let Some(old) = conns.remove(&client_id) {
                 // #23: notify_one stores a permit when no one is waiting,
                 // so the shutdown signal cannot be lost between the
