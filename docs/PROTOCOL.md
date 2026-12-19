@@ -120,8 +120,14 @@ incoming XFF by default; verified by an e2e spoof test).
 
 - Ownership is bound to the client-chosen `X-Jumar-Client` label (any non-empty
   value; the header is required): a new connection with the same label
-  replaces that label's routes (last wins per owner); a different label
-  registering an owned host gets `conflict`.
+  replaces that label's connection and **all** of its routes — **last one
+  wins, by design**. This is what allows reconnects and route changes with
+  zero server reconfiguration. Note the consequence: ownership is *not*
+  bound to the token, so any token that can register at least one hostname
+  can evict any label by naming it (a handshake that accepts no route never
+  evicts, #14). Tokens are trusted operators; see
+  [THREAT-MODEL.md](THREAT-MODEL.md). A different label registering an
+  owned host gets `conflict`.
 - Server restart: routing table is empty except the control entry; clients
   reconnect with backoff and re-register.
 - Graceful re-registration (soft-drain of the old connection) is tracked

@@ -44,9 +44,13 @@ are accepted design decisions (so they are not re-reported as findings).
   impossible at the edge — it is the stack's reverse proxy job.
 - **Route ownership is last-wins per client-chosen label.**
   `X-Jumar-Client` is an ownership label for reconnects, not an
-  identity bound to the token. Any token holder can take over a label
-  whose routes their token grants; a rejected handshake never evicts
-  (#14). Choose labels carefully; treat tokens as trusted operators.
+  identity bound to the token. **Any token that can register at least
+  one hostname can evict ANY label by naming it** — eviction removes
+  all of that label's routes, including ones the attacker's token does
+  not grant. A handshake that accepts no route never evicts (#14).
+  Tokens are trusted operators, not isolated principals; choose labels
+  carefully. Binding ownership to (auth rule, label) would isolate
+  tokens from each other but is deliberately not implemented (KISS).
 - **Per-IP limits key on the full address** — an IPv6 host can rotate
   addresses within its /64 (#20 tracks keying by prefix).
 - **Per-IP tracker maps clear beyond 10k entries** — a deliberate
