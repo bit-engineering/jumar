@@ -7,6 +7,7 @@
 //! and the request is forwarded raw over that client's yamux connection.
 
 mod acme;
+mod config;
 mod limits;
 mod tls;
 
@@ -19,10 +20,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Mutex, Notify, Semaphore};
 
+use config::validate_config;
 use jumar_common::{
-    host_from_header, host_matches, is_authorized, is_valid_client_label, is_valid_hostname,
-    normalize_hostname, validate_pattern, write_frame, AuthRule, LimitsConfig, ServerConfig,
-    StreamHello, CONTROL_PROTOCOL_V1, CONTROL_PROTOCOL_V2,
+    host_from_header, is_authorized, is_valid_client_label, is_valid_hostname, normalize_hostname,
+    write_frame, AuthRule, LimitsConfig, ServerConfig, StreamHello, CONTROL_PROTOCOL_V1,
+    CONTROL_PROTOCOL_V2,
 };
 use limits::{ConnLimiter, FailureTracker, RateLimiter};
 use subtle::ConstantTimeEq;
@@ -83,102 +85,6 @@ struct Shared {
     conn_rate: RateLimiter,
     control_rate: RateLimiter,
     auth_failures: FailureTracker,
-}
-
-// ---------------------------------------------------------------------------
-// Config validation
-// ---------------------------------------------------------------------------
-
-fn validate_config(config: &ServerConfig) -> Result<(), String> {
-    if config.certificates.is_empty() {
-        return Err("at least one [[certificates]] entry is required".into());
-    }
-    let mut zones = std::collections::HashSet::new();
-    for c in &config.certificates {
-        validate_pattern(&c.zone)?;
-        // With single-level wildcard semantics, two distinct zones can only
-        // overlap by being identical — reject duplicate zones (SNI picks
-        // the first match, so duplicates would silently shadow).
-        if !zones.insert(normalize_hostname(&c.zone)) {
-            return Err(format!("duplicate certificate zone {:?}", c.zone));
-        }
-    }
-    let control = normalize_hostname(&config.control_hostname);
-    if !is_valid_hostname(&control) {
-        return Err(format!(
-            "invalid control_hostname {:?}",
-            config.control_hostname
-        ));
-    }
-    if !config
-        .certificates
-        .iter()
-        .any(|c| host_matches(&c.zone, &control))
-    {
-        return Err(format!(
-            "control_hostname {control:?} is not covered by any certificate zone"
-        ));
-    }
-    let mut by_token: HashMap<&str, &Vec<String>> = HashMap::new();
-    for rule in &config.auth {
-        if rule.token.is_empty() {
-            return Err("auth rule with empty token".into());
-        }
-        // #31: short tokens are brute-forceable within the rate limits.
-        if rule.token.len() < 32 {
-            return Err(format!(
-                "auth rule token too short ({} chars, minimum 32)",
-                rule.token.len()
-            ));
-        }
-        if rule.allowed_hostnames.is_empty() {
-            return Err("auth rule with no allowed_hostnames".into());
-        }
-        for p in &rule.allowed_hostnames {
-            validate_pattern(p)?;
-        }
-        // The same token may be shared by several clients, but only with
-        // identical grants.
-        match by_token.get(rule.token.as_str()) {
-            Some(existing) if *existing != &rule.allowed_hostnames => {
-                return Err("token used with different allowed_hostnames".to_string());
-            }
-            Some(_) => {}
-            None => {
-                by_token.insert(&rule.token, &rule.allowed_hostnames);
-            }
-        }
-    }
-    // Limits of zero would lock the edge down completely — reject them as
-    // config errors instead of silently bricking the server.
-    let l = &config.limits;
-    for (name, v) in [
-        ("header_timeout_secs", l.header_timeout_secs),
-        ("tls_handshake_timeout_secs", l.tls_handshake_timeout_secs),
-        ("auth_fail_window_secs", l.auth_fail_window_secs),
-    ] {
-        if v == 0 {
-            return Err(format!("limits.{name} must be > 0"));
-        }
-    }
-    for (name, v) in [
-        ("max_connections_per_ip", l.max_connections_per_ip),
-        ("max_streams_per_client", l.max_streams_per_client),
-    ] {
-        if v == 0 {
-            return Err(format!("limits.{name} must be > 0"));
-        }
-    }
-    for (name, v) in [
-        ("control_rate_per_min", l.control_rate_per_min),
-        ("conn_rate_per_sec", l.conn_rate_per_sec),
-        ("auth_fail_threshold", l.auth_fail_threshold),
-    ] {
-        if v == 0 {
-            return Err(format!("limits.{name} must be > 0"));
-        }
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

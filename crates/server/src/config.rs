@@ -1,0 +1,186 @@
+//! Server config validation (pure function, unit-tested in this file).
+
+use std::collections::HashMap;
+
+use jumar_common::{
+    host_matches, is_valid_hostname, normalize_hostname, validate_pattern, ServerConfig,
+};
+
+// ---------------------------------------------------------------------------
+// Config validation
+// ---------------------------------------------------------------------------
+
+pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
+    if config.certificates.is_empty() {
+        return Err("at least one [[certificates]] entry is required".into());
+    }
+    let mut zones = std::collections::HashSet::new();
+    for c in &config.certificates {
+        validate_pattern(&c.zone)?;
+        // With single-level wildcard semantics, two distinct zones can only
+        // overlap by being identical — reject duplicate zones (SNI picks
+        // the first match, so duplicates would silently shadow).
+        if !zones.insert(normalize_hostname(&c.zone)) {
+            return Err(format!("duplicate certificate zone {:?}", c.zone));
+        }
+    }
+    let control = normalize_hostname(&config.control_hostname);
+    if !is_valid_hostname(&control) {
+        return Err(format!(
+            "invalid control_hostname {:?}",
+            config.control_hostname
+        ));
+    }
+    if !config
+        .certificates
+        .iter()
+        .any(|c| host_matches(&c.zone, &control))
+    {
+        return Err(format!(
+            "control_hostname {control:?} is not covered by any certificate zone"
+        ));
+    }
+    let mut by_token: HashMap<&str, &Vec<String>> = HashMap::new();
+    for rule in &config.auth {
+        if rule.token.is_empty() {
+            return Err("auth rule with empty token".into());
+        }
+        // #31: short tokens are brute-forceable within the rate limits.
+        if rule.token.len() < 32 {
+            return Err(format!(
+                "auth rule token too short ({} chars, minimum 32)",
+                rule.token.len()
+            ));
+        }
+        if rule.allowed_hostnames.is_empty() {
+            return Err("auth rule with no allowed_hostnames".into());
+        }
+        for p in &rule.allowed_hostnames {
+            validate_pattern(p)?;
+        }
+        // The same token may be shared by several clients, but only with
+        // identical grants.
+        match by_token.get(rule.token.as_str()) {
+            Some(existing) if *existing != &rule.allowed_hostnames => {
+                return Err("token used with different allowed_hostnames".to_string());
+            }
+            Some(_) => {}
+            None => {
+                by_token.insert(&rule.token, &rule.allowed_hostnames);
+            }
+        }
+    }
+    // Limits of zero would lock the edge down completely — reject them as
+    // config errors instead of silently bricking the server.
+    let l = &config.limits;
+    for (name, v) in [
+        ("header_timeout_secs", l.header_timeout_secs),
+        ("tls_handshake_timeout_secs", l.tls_handshake_timeout_secs),
+        ("auth_fail_window_secs", l.auth_fail_window_secs),
+    ] {
+        if v == 0 {
+            return Err(format!("limits.{name} must be > 0"));
+        }
+    }
+    for (name, v) in [
+        ("max_connections_per_ip", l.max_connections_per_ip),
+        ("max_streams_per_client", l.max_streams_per_client),
+    ] {
+        if v == 0 {
+            return Err(format!("limits.{name} must be > 0"));
+        }
+    }
+    for (name, v) in [
+        ("control_rate_per_min", l.control_rate_per_min),
+        ("conn_rate_per_sec", l.conn_rate_per_sec),
+        ("auth_fail_threshold", l.auth_fail_threshold),
+    ] {
+        if v == 0 {
+            return Err(format!("limits.{name} must be > 0"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALID: &str = r#"
+https_addr = "0.0.0.0:443"
+control_hostname = "jumar.example.com"
+
+[[certificates]]
+zone = "*.example.com"
+cert_file = "cert.pem"
+key_file = "key.pem"
+
+[[auth]]
+token = "0123456789abcdef0123456789abcdef"
+allowed_hostnames = ["*.example.com"]
+"#;
+
+    fn check(toml: &str) -> Result<(), String> {
+        validate_config(&toml::from_str(toml).unwrap())
+    }
+
+    #[test]
+    fn valid_config_passes() {
+        assert!(check(VALID).is_ok());
+        assert!(check(&format!("{VALID}\n[limits]\nheader_timeout_secs = 5\n")).is_ok());
+    }
+
+    #[test]
+    fn requires_at_least_one_certificate() {
+        // `certificates` is a required TOML field, so clear it after parsing.
+        let mut cfg: ServerConfig = toml::from_str(VALID).unwrap();
+        cfg.certificates.clear();
+        assert!(validate_config(&cfg).unwrap_err().contains("certificates"));
+    }
+
+    #[test]
+    fn rejects_duplicate_zones() {
+        let toml = format!("{VALID}\n[[certificates]]\nzone = \"*.example.com\"\ncert_file = \"a\"\nkey_file = \"b\"\n");
+        assert!(check(&toml).unwrap_err().contains("duplicate"));
+    }
+
+    #[test]
+    fn rejects_invalid_zone_pattern() {
+        let toml = VALID.replace("zone = \"*.example.com\"", "zone = \"*.*.example.com\"");
+        assert!(check(&toml).is_err());
+    }
+
+    #[test]
+    fn control_hostname_must_be_covered_by_a_zone() {
+        let toml = VALID.replace("jumar.example.com", "jumar.other.com");
+        assert!(check(&toml).unwrap_err().contains("not covered"));
+    }
+
+    #[test]
+    fn rejects_short_and_empty_tokens() {
+        let short = VALID.replace("0123456789abcdef0123456789abcdef", "short");
+        assert!(check(&short).unwrap_err().contains("too short"));
+        let empty = VALID.replace("0123456789abcdef0123456789abcdef", "");
+        assert!(check(&empty).unwrap_err().contains("empty token"));
+    }
+
+    #[test]
+    fn same_token_requires_identical_grants() {
+        let different = format!(
+            "{VALID}\n[[auth]]\ntoken = \"0123456789abcdef0123456789abcdef\"\nallowed_hostnames = [\"other.example.com\"]\n"
+        );
+        assert!(check(&different)
+            .unwrap_err()
+            .contains("different allowed_hostnames"));
+        let same = format!(
+            "{VALID}\n[[auth]]\ntoken = \"0123456789abcdef0123456789abcdef\"\nallowed_hostnames = [\"*.example.com\"]\n"
+        );
+        assert!(check(&same).is_ok());
+    }
+
+    #[test]
+    fn rejects_zero_limits() {
+        let toml = format!("{VALID}\n[limits]\nmax_connections_per_ip = 0\n");
+        assert!(check(&toml).unwrap_err().contains("must be > 0"));
+    }
+}
