@@ -6,6 +6,7 @@
 //! binary installs only.
 
 use std::io::Read;
+use std::time::Duration;
 
 use sha2::Digest;
 
@@ -55,11 +56,7 @@ pub fn self_update(binary: &str) -> Result<UpdateOutcome, String> {
     let latest = tag.strip_prefix('v').unwrap_or(tag);
     // Only upgrade, never downgrade (a build from main may be ahead of
     // the last tag).
-    let newer = match (version_tuple(latest), version_tuple(VERSION)) {
-        (Some(l), Some(c)) => l > c,
-        _ => latest != VERSION,
-    };
-    if !newer {
+    if !is_newer(latest, VERSION) {
         return Ok(UpdateOutcome::AlreadyLatest);
     }
 
@@ -120,13 +117,33 @@ fn version_tuple(v: &str) -> Option<(u64, u64, u64)> {
     ))
 }
 
+/// Is `latest` newer than the running `current`? Only clean x.y.z
+/// versions compare; anything unparseable on either side (pre-release
+/// tags like v0.2.0-rc1, dev-build versions) is never "newer" — the old
+/// string-compare fallback could install an rc over a stable release or
+/// downgrade a dev build.
+fn is_newer(latest: &str, current: &str) -> bool {
+    match (version_tuple(latest), version_tuple(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
 fn get_json(url: &str) -> Result<serde_json::Value, String> {
     let bytes = download(url)?;
     serde_json::from_slice(&bytes).map_err(|e| format!("cannot parse {url}: {e}"))
 }
 
 fn download(url: &str) -> Result<Vec<u8>, String> {
-    let mut response = ureq::get(url)
+    // Explicit end-to-end timeout (DNS lookup to finished body read): a
+    // hung connection or slow-drip server must fail, not hang
+    // --self-update indefinitely. Generous enough for the 128 MiB cap.
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(120)))
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let mut response = agent
+        .get(url)
         .header("User-Agent", concat!("jumar/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| format!("GET {url}: {e}"))?;
@@ -154,6 +171,20 @@ mod tests {
         assert_eq!(version_tuple("1.10.3"), Some((1, 10, 3)));
         assert_eq!(version_tuple("gc"), None);
         assert_eq!(version_tuple("1.2"), None);
+    }
+
+    #[test]
+    fn is_newer_compares_clean_versions_only() {
+        assert!(is_newer("0.3.0", "0.2.0"));
+        assert!(is_newer("v0.3.0", "0.2.0"));
+        assert!(!is_newer("0.2.0", "0.2.0")); // same — no update
+        assert!(!is_newer("0.2.0", "0.3.0")); // never downgrade
+                                              // Pre-release tags never auto-install over a stable release.
+        assert!(!is_newer("0.2.0-rc1", "0.2.0"));
+        assert!(!is_newer("v0.3.0-rc1", "0.2.0"));
+        // Unparseable current (dev build): fail closed, no downgrade.
+        assert!(!is_newer("0.2.0", "0.3.0-dev"));
+        assert!(!is_newer("gc", "0.2.0"));
     }
 
     #[test]
