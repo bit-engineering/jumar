@@ -2,7 +2,7 @@
 //! token-bucket rate limits, and auth-failure tracking.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -10,8 +10,28 @@ use std::time::{Duration, Instant};
 
 /// Upper bound for per-IP tracker maps (rate buckets, failure windows) so a
 /// botnet cannot grow memory without bound. Cleared wholesale when exceeded:
-/// a brief, one-time reset of limits is acceptable at that scale.
+/// a brief, one-time reset of limits is acceptable at that scale. With /64
+/// keying (#20) reaching this needs 10k distinct /64 networks, not 10k
+/// addresses.
 const MAX_TRACKED_IPS: usize = 10_000;
+
+/// Limiter key for a source address (#20): canonicalize FIRST (IPv4-mapped
+/// IPv6 ::ffff:a.b.c.d → a.b.c.d, so IPv4 visitors on a dual-stack listener
+/// do not all collapse into one bucket), then key IPv6 by /64 network — a
+/// host normally controls a whole /64, so keying by full address lets one
+/// attacker rotate source addresses to bypass every per-IP limit. Done
+/// inside the limiters so no call site can forget it; logs keep the real
+/// address.
+fn limit_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            IpAddr::V6(Ipv6Addr::from(octets))
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Edge limiters (issues #13, #3, #5)
@@ -38,6 +58,7 @@ impl ConnLimiter {
     }
 
     pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
+        let ip = limit_key(ip);
         let mut counts = self.counts.lock();
         let c = counts.entry(ip).or_insert(0);
         if *c >= self.max {
@@ -87,6 +108,7 @@ impl RateLimiter {
     }
 
     pub fn allow(&self, ip: IpAddr) -> bool {
+        let ip = limit_key(ip);
         let mut buckets = self.buckets.lock();
         if buckets.len() > MAX_TRACKED_IPS {
             buckets.clear();
@@ -133,6 +155,7 @@ impl FailureTracker {
 
     /// Record a failure; returns true when the IP is over the threshold.
     pub fn record(&self, ip: IpAddr) -> bool {
+        let ip = limit_key(ip);
         let mut inner = self.inner.lock();
         if inner.len() > MAX_TRACKED_IPS {
             inner.clear();
@@ -150,7 +173,7 @@ impl FailureTracker {
     }
 
     pub fn reset(&self, ip: IpAddr) {
-        self.inner.lock().remove(&ip);
+        self.inner.lock().remove(&limit_key(ip));
     }
 }
 
@@ -237,5 +260,76 @@ mod tests {
         assert!(tracker.record(ip(1)));
         std::thread::sleep(Duration::from_millis(60));
         assert!(!tracker.record(ip(1)), "window expired -> counter reset");
+    }
+
+    fn v6(last: u8) -> IpAddr {
+        // 2001:db8::xx — same /64 for all values of `last`.
+        IpAddr::from([
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last,
+        ])
+    }
+
+    #[test]
+    fn limit_key_canonicalizes_then_masks_to_64() {
+        // IPv4 passes through unchanged.
+        assert_eq!(limit_key(ip(7)), ip(7));
+        // IPv4-mapped IPv6 canonicalizes to plain IPv4 FIRST — without this
+        // step every IPv4 visitor on a dual-stack listener would collapse
+        // into the single ::/64 bucket.
+        let mapped: IpAddr = "::ffff:10.0.0.7".parse().unwrap();
+        assert_eq!(limit_key(mapped), ip(7));
+        // IPv6 addresses within one /64 share a key...
+        assert_eq!(limit_key(v6(1)), limit_key(v6(200)));
+        assert_eq!(limit_key(v6(1)), "2001:db8::".parse::<IpAddr>().unwrap());
+        // ...but different /64s do not.
+        let other: IpAddr = "2001:db9::1".parse().unwrap();
+        assert_ne!(limit_key(v6(1)), limit_key(other));
+    }
+
+    #[test]
+    fn ipv6_rotation_within_64_shares_one_bucket() {
+        // #20: rotating source addresses inside a /64 must not bypass limits.
+        let limiter = Arc::new(ConnLimiter::new(1));
+        let _g = limiter.try_acquire(v6(1)).unwrap();
+        assert!(
+            limiter.try_acquire(v6(2)).is_none(),
+            "second address in the same /64 must share the connection slot"
+        );
+
+        let rate = RateLimiter::new(0.1); // burst 5
+        for i in 0..5 {
+            assert!(rate.allow(v6(i)), "burst token {i} should be available");
+        }
+        assert!(
+            !rate.allow(v6(99)),
+            "rotated address in the same /64 must be throttled"
+        );
+
+        let tracker = FailureTracker::new(2, Duration::from_secs(60));
+        assert!(!tracker.record(v6(1)));
+        assert!(!tracker.record(v6(2)));
+        assert!(
+            tracker.record(v6(3)),
+            "failures from rotated addresses in one /64 accumulate"
+        );
+    }
+
+    #[test]
+    fn mapped_ipv4_visitors_do_not_collapse_into_one_bucket() {
+        // The #20 trap: without canonicalizing first, ::ffff:a.b.c.d and
+        // ::ffff:e.f.g.h would both mask to ::/64 and share every limit.
+        let limiter = Arc::new(ConnLimiter::new(1));
+        let a: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        let b: IpAddr = "::ffff:10.0.0.2".parse().unwrap();
+        let _ga = limiter.try_acquire(a).unwrap();
+        assert!(
+            limiter.try_acquire(b).is_some(),
+            "different IPv4 visitors must keep separate slots"
+        );
+        // ...and a mapped address shares its plain-IPv4 bucket.
+        assert!(
+            limiter.try_acquire(ip(1)).is_none(),
+            "::ffff:10.0.0.1 and 10.0.0.1 are the same visitor"
+        );
     }
 }

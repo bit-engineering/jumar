@@ -30,7 +30,9 @@ are accepted design decisions (so they are not re-reported as findings).
   the stack, where the reverse proxy must overwrite (not append) any
   visitor-supplied `X-Forwarded-For`.
 - Edge limits: header/TLS-handshake deadlines (slowloris), per-IP
-  connection and rate limits, per-client stream limit, auth-failure
+  connection and rate limits (IPv6 sources keyed by /64 network, #20;
+  addresses canonicalized first so IPv4 visitors on dual-stack listeners
+  keep separate buckets), per-client stream limit, auth-failure
   throttling (401 → 429; a successful auth resets the counter so
   legitimate clients behind the same IP are never locked out).
 - ACME cache writes are atomic (tmp + rename), key/account files 0600,
@@ -51,10 +53,9 @@ are accepted design decisions (so they are not re-reported as findings).
   Tokens are trusted operators, not isolated principals; choose labels
   carefully. Binding ownership to (auth rule, label) would isolate
   tokens from each other but is deliberately not implemented (KISS).
-- **Per-IP limits key on the full address** — an IPv6 host can rotate
-  addresses within its /64 (#20 tracks keying by prefix).
 - **Per-IP tracker maps clear beyond 10k entries** — a deliberate
-  bounded-memory tradeoff.
+  bounded-memory tradeoff; with /64 keying (#20) reaching it needs 10k
+  distinct /64 networks, not 10k addresses.
 - **No idle timeout on piped connections by default** — long-lived
   streams (WebSockets, downloads) are legitimate (#22 tracks an opt-in).
 - **Tokens are plaintext in the TOML** (the server must compare them);
