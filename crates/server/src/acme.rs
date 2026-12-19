@@ -14,8 +14,8 @@ use instant_acme::{
     RetryPolicy,
 };
 use jumar_common::AcmeConfig;
+use parking_lot::RwLock;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-use std::sync::RwLock;
 
 const DNS_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
 /// Renew at the later of: 30 days before expiry, or after 2/3 of the lifetime.
@@ -343,7 +343,7 @@ pub fn spawn_renewal(
             match load_or_issue(&cfg, &zone).await {
                 Ok((certs, key)) => match certified_key(certs.clone(), key) {
                     Ok(ck) => {
-                        *slot.write().unwrap() = ck;
+                        *slot.write() = ck;
                         fail_backoff = Duration::from_secs(60);
                         let delay = certs
                             .first()

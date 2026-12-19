@@ -1,6 +1,8 @@
 //! TLS: certificate slots, SNI-based selection, and config building.
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+
+use parking_lot::RwLock;
 
 use jumar_common::{host_matches, normalize_hostname, validate_pattern, ServerConfig};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
@@ -42,12 +44,12 @@ impl ResolvesServerCert for SniResolver {
         let name = normalize_hostname(sni);
         for slot in &self.slots {
             if host_matches(&slot.zone, &name) {
-                return Some(slot.key.read().unwrap().clone());
+                return Some(slot.key.read().clone());
             }
         }
         // SNI present but matched no zone: serve the default (first)
         // certificate.
-        self.slots.first().map(|s| s.key.read().unwrap().clone())
+        self.slots.first().map(|s| s.key.read().clone())
     }
 }
 

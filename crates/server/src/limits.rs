@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+
+use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
 /// Upper bound for per-IP tracker maps (rate buckets, failure windows) so a
@@ -19,7 +21,7 @@ const MAX_TRACKED_IPS: usize = 10_000;
 /// so a connection slot is held for exactly the connection's lifetime.
 pub struct ConnLimiter {
     max: usize,
-    counts: std::sync::Mutex<HashMap<IpAddr, usize>>,
+    counts: Mutex<HashMap<IpAddr, usize>>,
 }
 
 pub struct ConnGuard {
@@ -31,12 +33,12 @@ impl ConnLimiter {
     pub fn new(max: usize) -> Self {
         Self {
             max,
-            counts: std::sync::Mutex::new(HashMap::new()),
+            counts: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
-        let mut counts = self.counts.lock().unwrap();
+        let mut counts = self.counts.lock();
         let c = counts.entry(ip).or_insert(0);
         if *c >= self.max {
             return None;
@@ -51,7 +53,7 @@ impl ConnLimiter {
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        let mut counts = self.limiter.counts.lock().unwrap();
+        let mut counts = self.limiter.counts.lock();
         if let Some(c) = counts.get_mut(&self.ip) {
             *c -= 1;
             if *c == 0 {
@@ -67,7 +69,7 @@ impl Drop for ConnGuard {
 pub struct RateLimiter {
     rate_per_sec: f64,
     burst: f64,
-    buckets: std::sync::Mutex<HashMap<IpAddr, Bucket>>,
+    buckets: Mutex<HashMap<IpAddr, Bucket>>,
 }
 
 struct Bucket {
@@ -80,12 +82,12 @@ impl RateLimiter {
         Self {
             rate_per_sec,
             burst: (rate_per_sec * 10.0).max(5.0),
-            buckets: std::sync::Mutex::new(HashMap::new()),
+            buckets: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn allow(&self, ip: IpAddr) -> bool {
-        let mut buckets = self.buckets.lock().unwrap();
+        let mut buckets = self.buckets.lock();
         if buckets.len() > MAX_TRACKED_IPS {
             buckets.clear();
         }
@@ -112,7 +114,7 @@ impl RateLimiter {
 pub struct FailureTracker {
     threshold: u32,
     window: Duration,
-    inner: std::sync::Mutex<HashMap<IpAddr, FailWindow>>,
+    inner: Mutex<HashMap<IpAddr, FailWindow>>,
 }
 
 struct FailWindow {
@@ -125,13 +127,13 @@ impl FailureTracker {
         Self {
             threshold,
             window,
-            inner: std::sync::Mutex::new(HashMap::new()),
+            inner: Mutex::new(HashMap::new()),
         }
     }
 
     /// Record a failure; returns true when the IP is over the threshold.
     pub fn record(&self, ip: IpAddr) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         if inner.len() > MAX_TRACKED_IPS {
             inner.clear();
         }
@@ -148,7 +150,7 @@ impl FailureTracker {
     }
 
     pub fn reset(&self, ip: IpAddr) {
-        self.inner.lock().unwrap().remove(&ip);
+        self.inner.lock().remove(&ip);
     }
 }
 
@@ -186,7 +188,7 @@ mod tests {
         let limiter = Arc::new(ConnLimiter::new(1));
         let g = limiter.try_acquire(ip(1)).unwrap();
         drop(g);
-        assert!(limiter.counts.lock().unwrap().is_empty());
+        assert!(limiter.counts.lock().is_empty());
     }
 
     #[test]

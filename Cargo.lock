@@ -691,6 +691,7 @@ dependencies = [
  "httparse",
  "instant-acme",
  "jumar-common",
+ "parking_lot",
  "rcgen",
  "rustls",
  "rustls-pki-types",
