@@ -1,0 +1,5 @@
+# Image build context is only the staged binaries in out/ (see
+# Dockerfile and .github/workflows/release.yml). Everything else —
+# sources, target/, .git — stays out of the context.
+*
+!out

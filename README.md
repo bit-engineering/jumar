@@ -47,6 +47,40 @@ from the public internet.
 
 Multiple independent clients register their hostnames with the same server. The server keeps an in-memory routing table (hostname → client). Detailed design: [Architecture](docs/ARCHITECTURE.md), [Registration Protocol](docs/PROTOCOL.md).
 
+## Installation
+
+**Docker images** (multi-arch amd64/arm64, published on tags and `main`):
+
+```bash
+# edge server — publish port 443, mount your config (runs as root to bind :443)
+docker run -d --name jumar-server --restart unless-stopped \
+  -p 443:443 -v "$PWD/server.toml:/etc/jumar/server.toml:ro" \
+  ghcr.io/bit-engineering/jumar/jumar-server:latest /etc/jumar/server.toml
+
+# client — one per docker stack, next to its backends
+docker run -d --name jumar-client --restart unless-stopped \
+  --network <stack-network> \
+  -v "$PWD/client.toml:/etc/jumar/client.toml:ro" \
+  ghcr.io/bit-engineering/jumar/jumar-client:latest /etc/jumar/client.toml
+```
+
+Images update by pulling a newer tag. Tags: `vX.Y.Z` and `latest` on
+releases, `main` for edge builds.
+
+**Binaries** (Linux x86_64/aarch64, glibc 2.39+ i.e. Ubuntu 24.04+/Debian 13+):
+download `jumar-server-<target>` / `jumar-client-<target>` from the
+[releases page](https://github.com/bit-engineering/jumar/releases), `chmod +x`,
+run with a config path. Verify downloads against the adjacent `.sha256` files.
+
+```bash
+jumar-server --version       # print the running version
+jumar-server --self-update   # download+verify+install the latest release
+                             # (never downgrades; restart to activate)
+```
+
+`--self-update` is for bare-metal installs; Docker images update by
+pulling a newer tag.
+
 ## Quickstart
 
 ```bash

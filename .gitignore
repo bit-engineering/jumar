@@ -20,3 +20,6 @@ tests/e2e/certs/
 # logs
 *.log
 tests/e2e/served*.pem
+
+# Docker build staging (see Dockerfile)
+out/

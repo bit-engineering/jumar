@@ -76,16 +76,15 @@ pub fn self_update(binary: &str) -> Result<UpdateOutcome, String> {
             .ok_or_else(|| format!("release {tag} has no asset {name}"))
     };
     let asset_url = find_url(&asset_name)?;
-    let checksums_url = find_url("checksums.sha256")?;
+    let checksums_url = find_url(&format!("{asset_name}.sha256"))?;
 
     let bytes = download(&asset_url)?;
     let checksums = String::from_utf8(download(&checksums_url)?)
-        .map_err(|e| format!("checksums.sha256 is not UTF-8: {e}"))?;
+        .map_err(|e| format!("{asset_name}.sha256 is not UTF-8: {e}"))?;
     let expected = checksums
-        .lines()
-        .find(|l| l.split_whitespace().nth(1) == Some(asset_name.as_str()))
-        .and_then(|l| l.split_whitespace().next())
-        .ok_or_else(|| format!("{asset_name} missing from checksums.sha256"))?;
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| format!("{asset_name}.sha256 is empty"))?;
     let actual = hex(&sha2::Sha256::digest(&bytes));
     if actual != expected {
         return Err(format!(
