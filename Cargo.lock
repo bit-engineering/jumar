@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "jumar-client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures",
  "httparse",
@@ -673,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "jumar-common"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "jumar-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures",
  "httparse",
