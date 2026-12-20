@@ -4,7 +4,7 @@
 
 jumar is a self-hosted reverse tunnel that exposes any web service, running anywhere, via your own trusted edge server — without broadcasting its existence.
 
-**State: early development (0.2.x).** Tunnel, TLS termination, routing and hardening are implemented and covered by an end-to-end test suite — expect breaking changes before 1.0. HTTP(S) only today; inbound raw TCP (mail) is planned for 0.3.
+**State: early development (0.2.x).** Tunnel, TLS termination, routing and hardening are implemented and covered by an end-to-end test suite — expect breaking changes before 1.0. HTTP(S) only today; inbound raw TCP on dedicated configured ports (primary use case: mail) is decided for 0.3.
 
 ## Features
 

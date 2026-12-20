@@ -86,14 +86,23 @@ at `warn`; fatal startup errors at `error`. CLI output (`--version`,
 
 ## Scope
 
-jumar tunnels **HTTP(S) traffic only** today. Inbound raw TCP on dedicated, configured ports (mail: SMTP/IMAP) is planned for 0.3 as port-based routing (#51) — not arbitrary passthrough. Any other non-HTTP protocol stays out of scope: it is handled by other infrastructure (e.g. your VPN/overlay network), never by jumar.
+jumar tunnels **HTTP(S) traffic** today. **Decided for 0.3 (#51): inbound raw TCP on dedicated, configured ports**, in two modes:
+
+- **Passthrough with port-based routing** — the edge listens on a configured port and pipes raw bytes to one client backend; no host-name routing (plaintext protocols have no Host header and no SNI). TLS stays end-to-end at the client (e.g. STARTTLS).
+- **Edge TLS termination with SNI routing** — for implicit-TLS ports the edge terminates TLS and routes by SNI, exactly like HTTPS today.
+
+**Protocol knowledge is limited to HTTP and TLS SNI** — the edge reads the first Host header of a connection and the SNI of a TLS ClientHello for routing, nothing else. Any other protocol knowledge (SMTP commands, STARTTLS negotiation, IMAP, …) is out of scope: jumar pipes bytes unexamined, and application-protocol handling stays at the client backend.
+
+Primary use case: hosting a **mail server** (SMTP/IMAP) behind NAT. What jumar deliberately does not do for mail: certificate management (STARTTLS certificates live at the client, renewed by its own ACME client) and outbound deliverability (relay, SPF/PTR/DKIM setup) — both are the operator's job.
+
+Still out of scope: arbitrary port passthrough and client-initiated (outbound) tunneling (open-proxy risk).
 
 - **Client-to-client traffic** between locations: direct via your VPN/overlay network, not relayed through the edge server.
 
 ## Non-goals (YAGNI)
 
 - QUIC transport (TCP + multiplexing is sufficient)
-- Raw TCP passthrough for arbitrary ports — inbound TCP on dedicated, configured ports is planned for 0.3 (#51); arbitrary passthrough remains out
+- Raw TCP passthrough for arbitrary ports and client-initiated (outbound) tunneling — inbound TCP on dedicated, configured ports only (decided for 0.3, #51)
 - Load balancing, health checks, metrics, plugin systems
 - Persistence or clustering of the routing table (server restart = clients reconnect and re-register)
 

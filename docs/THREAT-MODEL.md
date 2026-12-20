@@ -12,7 +12,7 @@ are accepted design decisions (so they are not re-reported as findings).
 
 ## Actors
 
-- **Visitors** (anonymous internet clients) — reach the edge on :443.
+- **Visitors** (anonymous internet clients) — reach the edge on :443 and, from 0.3, on dedicated raw-TCP ports (#51; scope in ARCHITECTURE.md).
 - **Token holders** — operate client stacks; tokens are shared per auth
   rule, one token may serve several stacks.
 - **Network attackers** — passive observation is prevented by TLS;

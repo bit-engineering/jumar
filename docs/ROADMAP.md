@@ -8,7 +8,7 @@ Guiding principles: KISS and YAGNI. Each slice must be independently useful befo
 2. **Multi-client** — done: routing table, multiple clients, registration protocol, reconnect with backoff, per-client authorization (`allowed_hostnames` with single-level wildcards), and multiple wildcard certificates selected by SNI.
 3. **ACME** — done: automatic wildcard certificates via DNS-01 (provider-agnostic hook command), disk cache, account reuse, renewal scheduling with live cert swap.
 
-Open work (hardening: rate limiting, auth-failure handling, structured logging; inbound raw TCP for mail, planned for 0.3) is tracked as GitHub issues (#51 et al.), not here — the docs describe the current state only.
+Open work (hardening: rate limiting, auth-failure handling, structured logging; inbound raw TCP on dedicated configured ports, decided for 0.3, #51) is tracked as GitHub issues (#51 et al.), not here — the docs describe the current state only.
 
 ## Explicitly cut (unless operation demands otherwise)
 
@@ -16,6 +16,7 @@ Open work (hardening: rate limiting, auth-failure handling, structured logging; 
 - Per-service certificates (would re-expose hostnames via Certificate Transparency)
 - Server-side UI or API for managing routes (clients own their routes)
 - Persistence, clustering, multi-server federation
+- Outbound (client-initiated) TCP tunneling — open-proxy and spam-relay risk; inbound raw TCP on dedicated ports only (decided for 0.3, #51)
 
 ## Ground rules
 
