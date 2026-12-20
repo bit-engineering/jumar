@@ -60,7 +60,10 @@ impl BuildInfo {
 /// Log the build info as the first line after `logging::init` (#84).
 /// The binary passes its own `JUMAR_GIT_*` env vars in (see module docs).
 pub fn log_build_info(app: &str, commit: &str, committed_at: &str, dirty: &str) {
-    crate::logging::info!("{}", BuildInfo::from_env(commit, committed_at, dirty).log_line(app));
+    crate::logging::info!(
+        "{}",
+        BuildInfo::from_env(commit, committed_at, dirty).log_line(app)
+    );
 }
 
 #[cfg(test)]
