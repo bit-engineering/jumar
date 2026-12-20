@@ -115,19 +115,33 @@ fn proxy_line_v1(visitor: &str, dst_ip: Option<IpAddr>, dst_port: u16) -> std::i
             "empty visitor address",
         ));
     }
-    // Canonicalize (::ffff:a.b.c.d → a.b.c.d) so family detection and the
-    // emitted line never use mapped forms (#16).
-    let src_ip = canonical_ip(&src_ip);
-    let src_v6 = src_ip.contains(':');
+    // #69: strict like the v2 path — the visitor address is
+    // server-authoritative (a real SocketAddr), so it must parse. A text
+    // line must never carry garbage: unparseable input (CRLF, spaces,
+    // extra fields) would be interpolated verbatim and allow forged PROXY
+    // lines / request smuggling from a buggy or malicious server. Parse
+    // failure errors out and the caller drops the stream.
+    let src = src_ip
+        .parse::<IpAddr>()
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unparseable visitor address {src_ip:?}"),
+            )
+        })?
+        .to_canonical();
+    // Port sanitized the same way as the v2 path: non-numeric → 0, never
+    // interpolated raw.
+    let src_port = src_port.parse::<u16>().unwrap_or(0);
     let dst = dst_ip.map(|a| a.to_canonical());
-    let (family, dst_ip) = match (src_v6, dst) {
-        (false, Some(std::net::IpAddr::V4(d))) => ("TCP4", d.to_string()),
-        (true, Some(std::net::IpAddr::V6(d))) => ("TCP6", d.to_string()),
-        (false, _) => ("TCP4", "0.0.0.0".to_string()),
-        (true, _) => ("TCP6", "::".to_string()),
+    let (family, dst_ip) = match (src, dst) {
+        (std::net::IpAddr::V4(_), Some(std::net::IpAddr::V4(d))) => ("TCP4", d.to_string()),
+        (std::net::IpAddr::V6(_), Some(std::net::IpAddr::V6(d))) => ("TCP6", d.to_string()),
+        (std::net::IpAddr::V4(_), _) => ("TCP4", "0.0.0.0".to_string()),
+        (std::net::IpAddr::V6(_), _) => ("TCP6", "::".to_string()),
     };
     Ok(format!(
-        "PROXY {family} {src_ip} {dst_ip} {src_port} {dst_port}\r\n"
+        "PROXY {family} {src} {dst_ip} {src_port} {dst_port}\r\n"
     ))
 }
 
@@ -216,14 +230,6 @@ fn proxy_header_v2(
     Ok(out)
 }
 
-/// Parse and canonicalize an IP string; unparseable input passes through.
-fn canonical_ip(ip: &str) -> String {
-    match ip.parse::<IpAddr>() {
-        Ok(addr) => addr.to_canonical().to_string(),
-        Err(_) => ip.to_string(),
-    }
-}
-
 /// Split "ip:port" (IPv6 bracketed) into (ip, port); missing port → 0.
 fn split_host_port(addr: &str) -> (String, String) {
     if let Some(rest) = addr.strip_prefix('[') {
@@ -288,6 +294,37 @@ mod tests {
     #[test]
     fn proxy_line_rejects_empty_visitor() {
         assert!(proxy_line_v1("", v4("192.0.2.10"), 443).is_err());
+    }
+
+    #[test]
+    fn proxy_line_v1_rejects_garbage_visitor_addresses() {
+        // #69: a buggy or malicious server must not be able to inject
+        // CRLF, spaces or extra fields into the text line.
+        assert!(proxy_line_v1("not-an-ip:1234", v4("192.0.2.10"), 443).is_err());
+        // CRLF in the IP position → unparseable → error, stream dropped.
+        assert!(proxy_line_v1("1.2.3.4\r\nPROXY TCP4 6.6.6.6:80", v4("192.0.2.10"), 443).is_err());
+        // Space-based field forgery in the IP position → error.
+        assert!(proxy_line_v1("1.2.3.4 6.6.6.6:80", v4("192.0.2.10"), 443).is_err());
+    }
+
+    #[test]
+    fn proxy_line_v1_sanitizes_non_numeric_port() {
+        // #69: like the v2 path — a non-numeric port becomes 0, never
+        // interpolated raw into the line. A CRLF payload in the port
+        // position is neutralized the same way: the emitted line is clean.
+        assert_eq!(
+            proxy_line_v1("203.0.113.7:abc", v4("192.0.2.10"), 443).unwrap(),
+            "PROXY TCP4 203.0.113.7 192.0.2.10 0 443\r\n"
+        );
+        assert_eq!(
+            proxy_line_v1(
+                "1.2.3.4:80\r\nPROXY TCP4 6.6.6.6 1.1.1.1 80 443\r\n",
+                v4("192.0.2.10"),
+                443
+            )
+            .unwrap(),
+            "PROXY TCP4 1.2.3.4 192.0.2.10 0 443\r\n"
+        );
     }
 
     #[test]
