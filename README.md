@@ -2,18 +2,18 @@
 
 Release: [![CI](https://github.com/bit-engineering/jumar/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/bit-engineering/jumar/actions/workflows/ci.yml?query=branch%3Amain) · Development: [![CI](https://github.com/bit-engineering/jumar/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/bit-engineering/jumar/actions/workflows/ci.yml?query=branch%3Adev) · [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-> **Branch policy:** day-to-day development happens on the [`dev`](https://github.com/bit-engineering/jumar/tree/dev) branch — `main` moves only at releases. This branch currently also contains unreleased changes towards **0.3.0** (breaking: `[[listeners]]` config, native ACME removal, ownership model). If you run the latest release ([v0.2.1](https://github.com/bit-engineering/jumar/releases/tag/v0.2.1)), follow the [README at that tag](https://github.com/bit-engineering/jumar/blob/v0.2.1/README.md).
+> **Branch policy:** day-to-day development happens on the [`dev`](https://github.com/bit-engineering/jumar/tree/dev) branch — `main` moves only at releases and always shows the latest release state.
 
 jumar is a self-hosted reverse tunnel that exposes any web service, running anywhere, via your own trusted edge server — without broadcasting its existence.
 
-**State: early development (0.2.x).** Tunnel, TLS termination, routing and hardening are implemented and covered by an end-to-end test suite — expect breaking changes before 1.0. HTTP(S) and inbound raw TCP on dedicated configured ports (primary use case: mail) — raw TCP lands in 0.3.
+**State: early development (0.3.x).** Tunnel, TLS termination, routing and hardening are implemented and covered by an end-to-end test suite — expect breaking changes before 1.0. HTTP(S) and inbound raw TCP on dedicated configured ports (primary use case: mail).
 
 ## Features
 
 - **Clients behind NAT dial out** — no inbound ports or port forwarding on the client side; a stack can be restored anywhere and re-attaches itself.
 - **One wildcard certificate at the edge** — terminated there, selected by SNI; clients never handle certificates, and no per-service Certificate Transparency entries.
 - **Hostnames registered at runtime** — adding a service means starting its stack; no server config or DNS changes (one wildcard DNS record covers every subdomain).
-- **Raw TCP on dedicated ports** (0.3) — passthrough listeners (TLS end-to-end) or SNI-routed implicit-TLS listeners, with per-port authorization and PROXY protocol for real visitor IPs (primary use case: mail servers).
+- **Raw TCP on dedicated ports** — passthrough listeners (TLS end-to-end) or SNI-routed implicit-TLS listeners, with per-port authorization and PROXY protocol for real visitor IPs (primary use case: mail servers).
 - **Per-client authorization** — each client authenticates with a bearer token that grants specific hostnames.
 - **Real visitor IPs at the backend** — optional PROXY protocol header (v1, v2, v2-ssl) per route.
 - **Live config reload** — route changes apply without dropping in-flight requests.
