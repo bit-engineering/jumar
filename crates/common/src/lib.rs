@@ -768,25 +768,47 @@ mod tests {
     fn edge_grammar_parses_all_forms() {
         assert_eq!(
             parse_edge("toolb.example.com").unwrap(),
-            RouteKey { port: 443, hostname: Some("toolb.example.com".into()) }
+            RouteKey {
+                port: 443,
+                hostname: Some("toolb.example.com".into())
+            }
         );
         assert_eq!(
             parse_edge("toolb.example.com:8443").unwrap(),
-            RouteKey { port: 8443, hostname: Some("toolb.example.com".into()) }
+            RouteKey {
+                port: 8443,
+                hostname: Some("toolb.example.com".into())
+            }
         );
         assert_eq!(
             parse_edge(":25").unwrap(),
-            RouteKey { port: 25, hostname: None }
+            RouteKey {
+                port: 25,
+                hostname: None
+            }
         );
         assert_eq!(
             parse_edge("  toolb.example.com:443 ").unwrap(),
-            RouteKey { port: 443, hostname: Some("toolb.example.com".into()) }
+            RouteKey {
+                port: 443,
+                hostname: Some("toolb.example.com".into())
+            }
         );
     }
 
     #[test]
     fn edge_grammar_errors_are_clear() {
-        for bad in ["", "   ", "host:", ":", ":abc", ":0", "host:0", "host:99999", "a:b:c"] {
+        for bad in [
+            "",
+            "   ",
+            "host:",
+            ":",
+            ":abc",
+            ":0",
+            "host:0",
+            "host:99999",
+            "a:b:c",
+        ] {
             assert!(parse_edge(bad).is_err(), "{bad:?} should be rejected");
         }
     }
@@ -882,7 +904,9 @@ mod tests {
         assert!(!is_valid_client_label("bad\r\nheader"));
         // #70: length cap
         assert!(is_valid_client_label(&"a".repeat(MAX_CLIENT_LABEL_LEN)));
-        assert!(!is_valid_client_label(&"a".repeat(MAX_CLIENT_LABEL_LEN + 1)));
+        assert!(!is_valid_client_label(
+            &"a".repeat(MAX_CLIENT_LABEL_LEN + 1)
+        ));
     }
 
     #[test]
@@ -913,9 +937,7 @@ mod tests {
             ("2001:db8::1".to_string(), 443)
         );
         // Bare IPv6 is rejected with a clear message, not misparsed.
-        assert!(parse_server_addr("::1")
-            .unwrap_err()
-            .contains("bracketed"));
+        assert!(parse_server_addr("::1").unwrap_err().contains("bracketed"));
         assert!(parse_server_addr("::1:443")
             .unwrap_err()
             .contains("bracketed"));

@@ -262,9 +262,9 @@ mod tests {
         assert!(crosses_breaking_line((0, 3, 0), (0, 2, 1))); // 0.2.x -> 0.3.0
         assert!(crosses_breaking_line((1, 0, 0), (0, 9, 9))); // 0.9.x -> 1.0.0
         assert!(crosses_breaking_line((2, 0, 0), (1, 9, 9))); // post-1.0 major bump
-        // #82/C1: scheme change with EQUAL line numbers still crosses —
-        // 0.1.9 (pre-1.0 line 1) -> 1.0.0 (post-1.0 line 1). A plain
-        // breaking_line comparison would miss this reachable case.
+                                                              // #82/C1: scheme change with EQUAL line numbers still crosses —
+                                                              // 0.1.9 (pre-1.0 line 1) -> 1.0.0 (post-1.0 line 1). A plain
+                                                              // breaking_line comparison would miss this reachable case.
         assert!(crosses_breaking_line((1, 0, 0), (0, 1, 9)));
     }
 

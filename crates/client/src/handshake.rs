@@ -153,7 +153,8 @@ mod tests {
     fn handshake_response_101_without_v3_echo_fails() {
         // An older (v2) server would send StreamHello frames we cannot
         // parse — fail with a clear upgrade-the-server message.
-        let buf = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: jumar-control-v2\r\n\r\n".to_string();
+        let buf =
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: jumar-control-v2\r\n\r\n".to_string();
         let err = parse_handshake_response(buf.as_bytes()).unwrap_err();
         assert!(err.contains("did not negotiate"), "{err}");
         assert!(err.contains("upgrade the server first"), "{err}");

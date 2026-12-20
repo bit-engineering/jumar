@@ -37,11 +37,7 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
             ));
         }
     }
-    if !config
-        .listeners
-        .iter()
-        .any(|l| l.mode == ListenerMode::Sni)
-    {
+    if !config.listeners.iter().any(|l| l.mode == ListenerMode::Sni) {
         return Err(
             "at least one sni-mode listener is required (the control channel lives on it)".into(),
         );
@@ -261,17 +257,21 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn control_port_must_be_a_configured_listener() {
-        let toml = VALID.replace("control = \"jumar.example.com\"", "control = \"jumar.example.com:8443\"");
+        let toml = VALID.replace(
+            "control = \"jumar.example.com\"",
+            "control = \"jumar.example.com:8443\"",
+        );
         assert!(check(&toml).unwrap_err().contains("no configured listener"));
     }
 
     #[test]
     fn control_port_must_be_sni_mode() {
         // A passthrough port cannot host the control channel (#83).
-        let toml = format!(
-            "{VALID}\n[[listeners]]\nport = 2525\nmode = \"passthrough\"\n"
-        )
-        .replace("control = \"jumar.example.com\"", "control = \"jumar.example.com:2525\"");
+        let toml = format!("{VALID}\n[[listeners]]\nport = 2525\nmode = \"passthrough\"\n")
+            .replace(
+                "control = \"jumar.example.com\"",
+                "control = \"jumar.example.com:2525\"",
+            );
         assert!(check(&toml).unwrap_err().contains("sni-mode"));
     }
 
@@ -279,10 +279,7 @@ allowed_hostnames = ["*.example.com"]
     fn control_port_defaults_to_443() {
         let cfg: ServerConfig = toml::from_str(VALID).unwrap();
         assert_eq!(cfg.control.port, 443);
-        assert_eq!(
-            cfg.control.hostname.as_deref(),
-            Some("jumar.example.com")
-        );
+        assert_eq!(cfg.control.hostname.as_deref(), Some("jumar.example.com"));
     }
 
     #[test]
@@ -326,9 +323,7 @@ allowed_hostnames = ["*.example.com"]
         let same_grants = format!(
             "{VALID}\n[[auth]]\ntoken = \"0123456789abcdef0123456789abcdef\"\nallowed_hostnames = [\"*.example.com\"]\n"
         );
-        assert!(check(&same_grants)
-            .unwrap_err()
-            .contains("duplicate token"));
+        assert!(check(&same_grants).unwrap_err().contains("duplicate token"));
     }
 
     #[test]

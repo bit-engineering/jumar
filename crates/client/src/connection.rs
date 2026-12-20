@@ -113,8 +113,7 @@ pub async fn run_connection(
     // Protocol v3 (#61/#63): stream frames carry edge-side facts
     // (StreamOpenV3) — port, optional hostname, visitor address, and
     // whether the edge terminated TLS.
-    let request =
-        build_handshake_request(&host, &config.token, &config.client_id, &routes);
+    let request = build_handshake_request(&host, &config.token, &config.client_id, &routes);
     if tls.write_all(request.as_bytes()).await.is_err() {
         return (false, None);
     }

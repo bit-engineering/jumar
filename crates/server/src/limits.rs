@@ -26,8 +26,7 @@ fn evict_oldest<V>(map: &mut HashMap<IpAddr, V>, age: impl Fn(&V) -> Instant) {
         return;
     }
     let remove_count = (map.len() / 10).max(1);
-    let mut by_age: Vec<(Instant, IpAddr)> =
-        map.iter().map(|(k, v)| (age(v), *k)).collect();
+    let mut by_age: Vec<(Instant, IpAddr)> = map.iter().map(|(k, v)| (age(v), *k)).collect();
     by_age.sort_unstable_by_key(|(t, _)| *t);
     for (_, k) in by_age.into_iter().take(remove_count) {
         map.remove(&k);
@@ -318,8 +317,8 @@ mod tests {
         // #74: an exhausted bucket of a recently active IP must not be
         // reset to a full burst by overflow evictions.
         let limiter = RateLimiter::new(0.0001); // burst = max(5, ...) = 5
-        // Fill past the cap first (triggering evictions), so the IPs
-        // touched afterwards are the most recent ones.
+                                                // Fill past the cap first (triggering evictions), so the IPs
+                                                // touched afterwards are the most recent ones.
         for i in 0..(MAX_TRACKED_IPS as u32 + 100) {
             limiter.allow(fill_ip(11, i));
         }

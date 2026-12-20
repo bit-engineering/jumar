@@ -155,7 +155,9 @@ mod tests {
         // fails fast at startup instead of looping on a 401.
         let mut c = valid();
         c.token = "short".to_string();
-        assert!(validate_client_config(&c).unwrap_err().contains("too short"));
+        assert!(validate_client_config(&c)
+            .unwrap_err()
+            .contains("too short"));
     }
 
     #[test]

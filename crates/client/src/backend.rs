@@ -36,11 +36,7 @@ pub async fn handle_request(
     }
     .normalized();
     let label = format_edge(&key);
-    let Some(route) = routes
-        .iter()
-        .find(|r| r.edge.normalized() == key)
-        .cloned()
-    else {
+    let Some(route) = routes.iter().find(|r| r.edge.normalized() == key).cloned() else {
         warn!("request for {label:?}: no local route, dropping stream");
         return;
     };

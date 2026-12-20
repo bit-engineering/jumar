@@ -52,7 +52,8 @@ pub async fn send_simple(
 
 /// Pre-built minimal responses, byte-identical to the literals they
 /// replace, so every edge status line lives in one place.
-pub const RESP_400: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+pub const RESP_400: &[u8] =
+    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 pub const RESP_431: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 pub const RESP_502: &[u8] =
     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -180,5 +181,4 @@ mod tests {
         let resp = switching_protocols_response("jumar-control-v3", &accepted, &[]);
         assert!(!resp.contains("X-Jumar-Rejected"), "{resp}");
     }
-
 }

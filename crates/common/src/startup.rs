@@ -249,10 +249,8 @@ mod tests {
             #[allow(dead_code)]
             token: String,
         }
-        let path = std::env::temp_dir().join(format!(
-            "jumar-startup-secret-{}.toml",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("jumar-startup-secret-{}.toml", std::process::id()));
         std::fs::write(&path, "token \"sup3r-s3cret-value\"\n").unwrap();
         let err = load_config::<C>(path.to_str().unwrap()).unwrap_err();
         assert!(

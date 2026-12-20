@@ -526,7 +526,10 @@ async fn main() {
     for l in &config.listeners {
         info!("  listen   : {} ({})", l.bind_addr(), l.mode.as_str());
     }
-    info!("  control  : {} (sni-mode listener)", format_edge(&control_key));
+    info!(
+        "  control  : {} (sni-mode listener)",
+        format_edge(&control_key)
+    );
     for c in &config.certificates {
         info!(
             "  cert     : {} ({})",

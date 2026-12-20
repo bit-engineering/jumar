@@ -204,10 +204,7 @@ fn cross_principal_same_label_conflicts_and_never_evicts() {
     let mut routes = HashMap::new();
     let victim = owner(P1, "stack-a");
     conns.insert(victim.clone(), handle());
-    routes.insert(
-        key("app.example.com"),
-        seeded_route(Some(victim.clone())),
-    );
+    routes.insert(key("app.example.com"), seeded_route(Some(victim.clone())));
     let attacker = owner(P2, "stack-a");
     let reg = register(
         &mut conns,
@@ -237,10 +234,7 @@ fn cross_principal_same_label_may_register_free_hosts_without_evicting() {
     let mut routes = HashMap::new();
     let victim = owner(P1, "stack-a");
     conns.insert(victim.clone(), handle());
-    routes.insert(
-        key("app.example.com"),
-        seeded_route(Some(victim.clone())),
-    );
+    routes.insert(key("app.example.com"), seeded_route(Some(victim.clone())));
     let attacker = owner(P2, "stack-a");
     let reg = register(
         &mut conns,
@@ -291,10 +285,7 @@ fn same_owner_reregistration_evicts_and_replaces_routes() {
     let o = owner(P1, "stack-a");
     let old_shutdown = Arc::new(Notify::new());
     conns.insert(o.clone(), conn(old_shutdown.clone()));
-    routes.insert(
-        key("old.example.com"),
-        seeded_route(Some(o.clone())),
-    );
+    routes.insert(key("old.example.com"), seeded_route(Some(o.clone())));
 
     let new_shutdown = Arc::new(Notify::new());
     let reg = register(
@@ -327,10 +318,7 @@ fn all_rejected_handshake_does_not_evict() {
     let o = owner(P1, "stack-a");
     let old_shutdown = Arc::new(Notify::new());
     conns.insert(o.clone(), conn(old_shutdown.clone()));
-    routes.insert(
-        key("app.example.com"),
-        seeded_route(Some(o.clone())),
-    );
+    routes.insert(key("app.example.com"), seeded_route(Some(o.clone())));
 
     let reg = register(
         &mut conns,
@@ -366,10 +354,7 @@ fn mixed_accepted_and_rejected_evicts_and_inserts_only_accepted() {
     let mut routes = HashMap::new();
     let o = owner(P1, "stack-a");
     conns.insert(o.clone(), handle());
-    routes.insert(
-        key("stale.example.com"),
-        seeded_route(Some(o.clone())),
-    );
+    routes.insert(key("stale.example.com"), seeded_route(Some(o.clone())));
 
     let reg = register(
         &mut conns,
@@ -396,10 +381,7 @@ fn unregister_removes_conn_and_routes_when_current() {
     let o = owner(P1, "stack-a");
     let shutdown = Arc::new(Notify::new());
     conns.insert(o.clone(), conn(shutdown.clone()));
-    routes.insert(
-        key("app.example.com"),
-        seeded_route(Some(o.clone())),
-    );
+    routes.insert(key("app.example.com"), seeded_route(Some(o.clone())));
 
     assert!(unregister_if_current(
         &mut conns,
@@ -420,10 +402,7 @@ fn unregister_keeps_newer_connections_routes() {
     let mut routes = HashMap::new();
     let o = owner(P1, "stack-a");
     conns.insert(o.clone(), handle()); // the NEW connection
-    routes.insert(
-        key("fresh.example.com"),
-        seeded_route(Some(o.clone())),
-    );
+    routes.insert(key("fresh.example.com"), seeded_route(Some(o.clone())));
 
     assert!(!unregister_if_current(
         &mut conns,
