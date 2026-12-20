@@ -9,11 +9,30 @@ use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
 /// Upper bound for per-IP tracker maps (rate buckets, failure windows) so a
-/// botnet cannot grow memory without bound. Cleared wholesale when exceeded:
-/// a brief, one-time reset of limits is acceptable at that scale. With /64
-/// keying (#20) reaching this needs 10k distinct /64 networks, not 10k
-/// addresses.
+/// botnet cannot grow memory without bound. On overflow the OLDEST entries
+/// are evicted (#74) — never a wholesale clear, which would reset every
+/// client's rate bucket and auth-failure counter at once. With /64 keying
+/// (#20) reaching this needs 10k distinct /64 networks, not 10k addresses.
 const MAX_TRACKED_IPS: usize = 10_000;
+
+/// Evict the oldest ~10% of entries when the map is over the cap (#74).
+/// `age` extracts the recency timestamp from a value. Evicting a batch
+/// (not one entry) keeps the O(n) scan off the hot path while over the
+/// cap. Idle entries go first — an active attacker's bucket stays recent
+/// and keeps its (empty) state, which is exactly the semantics a
+/// wholesale clear destroyed.
+fn evict_oldest<V>(map: &mut HashMap<IpAddr, V>, age: impl Fn(&V) -> Instant) {
+    if map.len() <= MAX_TRACKED_IPS {
+        return;
+    }
+    let remove_count = (map.len() / 10).max(1);
+    let mut by_age: Vec<(Instant, IpAddr)> =
+        map.iter().map(|(k, v)| (age(v), *k)).collect();
+    by_age.sort_unstable_by_key(|(t, _)| *t);
+    for (_, k) in by_age.into_iter().take(remove_count) {
+        map.remove(&k);
+    }
+}
 
 /// Limiter key for a source address (#20): canonicalize FIRST (IPv4-mapped
 /// IPv6 ::ffff:a.b.c.d → a.b.c.d, so IPv4 visitors on a dual-stack listener
@@ -110,9 +129,7 @@ impl RateLimiter {
     pub fn allow(&self, ip: IpAddr) -> bool {
         let ip = limit_key(ip);
         let mut buckets = self.buckets.lock();
-        if buckets.len() > MAX_TRACKED_IPS {
-            buckets.clear();
-        }
+        evict_oldest(&mut buckets, |b| b.last);
         let b = buckets.entry(ip).or_insert_with(|| Bucket {
             tokens: self.burst,
             last: Instant::now(),
@@ -157,9 +174,7 @@ impl FailureTracker {
     pub fn record(&self, ip: IpAddr) -> bool {
         let ip = limit_key(ip);
         let mut inner = self.inner.lock();
-        if inner.len() > MAX_TRACKED_IPS {
-            inner.clear();
-        }
+        evict_oldest(&mut inner, |w| w.start);
         let w = inner.entry(ip).or_insert_with(|| FailWindow {
             count: 0,
             start: Instant::now(),
@@ -262,11 +277,79 @@ mod tests {
         assert!(!tracker.record(ip(1)), "window expired -> counter reset");
     }
 
+    #[test]
+    fn failure_tracker_overflow_evicts_oldest_not_all() {
+        // #74: overflow must not wipe every counter. A recently active IP
+        // keeps its failure count across evictions; only idle entries go.
+        let tracker = FailureTracker::new(2, Duration::from_secs(3600));
+        for i in 0..(MAX_TRACKED_IPS as u32 + 100) {
+            tracker.record(fill_ip(11, i));
+        }
+        assert!(
+            tracker.inner.lock().len() <= MAX_TRACKED_IPS + 100,
+            "map stays bounded"
+        );
+        // Active IP: two failures recorded recently.
+        let active = ip(1);
+        tracker.record(active);
+        tracker.record(active);
+        // Force further evictions with fresh (newer) entries.
+        for i in 0..2000u32 {
+            tracker.record(fill_ip(12, i));
+        }
+        // The active IP was touched recently, so it is not among the
+        // oldest — its counter survived and the third failure trips 429.
+        // (A wholesale clear would have reset it to 1 -> still 401.)
+        assert!(
+            tracker.record(active),
+            "recently active IP keeps its counter across overflow"
+        );
+    }
+
+    #[test]
+    fn rate_limiter_overflow_evicts_oldest_not_all() {
+        // #74: an exhausted bucket of a recently active IP must not be
+        // reset to a full burst by overflow evictions.
+        let limiter = RateLimiter::new(0.0001); // burst = max(5, ...) = 5
+        // Fill past the cap first (triggering evictions), so the IPs
+        // touched afterwards are the most recent ones.
+        for i in 0..(MAX_TRACKED_IPS as u32 + 100) {
+            limiter.allow(fill_ip(11, i));
+        }
+        assert!(
+            limiter.buckets.lock().len() <= MAX_TRACKED_IPS + 100,
+            "map stays bounded"
+        );
+        // Exhaust ip(1)'s burst — it is now one of the most recent entries.
+        for _ in 0..5 {
+            assert!(limiter.allow(ip(1)));
+        }
+        assert!(!limiter.allow(ip(1)), "burst exhausted");
+        // Force further evictions with newer entries; ip(1) is newer than
+        // the fill IPs, so it is not among the oldest and survives.
+        for i in 0..2000u32 {
+            limiter.allow(fill_ip(12, i));
+        }
+        // ip(1)'s bucket survived with ~0 tokens (refill at this rate is
+        // negligible). A wholesale clear would have given it a fresh full
+        // burst -> allowed.
+        assert!(
+            !limiter.allow(ip(1)),
+            "exhausted bucket of a recent IP survives overflow"
+        );
+    }
+
     fn v6(last: u8) -> IpAddr {
         // 2001:db8::xx — same /64 for all values of `last`.
         IpAddr::from([
             0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last,
         ])
+    }
+
+    /// Many distinct IPv4 addresses for overflow tests, from a different
+    /// /8 than the `ip()` helper so test IPs never collide with fill IPs.
+    fn fill_ip(net: u8, i: u32) -> IpAddr {
+        IpAddr::from([net, (i >> 16) as u8, (i >> 8) as u8, i as u8])
     }
 
     #[test]

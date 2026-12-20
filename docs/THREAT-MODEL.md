@@ -79,9 +79,12 @@ are accepted design decisions (so they are not re-reported as findings).
   tokens shared across stacks can take over each other's labels
   (accepted; use distinct labels or distinct rules). A handshake that
   accepts no route never evicts (#14).
-- **Per-IP tracker maps clear beyond 10k entries** — a deliberate
+- **Per-IP tracker maps are bounded at 10k entries** — a deliberate
   bounded-memory tradeoff; with /64 keying (#20) reaching it needs 10k
-  distinct /64 networks, not 10k addresses. This bound applies to the
+  distinct /64 networks, not 10k addresses. On overflow the OLDEST
+  (idle) entries are evicted in batches (#74) — never a wholesale
+  clear, which would reset every client's rate bucket and auth-failure
+  counter at once. This bound applies to the
   rate-limit and auth-failure maps; the concurrent-connection map
   (ConnLimiter) is bounded differently — its entries live only while
   connections are open, so it is bounded by open connections, not by
