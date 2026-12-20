@@ -1,6 +1,6 @@
 # jumar
 
-[![CI](https://github.com/bit-engineering/jumar/actions/workflows/ci.yml/badge.svg)](https://github.com/bit-engineering/jumar/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+Release: [![CI](https://github.com/bit-engineering/jumar/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/bit-engineering/jumar/actions/workflows/ci.yml?query=branch%3Amain) · Development: [![CI](https://github.com/bit-engineering/jumar/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/bit-engineering/jumar/actions/workflows/ci.yml?query=branch%3Adev) · [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > **Branch policy:** day-to-day development happens on the [`dev`](https://github.com/bit-engineering/jumar/tree/dev) branch — `main` moves only at releases. This branch currently also contains unreleased changes towards **0.3.0** (breaking: `[[listeners]]` config, native ACME removal, ownership model). If you run the latest release ([v0.2.1](https://github.com/bit-engineering/jumar/releases/tag/v0.2.1)), follow the [README at that tag](https://github.com/bit-engineering/jumar/blob/v0.2.1/README.md).
 
