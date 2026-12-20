@@ -3,11 +3,12 @@ name: Release
 # Builds release binaries and Docker images (#36, #37).
 # - version tags (v*): binaries + checksums attached to the GitHub
 #   release, multi-arch images tagged vX.Y.Z and latest
-# - main pushes: images tagged main (edge) for pre-release testing
+# - dev pushes: images tagged dev for pre-release testing
+# - main pushes: images tagged main (main moves only at releases)
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     tags: ['v*']
 
 permissions:
