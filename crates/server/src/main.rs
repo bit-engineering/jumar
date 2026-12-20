@@ -324,9 +324,11 @@ async fn main() {
     let path = match jumar_common::startup::parse_arg(
         "jumar-server",
         std::env::args().nth(1),
+        std::env::args().nth(2),
         "server.toml",
     ) {
         jumar_common::startup::Action::Exit => return,
+        jumar_common::startup::Action::ExitFailure => std::process::exit(1),
         jumar_common::startup::Action::Config(p) => p,
     };
     let config: ServerConfig = jumar_common::startup::load_config(&path).unwrap_or_else(|e| {

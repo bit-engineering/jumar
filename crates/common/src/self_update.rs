@@ -4,6 +4,10 @@
 //! the release checksums, and atomically replaces the own executable.
 //! Docker images update by pulling a newer tag instead — this is for
 //! binary installs only.
+//!
+//! #57: an update that crosses a breaking line (docs/PROTOCOL.md
+//! versioning: pre-1.0 `0.a.b` with `a` the breaking line, from 1.0 the
+//! major version) is refused unless `--force` is given.
 
 use std::io::Read;
 use std::time::Duration;
@@ -34,12 +38,21 @@ pub enum UpdateOutcome {
         from: String,
         to: String,
     },
+    /// The update crosses a breaking line and `--force` was not given
+    /// (#57): refused; the caller prints breaking_refusal_message() and
+    /// exits non-zero.
+    RefusedBreaking {
+        from: String,
+        to: String,
+        url: String,
+    },
 }
 
 /// Fetch the latest release and replace the own executable if it is newer.
 /// `binary` is the release asset prefix, "jumar-server" or "jumar-client".
-/// The new binary takes effect on the next start.
-pub fn self_update(binary: &str) -> Result<UpdateOutcome, String> {
+/// The new binary takes effect on the next start. `force` permits crossing
+/// a breaking line (#57); without it the update is refused.
+pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, String> {
     let triple = target_triple().ok_or_else(|| {
         format!(
             "no release binaries for {}-{}",
@@ -54,10 +67,22 @@ pub fn self_update(binary: &str) -> Result<UpdateOutcome, String> {
         .as_str()
         .ok_or("release response has no tag_name")?;
     let latest = tag.strip_prefix('v').unwrap_or(tag);
+    let url = release["html_url"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("https://github.com/{REPO}/releases/tag/{tag}"));
     // Only upgrade, never downgrade (a build from main may be ahead of
-    // the last tag).
-    if !is_newer(latest, VERSION) {
-        return Ok(UpdateOutcome::AlreadyLatest);
+    // the last tag); refuse crossing a breaking line without --force (#57).
+    match decide(latest, VERSION, force) {
+        Decision::AlreadyLatest => return Ok(UpdateOutcome::AlreadyLatest),
+        Decision::RefuseBreaking => {
+            return Ok(UpdateOutcome::RefusedBreaking {
+                from: VERSION.to_string(),
+                to: latest.to_string(),
+                url,
+            })
+        }
+        Decision::Proceed => {}
     }
 
     let asset_name = format!("{binary}-{triple}");
@@ -117,16 +142,55 @@ fn version_tuple(v: &str) -> Option<(u64, u64, u64)> {
     ))
 }
 
-/// Is `latest` newer than the running `current`? Only clean x.y.z
-/// versions compare; anything unparseable on either side (pre-release
-/// tags like v0.2.0-rc1, dev-build versions) is never "newer" — the old
-/// string-compare fallback could install an rc over a stable release or
-/// downgrade a dev build.
-fn is_newer(latest: &str, current: &str) -> bool {
-    match (version_tuple(latest), version_tuple(current)) {
-        (Some(l), Some(c)) => l > c,
-        _ => false,
+/// The breaking line of a version per docs/PROTOCOL.md: pre-1.0 `0.a.b`
+/// has `a` (the minor) as the line; from 1.0 the major version is the line.
+fn breaking_line(v: (u64, u64, u64)) -> u64 {
+    if v.0 == 0 {
+        v.1
+    } else {
+        v.0
     }
+}
+
+/// Do `latest` and `current` sit on different breaking lines?
+fn crosses_breaking_line(latest: (u64, u64, u64), current: (u64, u64, u64)) -> bool {
+    latest.0 != current.0 || (latest.0 == 0 && current.0 == 0 && latest.1 != current.1)
+}
+
+enum Decision {
+    AlreadyLatest,
+    Proceed,
+    RefuseBreaking,
+}
+
+/// Pure update decision (#57): only clean x.y.z versions compare — anything
+/// unparseable on either side (pre-release tags like v0.2.0-rc1, dev builds)
+/// is never "newer", so it cannot install an rc over a stable release or
+/// downgrade a dev build. Never downgrades; refuses to cross a breaking
+/// line unless `force` is given.
+fn decide(latest: &str, current: &str, force: bool) -> Decision {
+    let (Some(l), Some(c)) = (version_tuple(latest), version_tuple(current)) else {
+        return Decision::AlreadyLatest;
+    };
+    if l <= c {
+        return Decision::AlreadyLatest;
+    }
+    if !force && crosses_breaking_line(l, c) {
+        return Decision::RefuseBreaking;
+    }
+    Decision::Proceed
+}
+
+/// The refusal message for a breaking-line crossing without --force (#57).
+pub fn breaking_refusal_message(app: &str, from: &str, to: &str, url: &str) -> String {
+    let lines = match (version_tuple(from), version_tuple(to)) {
+        (Some(f), Some(t)) => format!("breaking line {} -> {}", breaking_line(f), breaking_line(t)),
+        _ => "a breaking-line boundary".to_string(),
+    };
+    format!(
+        "refusing to auto-update {app} {from} -> {to}: crosses {lines}.\n\
+         Review {url} and re-run with --self-update --force to proceed."
+    )
 }
 
 fn get_json(url: &str) -> Result<serde_json::Value, String> {
@@ -174,17 +238,82 @@ mod tests {
     }
 
     #[test]
-    fn is_newer_compares_clean_versions_only() {
-        assert!(is_newer("0.3.0", "0.2.0"));
-        assert!(is_newer("v0.3.0", "0.2.0"));
-        assert!(!is_newer("0.2.0", "0.2.0")); // same — no update
-        assert!(!is_newer("0.2.0", "0.3.0")); // never downgrade
-                                              // Pre-release tags never auto-install over a stable release.
-        assert!(!is_newer("0.2.0-rc1", "0.2.0"));
-        assert!(!is_newer("v0.3.0-rc1", "0.2.0"));
-        // Unparseable current (dev build): fail closed, no downgrade.
-        assert!(!is_newer("0.2.0", "0.3.0-dev"));
-        assert!(!is_newer("gc", "0.2.0"));
+    fn breaking_line_numbers() {
+        // Pre-1.0 `0.a.b`: the minor `a` is the breaking line.
+        assert_eq!(breaking_line((0, 2, 1)), 2);
+        assert_eq!(breaking_line((0, 3, 0)), 3);
+        // From 1.0 the major version is the breaking line.
+        assert_eq!(breaking_line((1, 2, 3)), 1);
+        assert_eq!(breaking_line((2, 0, 0)), 2);
+    }
+
+    #[test]
+    fn crosses_breaking_line_matrix() {
+        // Same line: feature and bugfix bumps stay within the line.
+        assert!(!crosses_breaking_line((0, 2, 2), (0, 2, 1)));
+        assert!(!crosses_breaking_line((1, 3, 0), (1, 2, 3)));
+        // Breaking crossings.
+        assert!(crosses_breaking_line((0, 3, 0), (0, 2, 1))); // 0.2.x -> 0.3.0
+        assert!(crosses_breaking_line((1, 0, 0), (0, 9, 9))); // 0.9.x -> 1.0.0
+        assert!(crosses_breaking_line((2, 0, 0), (1, 9, 9))); // post-1.0 major bump
+    }
+
+    #[test]
+    fn decide_matrix() {
+        // Same line, newer: proceed with or without force.
+        assert!(matches!(decide("0.2.2", "0.2.1", false), Decision::Proceed));
+        assert!(matches!(decide("0.2.2", "0.2.1", true), Decision::Proceed));
+        assert!(matches!(decide("1.3.0", "1.2.3", false), Decision::Proceed));
+        // Breaking crossing: refused without force, proceeds with force.
+        assert!(matches!(
+            decide("0.3.0", "0.2.1", false),
+            Decision::RefuseBreaking
+        ));
+        assert!(matches!(decide("0.3.0", "0.2.1", true), Decision::Proceed));
+        assert!(matches!(
+            decide("1.0.0", "0.9.9", false),
+            Decision::RefuseBreaking
+        ));
+        assert!(matches!(
+            decide("2.0.0", "1.9.9", false),
+            Decision::RefuseBreaking
+        ));
+        assert!(matches!(decide("2.0.0", "1.9.9", true), Decision::Proceed));
+        // Same version, downgrade, unparseable: fail closed, no update.
+        assert!(matches!(
+            decide("0.2.1", "0.2.1", false),
+            Decision::AlreadyLatest
+        ));
+        assert!(matches!(
+            decide("0.2.0", "0.2.1", false),
+            Decision::AlreadyLatest
+        ));
+        assert!(matches!(
+            decide("0.3.0-rc1", "0.2.1", false),
+            Decision::AlreadyLatest
+        ));
+        assert!(matches!(
+            decide("0.3.0", "0.3.0-dev", false),
+            Decision::AlreadyLatest
+        ));
+        assert!(matches!(
+            decide("gc", "0.2.1", true),
+            Decision::AlreadyLatest
+        ));
+    }
+
+    #[test]
+    fn refusal_message_is_clear() {
+        let msg = breaking_refusal_message(
+            "jumar-server",
+            "0.2.1",
+            "0.3.0",
+            "https://github.com/bit-engineering/jumar/releases/tag/v0.3.0",
+        );
+        assert!(msg.contains("jumar-server 0.2.1 -> 0.3.0"), "{msg}");
+        assert!(msg.contains("breaking line 2 -> 3"), "{msg}");
+        assert!(msg.contains("releases/tag/v0.3.0"), "{msg}");
+        assert!(msg.contains("--self-update --force"), "{msg}");
     }
 
     #[test]

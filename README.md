@@ -108,7 +108,7 @@ curl https://app.example.com/    # "Welcome to nginx" from the demo web server
     ghcr.io/bit-engineering/jumar/jumar-server:latest /etc/jumar/server.toml
   ```
 
-- **Updating a bare-metal server:** `sudo jumar-server --self-update && sudo systemctl restart jumar-server`.
+- **Updating a bare-metal server:** `sudo jumar-server --self-update && sudo systemctl restart jumar-server`. An update that crosses a breaking line (e.g. 0.2.x → 0.3.0) is refused with a pointer to the release notes unless you add `--force` (#57).
 
 ## Documentation
 

@@ -167,4 +167,7 @@ serving older clients and rolling upgrades work across version bounds.
 New frame semantics must be introduced as a negotiated version, never as
 a silent change to an existing one.
 
+`--self-update` enforces the line boundary on bare-metal installs: it
+refuses to cross a breaking line unless `--force` is given (#57).
+
 Open work is labeled by target release on GitHub (`v0.2`, `v0.3`).

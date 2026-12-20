@@ -1,10 +1,11 @@
 //! Startup glue shared by both binaries: first-argument handling
-//! (--version / --self-update / config path) and config file loading.
-//! Kept in common so the server and client copies can never drift apart.
+//! (--version / --self-update [--force] / config path) and config file
+//! loading. Kept in common so the server and client copies can never
+//! drift apart.
 
 use serde::de::DeserializeOwned;
 
-use crate::self_update::{self_update, UpdateOutcome};
+use crate::self_update::{breaking_refusal_message, self_update, UpdateOutcome};
 use crate::VERSION;
 
 /// What the first command-line argument means for startup.
@@ -12,31 +13,57 @@ use crate::VERSION;
 pub enum Action {
     /// A flag (--version / --self-update) was handled; exit successfully.
     Exit,
+    /// Handled, but with a failure — exit non-zero (refused self-update
+    /// #57, invalid flag combination).
+    ExitFailure,
     /// Continue startup with this config file path.
     Config(String),
 }
 
-/// Handle the first argument shared by both binaries: --version,
-/// --self-update, or a config file path (default per binary). A failing
-/// self-update prints and exits the process, exactly as the per-binary
-/// copies did.
-pub fn parse_arg(app: &str, arg: Option<String>, default_config: &str) -> Action {
+/// Handle the first two arguments shared by both binaries: --version,
+/// --self-update [--force], or a config file path (default per binary).
+/// A failing or refused self-update prints and exits non-zero, exactly as
+/// the per-binary copies did. --force is only valid with --self-update (#57).
+pub fn parse_arg(
+    app: &str,
+    arg: Option<String>,
+    arg2: Option<String>,
+    default_config: &str,
+) -> Action {
+    // #57: --force is only valid together with --self-update.
+    let force = match (arg.as_deref(), arg2.as_deref()) {
+        (Some("--self-update"), Some("--force")) => true,
+        (Some("--self-update"), Some(other)) => {
+            eprintln!("unknown argument '{other}' (expected --force)");
+            return Action::ExitFailure;
+        }
+        (Some("--self-update"), None) => false,
+        (_, Some("--force")) | (Some("--force"), _) => {
+            eprintln!("--force is only valid together with --self-update");
+            return Action::ExitFailure;
+        }
+        _ => false,
+    };
     match arg.as_deref() {
         Some("--version") => {
             println!("{app} {VERSION}");
             Action::Exit
         }
         Some("--self-update") => {
-            match self_update(app) {
+            match self_update(app, force) {
                 Ok(UpdateOutcome::AlreadyLatest) => {
                     println!("{app} {VERSION} is already the latest release")
                 }
                 Ok(UpdateOutcome::Updated { from, to }) => {
                     println!("updated {app} {from} -> {to}; restart to run the new version")
                 }
+                Ok(UpdateOutcome::RefusedBreaking { from, to, url }) => {
+                    eprintln!("{}", breaking_refusal_message(app, &from, &to, &url));
+                    return Action::ExitFailure;
+                }
                 Err(e) => {
                     eprintln!("self-update failed: {e}");
-                    std::process::exit(1);
+                    return Action::ExitFailure;
                 }
             }
             Action::Exit
@@ -65,7 +92,12 @@ mod tests {
     #[test]
     fn version_flag_exits() {
         assert_eq!(
-            parse_arg("jumar-server", Some("--version".to_string()), "server.toml"),
+            parse_arg(
+                "jumar-server",
+                Some("--version".to_string()),
+                None,
+                "server.toml"
+            ),
             Action::Exit
         );
     }
@@ -73,12 +105,72 @@ mod tests {
     #[test]
     fn config_path_passthrough_and_default() {
         assert_eq!(
-            parse_arg("jumar-client", Some("my.toml".to_string()), "client.toml"),
+            parse_arg(
+                "jumar-client",
+                Some("my.toml".to_string()),
+                None,
+                "client.toml"
+            ),
             Action::Config("my.toml".to_string())
         );
         assert_eq!(
-            parse_arg("jumar-client", None, "client.toml"),
+            parse_arg("jumar-client", None, None, "client.toml"),
             Action::Config("client.toml".to_string())
+        );
+    }
+
+    #[test]
+    fn force_without_self_update_is_rejected() {
+        // #57: --force alone, with --version, with a config path, or as
+        // the only argument — all exit non-zero with a clear message.
+        assert_eq!(
+            parse_arg(
+                "jumar-server",
+                Some("--force".to_string()),
+                None,
+                "server.toml"
+            ),
+            Action::ExitFailure
+        );
+        assert_eq!(
+            parse_arg(
+                "jumar-server",
+                Some("--version".to_string()),
+                Some("--force".to_string()),
+                "server.toml"
+            ),
+            Action::ExitFailure
+        );
+        assert_eq!(
+            parse_arg(
+                "jumar-server",
+                Some("server.toml".to_string()),
+                Some("--force".to_string()),
+                "server.toml"
+            ),
+            Action::ExitFailure
+        );
+        assert_eq!(
+            parse_arg(
+                "jumar-server",
+                None,
+                Some("--force".to_string()),
+                "server.toml"
+            ),
+            Action::ExitFailure
+        );
+    }
+
+    #[test]
+    fn self_update_with_unknown_second_arg_is_rejected() {
+        assert_eq!(
+            parse_arg(
+                "jumar-server",
+                Some("--self-update".to_string()),
+                Some("--bogus".to_string()),
+                "server.toml"
+            ),
+            Action::ExitFailure
         );
     }
 
