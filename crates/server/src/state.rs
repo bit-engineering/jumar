@@ -12,6 +12,13 @@ use crate::limits::{ConnLimiter, FailureTracker, RateLimiter};
 /// Route owner (#58): the authenticated principal plus the client-chosen
 /// label. Ownership is the PAIR — a different principal using the same
 /// label is a different owner (conflict, never eviction).
+///
+/// One `Owner` is created per control connection and shared via `Arc`
+/// (#70): every route entry of that connection points at the same
+/// allocation instead of cloning the strings per route. Equality stays
+/// value-based (Arc delegates PartialEq/Eq/Hash to the inner Owner), so
+/// a reconnect with the same principal + label is still the same owner
+/// even though it allocates a fresh Arc.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Owner {
     pub principal: String,
@@ -19,11 +26,11 @@ pub struct Owner {
 }
 
 /// One registered route. `owner: None` marks the internal control route —
-/// external clients always own routes under `Some(Owner)`, so the control
-/// route can never match an external owner — conflict-matched, or cleaned
-/// up by a client.
+/// external clients always own routes under `Some(Arc<Owner>)`, so the
+/// control route can never match an external owner — conflict-matched,
+/// or cleaned up by a client.
 pub struct RouteEntry {
-    pub owner: Option<Owner>,
+    pub owner: Option<Arc<Owner>>,
     pub dest: Dest,
 }
 
@@ -82,7 +89,11 @@ pub struct Shared {
     /// registration time to enforce the strict TCP-port allowlist.
     pub listener_modes: HashMap<u16, ListenerMode>,
     /// owner → live control connection (last connection wins per owner).
-    pub conns: Mutex<HashMap<Owner, ConnHandle>>,
+    /// Keyed by the same Arc<Owner> the route entries share (#70).
+    pub conns: Mutex<HashMap<Arc<Owner>, ConnHandle>>,
+    /// Global backstop on live control connections (#70): one permit per
+    /// in-flight control handshake/connection, across all principals.
+    pub control_semaphore: Arc<Semaphore>,
     /// Edge hardening limits and their per-IP trackers.
     pub limits: LimitsConfig,
     pub conn_limiter: Arc<ConnLimiter>,

@@ -56,6 +56,13 @@ optional `[limits]` section of the server config (defaults in
   forever. Off by default because long-lived streams (WebSockets,
   downloads, SSE) are legitimate. The client similarly bounds its backend
   connect (`backend_connect_timeout_secs`, default 10 s).
+- **Authenticated growth bounds** (#70): client labels are capped at 128
+  bytes, each connection's owner is stored once and shared by its routes
+  via `Arc`, and three config knobs cap routes per handshake
+  (`max_routes_per_handshake`, default 64), live owners per principal
+  (`max_owners_per_principal`, default 256) and live control connections
+  globally (`max_control_connections`, default 1024) — beyond a cap the
+  handshake gets `429` (or per-route `too_many_routes`).
 
 Deliberate limitation: **request-level** rate limiting is not possible at
 the edge — the server pipes raw bytes and routes per connection, never per

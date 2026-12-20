@@ -29,6 +29,10 @@ pub struct Registration {
     /// (issue #23: `notify_one` stores the permit, so this is safe even if
     /// the old driver task is not yet waiting).
     pub evicted: Option<ConnHandle>,
+    /// #70: the handshake would create an owner beyond the principal's
+    /// live-owner cap — the caller must refuse it (429); nothing was
+    /// registered or evicted.
+    pub owner_cap_exceeded: bool,
 }
 
 /// Operator policy for one registration (#62/#66): the principal's grants,
@@ -46,6 +50,12 @@ pub struct RoutePolicy {
     /// Negotiated control version: pre-v3 connections may only register
     /// the legacy (443, hostname) keys (#66).
     pub version: ControlVersion,
+    /// Max routes accepted per handshake (#70); excess are rejected
+    /// per-route as `too_many_routes`.
+    pub max_routes: usize,
+    /// Max live owners per principal (#70); a handshake that would create
+    /// an owner beyond the cap fails with `owner_cap_exceeded`.
+    pub max_owners_per_principal: usize,
 }
 
 /// Decide and apply a registration atomically under the caller's locks.
@@ -63,10 +73,10 @@ pub struct RoutePolicy {
 /// hostname is always extracted there), any route on an unconfigured
 /// port — is rejected with a clear reason instead of dangling.
 pub fn register(
-    conns: &mut HashMap<Owner, ConnHandle>,
+    conns: &mut HashMap<Arc<Owner>, ConnHandle>,
     routes: &mut HashMap<RouteKey, RouteEntry>,
     policy: &RoutePolicy,
-    owner: &Owner,
+    owner: &Arc<Owner>,
     requested: &[RouteKey],
     handle: ConnHandle,
     dest: ClientDest,
@@ -127,6 +137,11 @@ pub fn register(
             rejected.push(format!("{edge}:conflict"));
             continue;
         }
+        // #70: cap the routes one handshake can pin in the table.
+        if accepted.len() >= policy.max_routes {
+            rejected.push(format!("{edge}:too_many_routes"));
+            continue;
+        }
         accepted.push(key);
     }
 
@@ -137,6 +152,25 @@ pub fn register(
             accepted: Vec::new(),
             rejected,
             evicted: None,
+            owner_cap_exceeded: false,
+        };
+    }
+
+    // #70: cap live owners per principal. A reconnect of an EXISTING
+    // owner is always allowed (it replaces itself); a NEW owner beyond
+    // the cap is refused before anything is registered or evicted.
+    if !conns.contains_key(owner)
+        && conns
+            .keys()
+            .filter(|o| o.principal == owner.principal)
+            .count()
+            >= policy.max_owners_per_principal
+    {
+        return Registration {
+            accepted: Vec::new(),
+            rejected,
+            evicted: None,
+            owner_cap_exceeded: true,
         };
     }
 
@@ -169,6 +203,7 @@ pub fn register(
         accepted: accepted.iter().map(format_edge).collect(),
         rejected,
         evicted,
+        owner_cap_exceeded: false,
     }
 }
 
@@ -179,9 +214,9 @@ pub fn register(
 ///
 /// Returns `true` if this connection was the current one and was removed.
 pub fn unregister_if_current(
-    conns: &mut HashMap<Owner, ConnHandle>,
+    conns: &mut HashMap<Arc<Owner>, ConnHandle>,
     routes: &mut HashMap<RouteKey, RouteEntry>,
-    owner: &Owner,
+    owner: &Arc<Owner>,
     shutdown: &Arc<Notify>,
 ) -> bool {
     let still_current = conns
@@ -203,11 +238,11 @@ mod tests {
     const P1: &str = "principal-1";
     const P2: &str = "principal-2";
 
-    fn owner(principal: &str, label: &str) -> Owner {
-        Owner {
+    fn owner(principal: &str, label: &str) -> Arc<Owner> {
+        Arc::new(Owner {
             principal: principal.into(),
             label: label.into(),
-        }
+        })
     }
 
     fn handle() -> ConnHandle {
@@ -257,6 +292,8 @@ mod tests {
             .into_iter()
             .collect(),
             version: ControlVersion::V3,
+            max_routes: 64,
+            max_owners_per_principal: 256,
         }
     }
 
@@ -267,7 +304,7 @@ mod tests {
         }
     }
 
-    fn seeded_route(owner: Option<Owner>) -> RouteEntry {
+    fn seeded_route(owner: Option<Arc<Owner>>) -> RouteEntry {
         RouteEntry {
             owner,
             dest: Dest::Control,
@@ -954,5 +991,134 @@ mod tests {
         );
         assert_eq!(reg.accepted, vec!["app.example.com:443"]);
         assert!(routes.contains_key(&key("app.example.com")));
+    }
+
+    #[test]
+    fn route_cap_rejects_excess_per_route() {
+        // #70: beyond max_routes, further routes are rejected per-route
+        // with a clear reason; the accepted ones still register.
+        let mut conns = HashMap::new();
+        let mut routes = HashMap::new();
+        let mut policy = pol();
+        policy.max_routes = 2;
+        let reg = register(
+            &mut conns,
+            &mut routes,
+            &policy,
+            &owner(P1, "stack-a"),
+            &keys(&["a.example.com", "b.example.com", "c.example.com"]),
+            handle(),
+            dest(),
+        );
+        assert_eq!(reg.accepted, vec!["a.example.com:443", "b.example.com:443"]);
+        assert_eq!(reg.rejected, vec!["c.example.com:443:too_many_routes"]);
+        assert!(!reg.owner_cap_exceeded);
+        assert_eq!(routes.len(), 2);
+    }
+
+    #[test]
+    fn owner_cap_refuses_new_owner_beyond_cap() {
+        // #70: with the cap reached, a NEW owner of the same principal is
+        // refused before anything is registered or evicted.
+        let mut conns = HashMap::new();
+        let mut routes = HashMap::new();
+        let mut policy = pol();
+        policy.max_owners_per_principal = 1;
+
+        let first = owner(P1, "stack-a");
+        let reg = register(
+            &mut conns,
+            &mut routes,
+            &policy,
+            &first,
+            &keys(&["a.example.com"]),
+            handle(),
+            dest(),
+        );
+        assert_eq!(reg.accepted, vec!["a.example.com:443"]);
+
+        let second = owner(P1, "stack-b");
+        let reg = register(
+            &mut conns,
+            &mut routes,
+            &policy,
+            &second,
+            &keys(&["b.example.com"]),
+            handle(),
+            dest(),
+        );
+        assert!(reg.accepted.is_empty());
+        assert!(reg.owner_cap_exceeded);
+        assert!(reg.evicted.is_none());
+        // The first owner's connection and routes are untouched.
+        assert!(conns.contains_key(&first));
+        assert!(!conns.contains_key(&second));
+        assert!(routes.contains_key(&key("a.example.com")));
+        assert!(!routes.contains_key(&key("b.example.com")));
+    }
+
+    #[test]
+    fn owner_cap_allows_reconnect_of_existing_owner() {
+        // #70: a reconnect of an existing owner replaces itself even at
+        // the cap — last-one-wins must keep working.
+        let mut conns = HashMap::new();
+        let mut routes = HashMap::new();
+        let mut policy = pol();
+        policy.max_owners_per_principal = 1;
+
+        let o = owner(P1, "stack-a");
+        let old_shutdown = Arc::new(Notify::new());
+        conns.insert(o.clone(), conn(old_shutdown.clone()));
+        routes.insert(key("a.example.com"), seeded_route(Some(o.clone())));
+
+        let new_shutdown = Arc::new(Notify::new());
+        let reg = register(
+            &mut conns,
+            &mut routes,
+            &policy,
+            &o,
+            &keys(&["b.example.com"]),
+            conn(new_shutdown.clone()),
+            dest(),
+        );
+        assert_eq!(reg.accepted, vec!["b.example.com:443"]);
+        assert!(!reg.owner_cap_exceeded);
+        assert!(reg.evicted.is_some());
+        assert!(Arc::ptr_eq(&conns.get(&o).unwrap().shutdown, &new_shutdown));
+        assert!(!routes.contains_key(&key("a.example.com")));
+        assert!(routes.contains_key(&key("b.example.com")));
+    }
+
+    #[test]
+    fn owner_cap_counts_per_principal() {
+        // #70: the cap is per principal — another principal's owners do
+        // not count against it.
+        let mut conns = HashMap::new();
+        let mut routes = HashMap::new();
+        let mut policy = pol();
+        policy.max_owners_per_principal = 1;
+
+        let reg = register(
+            &mut conns,
+            &mut routes,
+            &policy,
+            &owner(P1, "stack-a"),
+            &keys(&["a.example.com"]),
+            handle(),
+            dest(),
+        );
+        assert_eq!(reg.accepted, vec!["a.example.com:443"]);
+
+        let reg = register(
+            &mut conns,
+            &mut routes,
+            &policy,
+            &owner(P2, "stack-b"),
+            &keys(&["b.example.com"]),
+            handle(),
+            dest(),
+        );
+        assert_eq!(reg.accepted, vec!["b.example.com:443"]);
+        assert!(!reg.owner_cap_exceeded);
     }
 }

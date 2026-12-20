@@ -253,6 +253,13 @@ case "$hs_hijack" in *"403"*edge.jumar.test:8443:conflict*) ok "control host hij
 hs_nolabel=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-a-0123456789abcdef0123456789\r\nX-Jumar-Route: toolb.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP' | head -1 | tr -d '\r')
 case "$hs_nolabel" in *"400"*) ok "missing X-Jumar-Client label gets 400";; *) bad "missing label: $hs_nolabel";; esac
+
+# #70: labels are capped at 128 bytes — a longer one gets 400, not a
+# 64 KiB allocation pinned in the routing table per route.
+long_label=$(printf 'a%.0s' $(seq 1 129))
+hs_longlabel=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-a-0123456789abcdef0123456789\r\nX-Jumar-Client: %s\r\nX-Jumar-Route: toolb.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' "$long_label" \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP' | head -1 | tr -d '\r')
+case "$hs_longlabel" in *"400"*) ok "over-long client label (129 bytes) gets 400 (#70)";; *) bad "over-long label: $hs_longlabel";; esac
 # Control channel must still work afterwards.
 hs_after=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-a-0123456789abcdef0123456789\r\nX-Jumar-Client: curl-after\r\nX-Jumar-Route: after.apps.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP' | head -1 | tr -d '\r')

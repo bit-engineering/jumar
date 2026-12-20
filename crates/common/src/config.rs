@@ -29,8 +29,9 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
     parse_server_addr(&config.server_addr)?;
     if !is_valid_client_label(&config.client_id) {
         return Err(format!(
-            "invalid client_id {:?}: must be non-empty and free of control characters",
-            config.client_id
+            "invalid client_id {:?}: must be 1-{} bytes and free of control characters",
+            config.client_id,
+            crate::MAX_CLIENT_LABEL_LEN
         ));
     }
     if config.token.is_empty() {

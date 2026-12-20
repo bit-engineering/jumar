@@ -122,8 +122,12 @@ clients never open streams.
   client-visible: the configured mode), `invalid_hostname`,
   `not_authorized` (hostname outside `allowed_hostnames`, or port-only
   route's port outside `allowed_tcp_ports`), `conflict` (key owned by a
-  different owner — different principal or label). Malformed header
+  different owner — different principal or label), `too_many_routes`
+  (beyond `limits.max_routes_per_handshake`, #70). Malformed header
   values are rejected per route as `invalid_route` before registration.
+  A handshake that would create an owner beyond
+  `limits.max_owners_per_principal` (#70) fails with `429` before
+  anything is registered or evicted.
 - Port-only routes are a strict allowlist: only configured passthrough
   listener ports granted to the principal via `allowed_tcp_ports`.
   Clients declare all routes — host and port-only — from one unified
@@ -205,7 +209,8 @@ by default; verified by an e2e spoof test).
   `[[auth]]` rule it matches, identified by its explicit `id` or, by
   default, its position in the array. Principals survive token rotation.
 - **client_id / label** — the client-chosen `X-Jumar-Client` name; a
-  route group *within* a principal.
+  route group *within* a principal. Capped at 128 bytes (#70); longer
+  labels get `400` at the handshake.
 - **connection** — one ephemeral control channel.
 
 ## Conflict & reconnect rules

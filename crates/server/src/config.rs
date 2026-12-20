@@ -181,6 +181,9 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
     for (name, v) in [
         ("max_connections_per_ip", l.max_connections_per_ip),
         ("max_streams_per_client", l.max_streams_per_client),
+        ("max_routes_per_handshake", l.max_routes_per_handshake),
+        ("max_owners_per_principal", l.max_owners_per_principal),
+        ("max_control_connections", l.max_control_connections),
     ] {
         if v == 0 {
             return Err(format!("limits.{name} must be > 0"));

@@ -155,10 +155,19 @@ async fn handle_control(
         return;
     }
     let client_id = client_id.to_string();
-    // #58: ownership is the (principal, label) pair.
-    let owner = Owner {
+    // #58: ownership is the (principal, label) pair. #70: one Owner per
+    // connection, shared by all its route entries via Arc.
+    let owner = Arc::new(Owner {
         principal: principal.id.clone(),
         label: client_id.clone(),
+    });
+
+    // #70: global backstop on live control connections, across all
+    // principals. Fail fast rather than queue behind the cap.
+    let Ok(_conn_permit) = shared.control_semaphore.clone().try_acquire_owned() else {
+        warn!("control {peer}: global connection cap reached -> 429");
+        send_simple(&mut tls, "429 Too Many Requests", "Retry-After: 60\r\n").await;
+        return;
     };
 
     // #66: parse every X-Jumar-Route header with the shared grammar.
@@ -184,6 +193,8 @@ async fn handle_control(
         allowed_tcp_ports: principal.allowed_tcp_ports.clone(),
         listener_modes: shared.listener_modes.clone(),
         version,
+        max_routes: shared.limits.max_routes_per_handshake,
+        max_owners_per_principal: shared.limits.max_owners_per_principal,
     };
     let shutdown = Arc::new(Notify::new());
     let (out_tx, out_rx) = mpsc::channel::<OpenRequest>(64);
@@ -217,6 +228,22 @@ async fn handle_control(
     let accepted = registration.accepted;
     // Grammar rejections from header parsing first, then registration's.
     rejected.extend(registration.rejected);
+
+    // #70: live-owner cap for this principal reached — refuse before
+    // anything was registered or evicted.
+    if registration.owner_cap_exceeded {
+        warn!(
+            "control {peer}: principal {} label {client_id:?}: live-owner cap reached -> 429",
+            owner.principal
+        );
+        send_simple(
+            &mut tls,
+            "429 Too Many Requests",
+            "Retry-After: 60\r\nX-Jumar-Error: too many live owners for this principal\r\n",
+        )
+        .await;
+        return;
+    }
 
     // No acceptable routes → fail the handshake instead of upgrading into a
     // dead tunnel: 400 if no routes were requested, 403 if all were rejected.
@@ -489,6 +516,7 @@ async fn main() {
         principals,
         listener_modes,
         conns: Mutex::new(HashMap::new()),
+        control_semaphore: Arc::new(Semaphore::new(limits.max_control_connections)),
         conn_limiter: Arc::new(ConnLimiter::new(limits.max_connections_per_ip)),
         conn_rate: RateLimiter::new(limits.conn_rate_per_sec as f64),
         control_rate: RateLimiter::new(limits.control_rate_per_min as f64 / 60.0),

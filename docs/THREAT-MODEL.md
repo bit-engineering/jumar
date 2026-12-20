@@ -37,6 +37,16 @@ are accepted design decisions (so they are not re-reported as findings).
   keep separate buckets), per-client stream limit, auth-failure
   throttling (401 → 429; a successful auth resets the counter so
   legitimate clients behind the same IP are never locked out).
+- Authenticated memory growth is bounded (#70): client labels are capped
+  at 128 bytes; each connection's owner is stored ONCE and shared by its
+  route entries via `Arc` (no per-route string copies); routes per
+  handshake are capped (`limits.max_routes_per_handshake`, default 64 —
+  excess rejected as `too_many_routes`); live owners per principal are
+  capped (`limits.max_owners_per_principal`, default 256 — beyond it a
+  handshake gets 429); and a global semaphore caps live control
+  connections (`limits.max_control_connections`, default 1024 — beyond
+  it a handshake gets 429). All three caps are config knobs; the
+  defaults sit far above legitimate self-hosting use.
 - PEM certificate reloads verify the key matches the certificate before
   swapping; a failed reload keeps the previous certificate serving (#55).
 

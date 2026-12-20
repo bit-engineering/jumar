@@ -130,6 +130,16 @@ pub struct LimitsConfig {
     /// default) — long-lived streams (WebSockets, downloads, SSE) are
     /// legitimate.
     pub stream_idle_timeout_secs: u64,
+    /// Max routes accepted per control handshake (#70). The 64-header
+    /// parse cap bounds this implicitly; this knob lets operators lower
+    /// it. Excess routes are rejected per-route as `too_many_routes`.
+    pub max_routes_per_handshake: usize,
+    /// Max live owners (distinct labels) per principal (#70). A handshake
+    /// that would create an owner beyond the cap is refused with 429.
+    pub max_owners_per_principal: usize,
+    /// Global cap on live control connections across all principals
+    /// (#70 backstop): a handshake beyond the cap is refused with 429.
+    pub max_control_connections: usize,
 }
 
 impl Default for LimitsConfig {
@@ -144,6 +154,9 @@ impl Default for LimitsConfig {
             auth_fail_threshold: 5,
             auth_fail_window_secs: 60,
             stream_idle_timeout_secs: 0,
+            max_routes_per_handshake: 64,
+            max_owners_per_principal: 256,
+            max_control_connections: 1024,
         }
     }
 }
@@ -233,12 +246,19 @@ impl ClientConfig {
     }
 }
 
-/// A client-chosen ownership label (X-Jumar-Client). Any non-empty value is
-/// allowed — internal pseudo-owners are represented as `None` in the routing
-/// table, so they can never collide with an external label. Only header
-/// safety is enforced: no CR/LF or other control characters.
+/// Max length of a client-chosen ownership label (#70): bounds the
+/// per-connection memory an authenticated client can pin on the server.
+pub const MAX_CLIENT_LABEL_LEN: usize = 128;
+
+/// A client-chosen ownership label (X-Jumar-Client). Any non-empty value
+/// up to MAX_CLIENT_LABEL_LEN bytes is allowed — internal pseudo-owners
+/// are represented as `None` in the routing table, so they can never
+/// collide with an external label. Header safety is enforced: no CR/LF
+/// or other control characters.
 pub fn is_valid_client_label(label: &str) -> bool {
-    !label.is_empty() && !label.chars().any(|c| c.is_control())
+    !label.is_empty()
+        && label.len() <= MAX_CLIENT_LABEL_LEN
+        && !label.chars().any(|c| c.is_control())
 }
 
 /// Parse a numeric port string; must be 1-65535. `addr` is the full
@@ -788,6 +808,9 @@ mod tests {
         assert!(is_valid_client_label("anything at all"));
         assert!(!is_valid_client_label(""));
         assert!(!is_valid_client_label("bad\r\nheader"));
+        // #70: length cap
+        assert!(is_valid_client_label(&"a".repeat(MAX_CLIENT_LABEL_LEN)));
+        assert!(!is_valid_client_label(&"a".repeat(MAX_CLIENT_LABEL_LEN + 1)));
     }
 
     #[test]
