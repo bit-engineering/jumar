@@ -413,6 +413,15 @@ async fn main() {
 
     // #4: structured logging — installed once the config is known.
     jumar_common::logging::init(&config.log);
+    // #84: first log line — build info, so a stale binary is obvious in
+    // logs and test output. The JUMAR_GIT_* vars come from this crate's
+    // build.rs (env! only sees the compiling crate's variables).
+    jumar_common::build_info::log_build_info(
+        env!("CARGO_PKG_NAME"),
+        env!("JUMAR_GIT_COMMIT"),
+        env!("JUMAR_GIT_COMMITTED_AT"),
+        env!("JUMAR_GIT_DIRTY"),
+    );
     // #77: the config holds plaintext tokens — warn if it is readable
     // by group/others (after init; pre-init warn! is dropped).
     jumar_common::startup::warn_if_config_exposed(&path);
