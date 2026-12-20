@@ -32,8 +32,7 @@ use jumar_common::{
     CONTROL_PROTOCOL_V2,
 };
 use limits::{ConnLimiter, FailureTracker, RateLimiter};
-use state::{ClientDest, ConnHandle, Dest, OpenRequest, RouteEntry, Shared};
-use subtle::ConstantTimeEq;
+use state::{ClientDest, ConnHandle, Dest, OpenRequest, Owner, Principal, RouteEntry, Shared};
 use tls::{build_tls_config, spawn_pem_watcher, PendingReload};
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
@@ -92,14 +91,10 @@ async fn handle_control(
         }
     };
 
-    // Authenticate: the token alone identifies the auth rule (constant-time).
-    let rule = token.and_then(|t| {
-        shared
-            .auth
-            .iter()
-            .find(|r| r.token.as_bytes().ct_eq(t.as_bytes()).unwrap_u8() == 1)
-    });
-    let Some(rule) = rule else {
+    // Authenticate: SHA-256(token) lookup into the principal table (#58).
+    // The principal — not the client label — is what ownership binds to.
+    let principal = token.and_then(|t| shared.principals.get(&jumar_common::token_key(t)));
+    let Some(principal) = principal else {
         // #5: count bad-token failures per source IP; over the threshold
         // the response changes from 401 to 429. Valid tokens are unaffected.
         if shared.auth_failures.record(ip) {
@@ -124,6 +119,11 @@ async fn handle_control(
         return;
     }
     let client_id = client_id.to_string();
+    // #58: ownership is the (principal, label) pair.
+    let owner = Owner {
+        principal: principal.id.clone(),
+        label: client_id.clone(),
+    };
 
     // Register the requested routes atomically: check + replace-own + insert
     // under one hold of both locks (lock order everywhere: conns → routes),
@@ -139,8 +139,8 @@ async fn handle_control(
         register::register(
             &mut conns,
             &mut routes_map,
-            &rule.allowed_hostnames,
-            &client_id,
+            &principal.allowed_hostnames,
+            &owner,
             &routes,
             ConnHandle {
                 shutdown: shutdown.clone(),
@@ -198,10 +198,13 @@ async fn handle_control(
         // a newer connection may already have taken over in the meantime).
         let mut conns = shared.conns.lock().await;
         let mut routes_map = shared.routes.lock().await;
-        register::unregister_if_current(&mut conns, &mut routes_map, &client_id, &shutdown);
+        register::unregister_if_current(&mut conns, &mut routes_map, &owner, &shutdown);
         return;
     }
-    info!("control {peer}: {client_id:?} accepted {accepted:?} rejected {rejected:?}");
+    info!(
+        "control {peer}: principal {} label {client_id:?} accepted {accepted:?} rejected {rejected:?}",
+        owner.principal
+    );
 
     // Data plane: yamux over the TLS stream. The server only opens outbound
     // streams (one per incoming request); the client never opens any.
@@ -222,9 +225,12 @@ async fn handle_control(
     let still_current = {
         let mut conns = shared.conns.lock().await;
         let mut routes_map = shared.routes.lock().await;
-        register::unregister_if_current(&mut conns, &mut routes_map, &client_id, &shutdown)
+        register::unregister_if_current(&mut conns, &mut routes_map, &owner, &shutdown)
     };
-    warn!("control {peer}: client {client_id:?} disconnected, routes removed: {still_current}");
+    warn!(
+        "control {peer}: principal {} label {client_id:?} disconnected, routes removed: {still_current}",
+        owner.principal
+    );
 }
 
 /// Drive the yamux data plane of one control connection. yamux 0.14 is
@@ -394,9 +400,23 @@ async fn main() {
         },
     );
     let limits = config.limits.clone();
+    // #58: token → principal lookup table, keyed by SHA-256(token) so raw
+    // tokens never appear in map keys or debug output. The principal id is
+    // the rule's explicit `id`, defaulting to its array position (do not
+    // reorder [[auth]] rules across a config reload).
+    let mut principals = HashMap::new();
+    for (i, rule) in config.auth.iter().enumerate() {
+        principals.insert(
+            jumar_common::token_key(&rule.token),
+            Principal {
+                id: jumar_common::principal_id(rule, i),
+                allowed_hostnames: rule.allowed_hostnames.clone(),
+            },
+        );
+    }
     let shared = Arc::new(Shared {
         routes: Mutex::new(routes),
-        auth: config.auth.clone(),
+        principals,
         conns: Mutex::new(HashMap::new()),
         conn_limiter: Arc::new(ConnLimiter::new(limits.max_connections_per_ip)),
         conn_rate: RateLimiter::new(limits.conn_rate_per_sec as f64),

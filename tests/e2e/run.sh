@@ -197,6 +197,25 @@ hs_conf=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bear
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^X-Jumar-Rejected' | tr -d '\r')
 case "$hs_conf" in *toolb.jumar.test:conflict*) ok "owned route is conflict-protected across clients";; *) bad "conflict test: $hs_conf";; esac
 
+# #58: ownership is (principal, label). Token B (a different principal)
+# using stack-a's label is a DIFFERENT owner: registering a free granted
+# host must not evict stack-a (label-only ownership would have).
+hs_xfree=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-b-0123456789abcdef0123456789\r\nX-Jumar-Client: stack-a\r\nX-Jumar-Route: other.vpn.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v2\r\n\r\n' \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar' | tr -d '\r' | paste -sd' ')
+case "$hs_xfree" in *"101"*X-Jumar-Accepted*other.vpn.jumar.test*) ok "cross-principal same-label registration of a free host accepted (#58)";; *) bad "cross-principal free registration: $hs_xfree";; esac
+[ "$(body toolb.jumar.test)" = "hello from backend-a" ] \
+    && ok "victim routes survive cross-principal same-label registration (#58)" \
+    || bad "victim evicted by cross-principal registration!"
+
+# ... and registering the victim's own host (granted to B for this test)
+# must conflict instead of evicting.
+hs_xconf=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-b-0123456789abcdef0123456789\r\nX-Jumar-Client: stack-a\r\nX-Jumar-Route: toolb.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v2\r\n\r\n' \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
+case "$hs_xconf" in *"403"*toolb.jumar.test:conflict*) ok "cross-principal same-label registration of an owned host conflicts (#58)";; *) bad "cross-principal conflict: $hs_xconf";; esac
+[ "$(body toolb.jumar.test)" = "hello from backend-a" ] \
+    && ok "victim routes survive cross-principal conflict (#58)" \
+    || bad "victim evicted by cross-principal conflict!"
+
 # All routes rejected → 403, no upgrade.
 hs_403=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-a-0123456789abcdef0123456789\r\nX-Jumar-Client: curl-403\r\nX-Jumar-Route: evil.vpn.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')

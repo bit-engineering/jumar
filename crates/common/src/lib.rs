@@ -112,6 +112,10 @@ impl LimitsConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthRule {
+    /// Stable principal identity (#58). Optional; defaults to the rule's
+    /// position in the [[auth]] array. Do not reorder rules across a
+    /// config reload — positions are principal identities then.
+    pub id: Option<String>,
     pub token: String,
     pub allowed_hostnames: Vec<String>,
 }
@@ -432,9 +436,46 @@ pub fn is_authorized(allowed_hostnames: &[String], host: &str) -> bool {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Lookup key for the token → principal table (#58): hex SHA-256 of the
+/// token. Raw tokens never appear in map keys or debug output.
+pub fn token_key(token: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The principal id of an auth rule (#58): the explicit `id` if set,
+/// otherwise the rule's position in the [[auth]] array as a string.
+pub fn principal_id(rule: &AuthRule, index: usize) -> String {
+    rule.id.clone().unwrap_or_else(|| index.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_key_is_hex_sha256() {
+        // SHA-256("abc") — well-known test vector.
+        assert_eq!(
+            token_key("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn principal_id_prefers_explicit_id() {
+        let mut rule = AuthRule {
+            id: None,
+            token: "t".into(),
+            allowed_hostnames: vec![],
+        };
+        assert_eq!(principal_id(&rule, 3), "3");
+        rule.id = Some("mail-stack".into());
+        assert_eq!(principal_id(&rule, 3), "mail-stack");
+    }
 
     #[test]
     fn exact_match_is_case_insensitive_and_ignores_trailing_dot() {

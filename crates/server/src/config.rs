@@ -40,8 +40,23 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
             "control_hostname {control:?} is not covered by any certificate zone"
         ));
     }
+    // #58: principal ids must be unique across rules — the explicit `id`
+    // or, when absent, the rule's array position. Two rules sharing a
+    // principal would silently share route ownership.
+    let mut principal_ids = std::collections::HashSet::new();
     let mut by_token: HashMap<&str, &Vec<String>> = HashMap::new();
-    for rule in &config.auth {
+    for (i, rule) in config.auth.iter().enumerate() {
+        let pid = jumar_common::principal_id(rule, i);
+        if !principal_ids.insert(pid.clone()) {
+            return Err(format!(
+                "duplicate principal id {pid:?} (explicit id or array position)"
+            ));
+        }
+        if let Some(id) = &rule.id {
+            if id.is_empty() || id.chars().any(|c| c.is_control()) {
+                return Err(format!("auth rule with invalid id {id:?}"));
+            }
+        }
         if rule.token.is_empty() {
             return Err("auth rule with empty token".into());
         }
@@ -162,6 +177,27 @@ allowed_hostnames = ["*.example.com"]
         assert!(check(&short).unwrap_err().contains("too short"));
         let empty = VALID.replace("0123456789abcdef0123456789abcdef", "");
         assert!(check(&empty).unwrap_err().contains("empty token"));
+    }
+
+    #[test]
+    fn rejects_duplicate_principal_ids() {
+        // #58: two rules with the same explicit id would share ownership.
+        let dup = format!(
+            "{VALID}\n[[auth]]\nid = \"dup\"\ntoken = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nallowed_hostnames = [\"a.example.com\"]\n[[auth]]\nid = \"dup\"\ntoken = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\nallowed_hostnames = [\"b.example.com\"]\n"
+        );
+        assert!(check(&dup).unwrap_err().contains("duplicate principal id"));
+    }
+
+    #[test]
+    fn rejects_id_colliding_with_array_position() {
+        // #58: VALID's rule sits at position 0 (principal "0"); a second
+        // rule with explicit id "0" collides with it.
+        let collide = format!(
+            "{VALID}\n[[auth]]\nid = \"0\"\ntoken = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nallowed_hostnames = [\"a.example.com\"]\n"
+        );
+        assert!(check(&collide)
+            .unwrap_err()
+            .contains("duplicate principal id"));
     }
 
     #[test]

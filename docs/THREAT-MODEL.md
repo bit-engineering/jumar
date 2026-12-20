@@ -13,8 +13,9 @@ are accepted design decisions (so they are not re-reported as findings).
 ## Actors
 
 - **Visitors** (anonymous internet clients) — reach the edge on :443 and, from 0.3, on dedicated raw-TCP ports (#51; scope in ARCHITECTURE.md).
-- **Token holders** — operate client stacks; tokens are shared per auth
-  rule, one token may serve several stacks.
+- **Token holders** — operate client stacks; a token is a credential for
+  a principal (its `[[auth]]` rule, #58); one principal may serve
+  several stacks.
 - **Network attackers** — passive observation is prevented by TLS;
   active probing is met by the edge limits.
 
@@ -44,15 +45,15 @@ are accepted design decisions (so they are not re-reported as findings).
   of a keep-alive connection selects the backend; the edge never parses
   individual requests. Consequence: request-level rate limiting is
   impossible at the edge — it is the stack's reverse proxy job.
-- **Route ownership is last-wins per client-chosen label.**
-  `X-Jumar-Client` is an ownership label for reconnects, not an
-  identity bound to the token. **Any token that can register at least
-  one hostname can evict ANY label by naming it** — eviction removes
-  all of that label's routes, including ones the attacker's token does
-  not grant. A handshake that accepts no route never evicts (#14).
-  Tokens are trusted operators, not isolated principals; choose labels
-  carefully. Binding ownership to (auth rule, label) would isolate
-  tokens from each other but is deliberately not implemented (KISS).
+- **Route ownership is (principal, label), last-wins within that pair
+  (#58).** A token authenticates a *principal* (the `[[auth]]` rule it
+  matches); `X-Jumar-Client` is a label *within* that principal.
+  A different principal using the same label is a different owner and
+  gets `conflict` — cross-principal eviction is impossible by
+  construction. Within one principal, last-one-wins still applies:
+  tokens shared across stacks can take over each other's labels
+  (accepted; use distinct labels or distinct rules). A handshake that
+  accepts no route never evicts (#14).
 - **Per-IP tracker maps clear beyond 10k entries** — a deliberate
   bounded-memory tradeoff; with /64 keying (#20) reaching it needs 10k
   distinct /64 networks, not 10k addresses.

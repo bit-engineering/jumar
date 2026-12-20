@@ -14,7 +14,8 @@ Status: implemented; e2e-covered in `tests/e2e/run.sh`.
 The reserved `control_hostname` (e.g. `jumar.example.com`, covered by a
 wildcard certificate) is pre-seeded in the server's routing table with
 owner `None` (internal). External clients always own routes under
-`Some(label)`, so the control route can never match an external owner —
+`Some(owner)` — the (principal, label) pair, see below — so the control
+route can never match an external owner —
 registering it always yields `conflict`.
 A request to it performs the control handshake:
 
@@ -72,7 +73,7 @@ clients never open streams.
   (`*.example.com` covers `toolb.example.com` but neither the apex nor
   deeper subdomains).
 - Route registration checks, in order: `invalid_hostname`, `not_authorized`,
-  `conflict` (owned by a different client label).
+  `conflict` (owned by a different owner — different principal or label).
 
 ## Tunneling
 
@@ -121,18 +122,29 @@ jumar client (its docker network), and it must overwrite — not append
 to — any `X-Forwarded-For` the visitor sent (Caddy ignores incoming XFF
 by default; verified by an e2e spoof test).
 
+## Terms
+
+- **token** — the credential in the `Authorization` header (rotatable).
+- **principal** — the stable identity a token authenticates (#58): the
+  `[[auth]]` rule it matches, identified by its explicit `id` or, by
+  default, its position in the array. Principals survive token rotation.
+- **client_id / label** — the client-chosen `X-Jumar-Client` name; a
+  route group *within* a principal.
+- **connection** — one ephemeral control channel.
+
 ## Conflict & reconnect rules
 
-- Ownership is bound to the client-chosen `X-Jumar-Client` label (any non-empty
-  value; the header is required): a new connection with the same label
-  replaces that label's connection and **all** of its routes — **last one
-  wins, by design**. This is what allows reconnects and route changes with
-  zero server reconfiguration. Note the consequence: ownership is *not*
-  bound to the token, so any token that can register at least one hostname
-  can evict any label by naming it (a handshake that accepts no route never
-  evicts, #14). Tokens are trusted operators; see
-  [THREAT-MODEL.md](THREAT-MODEL.md). A different label registering an
-  owned host gets `conflict`.
+- Ownership is the **(principal, label) pair** (#58): a new connection
+  with the same owner replaces that owner's connection and **all** of
+  its routes — **last one wins, by design**. This is what allows
+  reconnects and route changes with zero server reconfiguration.
+  A **different principal** using the same label is a different owner:
+  its registrations get `conflict` on the victim's hosts instead of
+  evicting them — cross-principal takeover is impossible by
+  construction. Within one principal, tokens shared across stacks can
+  still take over each other's labels (accepted; see
+  [THREAT-MODEL.md](THREAT-MODEL.md)). A handshake that accepts no
+  route never evicts (#14).
 - Server restart: routing table is empty except the control entry; clients
   reconnect with backoff and re-register.
 - Graceful re-registration: the server soft-drains the evicted connection
@@ -170,4 +182,4 @@ a silent change to an existing one.
 `--self-update` enforces the line boundary on bare-metal installs: it
 refuses to cross a breaking line unless `--force` is given (#57).
 
-Open work is labeled by target release on GitHub (`v0.2`, `v0.3`).
+Open work is tracked in GitHub milestones (`0.3.0`, `0.3.1`, ...).

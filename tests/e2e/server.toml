@@ -20,7 +20,8 @@ allowed_hostnames = ["toolb.jumar.test", "*.apps.jumar.test", "proxied.jumar.tes
 
 [[auth]]
 token = "e2e-secret-b-0123456789abcdef0123456789"
-allowed_hostnames = ["*.vpn.jumar.test"]
+# toolb.jumar.test granted for the #58 cross-principal conflict e2e test.
+allowed_hostnames = ["*.vpn.jumar.test", "toolb.jumar.test"]
 
 # Grants the reserved control hostname on purpose: registering it must
 # still fail with conflict (pseudo-owner), tested by run.sh.

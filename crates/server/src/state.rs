@@ -5,16 +5,25 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot, Mutex, Notify, Semaphore};
 
-use jumar_common::{AuthRule, LimitsConfig};
+use jumar_common::LimitsConfig;
 
 use crate::limits::{ConnLimiter, FailureTracker, RateLimiter};
 
+/// Route owner (#58): the authenticated principal plus the client-chosen
+/// label. Ownership is the PAIR — a different principal using the same
+/// label is a different owner (conflict, never eviction).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Owner {
+    pub principal: String,
+    pub label: String,
+}
+
 /// One registered route. `owner: None` marks the internal control route —
-/// external clients always own routes under `Some(label)`, so the control
+/// external clients always own routes under `Some(Owner)`, so the control
 /// route can never match an external owner — conflict-matched, or cleaned
 /// up by a client.
 pub struct RouteEntry {
-    pub owner: Option<String>,
+    pub owner: Option<Owner>,
     pub dest: Dest,
 }
 
@@ -40,7 +49,7 @@ pub struct ClientDest {
 /// answers through the oneshot once the stream is established.
 pub type OpenRequest = oneshot::Sender<std::io::Result<yamux::Stream>>;
 
-/// A live control connection (one per authenticated client_id; last wins).
+/// A live control connection (one per owner; last wins within the owner).
 pub struct ConnHandle {
     pub shutdown: Arc<Notify>,
     /// Request-stream budget of this connection — the same semaphore its
@@ -49,13 +58,21 @@ pub struct ConnHandle {
     pub streams: Arc<Semaphore>,
 }
 
+/// One authenticated principal (#58): a stable id plus the hostnames its
+/// tokens may register. Built from the [[auth]] rules at startup.
+pub struct Principal {
+    pub id: String,
+    pub allowed_hostnames: Vec<String>,
+}
+
 pub struct Shared {
     /// hostname → destination. Pre-seeded with the control hostname.
     pub routes: Mutex<HashMap<String, RouteEntry>>,
-    /// auth rules from config.
-    pub auth: Vec<AuthRule>,
-    /// client_id → live control connection (last connection wins per owner).
-    pub conns: Mutex<HashMap<String, ConnHandle>>,
+    /// token_key → principal, built from config at startup (#58). Raw
+    /// tokens are not stored here — only their SHA-256 keys.
+    pub principals: HashMap<String, Principal>,
+    /// owner → live control connection (last connection wins per owner).
+    pub conns: Mutex<HashMap<Owner, ConnHandle>>,
     /// Edge hardening limits and their per-IP trackers.
     pub limits: LimitsConfig,
     pub conn_limiter: Arc<ConnLimiter>,
