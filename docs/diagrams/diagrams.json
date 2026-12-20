@@ -1,0 +1,1378 @@
+{
+ "page": {
+  "width": 980,
+  "height": 500
+ },
+ "margin": 10,
+ "dark": true,
+ "palette": {
+  "users": {
+   "fill": "#eef4fb",
+   "stroke": "#5b7db1",
+   "dark_fill": "#101c2c"
+  },
+  "server": {
+   "fill": "#eef7ee",
+   "stroke": "#4e8e4e",
+   "dark_fill": "#0f2013"
+  },
+  "dns": {
+   "fill": "#f6f8fa",
+   "stroke": "#8a9199",
+   "dark_fill": "#161b22"
+  },
+  "client": {
+   "fill": "#fdf3e7",
+   "stroke": "#b08a4e",
+   "dark_fill": "#291f14"
+  },
+  "service": {
+   "fill": "#ffffff",
+   "stroke": "#777777",
+   "dark_fill": "#161b22"
+  },
+  "group": {
+   "fill": "none",
+   "stroke": "#999999",
+   "dashed": true,
+   "rx": 12
+  },
+  "vpn": {
+   "fill": "none",
+   "stroke": "#3a7a3a",
+   "stroke_dash": "2 5",
+   "stroke_width": 1.5,
+   "rx": 16
+  }
+ },
+ "arrows": {
+  "https": {
+   "color": "#9cbbe3",
+   "width": 10,
+   "head": 1.4
+  },
+  "http": {
+   "color": "#c9c9c9",
+   "width": 10,
+   "head": 1.4
+  },
+  "tls": {
+   "color": "#9cbbe3",
+   "width": 10,
+   "head": 1.4
+  },
+  "plain": {
+   "color": "#c9c9c9",
+   "width": 10,
+   "head": 1.4
+  },
+  "tunnel": {
+   "color": "#9cbbe3",
+   "width": 16,
+   "head": 1.4
+  },
+  "flow": {
+   "color": "#b3372f",
+   "width": 2,
+   "head": 4.5,
+   "dark_color": "#e5534b"
+  },
+  "helper": {
+   "color": "#8a9199",
+   "width": 1,
+   "head": 1
+  },
+  "pem": {
+   "color": "#c98a2d",
+   "width": 3,
+   "head": 3,
+   "dashed": true,
+   "dark_color": "#d9a05b"
+  }
+ },
+ "diagrams": [
+  {
+   "name": "public",
+   "boxes": [
+    {
+     "id": "dns",
+     "at": [
+      360,
+      24
+     ],
+     "size": [
+      240,
+      52
+     ],
+     "style": "dns",
+     "label": [
+      "DNS: *.example.com",
+      "\u2192 server IP"
+     ]
+    },
+    {
+     "id": "users",
+     "at": [
+      20,
+      222
+     ],
+     "size": [
+      170,
+      60
+     ],
+     "style": "users",
+     "label": [
+      {
+       "text": "Internet users",
+       "bold": true
+      }
+     ]
+    },
+    {
+     "id": "server",
+     "at": [
+      340,
+      195
+     ],
+     "size": [
+      260,
+      115
+     ],
+     "style": "server",
+     "label": [
+      {
+       "text": "jumar server",
+       "bold": true
+      },
+      "public IP, terminates TLS",
+      "with wildcard certificate(s)"
+     ]
+    },
+    {
+     "id": "groupA",
+     "at": [
+      640,
+      45
+     ],
+     "size": [
+      335,
+      190
+     ],
+     "style": "group",
+     "label": [
+      {
+       "text": "Docker stack A, behind NAT anywhere"
+      }
+     ],
+     "label_pos": "top",
+     "font_size": 12
+    },
+    {
+     "id": "clientA",
+     "at": [
+      655,
+      100
+     ],
+     "size": [
+      155,
+      56
+     ],
+     "style": "client",
+     "label": [
+      {
+       "text": "jumar client",
+       "bold": true
+      }
+     ]
+    },
+    {
+     "id": "sA1",
+     "at": [
+      860,
+      88
+     ],
+     "size": [
+      100,
+      26
+     ],
+     "style": "service",
+     "label": [
+      "service 1"
+     ]
+    },
+    {
+     "id": "sA2",
+     "at": [
+      860,
+      122
+     ],
+     "size": [
+      100,
+      26
+     ],
+     "style": "service",
+     "label": [
+      "service 2"
+     ]
+    },
+    {
+     "id": "sA3",
+     "at": [
+      860,
+      156
+     ],
+     "size": [
+      100,
+      26
+     ],
+     "style": "service",
+     "label": [
+      "\u2026"
+     ]
+    },
+    {
+     "id": "groupB",
+     "at": [
+      640,
+      265
+     ],
+     "size": [
+      335,
+      160
+     ],
+     "style": "group",
+     "label": [
+      {
+       "text": "Docker stack B, behind NAT anywhere"
+      }
+     ],
+     "label_pos": "top",
+     "font_size": 12
+    },
+    {
+     "id": "clientB",
+     "at": [
+      655,
+      310
+     ],
+     "size": [
+      155,
+      56
+     ],
+     "style": "client",
+     "label": [
+      {
+       "text": "jumar client",
+       "bold": true
+      }
+     ]
+    },
+    {
+     "id": "sB1",
+     "at": [
+      860,
+      300
+     ],
+     "size": [
+      100,
+      26
+     ],
+     "style": "service",
+     "label": [
+      "service 1"
+     ]
+    },
+    {
+     "id": "sB2",
+     "at": [
+      860,
+      334
+     ],
+     "size": [
+      100,
+      26
+     ],
+     "style": "service",
+     "label": [
+      "\u2026"
+     ]
+    }
+   ],
+   "texts": [
+    {
+     "at": [
+      264,
+      224
+     ],
+     "lines": [
+      "toolb.example.com",
+      "toolc.example.com"
+     ]
+    },
+    {
+     "at": [
+      732,
+      93
+     ],
+     "lines": [
+      {
+       "text": "toolb.example.com",
+       "italic": true
+      }
+     ]
+    },
+    {
+     "at": [
+      732,
+      303
+     ],
+     "lines": [
+      {
+       "text": "toolc.example.com",
+       "italic": true
+      }
+     ]
+    }
+   ],
+   "edges": [
+    {
+     "id": "pdnsline",
+     "kind": "helper",
+     "from": {
+      "box": "dns",
+      "side": "s"
+     },
+     "to": {
+      "box": "server",
+      "side": "n"
+     },
+     "no_arrow": true,
+     "dashed": true
+    },
+    {
+     "id": "userconn",
+     "kind": "https",
+     "from": {
+      "box": "users",
+      "side": "e"
+     },
+     "to": {
+      "box": "server",
+      "side": "w"
+     },
+     "flows": [
+      {}
+     ]
+    },
+    {
+     "id": "connA",
+     "kind": "https",
+     "from": {
+      "box": "clientA",
+      "side": "w"
+     },
+     "to": {
+      "box": "server",
+      "side": "e"
+     },
+     "flows": [
+      {
+       "reverse": true
+      }
+     ]
+    },
+    {
+     "id": "csA1",
+     "kind": "http",
+     "from": {
+      "box": "clientA",
+      "side": "e"
+     },
+     "to": {
+      "box": "sA1",
+      "side": "w"
+     },
+     "flows": [
+      {}
+     ]
+    },
+    {
+     "id": "csA2",
+     "kind": "http",
+     "from": {
+      "box": "clientA",
+      "side": "e"
+     },
+     "to": {
+      "box": "sA2",
+      "side": "w"
+     },
+     "flows": [
+      {}
+     ]
+    },
+    {
+     "id": "csA3",
+     "kind": "http",
+     "from": {
+      "box": "clientA",
+      "side": "e"
+     },
+     "to": {
+      "box": "sA3",
+      "side": "w"
+     },
+     "flows": [
+      {}
+     ]
+    },
+    {
+     "id": "connB",
+     "kind": "https",
+     "from": {
+      "box": "clientB",
+      "side": "w"
+     },
+     "to": {
+      "box": "server",
+      "side": "e"
+     },
+     "flows": [
+      {
+       "reverse": true
+      }
+     ]
+    },
+    {
+     "id": "csB1",
+     "kind": "http",
+     "from": {
+      "box": "clientB",
+      "side": "e"
+     },
+     "to": {
+      "box": "sB1",
+      "side": "w"
+     },
+     "flows": [
+      {}
+     ]
+    },
+    {
+     "id": "csB2",
+     "kind": "http",
+     "from": {
+      "box": "clientB",
+      "side": "e"
+     },
+     "to": {
+      "box": "sB2",
+      "side": "w"
+     },
+     "flows": [
+      {}
+     ]
+    }
+   ],
+   "legend": {
+    "at": 452,
+    "row": 20,
+    "entries": [
+     {
+      "kind": "https",
+      "label": "HTTPS connection"
+     },
+     {
+      "kind": "http",
+      "label": "HTTP connection"
+     },
+     {
+      "kind": "flow",
+      "label": "web request"
+     }
+    ]
+   }
+  },
+  {
+   "name": "vpn",
+   "boxes": [
+    {
+     "id": "dns",
+     "at": [
+      320,
+      2
+     ],
+     "size": [
+      300,
+      44
+     ],
+     "style": "dns",
+     "label": [
+      "DNS: *.vpn.example.com \u2192 private VPN IP",
+      "public record, IP reachable only inside the VPN"
+     ]
+    },
+    {
+     "id": "vpn",
+     "at": [
+      6,
+      52
+     ],
+     "size": [
+      968,
+      382
+     ],
+     "style": "vpn",
+     "label": [
+      {
+       "text": "inside the VPN",
+       "bold": true
+      }
+     ],
+     "label_pos": "topleft",
+     "color": "#3a7a3a"
+    },
+    {
+     "id": "users",
+     "at": [
+      20,
+      222
+     ],
+     "size": [
+      170,
+      60
+     ],
+     "style": "users",
+     "label": [
+      {
+       "text": "VPN users",
+       "bold": true
+      }
+     ]
+    },
+    {
+     "id": "server",
+     "at": [
+      340,
+      195
+     ],
+     "size": [
+      260,
+      115
+     ],
+     "style": "server",
+     "label": [
+      {
+       "text": "jumar server",
+       "bold": true
+      },
+      "second instance, bound to the VPN IP",
+      "terminates TLS with wildcard certificate(s)"
+     ]
+    },
+    {
+     "id": "groupA",
+     "at": [
+      640,
+      57
+     ],
+     "size": [
+      335,
+      178
+     ],
+     "style": "group",
+     "label": [
+      {
+       "text": "Docker stack A"
+      }
+     ],
+     "label_pos": "top",
+     "font_size": 12
+    },
+    {
+     "id": "clientA",
+     "at": [
+      655,
+      112
+     ],
+     "size": [
+      155,
+      56
+     ],
+     "style": "client",
+     "label": [
+      {
+       "text": "jumar client",
+       "bold": true
+      }
+     ]
+    },
+    {
+     "id": "sA1",
+     "at": [
+      860,
+      100
+     ],
+     "size": [
+      100,
+      26
+     ],
+     "style": "service",
+     "label": [
+      "service 1"
+     ]
+    },
+    {
+     "id": "sA2",
+     "at": [
+      860,
+      134
+     ],
+     "size": [
+      100,
+      26
+     ],
+     "style": "service",
+     "label": [
+      "service 2"
+     ]
+    },
+    {
+     "id": "sA3",
+     "at": [
+      860,
+      168
+     ],
+     "size": [
+      100,
+      26
+     ],
+     "style": "service",
+     "label": [
+      "\u2026"
+     ]
+    },
+    {
+     "id": "groupB",
+     "at": [
+      640,
+      265
+     ],
+     "size": [
+      335,
+      160
+     ],
+     "style": "group",
+     "label": [
+      {
+       "text": "Docker stack B"
+      }
+     ],
+     "label_pos": "top",
+     "font_size": 12
+    },
+    {
+     "id": "clientB",
+     "at": [
+      655,
+      310
+     ],
+     "size": [
+      155,
+      56
+     ],
+     "style": "client",
+     "label": [
+      {
+       "text": "jumar client",
+       "bold": true
+      }
+     ]
+    },
+    {
+     "id": "sB1",
+     "at": [
+      860,
+      300
+     ],
+     "size": [
+      100,
+      26
+     ],
+     "style": "service",
+     "label": [
+      "service 1"
+     ]
+    },
+    {
+     "id": "sB2",
+     "at": [
+      860,
+      334
+     ],
+     "size": [
+      100,
+      26
+     ],
+     "style": "service",
+     "label": [
+      "\u2026"
+     ]
+    }
+   ],
+   "texts": [
+    {
+     "at": [
+      264,
+      224
+     ],
+     "lines": [
+      "toolx.vpn.example.com",
+      "tuney.vpn.example.com"
+     ]
+    },
+    {
+     "at": [
+      732,
+      105
+     ],
+     "lines": [
+      {
+       "text": "toolx.vpn.example.com",
+       "italic": true
+      }
+     ]
+    },
+    {
+     "at": [
+      732,
+      303
+     ],
+     "lines": [
+      {
+       "text": "tuney.vpn.example.com",
+       "italic": true
+      }
+     ]
+    }
+   ],
+   "edges": [
+    {
+     "id": "vdnsline",
+     "kind": "helper",
+     "from": {
+      "box": "dns",
+      "side": "s"
+     },
+     "to": {
+      "box": "server",
+      "side": "n",
+      "at": 0.65
+     },
+     "no_arrow": true,
+     "dashed": true
+    },
+    {
+     "id": "vuserconn",
+     "kind": "https",
+     "from": {
+      "box": "users",
+      "side": "e"
+     },
+     "to": {
+      "box": "server",
+      "side": "w"
+     },
+     "flows": [
+      {}
+     ]
+    },
+    {
+     "id": "vconnA",
+     "kind": "https",
+     "from": {
+      "box": "clientA",
+      "side": "w"
+     },
+     "to": {
+      "box": "server",
+      "side": "e"
+     },
+     "flows": [
+      {
+       "reverse": true
+      }
+     ]
+    },
+    {
+     "id": "vcsA1",
+     "kind": "http",
+     "from": {
+      "box": "clientA",
+      "side": "e"
+     },
+     "to": {
+      "box": "sA1",
+      "side": "w"
+     },
+     "flows": [
+      {}
+     ]
+    },
+    {
+     "id": "vcsA2",
+     "kind": "http",
+     "from": {
+      "box": "clientA",
+      "side": "e"
+     },
+     "to": {
+      "box": "sA2",
+      "side": "w"
+     },
+     "flows": [
+      {}
+     ]
+    },
+    {
+     "id": "vcsA3",
+     "kind": "http",
+     "from": {
+      "box": "clientA",
+      "side": "e"
+     },
+     "to": {
+      "box": "sA3",
+      "side": "w"
+     },
+     "flows": [
+      {}
+     ]
+    },
+    {
+     "id": "vconnB",
+     "kind": "https",
+     "from": {
+      "box": "clientB",
+      "side": "w"
+     },
+     "to": {
+      "box": "server",
+      "side": "e"
+     },
+     "flows": [
+      {
+       "reverse": true
+      }
+     ]
+    },
+    {
+     "id": "vcsB1",
+     "kind": "http",
+     "from": {
+      "box": "clientB",
+      "side": "e"
+     },
+     "to": {
+      "box": "sB1",
+      "side": "w"
+     },
+     "flows": [
+      {}
+     ]
+    },
+    {
+     "id": "vcsB2",
+     "kind": "http",
+     "from": {
+      "box": "clientB",
+      "side": "e"
+     },
+     "to": {
+      "box": "sB2",
+      "side": "w"
+     },
+     "flows": [
+      {}
+     ]
+    }
+   ],
+   "legend": {
+    "at": 452,
+    "row": 20,
+    "entries": [
+     {
+      "kind": "https",
+      "label": "HTTPS connection"
+     },
+     {
+      "kind": "http",
+      "label": "HTTP connection"
+     },
+     {
+      "kind": "flow",
+      "label": "web request"
+     }
+    ]
+   }
+  },
+  {
+   "name": "mail",
+   "boxes": [
+    {
+     "id": "servers",
+     "at": [
+      20,
+      190
+     ],
+     "size": [
+      140,
+      85
+     ],
+     "style": "users",
+     "label": [
+      {
+       "text": "Internet",
+       "bold": true
+      },
+      {
+       "text": "mail servers",
+       "bold": true
+      }
+     ]
+    },
+    {
+     "id": "clients",
+     "at": [
+      20,
+      285
+     ],
+     "size": [
+      140,
+      61
+     ],
+     "style": "users",
+     "label": [
+      {
+       "text": "Internet",
+       "bold": true
+      },
+      {
+       "text": "mail clients",
+       "bold": true
+      }
+     ]
+    },
+    {
+     "id": "edge",
+     "at": [
+      255,
+      135
+     ],
+     "size": [
+      300,
+      278
+     ],
+     "style": "group",
+     "label": [
+      {
+       "text": "edge (public IP)"
+      }
+     ],
+     "label_pos": "top",
+     "font_size": 12
+    },
+    {
+     "id": "smtpd",
+     "at": [
+      270,
+      175
+     ],
+     "size": [
+      140,
+      50
+     ],
+     "style": "service",
+     "label": [
+      {
+       "text": "OpenSMTPD",
+       "bold": true
+      },
+      "(submission)"
+     ]
+    },
+    {
+     "id": "jumar",
+     "at": [
+      270,
+      255
+     ],
+     "size": [
+      250,
+      64
+     ],
+     "style": "server",
+     "label": [
+      {
+       "text": "jumar server",
+       "bold": true
+      },
+      "passthrough / SNI"
+     ]
+    },
+    {
+     "id": "acme1",
+     "at": [
+      287,
+      337
+     ],
+     "size": [
+      110,
+      50
+     ],
+     "style": "service",
+     "label": [
+      "acme.sh"
+     ]
+    },
+    {
+     "id": "stack",
+     "at": [
+      620,
+      120
+     ],
+     "size": [
+      340,
+      270
+     ],
+     "style": "group",
+     "label": [
+      {
+       "text": "service docker stack (behind NAT)"
+      }
+     ],
+     "label_pos": "top",
+     "font_size": 12
+    },
+    {
+     "id": "client",
+     "at": [
+      635,
+      175
+     ],
+     "size": [
+      150,
+      56
+     ],
+     "style": "client",
+     "label": [
+      {
+       "text": "jumar client",
+       "bold": true
+      }
+     ]
+    },
+    {
+     "id": "stalwart",
+     "at": [
+      845,
+      155
+     ],
+     "size": [
+      110,
+      96
+     ],
+     "style": "service",
+     "label": [
+      {
+       "text": "Stalwart",
+       "bold": true
+      },
+      "(MTA)"
+     ]
+    },
+    {
+     "id": "acme2",
+     "at": [
+      635,
+      265
+     ],
+     "size": [
+      150,
+      50
+     ],
+     "style": "service",
+     "label": [
+      "acme.sh"
+     ]
+    },
+    {
+     "id": "le",
+     "at": [
+      450,
+      435
+     ],
+     "size": [
+      200,
+      44
+     ],
+     "style": "dns",
+     "label": [
+      "Let's Encrypt (ACME)"
+     ]
+    }
+   ],
+   "texts": [],
+   "edges": [
+    {
+     "id": "relay",
+     "kind": "plain",
+     "from": {
+      "box": "stalwart",
+      "side": "n"
+     },
+     "to": {
+      "box": "smtpd",
+      "side": "n",
+      "at": 0.75
+     },
+     "waypoints": [
+      [
+       900,
+       85
+      ],
+      [
+       380,
+       85
+      ]
+     ],
+     "label": "(submission, auth)",
+     "label_pos": [
+      597,
+      85
+     ],
+     "end_label": ":587"
+    },
+    {
+     "id": "out",
+     "kind": "plain",
+     "from": {
+      "box": "smtpd",
+      "side": "w"
+     },
+     "to": {
+      "box": "servers",
+      "side": "e",
+      "slot": 1
+     },
+     "label": "outbound mail",
+     "end_label": ":25"
+    },
+    {
+     "id": "in1",
+     "kind": "tls",
+     "from": {
+      "box": "servers",
+      "side": "e",
+      "slot": 2
+     },
+     "to": {
+      "box": "jumar",
+      "side": "w",
+      "slot": 1
+     },
+     "label": "SMTP (STARTTLS)",
+     "end_label": ":25"
+    },
+    {
+     "id": "in2",
+     "kind": "tls",
+     "from": {
+      "box": "clients",
+      "side": "e"
+     },
+     "to": {
+      "box": "jumar",
+      "side": "w",
+      "slot": 2
+     },
+     "label": "SMTPS / IMAPS",
+     "end_label": ":465 / :993"
+    },
+    {
+     "id": "tunnel",
+     "kind": "tunnel",
+     "from": {
+      "box": "client",
+      "side": "w"
+     },
+     "to": {
+      "box": "jumar",
+      "side": "e",
+      "at": 0.5
+     },
+     "flows": [
+      {
+       "reverse": true,
+       "offset": 5,
+       "label": "SNI-routed",
+       "label_offset": 12
+      },
+      {
+       "reverse": true,
+       "offset": -5,
+       "label": "raw TCP",
+       "label_offset": -12
+      }
+     ]
+    },
+    {
+     "id": "g1",
+     "kind": "plain",
+     "from": {
+      "box": "client",
+      "side": "e"
+     },
+     "to": {
+      "box": "stalwart",
+      "side": "w",
+      "slot": 1,
+      "at": 0.2
+     },
+     "end_label": ":25"
+    },
+    {
+     "id": "g2",
+     "kind": "plain",
+     "from": {
+      "box": "client",
+      "side": "e"
+     },
+     "to": {
+      "box": "stalwart",
+      "side": "w",
+      "slot": 2,
+      "at": 0.8
+     },
+     "end_label": ":1465 / :1993"
+    },
+    {
+     "id": "acme1e",
+     "kind": "tls",
+     "from": {
+      "box": "acme1",
+      "side": "s"
+     },
+     "to": {
+      "box": "le",
+      "side": "w"
+     },
+     "waypoints": [
+      [
+       342,
+       457
+      ]
+     ],
+     "label": "DNS challenge",
+     "label_pos": [
+      400,
+      457
+     ]
+    },
+    {
+     "id": "acme2e",
+     "kind": "tls",
+     "from": {
+      "box": "acme2",
+      "side": "s"
+     },
+     "to": {
+      "box": "le",
+      "side": "e"
+     },
+     "waypoints": [
+      [
+       710,
+       457
+      ]
+     ],
+     "label": "DNS challenge",
+     "label_pos": [
+      710,
+      395
+     ]
+    },
+    {
+     "id": "pem1",
+     "kind": "pem",
+     "from": {
+      "box": "acme1",
+      "side": "e"
+     },
+     "to": {
+      "box": "jumar",
+      "side": "s",
+      "at": 0.75
+     },
+     "label": "PEM",
+     "waypoints": [
+      [
+       462.5,
+       362
+      ]
+     ],
+     "label_pos": [
+      440,
+      362
+     ]
+    },
+    {
+     "id": "pem2",
+     "kind": "pem",
+     "from": {
+      "box": "acme2",
+      "side": "e"
+     },
+     "to": {
+      "box": "stalwart",
+      "side": "s",
+      "at": 0.3
+     },
+     "label": "PEM",
+     "waypoints": [
+      [
+       874,
+       290
+      ]
+     ],
+     "label_pos": [
+      834,
+      290
+     ]
+    }
+   ],
+   "legend": {
+    "at": 436,
+    "row": 18,
+    "entries": [
+     {
+      "kind": "tls",
+      "label": "TLS connection"
+     },
+     {
+      "kind": "plain",
+      "label": "plain TCP connection"
+     },
+     {
+      "kind": "flow",
+      "label": "mail / data flow"
+     },
+     {
+      "kind": "pem",
+      "label": "PEM certificate transmission"
+     }
+    ]
+   }
+  }
+ ]
+}

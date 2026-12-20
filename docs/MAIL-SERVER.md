@@ -11,6 +11,14 @@ small SMTP relay running directly on the edge host (OpenSMTPD example
 below), which the client reaches with a plain outbound connection —
 NAT-friendly, no tunnel involved.
 
+![Mail server use case](diagrams/mail.svg)
+
+*Overview: inbound SMTP/SMTPS/IMAPS terminate at the edge (passthrough
+or SNI-routed) and tunnel to the MTA; outbound mail goes MTA → OpenSMTPD
+relay on the edge → internet. Certificates come from each site's own
+ACME client (DNS challenge), PEM files are picked up by jumar's file
+watcher. Diagram source: [diagrams/diagrams.json](diagrams/diagrams.json).*
+
 ```
 internet                    edge (public IP)                     client site (NAT)
    |                            |                                      |
