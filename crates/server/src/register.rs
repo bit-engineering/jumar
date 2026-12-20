@@ -8,7 +8,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use jumar_common::{is_authorized, is_valid_hostname, normalize_hostname, tcp_route_key};
+use jumar_common::{
+    is_authorized, is_valid_hostname, normalize_hostname, tcp_route_key, ListenerMode,
+};
 use tokio::sync::Notify;
 
 use crate::state::{ClientDest, ConnHandle, Dest, Owner, RouteEntry};
@@ -39,6 +41,19 @@ pub enum RouteRequest<'a> {
     TcpPort(&'a str),
 }
 
+/// Operator policy for one registration (#62): the principal's grants
+/// plus the server's listener table. Owned so tests construct it
+/// trivially; the handshake builds it from the authenticated principal
+/// and the shared listener table.
+#[derive(Debug, Clone, Default)]
+pub struct RoutePolicy {
+    pub allowed_hostnames: Vec<String>,
+    /// Raw-TCP ports the principal may register (strict allowlist).
+    pub allowed_tcp_ports: Vec<u16>,
+    /// port → configured listener mode, from [[listeners]].
+    pub listener_modes: HashMap<u16, ListenerMode>,
+}
+
 /// Decide and apply a registration atomically under the caller's locks.
 ///
 /// Accept/reject is decided FIRST; only if at least one route is accepted
@@ -49,7 +64,7 @@ pub enum RouteRequest<'a> {
 pub fn register(
     conns: &mut HashMap<Owner, ConnHandle>,
     routes: &mut HashMap<String, RouteEntry>,
-    allowed_hostnames: &[String],
+    policy: &RoutePolicy,
     owner: &Owner,
     requested: &[RouteRequest<'_>],
     handle: ConnHandle,
@@ -63,7 +78,7 @@ pub fn register(
                 let host = normalize_hostname(h);
                 if !is_valid_hostname(&host) {
                     rejected.push(format!("{h}:invalid_hostname"));
-                } else if !is_authorized(allowed_hostnames, &host) {
+                } else if !is_authorized(&policy.allowed_hostnames, &host) {
                     rejected.push(format!("{host}:not_authorized"));
                 } else if routes
                     .get(&host)
@@ -77,26 +92,45 @@ pub fn register(
                 }
             }
             RouteRequest::TcpPort(p) => {
-                // Raw-TCP passthrough routes (#61) live in the SAME routing
-                // table under synthetic "tcp:<port>" keys, so ownership,
-                // conflict, eviction and cleanup semantics are identical to
-                // hostname routes. Per-principal port authorization
-                // (allowed_tcp_ports) lands with the listeners in #62.
-                let key = match p.parse::<u16>() {
-                    Ok(port) if port != 0 => tcp_route_key(port),
+                // Raw-TCP passthrough routes (#61/#62) live in the SAME
+                // routing table under synthetic "tcp:<port>" keys, so
+                // ownership, conflict, eviction and cleanup semantics are
+                // identical to hostname routes. Registration is a strict
+                // allowlist: the port must be a configured passthrough
+                // listener AND granted to this principal.
+                let port = match p.parse::<u16>() {
+                    Ok(port) if port != 0 => port,
                     _ => {
                         rejected.push(format!("{p}:invalid_port"));
                         continue;
                     }
                 };
+                let key = tcp_route_key(port);
+                match policy.listener_modes.get(&port) {
+                    None => {
+                        rejected.push(format!("{key}:no_listener"));
+                        continue;
+                    }
+                    Some(m) if *m != ListenerMode::Passthrough => {
+                        // Client-visible: the port's configured mode. The
+                        // holder's principal/label never appears here.
+                        rejected.push(format!("{key}:mode_{}", m.as_str()));
+                        continue;
+                    }
+                    _ => {}
+                }
+                if !policy.allowed_tcp_ports.contains(&port) {
+                    rejected.push(format!("{key}:not_authorized"));
+                    continue;
+                }
                 if routes
                     .get(&key)
                     .is_some_and(|e| e.owner.as_ref() != Some(owner))
                 {
                     rejected.push(format!("{key}:conflict"));
-                } else {
-                    accepted.push(key);
+                    continue;
                 }
+                accepted.push(key);
             }
         }
     }
@@ -204,6 +238,21 @@ mod tests {
         vec!["*.example.com".to_string(), "exact.example.org".to_string()]
     }
 
+    fn pol() -> RoutePolicy {
+        RoutePolicy {
+            allowed_hostnames: grants(),
+            ..Default::default()
+        }
+    }
+
+    fn pol_tcp(granted_ports: &[u16], modes: &[(u16, ListenerMode)]) -> RoutePolicy {
+        RoutePolicy {
+            allowed_hostnames: grants(),
+            allowed_tcp_ports: granted_ports.to_vec(),
+            listener_modes: modes.iter().copied().collect(),
+        }
+    }
+
     fn hosts<'a>(requested: &'a [&'a str]) -> Vec<RouteRequest<'a>> {
         requested
             .iter()
@@ -235,7 +284,7 @@ mod tests {
         let reg = register(
             &mut conns,
             &mut routes,
-            &grants(),
+            &pol(),
             &o,
             &hosts(&["app.example.com"]),
             handle(),
@@ -258,7 +307,7 @@ mod tests {
         let reg = register(
             &mut conns,
             &mut routes,
-            &grants(),
+            &pol(),
             &owner(P1, "stack-a"),
             &hosts(&["evil.other.net"]),
             handle(),
@@ -276,7 +325,7 @@ mod tests {
         let reg = register(
             &mut conns,
             &mut routes,
-            &grants(),
+            &pol(),
             &owner(P1, "stack-a"),
             &hosts(&["bad host!.example.com"]),
             handle(),
@@ -297,7 +346,7 @@ mod tests {
         let reg = register(
             &mut conns,
             &mut routes,
-            &grants(),
+            &pol(),
             &owner(P1, "stack-a"),
             &hosts(&["app.example.com"]),
             handle(),
@@ -327,7 +376,7 @@ mod tests {
         let reg = register(
             &mut conns,
             &mut routes,
-            &grants(),
+            &pol(),
             &attacker,
             &hosts(&["app.example.com"]),
             handle(),
@@ -357,7 +406,7 @@ mod tests {
         let reg = register(
             &mut conns,
             &mut routes,
-            &grants(),
+            &pol(),
             &attacker,
             &hosts(&["other.example.com"]),
             handle(),
@@ -386,7 +435,7 @@ mod tests {
         let reg = register(
             &mut conns,
             &mut routes,
-            &grants(),
+            &pol(),
             &owner(P1, "stack-a"),
             &hosts(&["app.example.com"]),
             handle(),
@@ -409,7 +458,7 @@ mod tests {
         let reg = register(
             &mut conns,
             &mut routes,
-            &grants(),
+            &pol(),
             &o,
             &hosts(&["new.example.com"]),
             conn(new_shutdown.clone()),
@@ -441,7 +490,7 @@ mod tests {
         let reg = register(
             &mut conns,
             &mut routes,
-            &grants(),
+            &pol(),
             &o,
             &hosts(&["evil.other.net"]),
             handle(),
@@ -460,15 +509,7 @@ mod tests {
         let mut routes = HashMap::new();
         let o = owner(P1, "stack-a");
         conns.insert(o.clone(), handle());
-        let reg = register(
-            &mut conns,
-            &mut routes,
-            &grants(),
-            &o,
-            &[],
-            handle(),
-            dest(),
-        );
+        let reg = register(&mut conns, &mut routes, &pol(), &o, &[], handle(), dest());
         assert!(reg.accepted.is_empty());
         assert!(reg.evicted.is_none());
         assert!(conns.contains_key(&o));
@@ -488,7 +529,7 @@ mod tests {
         let reg = register(
             &mut conns,
             &mut routes,
-            &grants(),
+            &pol(),
             &o,
             &hosts(&["good.example.com", "evil.other.net"]),
             handle(),
@@ -548,14 +589,15 @@ mod tests {
 
     #[test]
     fn tcp_route_accepted_under_synthetic_key() {
-        // #61: a free port is accepted into the same table as hostnames.
+        // #61/#62: a free, configured, granted passthrough port is accepted
+        // into the same table as hostnames.
         let mut conns = HashMap::new();
         let mut routes = HashMap::new();
         let o = owner(P1, "stack-a");
         let reg = register(
             &mut conns,
             &mut routes,
-            &grants(),
+            &pol_tcp(&[2525], &[(2525, ListenerMode::Passthrough)]),
             &o,
             &tcp(&["2525"]),
             handle(),
@@ -574,7 +616,7 @@ mod tests {
         let reg = register(
             &mut conns,
             &mut routes,
-            &grants(),
+            &pol(),
             &owner(P1, "stack-a"),
             &tcp(&["abc", "0", "70000", "-1"]),
             handle(),
@@ -604,7 +646,7 @@ mod tests {
         let reg = register(
             &mut conns,
             &mut routes,
-            &grants(),
+            &pol_tcp(&[2525], &[(2525, ListenerMode::Passthrough)]),
             &owner(P1, "stack-a"),
             &tcp(&["2525"]),
             handle(),
@@ -630,7 +672,7 @@ mod tests {
         let reg = register(
             &mut conns,
             &mut routes,
-            &grants(),
+            &pol_tcp(&[2525], &[(2525, ListenerMode::Passthrough)]),
             &attacker,
             &tcp(&["2525"]),
             handle(),
@@ -657,7 +699,7 @@ mod tests {
         let reg = register(
             &mut conns,
             &mut routes,
-            &grants(),
+            &pol_tcp(&[2526], &[(2526, ListenerMode::Passthrough)]),
             &o,
             &both(&["new.example.com"], &["2526"]),
             handle(),
@@ -689,7 +731,7 @@ mod tests {
         let reg = register(
             &mut conns,
             &mut routes,
-            &grants(),
+            &pol_tcp(&[2525], &[(2525, ListenerMode::Passthrough)]),
             &o,
             &tcp(&["2525"]),
             handle(),
@@ -719,5 +761,64 @@ mod tests {
         ));
         assert!(conns.is_empty());
         assert!(routes.is_empty());
+    }
+
+    #[test]
+    fn tcp_route_without_listener_rejected() {
+        // #62: strict allowlist — a granted port with no configured
+        // listener cannot be registered.
+        let mut conns = HashMap::new();
+        let mut routes = HashMap::new();
+        let reg = register(
+            &mut conns,
+            &mut routes,
+            &pol_tcp(&[2525], &[]),
+            &owner(P1, "stack-a"),
+            &tcp(&["2525"]),
+            handle(),
+            dest(),
+        );
+        assert_eq!(reg.rejected, vec!["tcp:2525:no_listener"]);
+        assert!(conns.is_empty() && routes.is_empty());
+    }
+
+    #[test]
+    fn tcp_route_on_non_passthrough_port_rejected_with_mode() {
+        // #62: the mode is fixed per port by the operator; the client-
+        // visible rejection names the configured mode.
+        let mut conns = HashMap::new();
+        let mut routes = HashMap::new();
+        let reg = register(
+            &mut conns,
+            &mut routes,
+            &pol_tcp(
+                &[443, 465],
+                &[(443, ListenerMode::Https), (465, ListenerMode::Sni)],
+            ),
+            &owner(P1, "stack-a"),
+            &tcp(&["443", "465"]),
+            handle(),
+            dest(),
+        );
+        assert_eq!(reg.rejected, vec!["tcp:443:mode_https", "tcp:465:mode_sni"]);
+        assert!(conns.is_empty() && routes.is_empty());
+    }
+
+    #[test]
+    fn tcp_route_not_granted_rejected() {
+        // #62: a configured passthrough port the principal was not granted.
+        let mut conns = HashMap::new();
+        let mut routes = HashMap::new();
+        let reg = register(
+            &mut conns,
+            &mut routes,
+            &pol_tcp(&[], &[(2525, ListenerMode::Passthrough)]),
+            &owner(P1, "stack-a"),
+            &tcp(&["2525"]),
+            handle(),
+            dest(),
+        );
+        assert_eq!(reg.rejected, vec!["tcp:2525:not_authorized"]);
+        assert!(conns.is_empty() && routes.is_empty());
     }
 }

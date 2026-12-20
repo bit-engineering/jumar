@@ -24,9 +24,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
-    /// Address the HTTPS edge listens on, e.g. "0.0.0.0:443". The control
-    /// channel is served on the same port (see `control_hostname`).
-    pub https_addr: String,
+    /// Listener table (#62): one entry per port, each with a fixed mode.
+    /// The control channel is served on https-mode listeners (see
+    /// `control_hostname`). Replaces the old `https_addr` — breaking
+    /// config change in 0.3.0.
+    pub listeners: Vec<ListenerConfig>,
     /// Reserved hostname that dispatches to the control channel, e.g.
     /// "jumar.example.com". Must be covered by one of the certificate zones.
     pub control_hostname: String,
@@ -44,6 +46,57 @@ pub struct ServerConfig {
     /// Logging format and level (#4). Optional — human/info by default.
     #[serde(default)]
     pub log: crate::logging::LogConfig,
+}
+
+/// One edge listener (#62): a port plus its fixed routing mode.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListenerConfig {
+    /// Port to bind, 1-65535.
+    pub port: u16,
+    /// Routing mode, fixed per port by the operator.
+    pub mode: ListenerMode,
+    /// Bind address; defaults to all IPv4 interfaces. Use "[::]" for
+    /// dual-stack on hosts that support it, or "127.0.0.1" for local
+    /// testing.
+    #[serde(default = "default_listener_address")]
+    pub address: String,
+}
+
+fn default_listener_address() -> String {
+    "0.0.0.0".to_string()
+}
+
+impl ListenerConfig {
+    pub fn bind_addr(&self) -> String {
+        format!("{}:{}", self.address, self.port)
+    }
+}
+
+/// Listener routing mode (#62). Fixed per port in the server config — a
+/// client requesting a mismatched mode gets a clear conflict error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ListenerMode {
+    /// TLS terminated at the edge, routed by HTTP Host header. The control
+    /// channel lives on https-mode listeners.
+    Https,
+    /// TLS terminated at the edge, routed by the TLS SNI name (implicit
+    /// TLS ports). Reuses hostname routes; works with any client version.
+    Sni,
+    /// Raw TCP piped end-to-end, routed by port (`tcp:<port>` routes,
+    /// protocol v3 only — #61).
+    Passthrough,
+}
+
+impl ListenerMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ListenerMode::Https => "https",
+            ListenerMode::Sni => "sni",
+            ListenerMode::Passthrough => "passthrough",
+        }
+    }
 }
 
 /// Edge hardening limits. Request-level rate limiting is intentionally NOT
@@ -107,7 +160,7 @@ impl LimitsConfig {
     }
 }
 
-/// One authentication rule: a bearer token and the hostnames it may
+/// One authentication rule: a bearer token and the hostnames/ports it may
 /// register (exact hosts or single-level wildcards).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -118,6 +171,10 @@ pub struct AuthRule {
     pub id: Option<String>,
     pub token: String,
     pub allowed_hostnames: Vec<String>,
+    /// Raw-TCP ports this principal may register (#62). Strict allowlist:
+    /// only configured passthrough listener ports can be granted.
+    #[serde(default)]
+    pub allowed_tcp_ports: Vec<u16>,
 }
 
 /// One certificate: a wildcard zone plus its PEM files. Certificates are
@@ -577,6 +634,7 @@ mod tests {
             id: None,
             token: "t".into(),
             allowed_hostnames: vec![],
+            allowed_tcp_ports: vec![],
         };
         assert_eq!(principal_id(&rule, 3), "3");
         rule.id = Some("mail-stack".into());

@@ -62,8 +62,11 @@ sudo certbot certonly --dns-cloudflare \
 # jumar follows certbot's renewal symlinks automatically)
 sudo mkdir -p /etc/jumar
 sudo tee /etc/jumar/server.toml > /dev/null << 'EOF'
-https_addr = "0.0.0.0:443"
 control_hostname = "edge.example.com"
+
+[[listeners]]
+port = 443
+mode = "https"
 
 [[certificates]]
 zone = "*.example.com"

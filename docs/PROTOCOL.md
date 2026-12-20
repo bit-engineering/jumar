@@ -4,10 +4,15 @@ Status: implemented; e2e-covered in `tests/e2e/run.sh`.
 
 ## Transport
 
-- Everything runs on the server's **HTTPS port (:443)** — there is no separate
-  control port. TLS is terminated by the server (one or more wildcard
-  certificates, selected by SNI).
-- HTTP/1.1 only (ALPN `http/1.1`).
+- The edge listens on the ports declared in the server config's
+  **`[[listeners]]` table** (#62) — one entry per port, each with a fixed
+  mode: `https` (TLS + Host-header routing), `sni` (TLS + SNI routing),
+  `passthrough` (raw TCP, port-based routing). There is no separate control
+  port: the control channel lives on https-mode listeners via
+  `control_hostname`. TLS is terminated by the server on https/sni
+  listeners (one or more wildcard certificates, selected by SNI);
+  passthrough listeners pipe raw TCP end-to-end.
+- HTTP/1.1 only on https-mode listeners (ALPN `http/1.1`).
 
 ## Control channel (client → server)
 
@@ -81,13 +86,16 @@ clients never open streams.
   deeper subdomains).
 - Route registration checks, in order: `invalid_hostname`, `not_authorized`,
   `conflict` (owned by a different owner — different principal or label).
-- Raw-TCP routes (#61): `X-Jumar-TCP-Route: <port>`, v3 connections only
-  (pre-v3 → `400` + `X-Jumar-Error`). Checks: `invalid_port`, `conflict`.
-  Accepted entries are reported as `tcp:<port>` and live in the same
-  routing table under those synthetic keys (hostnames can never contain
+- Raw-TCP routes (#61/#62): `X-Jumar-TCP-Route: <port>`, v3 connections only
+  (pre-v3 → `400` + `X-Jumar-Error`). Checks, in order: `invalid_port`,
+  `no_listener` (port not in `[[listeners]]`), `mode_<mode>` (listener mode
+  is not `passthrough` — client-visible: the configured mode),
+  `not_authorized` (port not in the auth rule's `allowed_tcp_ports`),
+  `conflict`. Accepted entries are reported as `tcp:<port>` and live in the
+  same routing table under those synthetic keys (hostnames can never contain
   ':', so no collision) — ownership, eviction and cleanup semantics are
-  identical to hostname routes. Per-principal port authorization arrives
-  with the listener table (#62).
+  identical to hostname routes. Registration is a strict allowlist: only
+  configured passthrough listener ports granted to the principal.
 
 ## Tunneling
 
@@ -114,7 +122,9 @@ address never leaves the client.
   The fields are independent, so listener modes compose orthogonally:
   https (port + Host header + tls_terminated), sni (port + SNI +
   tls_terminated), passthrough (port only), http (future: port + Host
-  header, no TLS).
+  header, no TLS). sni-mode listeners reuse hostname routes and work with
+  any client version (v1/v2 frames carry the hostname); passthrough
+  listeners require v3 clients (#63).
 - **v2 frame** — a `StreamHello` object:
   `{"hostname": "toolb.example.com", "peer": "203.0.113.7:51234"}`.
   `peer` is the visitor's address as observed by the server (the TLS peer

@@ -1,8 +1,11 @@
 # e2e fixture — server with aggressive rate limits for run-limits.sh.
 # Connection/stream/auth-failure limits are effectively disabled here;
 # the token-bucket rate limits are set low on purpose.
-https_addr = "0.0.0.0:8443"
 control_hostname = "edge-ratelimit.jumar.test"
+
+[[listeners]]
+port = 8443
+mode = "https"
 
 [[certificates]]
 zone = "*.jumar.test"

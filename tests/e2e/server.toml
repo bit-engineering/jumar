@@ -1,8 +1,37 @@
 # e2e fixture — two wildcard certificates (SNI-selected), auth rules (no
 # per-client entries), reserved control hostname on the HTTPS port.
 # Test tokens only, not real secrets.
-https_addr = "0.0.0.0:8443"
 control_hostname = "edge.jumar.test"
+
+# #62: listener table. 8443 = main https (published as 18443), 8444 =
+# second https port (published as 18444, multiple https ports are
+# transparent), 4465 = sni mode (published as 14465). The passthrough
+# ports back the #61/#62 registration tests (granted to token A below);
+# they are not published on the host — passthrough data-plane tests come
+# with client support (#63).
+[[listeners]]
+port = 8443
+mode = "https"
+
+[[listeners]]
+port = 8444
+mode = "https"
+
+[[listeners]]
+port = 4465
+mode = "sni"
+
+[[listeners]]
+port = 2525
+mode = "passthrough"
+
+[[listeners]]
+port = 2526
+mode = "passthrough"
+
+[[listeners]]
+port = 2527
+mode = "passthrough"
 
 [[certificates]]
 zone = "*.jumar.test"
@@ -17,6 +46,8 @@ key_file = "certs/vpn.key"
 [[auth]]
 token = "e2e-secret-a-0123456789abcdef0123456789"
 allowed_hostnames = ["toolb.jumar.test", "*.apps.jumar.test", "proxied.jumar.test", "silent.jumar.test", "proxied2.jumar.test", "proxied2ssl.jumar.test", "drip.jumar.test", "newroute.jumar.test"]
+# #61/#62: TCP port grants for the registration e2e tests.
+allowed_tcp_ports = [2525, 2526, 2527]
 
 [[auth]]
 token = "e2e-secret-b-0123456789abcdef0123456789"

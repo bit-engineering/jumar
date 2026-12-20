@@ -20,6 +20,9 @@ services:
       - ./certs:/etc/jumar/certs
     ports:
       - "127.0.0.1:18443:8443"
+      # #62: second https-mode port (transparent) and the sni-mode port.
+      - "127.0.0.1:18444:8444"
+      - "127.0.0.1:14465:4465"
     networks:
       default:
         aliases:

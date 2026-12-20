@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use jumar_common::{
-    host_matches, is_valid_hostname, normalize_hostname, validate_pattern, ServerConfig,
+    host_matches, is_valid_hostname, normalize_hostname, validate_pattern, ListenerMode,
+    ServerConfig,
 };
 
 // ---------------------------------------------------------------------------
@@ -11,6 +12,40 @@ use jumar_common::{
 // ---------------------------------------------------------------------------
 
 pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
+    // #62: listener table — one entry per port, at least one https-mode
+    // listener (the control channel lives on it).
+    if config.listeners.is_empty() {
+        return Err("at least one [[listeners]] entry is required".into());
+    }
+    let mut listener_modes: HashMap<u16, ListenerMode> = HashMap::new();
+    for l in &config.listeners {
+        if l.port == 0 {
+            return Err("listener port must be between 1 and 65535".into());
+        }
+        if l.address.trim().is_empty() {
+            return Err(format!(
+                "listener port {} has an empty bind address",
+                l.port
+            ));
+        }
+        if let Some(existing) = listener_modes.insert(l.port, l.mode) {
+            return Err(format!(
+                "duplicate listener port {} (modes {} and {})",
+                l.port,
+                existing.as_str(),
+                l.mode.as_str()
+            ));
+        }
+    }
+    if !config
+        .listeners
+        .iter()
+        .any(|l| l.mode == ListenerMode::Https)
+    {
+        return Err(
+            "at least one https-mode listener is required (the control channel lives on it)".into(),
+        );
+    }
     if config.certificates.is_empty() {
         return Err("at least one [[certificates]] entry is required".into());
     }
@@ -44,7 +79,7 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
     // or, when absent, the rule's array position. Two rules sharing a
     // principal would silently share route ownership.
     let mut principal_ids = std::collections::HashSet::new();
-    let mut by_token: HashMap<&str, &Vec<String>> = HashMap::new();
+    let mut by_token: HashMap<&str, (&Vec<String>, &Vec<u16>)> = HashMap::new();
     for (i, rule) in config.auth.iter().enumerate() {
         let pid = jumar_common::principal_id(rule, i);
         if !principal_ids.insert(pid.clone()) {
@@ -67,21 +102,48 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
                 rule.token.len()
             ));
         }
-        if rule.allowed_hostnames.is_empty() {
-            return Err("auth rule with no allowed_hostnames".into());
+        if rule.allowed_hostnames.is_empty() && rule.allowed_tcp_ports.is_empty() {
+            return Err(
+                "auth rule with no grants (allowed_hostnames and allowed_tcp_ports are both empty)"
+                    .into(),
+            );
         }
         for p in &rule.allowed_hostnames {
             validate_pattern(p)?;
         }
+        // #62: TCP port grants are a strict allowlist — the port must be a
+        // configured passthrough listener.
+        for p in &rule.allowed_tcp_ports {
+            if *p == 0 {
+                return Err(format!("auth rule grants invalid tcp port {p}"));
+            }
+            match listener_modes.get(p) {
+                None => {
+                    return Err(format!(
+                        "auth rule grants tcp port {p} but no listener is configured for it"
+                    ));
+                }
+                Some(m) if *m != ListenerMode::Passthrough => {
+                    return Err(format!(
+                        "auth rule grants tcp port {p} but its listener mode is {} (only passthrough ports accept TCP routes)",
+                        m.as_str()
+                    ));
+                }
+                _ => {}
+            }
+        }
         // The same token may be shared by several clients, but only with
         // identical grants.
         match by_token.get(rule.token.as_str()) {
-            Some(existing) if *existing != &rule.allowed_hostnames => {
-                return Err("token used with different allowed_hostnames".to_string());
+            Some(existing) if *existing != (&rule.allowed_hostnames, &rule.allowed_tcp_ports) => {
+                return Err("token used with different grants".to_string());
             }
             Some(_) => {}
             None => {
-                by_token.insert(&rule.token, &rule.allowed_hostnames);
+                by_token.insert(
+                    &rule.token,
+                    (&rule.allowed_hostnames, &rule.allowed_tcp_ports),
+                );
             }
         }
     }
@@ -122,8 +184,11 @@ mod tests {
     use super::*;
 
     const VALID: &str = r#"
-https_addr = "0.0.0.0:443"
 control_hostname = "jumar.example.com"
+
+[[listeners]]
+port = 443
+mode = "https"
 
 [[certificates]]
 zone = "*.example.com"
@@ -205,9 +270,7 @@ allowed_hostnames = ["*.example.com"]
         let different = format!(
             "{VALID}\n[[auth]]\ntoken = \"0123456789abcdef0123456789abcdef\"\nallowed_hostnames = [\"other.example.com\"]\n"
         );
-        assert!(check(&different)
-            .unwrap_err()
-            .contains("different allowed_hostnames"));
+        assert!(check(&different).unwrap_err().contains("different grants"));
         let same = format!(
             "{VALID}\n[[auth]]\ntoken = \"0123456789abcdef0123456789abcdef\"\nallowed_hostnames = [\"*.example.com\"]\n"
         );
@@ -218,5 +281,66 @@ allowed_hostnames = ["*.example.com"]
     fn rejects_zero_limits() {
         let toml = format!("{VALID}\n[limits]\nmax_connections_per_ip = 0\n");
         assert!(check(&toml).unwrap_err().contains("must be > 0"));
+    }
+
+    #[test]
+    fn requires_at_least_one_listener() {
+        let mut cfg: ServerConfig = toml::from_str(VALID).unwrap();
+        cfg.listeners.clear();
+        assert!(validate_config(&cfg).unwrap_err().contains("listeners"));
+    }
+
+    #[test]
+    fn requires_an_https_mode_listener() {
+        // The control channel is served on https-mode listeners only.
+        let toml = VALID.replace("mode = \"https\"", "mode = \"passthrough\"");
+        assert!(check(&toml).unwrap_err().contains("https-mode"));
+    }
+
+    #[test]
+    fn rejects_duplicate_listener_ports() {
+        let toml = format!("{VALID}\n[[listeners]]\nport = 443\nmode = \"sni\"\n");
+        assert!(check(&toml)
+            .unwrap_err()
+            .contains("duplicate listener port"));
+    }
+
+    #[test]
+    fn rejects_zero_listener_port() {
+        let toml = VALID.replace("port = 443", "port = 0");
+        assert!(check(&toml).unwrap_err().contains("between 1 and 65535"));
+    }
+
+    #[test]
+    fn rejects_rule_with_no_grants() {
+        let toml = format!(
+            "{VALID}\n[[auth]]\ntoken = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nallowed_hostnames = []\n"
+        );
+        assert!(check(&toml).unwrap_err().contains("no grants"));
+    }
+
+    #[test]
+    fn rejects_tcp_grant_without_listener() {
+        let toml = format!(
+            "{VALID}\n[[auth]]\ntoken = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nallowed_hostnames = [\"a.example.com\"]\nallowed_tcp_ports = [25]\n"
+        );
+        assert!(check(&toml).unwrap_err().contains("no listener"));
+    }
+
+    #[test]
+    fn rejects_tcp_grant_on_non_passthrough_port() {
+        // VALID's listener 443 is https-mode.
+        let toml = format!(
+            "{VALID}\n[[auth]]\ntoken = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nallowed_hostnames = [\"a.example.com\"]\nallowed_tcp_ports = [443]\n"
+        );
+        assert!(check(&toml).unwrap_err().contains("passthrough"));
+    }
+
+    #[test]
+    fn accepts_tcp_grant_on_passthrough_listener() {
+        let toml = format!(
+            "{VALID}\n[[listeners]]\nport = 25\nmode = \"passthrough\"\n[[auth]]\ntoken = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nallowed_hostnames = [\"a.example.com\"]\nallowed_tcp_ports = [25]\n"
+        );
+        assert!(check(&toml).is_ok());
     }
 }

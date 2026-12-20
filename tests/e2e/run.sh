@@ -370,6 +370,51 @@ hs_tcpevict=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: 
 case "$hs_tcpevict" in *"101"*"tcp:2527"*) ok "same-owner TCP re-registration evicts, last wins (#61)";; *) bad "TCP eviction: $hs_tcpevict";; esac
 kill $holder2 2>/dev/null; wait $holder2 2>/dev/null || true
 
+# #62: listener table — a second https-mode port routes transparently.
+body2=$(curl -s --cacert "$CA" --resolve "toolb.jumar.test:18444:127.0.0.1" "https://toolb.jumar.test:18444/")
+[ "$body2" = "hello from backend-a" ] \
+    && ok "second https-mode port routes transparently (#62)" \
+    || bad "second https port: $body2"
+
+# #62: sni-mode listener — TLS terminated at the edge, routed by SNI name
+# through the same hostname table. The existing v2 client dials its backend
+# by hostname, so this works without any client change.
+sni_body=$(printf 'GET / HTTP/1.0\r\nHost: toolb.jumar.test\r\n\r\n' \
+    | timeout 5 openssl s_client -connect 127.0.0.1:14465 -servername toolb.jumar.test -CAfile "$CA" -quiet 2>/dev/null)
+case "$sni_body" in *"hello from backend-a"*) ok "sni-mode port routes by SNI name (#62)";; *) bad "sni routing: $sni_body";; esac
+
+# #62: sni-mode port with an unregistered (but cert-covered) name closes
+# the connection without a response.
+sni_unknown=$(printf 'GET / HTTP/1.0\r\n\r\n' \
+    | timeout 5 openssl s_client -connect 127.0.0.1:14465 -servername unknown.jumar.test -CAfile "$CA" -quiet 2>/dev/null)
+[ -z "$sni_unknown" ] \
+    && ok "sni-mode port closes unregistered names (#62)" \
+    || bad "sni unknown host: $sni_unknown"
+
+# #62: the control channel is served on https-mode listeners only.
+sni_control=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-snictrl\r\nX-Jumar-Route: x.apps.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v2\r\n\r\n' "$TK_A" \
+    | timeout 5 openssl s_client -connect 127.0.0.1:14465 -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -c '101' || true)
+[ "$sni_control" = "0" ] \
+    && ok "control channel not served on sni-mode ports (#62)" \
+    || bad "sni control: $sni_control"
+
+# #62: TCP route on an https-mode port -> 403 naming the configured mode.
+hs_modemismatch=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-mode\r\nX-Jumar-TCP-Route: 8443\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
+case "$hs_modemismatch" in *"403"*"tcp:8443:mode_https"*) ok "TCP route on https-mode port rejected with mode (#62)";; *) bad "mode mismatch: $hs_modemismatch";; esac
+
+# #62: TCP route on an unconfigured port -> 403 no_listener.
+hs_nolistener=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-nolistener\r\nX-Jumar-TCP-Route: 9999\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
+case "$hs_nolistener" in *"403"*"tcp:9999:no_listener"*) ok "TCP route on unconfigured port rejected (#62)";; *) bad "no listener: $hs_nolistener";; esac
+
+# #62: TCP route without a port grant -> 403 not_authorized (token C has
+# no allowed_tcp_ports).
+TK_C=e2e-secret-c-0123456789abcdef0123456789
+hs_noauthz=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-noauthz\r\nX-Jumar-TCP-Route: 2525\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_C" \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
+case "$hs_noauthz" in *"403"*"tcp:2525:not_authorized"*) ok "TCP route without port grant rejected (#62)";; *) bad "no authz: $hs_noauthz";; esac
+
 # #4: JSON log format — the main server runs with [log] format = "json"
 # (server.toml); it must emit structured JSON lines.
 if docker compose logs server 2>/dev/null | grep -q '"level":"INFO"'; then

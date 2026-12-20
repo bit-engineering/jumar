@@ -3,11 +3,12 @@
 ## Components
 
 **jumar server (edge)** — runs on a host with a public IP (or inside a VPN):
-- Terminates TLS on :443 using one or more wildcard certificates, selected by SNI — each is a PEM file pair renewed by an external ACME client (acme.sh, lego, certbot, ...); jumar reloads renewed files automatically via a file watcher (#55). Native ACME was removed in 0.3 (#56).
-- Keeps an in-memory routing table: hostname → destination. The reserved `control_hostname` is pre-seeded with an internal destination for the control channel; all other entries point at clients
-- Control channel lives on :443 via HTTP Upgrade (Bearer token + route headers) — no separate control port
-- Authorizes each registration against the `[[auth]]` rules' `allowed_hostnames` grants (exact host or single-level wildcard)
-- Forwards incoming HTTP requests to the client that registered the hostname
+- Listens on the ports declared in the config's `[[listeners]]` table — one entry per port, each with a fixed mode (#62): `https` (TLS + Host-header routing), `sni` (TLS + SNI routing), `passthrough` (raw TCP, port-based routing). Multiple https ports are transparent.
+- Terminates TLS on https/sni listeners using one or more wildcard certificates, selected by SNI — each is a PEM file pair renewed by an external ACME client (acme.sh, lego, certbot, ...); jumar reloads renewed files automatically via a file watcher (#55). Native ACME was removed in 0.3 (#56).
+- Keeps an in-memory routing table: hostname → destination, plus raw-TCP routes under synthetic `tcp:<port>` keys (#61). The reserved `control_hostname` is pre-seeded with an internal destination for the control channel; all other entries point at clients
+- Control channel lives on https-mode listeners via HTTP Upgrade (Bearer token + route headers) — no separate control port
+- Authorizes each registration against the `[[auth]]` rules' `allowed_hostnames` grants (exact host or single-level wildcard) and `allowed_tcp_ports` grants (strict allowlist: configured passthrough listener ports only, #62)
+- Forwards incoming requests to the client that registered the route — by Host header (https), SNI name (sni), or port (passthrough)
 
 **jumar client (agent)** — runs once per Docker stack (or per host):
 - Dials out to the server's :443 (no inbound ports required)
@@ -16,9 +17,9 @@
 
 ## Request flow
 
-1. Client connects to the server's :443 with TLS and performs the control handshake (Upgrade + Bearer + `X-Jumar-Route` headers)
+1. Client connects to the server's https listener with TLS and performs the control handshake (Upgrade + Bearer + `X-Jumar-Route` headers)
 2. Client registers the hostnames it serves (e.g. `toolb.example.com`); the mapping to its local backend (`127.0.0.1:3000`) stays on the client
-3. Incoming request to :443 → server terminates TLS, reads the Host header
+3. Incoming request to an https listener → server terminates TLS, reads the Host header (sni listeners route by SNI name instead; passthrough listeners by port)
 4. Server looks up the routing table and forwards the request over the client's yamux connection
 5. Client forwards to the local backend
 

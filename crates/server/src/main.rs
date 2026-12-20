@@ -28,8 +28,8 @@ use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 use config::validate_config;
 use http::{header, header_all, send_401, send_simple};
 use jumar_common::{
-    is_valid_client_label, normalize_hostname, ControlVersion, ServerConfig, CONTROL_PROTOCOL_V1,
-    CONTROL_PROTOCOL_V2, CONTROL_PROTOCOL_V3,
+    is_valid_client_label, normalize_hostname, ControlVersion, ListenerMode, ServerConfig,
+    CONTROL_PROTOCOL_V1, CONTROL_PROTOCOL_V2, CONTROL_PROTOCOL_V3,
 };
 use limits::{ConnLimiter, FailureTracker, RateLimiter};
 use state::{ClientDest, ConnHandle, Dest, OpenRequest, Owner, Principal, RouteEntry, Shared};
@@ -153,6 +153,12 @@ async fn handle_control(
         .map(register::RouteRequest::Hostname)
         .chain(tcp_routes.into_iter().map(register::RouteRequest::TcpPort))
         .collect();
+    // #62: registration policy = the principal's grants + the listener table.
+    let policy = register::RoutePolicy {
+        allowed_hostnames: principal.allowed_hostnames.clone(),
+        allowed_tcp_ports: principal.allowed_tcp_ports.clone(),
+        listener_modes: shared.listener_modes.clone(),
+    };
     let shutdown = Arc::new(Notify::new());
     let (out_tx, out_rx) = mpsc::channel::<OpenRequest>(64);
     // #13: bounds concurrent request streams on this connection.
@@ -163,7 +169,7 @@ async fn handle_control(
         register::register(
             &mut conns,
             &mut routes_map,
-            &principal.allowed_hostnames,
+            &policy,
             &owner,
             &requested,
             ConnHandle {
@@ -431,12 +437,17 @@ async fn main() {
             Principal {
                 id: jumar_common::principal_id(rule, i),
                 allowed_hostnames: rule.allowed_hostnames.clone(),
+                allowed_tcp_ports: rule.allowed_tcp_ports.clone(),
             },
         );
     }
+    // #62: port → listener mode, for registration-time allowlist checks.
+    let listener_modes: HashMap<u16, ListenerMode> =
+        config.listeners.iter().map(|l| (l.port, l.mode)).collect();
     let shared = Arc::new(Shared {
         routes: Mutex::new(routes),
         principals,
+        listener_modes,
         conns: Mutex::new(HashMap::new()),
         conn_limiter: Arc::new(ConnLimiter::new(limits.max_connections_per_ip)),
         conn_rate: RateLimiter::new(limits.conn_rate_per_sec as f64),
@@ -446,8 +457,10 @@ async fn main() {
     });
 
     info!("jumar-server");
-    info!("  https    : {}", config.https_addr);
-    info!("  control  : {control} (on the HTTPS port)");
+    for l in &config.listeners {
+        info!("  listen   : {} ({})", l.bind_addr(), l.mode.as_str());
+    }
+    info!("  control  : {control} (on https-mode listeners)");
     for c in &config.certificates {
         info!(
             "  cert     : {} ({})",
@@ -457,18 +470,43 @@ async fn main() {
     }
     info!("  auth     : {} rule(s)", config.auth.len());
 
-    let https_listener = TcpListener::bind(&config.https_addr)
-        .await
-        .unwrap_or_else(|e| {
-            error!("cannot bind https {}: {e}", config.https_addr);
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
+
+    // #62: one accept loop per configured listener, each dispatching by
+    // its fixed mode. Bind failures are fatal (fail fast).
+    for l in &config.listeners {
+        let addr = l.bind_addr();
+        let tcp = TcpListener::bind(&addr).await.unwrap_or_else(|e| {
+            error!("cannot bind {addr}: {e}");
             std::process::exit(1);
         });
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
+        let shared = shared.clone();
+        let acceptor = acceptor.clone();
+        let mode = l.mode;
+        let port = l.port;
+        tokio::spawn(async move {
+            accept_loop(tcp, mode, port, shared, acceptor).await;
+        });
+    }
 
     info!("listening.");
 
+    // The accept loops run in their own tasks; park forever. SIGTERM/SIGINT
+    // exit directly (#25).
+    std::future::pending::<()>().await;
+}
+
+/// Accept loop for one configured listener (#62). Applies the per-IP
+/// connection limits before any protocol work, then dispatches by mode.
+async fn accept_loop(
+    listener: TcpListener,
+    mode: ListenerMode,
+    port: u16,
+    shared: Arc<Shared>,
+    acceptor: tokio_rustls::TlsAcceptor,
+) {
     loop {
-        match https_listener.accept().await {
+        match listener.accept().await {
             Ok((stream, peer_addr)) => {
                 let ip = peer_addr.ip();
                 // #3: connection-rate limit per source IP — before TLS, the
@@ -494,11 +532,30 @@ async fn main() {
                 let handshake_timeout = shared.limits.tls_handshake_timeout();
                 tokio::spawn(async move {
                     let _guard = guard;
+                    if mode == ListenerMode::Passthrough {
+                        edge::handle_passthrough(stream, shared, peer_addr, port).await;
+                        return;
+                    }
                     // #13: deadline for the TLS handshake itself.
-                    match tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await {
-                        Ok(Ok(tls)) => edge::handle_https(tls, shared, peer_addr).await,
-                        Ok(Err(e)) => warn!("tls handshake failed: {e}"),
-                        Err(_) => warn!("edge {ip}: tls handshake timeout"),
+                    let tls = match tokio::time::timeout(handshake_timeout, acceptor.accept(stream))
+                        .await
+                    {
+                        Ok(Ok(tls)) => tls,
+                        Ok(Err(e)) => {
+                            warn!("tls handshake failed: {e}");
+                            return;
+                        }
+                        Err(_) => {
+                            warn!("edge {ip}: tls handshake timeout");
+                            return;
+                        }
+                    };
+                    match mode {
+                        ListenerMode::Https => {
+                            edge::handle_https(tls, shared, peer_addr, port).await
+                        }
+                        ListenerMode::Sni => edge::handle_sni(tls, shared, peer_addr, port).await,
+                        ListenerMode::Passthrough => unreachable!("returned above"),
                     }
                 });
             }

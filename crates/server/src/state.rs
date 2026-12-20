@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot, Mutex, Notify, Semaphore};
 
-use jumar_common::{ControlVersion, LimitsConfig};
+use jumar_common::{ControlVersion, LimitsConfig, ListenerMode};
 
 use crate::limits::{ConnLimiter, FailureTracker, RateLimiter};
 
@@ -27,7 +27,8 @@ pub struct RouteEntry {
     pub dest: Dest,
 }
 
-/// Where a registered hostname's traffic goes.
+/// Where a registered route's traffic goes.
+#[derive(Clone)]
 pub enum Dest {
     /// The built-in control channel (the reserved control hostname).
     Control,
@@ -58,11 +59,14 @@ pub struct ConnHandle {
     pub streams: Arc<Semaphore>,
 }
 
-/// One authenticated principal (#58): a stable id plus the hostnames its
-/// tokens may register. Built from the [[auth]] rules at startup.
+/// One authenticated principal (#58): a stable id plus the hostnames and
+/// TCP ports its tokens may register. Built from the [[auth]] rules at
+/// startup.
 pub struct Principal {
     pub id: String,
     pub allowed_hostnames: Vec<String>,
+    /// Raw-TCP ports this principal may register (#62, strict allowlist).
+    pub allowed_tcp_ports: Vec<u16>,
 }
 
 pub struct Shared {
@@ -74,6 +78,9 @@ pub struct Shared {
     /// token_key → principal, built from config at startup (#58). Raw
     /// tokens are not stored here — only their SHA-256 keys.
     pub principals: HashMap<String, Principal>,
+    /// port → configured listener mode, from [[listeners]] (#62). Used at
+    /// registration time to enforce the strict TCP-port allowlist.
+    pub listener_modes: HashMap<u16, ListenerMode>,
     /// owner → live control connection (last connection wins per owner).
     pub conns: Mutex<HashMap<Owner, ConnHandle>>,
     /// Edge hardening limits and their per-IP trackers.
