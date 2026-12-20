@@ -5,7 +5,6 @@
 use crate::{
     is_valid_client_label, is_valid_hostname, parse_port, parse_server_addr, ClientConfig,
 };
-
 /// Validate a backend `host:port` address (bracketed IPv6 hosts allowed).
 fn validate_backend(backend: &str) -> Result<(), String> {
     match backend.rsplit_once(':') {
@@ -37,8 +36,8 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
     if config.token.is_empty() {
         return Err("auth token must not be empty".to_string());
     }
-    if config.routes.is_empty() {
-        return Err("at least one [[routes]] entry is required".to_string());
+    if config.routes.is_empty() && config.tcp_routes.is_empty() {
+        return Err("at least one [[routes]] or [[tcp_routes]] entry is required".to_string());
     }
     if config.backend_connect_timeout_secs == 0 {
         return Err("backend_connect_timeout_secs must be > 0".to_string());
@@ -46,6 +45,18 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
     for r in &config.routes {
         if !is_valid_hostname(&r.hostname) {
             return Err(format!("invalid route hostname {:?}", r.hostname));
+        }
+        validate_backend(&r.backend)?;
+    }
+    // #63: raw-TCP routes — port must be valid and unique, backend must
+    // parse. (Server-side allowlist checks happen at registration.)
+    let mut tcp_ports = std::collections::HashSet::new();
+    for r in &config.tcp_routes {
+        if r.port == 0 {
+            return Err("tcp route port must be between 1 and 65535".to_string());
+        }
+        if !tcp_ports.insert(r.port) {
+            return Err(format!("duplicate tcp route port {}", r.port));
         }
         validate_backend(&r.backend)?;
     }
@@ -70,6 +81,7 @@ mod tests {
                 backend: "127.0.0.1:3000".to_string(),
                 proxy_protocol: crate::ProxyMode::Off,
             }],
+            tcp_routes: vec![],
         }
     }
 
@@ -244,5 +256,52 @@ backend = "127.0.0.1:3000"
                 "backend {bad:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn accepts_tcp_only_config() {
+        // #63: a client may serve only raw-TCP routes.
+        let mut c = valid();
+        c.routes.clear();
+        c.tcp_routes.push(crate::TcpRouteConfig {
+            port: 25,
+            backend: "127.0.0.1:2525".to_string(),
+            proxy_protocol: crate::ProxyMode::V2,
+        });
+        assert!(validate_client_config(&c).is_ok());
+    }
+
+    #[test]
+    fn rejects_bad_tcp_routes() {
+        // Port zero.
+        let mut c = valid();
+        c.tcp_routes.push(crate::TcpRouteConfig {
+            port: 0,
+            backend: "127.0.0.1:25".to_string(),
+            proxy_protocol: crate::ProxyMode::Off,
+        });
+        assert!(validate_client_config(&c)
+            .unwrap_err()
+            .contains("between 1 and 65535"));
+        // Duplicate port.
+        let mut c = valid();
+        for backend in ["127.0.0.1:25", "127.0.0.1:26"] {
+            c.tcp_routes.push(crate::TcpRouteConfig {
+                port: 25,
+                backend: backend.to_string(),
+                proxy_protocol: crate::ProxyMode::Off,
+            });
+        }
+        assert!(validate_client_config(&c)
+            .unwrap_err()
+            .contains("duplicate tcp route port"));
+        // Unparseable backend.
+        let mut c = valid();
+        c.tcp_routes.push(crate::TcpRouteConfig {
+            port: 25,
+            backend: "no-port".to_string(),
+            proxy_protocol: crate::ProxyMode::Off,
+        });
+        assert!(validate_client_config(&c).is_err());
     }
 }

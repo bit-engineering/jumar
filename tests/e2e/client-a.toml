@@ -48,3 +48,23 @@ proxy_protocol = "v2-ssl"
 [[routes]]
 hostname = "drip.jumar.test"
 backend = "backend-drip:3007"
+
+# #63 raw-TCP routes (protocol v3): edge port -> local backend. The server
+# grants token A the passthrough listener ports 2525-2527 (server.toml).
+[[tcp_routes]]
+port = 2525
+backend = "backend-tcp:3008"
+
+# PROXY v1 over passthrough: the echo backend returns the prepended line,
+# so the visitor sees it (asserted in run.sh).
+[[tcp_routes]]
+port = 2526
+backend = "backend-tcp:3008"
+proxy_protocol = "v1"
+
+# v2-ssl over passthrough must NOT set the SSL flag (TLS is end-to-end;
+# the parsing backend reports ssl=0) — asserted in run.sh.
+[[tcp_routes]]
+port = 2527
+backend = "backend-proxyv2:3006"
+proxy_protocol = "v2-ssl"

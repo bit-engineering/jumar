@@ -319,14 +319,15 @@ hs_v99=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Beare
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP' | head -1 | tr -d '\r')
 case "$hs_v99" in *"400"*) ok "unknown protocol version gets 400";; *) bad "unknown version: $hs_v99";; esac
 
-# #61: v3 wire protocol — raw-TCP route registration (protocol slice; no
-# listeners yet, so these exercise handshake + registration only).
+# #61: v3 wire protocol — raw-TCP route registration via raw handshakes.
+# These use dedicated passthrough ports (2531-2533, granted to token A)
+# so they cannot collide with the real client-a's routes (2525-2527).
 TK_A=e2e-secret-a-0123456789abcdef0123456789
 
 # v3 + TCP route -> 101, version echoed, route accepted as tcp:<port>.
-hs_v3tcp=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v3tcp\r\nX-Jumar-TCP-Route: 2525\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+hs_v3tcp=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v3tcp\r\nX-Jumar-TCP-Route: 2531\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^Upgrade|^X-Jumar' | tr -d '\r' | paste -sd' ')
-case "$hs_v3tcp" in *"101"*"jumar-control-v3"*"tcp:2525"*) ok "v3 handshake registers TCP route tcp:2525 (#61)";; *) bad "v3 TCP handshake: $hs_v3tcp";; esac
+case "$hs_v3tcp" in *"101"*"jumar-control-v3"*"tcp:2531"*) ok "v3 handshake registers TCP route tcp:2531 (#61)";; *) bad "v3 TCP handshake: $hs_v3tcp";; esac
 
 # v3 + hostname route still works (v3 is a superset of v2).
 hs_v3host=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v3host\r\nX-Jumar-Route: v3test.apps.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
@@ -334,11 +335,11 @@ hs_v3host=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Be
 case "$hs_v3host" in *"101"*"v3test.apps.jumar.test"*) ok "v3 handshake registers hostname route (#61)";; *) bad "v3 hostname handshake: $hs_v3host";; esac
 
 # TCP routes on pre-v3 connections -> 400 with a clear error.
-hs_v2tcp=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v2tcp\r\nX-Jumar-TCP-Route: 2525\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v2\r\n\r\n' "$TK_A" \
+hs_v2tcp=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v2tcp\r\nX-Jumar-TCP-Route: 2531\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v2\r\n\r\n' "$TK_A" \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Error' | tr -d '\r' | paste -sd' ')
 case "$hs_v2tcp" in *"400"*"jumar-control-v3"*) ok "TCP route on v2 connection rejected with clear error (#61)";; *) bad "v2 TCP handshake: $hs_v2tcp";; esac
 
-hs_v1tcp=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v1tcp\r\nX-Jumar-TCP-Route: 2525\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' "$TK_A" \
+hs_v1tcp=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v1tcp\r\nX-Jumar-TCP-Route: 2531\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' "$TK_A" \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Error' | tr -d '\r' | paste -sd' ')
 case "$hs_v1tcp" in *"400"*"jumar-control-v3"*) ok "TCP route on v1 connection rejected with clear error (#61)";; *) bad "v1 TCP handshake: $hs_v1tcp";; esac
 
@@ -350,24 +351,24 @@ case "$hs_v3badport" in *"403"*"abc:invalid_port"*) ok "invalid TCP port rejecte
 # TCP port conflict across owners: the holder keeps its connection open in
 # the background so the route stays registered during the contender
 # handshake (same principal, different label -> different owner).
-(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-hold\r\nX-Jumar-TCP-Route: 2526\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A"; sleep 8) \
+(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-hold\r\nX-Jumar-TCP-Route: 2532\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A"; sleep 8) \
     | timeout 12 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet >/dev/null 2>&1 &
 holder=$!
 sleep 1
-hs_tcpconf=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-other\r\nX-Jumar-TCP-Route: 2526\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+hs_tcpconf=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-other\r\nX-Jumar-TCP-Route: 2532\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
-case "$hs_tcpconf" in *"403"*"tcp:2526:conflict"*) ok "TCP port conflict across owners rejected (#61)";; *) bad "TCP conflict: $hs_tcpconf";; esac
+case "$hs_tcpconf" in *"403"*"tcp:2532:conflict"*) ok "TCP port conflict across owners rejected (#61)";; *) bad "TCP conflict: $hs_tcpconf";; esac
 kill $holder 2>/dev/null; wait $holder 2>/dev/null || true
 
 # Last-one-wins applies to TCP routes too: the same owner reconnecting
 # replaces its registration (evicts the holder's connection).
-(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-evict\r\nX-Jumar-TCP-Route: 2527\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A"; sleep 8) \
+(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-evict\r\nX-Jumar-TCP-Route: 2533\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A"; sleep 8) \
     | timeout 12 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet >/dev/null 2>&1 &
 holder2=$!
 sleep 1
-hs_tcpevict=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-evict\r\nX-Jumar-TCP-Route: 2527\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+hs_tcpevict=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-evict\r\nX-Jumar-TCP-Route: 2533\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Accepted' | tr -d '\r' | paste -sd' ')
-case "$hs_tcpevict" in *"101"*"tcp:2527"*) ok "same-owner TCP re-registration evicts, last wins (#61)";; *) bad "TCP eviction: $hs_tcpevict";; esac
+case "$hs_tcpevict" in *"101"*"tcp:2533"*) ok "same-owner TCP re-registration evicts, last wins (#61)";; *) bad "TCP eviction: $hs_tcpevict";; esac
 kill $holder2 2>/dev/null; wait $holder2 2>/dev/null || true
 
 # #62: listener table — a second https-mode port routes transparently.
@@ -414,6 +415,41 @@ TK_C=e2e-secret-c-0123456789abcdef0123456789
 hs_noauthz=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-noauthz\r\nX-Jumar-TCP-Route: 2525\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_C" \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
 case "$hs_noauthz" in *"403"*"tcp:2525:not_authorized"*) ok "TCP route without port grant rejected (#62)";; *) bad "no authz: $hs_noauthz";; esac
+
+# #63: client v3 — passthrough data plane. client-a now offers
+# jumar-control-v3 and registers its [[tcp_routes]] (ports 2525-2527,
+# published as 12525-12527).
+tcp_up=0
+i=0
+while [ $i -lt 30 ]; do
+    if printf 'ping-63\n' | python3 tcp_probe.py 12525 | grep -q 'ping-63'; then tcp_up=1; break; fi
+    i=$((i+1)); sleep 1
+done
+[ $tcp_up -eq 1 ] \
+    && ok "passthrough port roundtrips raw TCP to the backend (#63)" \
+    || bad "passthrough roundtrip failed"
+
+# #63: PROXY v1 over passthrough — the echo backend returns the prepended
+# line, so the visitor sees it; the destination port is the frame's edge
+# port (2526), not the control port.
+proxy_line=$(printf 'ping\n' | python3 tcp_probe.py 12526 | head -1 | tr -d '\r')
+case "$proxy_line" in "PROXY TCP4 "*" 2526") ok "PROXY v1 over passthrough carries visitor IP and edge port (#63)";; *) bad "PROXY v1 passthrough: $proxy_line";; esac
+
+# #63: v2-ssl over passthrough must NOT set the SSL flag — TLS is
+# end-to-end there, the backend terminates it itself (proxyv2.py reports
+# ssl=0). The flag follows the frame's tls_terminated, not the config.
+v2p=$(printf 'GET / HTTP/1.0\r\n\r\n' | python3 tcp_probe.py 12527 | grep -a 'src=' | tr -d '\r')
+case "$v2p" in *"ssl=0"*) ok "v2-ssl over passthrough emits no SSL flag (TLS end-to-end) (#63)";; *) bad "v2-ssl passthrough: $v2p";; esac
+
+# #63: sni listener + v2-ssl route -> the SSL flag IS set automatically
+# from the frame's tls_terminated (the edge terminated the visitor's TLS).
+vx2sni() {
+    docker compose exec -T visitor curl -s --cacert /certs/ca.pem \
+        --resolve "$1:4465:10.89.0.10" \
+        "https://$1:4465/" 2>/dev/null
+}
+sni_ssl=$(vx2sni proxied2ssl.jumar.test | tr -d '\r')
+case "$sni_ssl" in *"ssl=1"*) ok "sni listener sets the PROXY v2 SSL flag automatically (#63)";; *) bad "sni ssl flag: $sni_ssl";; esac
 
 # #4: JSON log format — the main server runs with [log] format = "json"
 # (server.toml); it must emit structured JSON lines.

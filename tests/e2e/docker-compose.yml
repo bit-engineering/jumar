@@ -23,6 +23,10 @@ services:
       # #62: second https-mode port (transparent) and the sni-mode port.
       - "127.0.0.1:18444:8444"
       - "127.0.0.1:14465:4465"
+      # #63: passthrough ports for the raw-TCP data-plane tests.
+      - "127.0.0.1:12525:2525"
+      - "127.0.0.1:12526:2526"
+      - "127.0.0.1:12527:2527"
     networks:
       default:
         aliases:
@@ -89,6 +93,15 @@ services:
       - ./backend-proxyv2/proxyv2.py:/proxyv2.py:ro
     expose:
       - "3006"
+
+  # #63 raw-TCP echo backend for the passthrough data-plane tests.
+  backend-tcp:
+    image: python:3.12-alpine
+    command: ["python3", "/echo.py"]
+    volumes:
+      - ./backend-tcp/echo.py:/echo.py:ro
+    expose:
+      - "3008"
 
   # #6 live-reload test backend: drip-feeds the response body one byte per
   # second (~11 s), so its request is mid-flight across a config reload.

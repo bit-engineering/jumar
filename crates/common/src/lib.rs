@@ -217,6 +217,11 @@ pub struct ClientConfig {
     pub log: crate::logging::LogConfig,
     /// Routes this client serves.
     pub routes: Vec<RouteConfig>,
+    /// Raw-TCP routes this client serves (#63): edge port → local backend.
+    /// Registered via X-Jumar-TCP-Route (protocol v3); each port must be a
+    /// passthrough listener port granted to this client's principal (#62).
+    #[serde(default)]
+    pub tcp_routes: Vec<TcpRouteConfig>,
 }
 
 fn default_backend_connect_timeout_secs() -> u64 {
@@ -306,6 +311,27 @@ impl ProxyMode {
     pub fn is_off(&self) -> bool {
         matches!(self, ProxyMode::Off)
     }
+}
+
+/// One raw-TCP route (#63): the edge port visitors connect to, mapped to
+/// a local backend. The server never sees the backend address — the port
+/// is the route identity and the mapping stays in the client's config.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcpRouteConfig {
+    /// Edge port this route answers for (a passthrough listener port
+    /// granted to this client's principal, #62).
+    pub port: u16,
+    /// Local backend, e.g. "127.0.0.1:25".
+    pub backend: String,
+    /// PROXY protocol header prepended to the backend connection (#52):
+    /// off | v1 | v2 | v2-ssl. Default off — backends that don't expect a
+    /// PROXY line would reject it. For v2-ssl the PP2_CLIENT_SSL flag is
+    /// set only when the stream frame says the edge terminated the
+    /// visitor's TLS (#61) — over passthrough listeners the flag stays
+    /// off because the backend terminates TLS itself.
+    #[serde(default)]
+    pub proxy_protocol: ProxyMode,
 }
 
 impl<'de> Deserialize<'de> for ProxyMode {

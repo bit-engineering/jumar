@@ -6,13 +6,14 @@ Release: [![CI](https://github.com/bit-engineering/jumar/actions/workflows/ci.ym
 
 jumar is a self-hosted reverse tunnel that exposes any web service, running anywhere, via your own trusted edge server — without broadcasting its existence.
 
-**State: early development (0.2.x).** Tunnel, TLS termination, routing and hardening are implemented and covered by an end-to-end test suite — expect breaking changes before 1.0. HTTP(S) only today; inbound raw TCP on dedicated configured ports (primary use case: mail) is decided for 0.3.
+**State: early development (0.2.x).** Tunnel, TLS termination, routing and hardening are implemented and covered by an end-to-end test suite — expect breaking changes before 1.0. HTTP(S) and inbound raw TCP on dedicated configured ports (primary use case: mail) — raw TCP lands in 0.3.
 
 ## Features
 
 - **Clients behind NAT dial out** — no inbound ports or port forwarding on the client side; a stack can be restored anywhere and re-attaches itself.
 - **One wildcard certificate at the edge** — terminated there, selected by SNI; clients never handle certificates, and no per-service Certificate Transparency entries.
 - **Hostnames registered at runtime** — adding a service means starting its stack; no server config or DNS changes (one wildcard DNS record covers every subdomain).
+- **Raw TCP on dedicated ports** (0.3) — passthrough listeners (TLS end-to-end) or SNI-routed implicit-TLS listeners, with per-port authorization and PROXY protocol for real visitor IPs (primary use case: mail servers).
 - **Per-client authorization** — each client authenticates with a bearer token that grants specific hostnames.
 - **Real visitor IPs at the backend** — optional PROXY protocol header (v1, v2, v2-ssl) per route.
 - **Live config reload** — route changes apply without dropping in-flight requests.

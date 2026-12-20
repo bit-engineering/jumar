@@ -23,6 +23,14 @@ configs:
       hostname = "app.example.com"
       backend = "web:80"                                  # the demo web server below
 
+      # Raw TCP route (0.3, optional): visitors reaching the edge's
+      # passthrough listener port 2525 are piped to this backend. The port
+      # must be a passthrough [[listeners]] entry on the server and granted
+      # via the server's [[auth]] allowed_tcp_ports for this token.
+      # [[tcp_routes]]
+      # port = 2525
+      # backend = "web:80"
+
 services:
   web:
     image: nginx:alpine                                   # any HTTP service works; nginx needs no config

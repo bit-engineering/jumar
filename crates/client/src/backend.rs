@@ -1,98 +1,130 @@
-//! Backend piping: one inbound request stream read from the tunnel, then
-//! raw HTTP piped to the local backend — with the opt-in PROXY protocol
-//! v1 line carrying the visitor address.
+//! Backend piping: one inbound stream read from the tunnel, then raw bytes
+//! piped to the local backend — with the opt-in PROXY protocol header
+//! carrying the visitor address (#52/#63).
+//!
+//! Protocol v3 (#61/#63): every stream opens with a StreamOpenV3 frame
+//! carrying edge-side facts. The route identity is the hostname when
+//! present (https/sni listeners), otherwise the edge port (passthrough
+//! listeners) — the client maps it to its configured backend locally; the
+//! backend address never leaves the client.
 
 use jumar_common::logging::warn;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
-use jumar_common::{normalize_hostname, read_frame, ProxyMode, RouteConfig, StreamHello};
+use jumar_common::{
+    normalize_hostname, read_frame, ProxyMode, RouteConfig, StreamOpenV3, TcpRouteConfig,
+};
 
-/// One inbound request stream: read the StreamHello frame, then pipe raw
-/// HTTP between the stream and the local backend. If the route opted in,
-/// prepend a PROXY protocol v1 line carrying the visitor address.
+/// One inbound stream: read the StreamOpenV3 frame, resolve the route
+/// (hostname → [[routes]], port → [[tcp_routes]]), dial the local backend,
+/// optionally prepend a PROXY header, then pipe raw bytes.
 pub async fn handle_request(
     mut stream: tokio_util::compat::Compat<yamux::Stream>,
     routes: Arc<Vec<RouteConfig>>,
-    server_peer: String,
+    tcp_routes: Arc<Vec<TcpRouteConfig>>,
+    edge_ip: Option<IpAddr>,
     connect_timeout: Duration,
 ) {
-    let hello: StreamHello = match read_frame(&mut stream).await {
-        Ok(h) => h,
+    let frame: StreamOpenV3 = match read_frame(&mut stream).await {
+        Ok(f) => f,
         Err(_) => return,
     };
-    let route = routes
-        .iter()
-        .find(|r| normalize_hostname(&r.hostname) == normalize_hostname(&hello.hostname))
-        .cloned();
-    let Some(route) = route else {
-        warn!(
-            "request for {:?}: no local route, dropping stream",
-            hello.hostname
-        );
-        return;
+    let (backend, mode, label) = match &frame.hostname {
+        Some(host) => {
+            let route = routes
+                .iter()
+                .find(|r| normalize_hostname(&r.hostname) == normalize_hostname(host))
+                .cloned();
+            let Some(route) = route else {
+                warn!("request for {host:?}: no local route, dropping stream");
+                return;
+            };
+            (route.backend, route.proxy_protocol, host.clone())
+        }
+        None => {
+            let route = tcp_routes.iter().find(|r| r.port == frame.port).cloned();
+            let Some(route) = route else {
+                warn!(
+                    "request for port {}: no local TCP route, dropping stream",
+                    frame.port
+                );
+                return;
+            };
+            (
+                route.backend,
+                route.proxy_protocol,
+                format!("tcp:{}", frame.port),
+            )
+        }
     };
     // #22: bound the backend connect so a dead backend cannot hold the
     // stream (and the visitor) indefinitely.
-    match tokio::time::timeout(connect_timeout, TcpStream::connect(&route.backend)).await {
+    match tokio::time::timeout(connect_timeout, TcpStream::connect(&backend)).await {
         Ok(Ok(mut backend_stream)) => {
-            if !route.proxy_protocol.is_off() {
-                if let Err(e) = write_proxy_header(
-                    &mut backend_stream,
-                    route.proxy_protocol,
-                    &hello.peer,
-                    &server_peer,
-                )
-                .await
-                {
-                    warn!(
-                        "request for {:?}: cannot write PROXY header: {e}",
-                        hello.hostname
-                    );
+            match proxy_header_bytes(mode, &frame.peer, edge_ip, frame.port, frame.tls_terminated) {
+                Ok(Some(bytes)) => {
+                    if let Err(e) = backend_stream.write_all(&bytes).await {
+                        warn!("request for {label:?}: cannot write PROXY header: {e}");
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("request for {label:?}: cannot build PROXY header: {e}");
                     return;
                 }
             }
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut backend_stream).await;
         }
-        Ok(Err(e)) => warn!(
-            "request for {:?}: cannot reach backend {}: {e}",
-            hello.hostname, route.backend
-        ),
+        Ok(Err(e)) => warn!("request for {label:?}: cannot reach backend {backend}: {e}"),
         Err(_) => warn!(
-            "request for {:?}: backend {} connect timed out after {connect_timeout:?}",
-            hello.hostname, route.backend
+            "request for {label:?}: backend {backend} connect timed out after {connect_timeout:?}"
         ),
     }
 }
 
-/// Write the PROXY protocol header for `mode` to the backend before piping.
-async fn write_proxy_header(
-    backend: &mut TcpStream,
+/// Build the PROXY header bytes for `mode` (None = off). Destination is
+/// the edge address the visitor connected to: the edge IP (from the
+/// control connection) plus the frame's edge port (#61) — not the control
+/// port. For v2-ssl the PP2_CLIENT_SSL flag follows reality: set only
+/// when the edge terminated the visitor's TLS (frame.tls_terminated);
+/// over passthrough listeners the backend terminates TLS itself, so a
+/// plain v2 header is emitted. Pure; unit-tested.
+fn proxy_header_bytes(
     mode: ProxyMode,
     visitor: &str,
-    server_peer: &str,
-) -> std::io::Result<()> {
-    let bytes = match mode {
-        ProxyMode::Off => return Ok(()),
-        ProxyMode::V1 => proxy_line_v1(visitor, server_peer)?.into_bytes(),
-        ProxyMode::V2 => proxy_header_v2(visitor, server_peer, false)?,
-        ProxyMode::V2Ssl => proxy_header_v2(visitor, server_peer, true)?,
-    };
-    backend.write_all(&bytes).await
+    edge_ip: Option<IpAddr>,
+    dst_port: u16,
+    tls_terminated: bool,
+) -> std::io::Result<Option<Vec<u8>>> {
+    match mode {
+        ProxyMode::Off => Ok(None),
+        ProxyMode::V1 => Ok(Some(
+            proxy_line_v1(visitor, edge_ip, dst_port)?.into_bytes(),
+        )),
+        ProxyMode::V2 => Ok(Some(proxy_header_v2(visitor, edge_ip, dst_port, false)?)),
+        ProxyMode::V2Ssl => Ok(Some(proxy_header_v2(
+            visitor,
+            edge_ip,
+            dst_port,
+            tls_terminated,
+        )?)),
+    }
 }
 
 /// Build a PROXY protocol v1 line:
 /// `PROXY TCP4|TCP6 <src-ip> <dst-ip> <src-port> <dst-port>\r\n`.
 /// Source = visitor (from the stream frame, server-authoritative), dest =
-/// the edge address as connected by this client. The PROXY spec requires
+/// the edge address the visitor connected to. The PROXY spec requires
 /// both addresses in one line to share a family; on mismatch a same-family
 /// placeholder destination is used (#16) — receivers care about the source.
-fn proxy_line_v1(visitor: &str, server_peer: &str) -> std::io::Result<String> {
+fn proxy_line_v1(visitor: &str, dst_ip: Option<IpAddr>, dst_port: u16) -> std::io::Result<String> {
     let (src_ip, src_port) = split_host_port(visitor);
-    let (dst_ip, dst_port) = split_host_port(server_peer);
     if src_ip.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -103,13 +135,7 @@ fn proxy_line_v1(visitor: &str, server_peer: &str) -> std::io::Result<String> {
     // emitted line never use mapped forms (#16).
     let src_ip = canonical_ip(&src_ip);
     let src_v6 = src_ip.contains(':');
-    // #32: parse the destination; an empty or unparseable one (e.g.
-    // peer_addr() failed) is treated like a family mismatch and gets the
-    // same-family placeholder instead of producing a malformed line.
-    let dst = dst_ip
-        .parse::<std::net::IpAddr>()
-        .ok()
-        .map(|a| a.to_canonical());
+    let dst = dst_ip.map(|a| a.to_canonical());
     let (family, dst_ip) = match (src_v6, dst) {
         (false, Some(std::net::IpAddr::V4(d))) => ("TCP4", d.to_string()),
         (true, Some(std::net::IpAddr::V6(d))) => ("TCP6", d.to_string()),
@@ -128,14 +154,18 @@ const V2_SIGNATURE: [u8; 12] = [
 
 /// Build a PROXY protocol v2 binary header (#52): signature, ver/cmd (0x21),
 /// family+protocol (0x11 TCP4 / 0x21 TCP6), length, src/dst addresses and
-/// ports, and — for v2-ssl — the PP2_TYPE_SSL TLV with the PP2_CLIENT_SSL
-/// bit set ("visitor→edge was TLS, edge→backend is plaintext", accurate for
-/// all current HTTPS routes). The family-mismatch placeholder (#16) and
-/// unparseable-destination handling (#32) carry over from v1: the
-/// destination becomes the same-family zero address.
-fn proxy_header_v2(visitor: &str, server_peer: &str, ssl: bool) -> std::io::Result<Vec<u8>> {
+/// ports, and — when `ssl` — the PP2_TYPE_SSL TLV with the PP2_CLIENT_SSL
+/// bit set ("visitor→edge was TLS, edge→backend is plaintext"). The
+/// family-mismatch placeholder (#16) and missing-destination handling
+/// (#32) carry over from v1: the destination becomes the same-family zero
+/// address; the destination port is emitted as given.
+fn proxy_header_v2(
+    visitor: &str,
+    dst_ip: Option<IpAddr>,
+    dst_port: u16,
+    ssl: bool,
+) -> std::io::Result<Vec<u8>> {
     let (src_ip, src_port) = split_host_port(visitor);
-    let (dst_ip, dst_port) = split_host_port(server_peer);
     if src_ip.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -145,7 +175,7 @@ fn proxy_header_v2(visitor: &str, server_peer: &str, ssl: bool) -> std::io::Resu
     // The visitor address is server-authoritative (a real SocketAddr), so
     // it must parse — a binary header cannot carry a garbage string.
     let src = src_ip
-        .parse::<std::net::IpAddr>()
+        .parse::<IpAddr>()
         .map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -153,12 +183,8 @@ fn proxy_header_v2(visitor: &str, server_peer: &str, ssl: bool) -> std::io::Resu
             )
         })?
         .to_canonical();
-    let dst = dst_ip
-        .parse::<std::net::IpAddr>()
-        .ok()
-        .map(|a| a.to_canonical());
+    let dst = dst_ip.map(|a| a.to_canonical());
     let sport = src_port.parse::<u16>().unwrap_or(0);
-    let dport = dst_port.parse::<u16>().unwrap_or(0);
 
     // Address block per family; mismatched/missing destination → zero
     // address of the source family (placeholder, as in v1).
@@ -189,7 +215,7 @@ fn proxy_header_v2(visitor: &str, server_peer: &str, ssl: bool) -> std::io::Resu
         }),
     };
     block.extend_from_slice(&sport.to_be_bytes());
-    block.extend_from_slice(&dport.to_be_bytes());
+    block.extend_from_slice(&dst_port.to_be_bytes());
 
     if ssl {
         // PP2_TYPE_SSL (0x20), length 5: client bitfield = PP2_CLIENT_SSL
@@ -208,7 +234,7 @@ fn proxy_header_v2(visitor: &str, server_peer: &str, ssl: bool) -> std::io::Resu
 
 /// Parse and canonicalize an IP string; unparseable input passes through.
 fn canonical_ip(ip: &str) -> String {
-    match ip.parse::<std::net::IpAddr>() {
+    match ip.parse::<IpAddr>() {
         Ok(addr) => addr.to_canonical().to_string(),
         Err(_) => ip.to_string(),
     }
@@ -231,10 +257,14 @@ fn split_host_port(addr: &str) -> (String, String) {
 mod tests {
     use super::*;
 
+    fn v4(s: &str) -> Option<IpAddr> {
+        Some(s.parse().unwrap())
+    }
+
     #[test]
     fn proxy_line_ipv4_both() {
         assert_eq!(
-            proxy_line_v1("203.0.113.7:51234", "192.0.2.10:443").unwrap(),
+            proxy_line_v1("203.0.113.7:51234", v4("192.0.2.10"), 443).unwrap(),
             "PROXY TCP4 203.0.113.7 192.0.2.10 51234 443\r\n"
         );
     }
@@ -242,21 +272,22 @@ mod tests {
     #[test]
     fn proxy_line_ipv6_both() {
         assert_eq!(
-            proxy_line_v1("[2001:db8::7]:51234", "[2001:db8::10]:443").unwrap(),
+            proxy_line_v1("[2001:db8::7]:51234", v4("2001:db8::10"), 443).unwrap(),
             "PROXY TCP6 2001:db8::7 2001:db8::10 51234 443\r\n"
         );
     }
 
     #[test]
     fn proxy_line_family_mismatch_uses_placeholder() {
-        // IPv4 visitor, IPv6 edge uplink -> TCP4 with placeholder dst (#16).
+        // IPv4 visitor, IPv6 edge -> TCP4 with placeholder dst (#16); the
+        // frame's edge port is still emitted.
         assert_eq!(
-            proxy_line_v1("203.0.113.7:51234", "[2001:db8::10]:443").unwrap(),
-            "PROXY TCP4 203.0.113.7 0.0.0.0 51234 443\r\n"
+            proxy_line_v1("203.0.113.7:51234", v4("2001:db8::10"), 465).unwrap(),
+            "PROXY TCP4 203.0.113.7 0.0.0.0 51234 465\r\n"
         );
-        // IPv6 visitor, IPv4 edge uplink -> TCP6 with placeholder dst.
+        // IPv6 visitor, IPv4 edge -> TCP6 with placeholder dst.
         assert_eq!(
-            proxy_line_v1("[2001:db8::7]:51234", "192.0.2.10:443").unwrap(),
+            proxy_line_v1("[2001:db8::7]:51234", v4("192.0.2.10"), 443).unwrap(),
             "PROXY TCP6 2001:db8::7 :: 51234 443\r\n"
         );
     }
@@ -265,37 +296,33 @@ mod tests {
     fn proxy_line_canonicalizes_mapped_addresses() {
         // Dual-stack listener shows IPv4 visitors as ::ffff:a.b.c.d (#16).
         assert_eq!(
-            proxy_line_v1("[::ffff:203.0.113.7]:51234", "192.0.2.10:443").unwrap(),
+            proxy_line_v1("[::ffff:203.0.113.7]:51234", v4("192.0.2.10"), 443).unwrap(),
             "PROXY TCP4 203.0.113.7 192.0.2.10 51234 443\r\n"
         );
     }
 
     #[test]
     fn proxy_line_rejects_empty_visitor() {
-        assert!(proxy_line_v1("", "192.0.2.10:443").is_err());
+        assert!(proxy_line_v1("", v4("192.0.2.10"), 443).is_err());
     }
 
     #[test]
-    fn proxy_line_empty_or_garbage_destination_uses_placeholder() {
-        // #32: peer_addr() failed -> empty server_peer; must not emit a
-        // malformed line with an empty destination address.
+    fn proxy_line_missing_destination_uses_placeholder() {
+        // #32: edge IP unknown (peer_addr() failed) -> placeholder IP, but
+        // the frame's edge port is still emitted.
         assert_eq!(
-            proxy_line_v1("203.0.113.7:51234", "").unwrap(),
-            "PROXY TCP4 203.0.113.7 0.0.0.0 51234 0\r\n"
+            proxy_line_v1("203.0.113.7:51234", None, 2525).unwrap(),
+            "PROXY TCP4 203.0.113.7 0.0.0.0 51234 2525\r\n"
         );
         assert_eq!(
-            proxy_line_v1("203.0.113.7:51234", "garbage").unwrap(),
-            "PROXY TCP4 203.0.113.7 0.0.0.0 51234 0\r\n"
-        );
-        assert_eq!(
-            proxy_line_v1("[2001:db8::7]:51234", "").unwrap(),
-            "PROXY TCP6 2001:db8::7 :: 51234 0\r\n"
+            proxy_line_v1("[2001:db8::7]:51234", None, 443).unwrap(),
+            "PROXY TCP6 2001:db8::7 :: 51234 443\r\n"
         );
     }
 
     #[test]
     fn proxy_v2_ipv4_exact_bytes() {
-        let h = proxy_header_v2("203.0.113.7:51234", "192.0.2.10:443", false).unwrap();
+        let h = proxy_header_v2("203.0.113.7:51234", v4("192.0.2.10"), 443, false).unwrap();
         let mut want = V2_SIGNATURE.to_vec();
         want.extend_from_slice(&[0x21, 0x11, 0x00, 0x0C]); // ver/cmd, TCP4, len 12
         want.extend_from_slice(&[203, 0, 113, 7]); // src
@@ -307,7 +334,7 @@ mod tests {
 
     #[test]
     fn proxy_v2_ipv6_exact_bytes() {
-        let h = proxy_header_v2("[2001:db8::7]:51234", "[2001:db8::10]:443", false).unwrap();
+        let h = proxy_header_v2("[2001:db8::7]:51234", v4("2001:db8::10"), 443, false).unwrap();
         assert_eq!(&h[12..16], &[0x21, 0x21, 0x00, 0x24]); // ver/cmd, TCP6, len 36
         assert_eq!(
             &h[16..32],
@@ -323,21 +350,21 @@ mod tests {
     }
 
     #[test]
-    fn proxy_v2_family_mismatch_and_garbage_destination_use_placeholder() {
+    fn proxy_v2_family_mismatch_and_missing_destination_use_placeholder() {
         // #16/#32 carry over: v4 visitor + v6 edge → TCP4 with 0.0.0.0 dst.
-        let h = proxy_header_v2("203.0.113.7:51234", "[2001:db8::10]:443", false).unwrap();
+        let h = proxy_header_v2("203.0.113.7:51234", v4("2001:db8::10"), 443, false).unwrap();
         assert_eq!(&h[13], &0x11);
         assert_eq!(&h[20..24], &[0, 0, 0, 0]);
-        // v6 visitor + unparseable edge → TCP6 with :: dst.
-        let h = proxy_header_v2("[2001:db8::7]:51234", "garbage", false).unwrap();
+        // v6 visitor + missing edge → TCP6 with :: dst.
+        let h = proxy_header_v2("[2001:db8::7]:51234", None, 443, false).unwrap();
         assert_eq!(&h[13], &0x21);
         assert_eq!(&h[32..48], &[0u8; 16]);
     }
 
     #[test]
     fn proxy_v2_ssl_appends_client_ssl_tlv() {
-        let plain = proxy_header_v2("203.0.113.7:51234", "192.0.2.10:443", false).unwrap();
-        let ssl = proxy_header_v2("203.0.113.7:51234", "192.0.2.10:443", true).unwrap();
+        let plain = proxy_header_v2("203.0.113.7:51234", v4("192.0.2.10"), 443, false).unwrap();
+        let ssl = proxy_header_v2("203.0.113.7:51234", v4("192.0.2.10"), 443, true).unwrap();
         // Length field grows by the 8-byte TLV; the TLV itself is
         // type 0x20, len 5, client bitfield PP2_CLIENT_SSL (0x01), verify 0.
         assert_eq!(&ssl[14..16], &20u16.to_be_bytes());
@@ -354,10 +381,60 @@ mod tests {
     #[test]
     fn proxy_v2_canonicalizes_mapped_and_rejects_bad_visitor() {
         // Dual-stack listener shows IPv4 visitors as ::ffff:a.b.c.d (#16).
-        let h = proxy_header_v2("[::ffff:203.0.113.7]:51234", "192.0.2.10:443", false).unwrap();
+        let h =
+            proxy_header_v2("[::ffff:203.0.113.7]:51234", v4("192.0.2.10"), 443, false).unwrap();
         assert_eq!(&h[13], &0x11, "mapped visitor must encode as TCP4");
         assert_eq!(&h[16..20], &[203, 0, 113, 7]);
-        assert!(proxy_header_v2("", "192.0.2.10:443", false).is_err());
-        assert!(proxy_header_v2("not-an-ip:1", "192.0.2.10:443", false).is_err());
+        assert!(proxy_header_v2("", v4("192.0.2.10"), 443, false).is_err());
+        assert!(proxy_header_v2("not-an-ip:1", v4("192.0.2.10"), 443, false).is_err());
+    }
+
+    #[test]
+    fn proxy_header_bytes_off_is_none() {
+        assert!(
+            proxy_header_bytes(ProxyMode::Off, "203.0.113.7:1", v4("192.0.2.10"), 443, true)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn proxy_header_bytes_v2ssl_flag_follows_tls_terminated() {
+        // #61/#63: the PP2_CLIENT_SSL flag is set only when the edge
+        // terminated the visitor's TLS. Edge-terminated (https/sni)
+        // -> flag set; passthrough (TLS end-to-end) -> plain v2 header.
+        let terminated = proxy_header_bytes(
+            ProxyMode::V2Ssl,
+            "203.0.113.7:51234",
+            v4("192.0.2.10"),
+            465,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let passthrough = proxy_header_bytes(
+            ProxyMode::V2Ssl,
+            "203.0.113.7:51234",
+            v4("192.0.2.10"),
+            25,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let plain_v2 = proxy_header_bytes(
+            ProxyMode::V2,
+            "203.0.113.7:51234",
+            v4("192.0.2.10"),
+            25,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(terminated.len(), plain_v2.len() + 8, "SSL TLV appended");
+        assert_eq!(passthrough, plain_v2, "no SSL TLV over passthrough");
+        // The destination port follows the frame's edge port (TCP4 layout:
+        // dport at bytes 26..28).
+        assert_eq!(&terminated[26..28], &465u16.to_be_bytes());
+        assert_eq!(&passthrough[26..28], &25u16.to_be_bytes());
     }
 }

@@ -11,9 +11,9 @@
 - Forwards incoming requests to the client that registered the route — by Host header (https), SNI name (sni), or port (passthrough)
 
 **jumar client (agent)** — runs once per Docker stack (or per host):
-- Dials out to the server's :443 (no inbound ports required)
-- Authenticates with its bearer token and declares the hostnames it serves; the hostname → local backend mapping stays in the client's own config
-- Forwards tunneled requests to local containers
+- Dials out to the server's https listener (no inbound ports required)
+- Authenticates with its bearer token and declares the hostnames (`[[routes]]`) and raw-TCP ports (`[[tcp_routes]]`, #63) it serves; the route → local backend mapping stays in the client's own config
+- Forwards tunneled streams to local containers, optionally prepending a PROXY protocol header with the real visitor IP (#52/#63)
 
 ## Request flow
 

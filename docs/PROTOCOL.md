@@ -32,7 +32,7 @@ client →  GET / HTTP/1.1
           X-Jumar-Route: toolb.example.com        (repeatable)
           X-Jumar-TCP-Route: 2525                 (repeatable, v3 only, #61)
           Connection: Upgrade
-          Upgrade: jumar-control-v2
+          Upgrade: jumar-control-v3
 
 server →  401 Unauthorized + WWW-Authenticate: Bearer   (bad/unknown token;
                                                        connection never upgrades;
@@ -49,7 +49,7 @@ server →  401 Unauthorized + WWW-Authenticate: Bearer   (bad/unknown token;
                                                        auth-failure threshold
                                                        exceeded for this source IP)
    or     101 Switching Protocols
-          Upgrade: jumar-control-v2                      (echoes the negotiated version)
+          Upgrade: jumar-control-v3                      (echoes the negotiated version)
           X-Jumar-Accepted: toolb.example.com
           X-Jumar-Rejected: evil.example.com:not_authorized
 ```
@@ -57,11 +57,12 @@ server →  401 Unauthorized + WWW-Authenticate: Bearer   (bad/unknown token;
 **Protocol versions.** The `Upgrade` header negotiates the stream-frame
 format so servers and clients can be upgraded independently:
 
-- `jumar-control-v3` (0.3.0, #61): stream-open frames are `StreamOpenV3`
+- `jumar-control-v3` (0.3.0, #61/#63): stream-open frames are `StreamOpenV3`
   objects carrying edge-side facts — edge port, hostname (host-routed
   listeners only), visitor address, TLS-terminated flag (see *Tunneling*).
-  Adds raw-TCP route registration via `X-Jumar-TCP-Route`. The server
-  accepts v3 from 0.3.0; clients offer it from 0.3.0 (#63).
+  Adds raw-TCP route registration via `X-Jumar-TCP-Route`. Current servers
+  and clients negotiate v3; a client refuses a server that does not echo
+  `jumar-control-v3` in the `101` (upgrade the server first).
 - `jumar-control-v2`: stream-open frames are `StreamHello`
   objects carrying the visitor address (see *Tunneling*).
 - `jumar-control-v1` (0.1.x): legacy hostname-only frames. The server
@@ -95,7 +96,9 @@ clients never open streams.
   same routing table under those synthetic keys (hostnames can never contain
   ':', so no collision) — ownership, eviction and cleanup semantics are
   identical to hostname routes. Registration is a strict allowlist: only
-  configured passthrough listener ports granted to the principal.
+  configured passthrough listener ports granted to the principal. Clients
+  declare TCP routes from their `[[tcp_routes]]` config (edge port → local
+  backend); the backend mapping never leaves the client.
 
 ## Tunneling
 
@@ -124,7 +127,7 @@ address never leaves the client.
   tls_terminated), passthrough (port only), http (future: port + Host
   header, no TLS). sni-mode listeners reuse hostname routes and work with
   any client version (v1/v2 frames carry the hostname); passthrough
-  listeners require v3 clients (#63).
+  listeners require v3 clients.
 - **v2 frame** — a `StreamHello` object:
   `{"hostname": "toolb.example.com", "peer": "203.0.113.7:51234"}`.
   `peer` is the visitor's address as observed by the server (the TLS peer

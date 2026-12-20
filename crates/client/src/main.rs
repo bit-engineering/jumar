@@ -76,6 +76,9 @@ async fn main() {
     for route in &config.routes {
         info!("  route    : {} -> {}", route.hostname, route.backend);
     }
+    for route in &config.tcp_routes {
+        info!("  tcp      : port {} -> {}", route.port, route.backend);
+    }
 
     // #6: live config reload. The watcher pushes validated new configs on
     // the watch channel; this loop reconnects with them immediately while
@@ -86,15 +89,21 @@ async fn main() {
     reload::spawn_config_watcher(std::path::PathBuf::from(&path), reload_tx);
 
     let mut routes = Arc::new(config.routes.clone());
+    let mut tcp_routes = Arc::new(config.tcp_routes.clone());
     let mut backoff = MIN_BACKOFF;
     loop {
         // Pick up reloads that arrived while backing off.
         if reload_rx.has_changed().unwrap_or(false) {
             config = reload_rx.borrow_and_update().clone();
             routes = Arc::new(config.routes.clone());
+            tcp_routes = Arc::new(config.tcp_routes.clone());
             backoff = MIN_BACKOFF;
         }
-        let mut task = tokio::spawn(run_connection(config.clone(), routes.clone()));
+        let mut task = tokio::spawn(run_connection(
+            config.clone(),
+            routes.clone(),
+            tcp_routes.clone(),
+        ));
         tokio::select! {
             res = &mut task => {
                 let (was_connected, retry_after) = res.unwrap_or((false, None));
@@ -123,6 +132,7 @@ async fn main() {
                     // streams until the server drain retires it (#6).
                     config = reload_rx.borrow_and_update().clone();
                     routes = Arc::new(config.routes.clone());
+                    tcp_routes = Arc::new(config.tcp_routes.clone());
                     backoff = MIN_BACKOFF;
                     info!("config reloaded, reconnecting with new routes (#6)");
                 }

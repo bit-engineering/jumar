@@ -33,6 +33,21 @@ mode = "passthrough"
 port = 2527
 mode = "passthrough"
 
+# Dedicated passthrough ports for the #61 raw-handshake registration
+# tests (the real client-a holds 2525-2527, so the raw tests must not
+# collide with its routes). Granted to token A below; not published.
+[[listeners]]
+port = 2531
+mode = "passthrough"
+
+[[listeners]]
+port = 2532
+mode = "passthrough"
+
+[[listeners]]
+port = 2533
+mode = "passthrough"
+
 [[certificates]]
 zone = "*.jumar.test"
 cert_file = "certs/wildcard.pem"
@@ -46,8 +61,10 @@ key_file = "certs/vpn.key"
 [[auth]]
 token = "e2e-secret-a-0123456789abcdef0123456789"
 allowed_hostnames = ["toolb.jumar.test", "*.apps.jumar.test", "proxied.jumar.test", "silent.jumar.test", "proxied2.jumar.test", "proxied2ssl.jumar.test", "drip.jumar.test", "newroute.jumar.test"]
-# #61/#62: TCP port grants for the registration e2e tests.
-allowed_tcp_ports = [2525, 2526, 2527]
+# #61/#62: TCP port grants for the registration e2e tests. 2525-2527 are
+# registered by the real client-a (#63 data-plane tests); 2531-2533 are
+# dedicated to the #61 raw-handshake tests.
+allowed_tcp_ports = [2525, 2526, 2527, 2531, 2532, 2533]
 
 [[auth]]
 token = "e2e-secret-b-0123456789abcdef0123456789"
