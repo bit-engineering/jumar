@@ -24,7 +24,10 @@ are accepted design decisions (so they are not re-reported as findings).
 
 - TLS everywhere (edge terminates wildcard certs; clients verify the
   server against webpki roots plus an optional private CA).
-- Tokens are never logged. Comparison is a SHA-256-keyed HashMap
+- Tokens are never logged — including via config handling: parse errors
+  are sanitized to message + line number without the source line, so a
+  typo on a `token = "..."` line cannot echo the token (#75).
+  Comparison is a SHA-256-keyed HashMap
   lookup (#71): the candidate token is hashed and the digest looked up
   with ordinary string equality — NOT a constant-time comparison.
   Safety rests on SHA-256 preimage resistance plus the map's

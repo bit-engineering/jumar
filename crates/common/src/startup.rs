@@ -79,10 +79,24 @@ pub fn parse_arg(
 /// Read and parse a TOML config file. The error string carries the exact
 /// message the binaries printed before this was shared; the caller prints
 /// it and exits.
+///
+/// #75: parse errors never echo the source line — a typo on a
+/// `token = "..."` line would otherwise print the token to stderr
+/// (journald / docker logs). The message + line number are kept for
+/// diagnosability (#76); the source text is not.
 pub fn load_config<T: DeserializeOwned>(path: &str) -> Result<T, String> {
     let raw =
         std::fs::read_to_string(path).map_err(|e| format!("cannot read config {path}: {e}"))?;
-    toml::from_str(&raw).map_err(|e| format!("invalid config {path}: {e}"))
+    toml::from_str(&raw).map_err(|e| {
+        let line = e
+            .span()
+            .and_then(|s| raw.get(..s.start))
+            .map(|prefix| prefix.matches('\n').count() + 1);
+        match line {
+            Some(l) => format!("invalid config {path}: line {l}: {}", e.message()),
+            None => format!("invalid config {path}: {}", e.message()),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -201,6 +215,30 @@ mod tests {
         std::fs::write(&path, "not = [valid").unwrap();
         let err = load_config::<serde_json::Value>(path.to_str().unwrap()).unwrap_err();
         assert!(err.starts_with("invalid config"), "{err}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn load_config_errors_never_echo_source_lines() {
+        // #75: a typo ON the token line must not print the token — the old
+        // code echoed the whole source line in the parse error.
+        #[derive(serde::Deserialize, Debug)]
+        struct C {
+            #[allow(dead_code)]
+            token: String,
+        }
+        let path = std::env::temp_dir().join(format!(
+            "jumar-startup-secret-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "token \"sup3r-s3cret-value\"\n").unwrap();
+        let err = load_config::<C>(path.to_str().unwrap()).unwrap_err();
+        assert!(
+            !err.contains("sup3r-s3cret-value"),
+            "error echoes the source line: {err}"
+        );
+        // Diagnosability is kept: message + line number (#76).
+        assert!(err.contains("line 1"), "{err}");
         std::fs::remove_file(&path).ok();
     }
 }
