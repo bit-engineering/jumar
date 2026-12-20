@@ -294,8 +294,30 @@ impl Serialize for ProxyMode {
 /// Control protocol version negotiated via the HTTP Upgrade header.
 /// v1: stream-open frame is a plain hostname string (no visitor metadata).
 /// v2: stream-open frame is a [`StreamHello`] object with the visitor address.
+/// v3: stream-open frame is a [`StreamOpenV3`] object; adds raw-TCP
+///     passthrough routes (#61).
 pub const CONTROL_PROTOCOL_V1: &str = "jumar-control-v1";
 pub const CONTROL_PROTOCOL_V2: &str = "jumar-control-v2";
+pub const CONTROL_PROTOCOL_V3: &str = "jumar-control-v3";
+
+/// The negotiated control-channel version. It determines the stream-open
+/// frame type for ALL streams on a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlVersion {
+    V1,
+    V2,
+    V3,
+}
+
+impl ControlVersion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ControlVersion::V1 => CONTROL_PROTOCOL_V1,
+            ControlVersion::V2 => CONTROL_PROTOCOL_V2,
+            ControlVersion::V3 => CONTROL_PROTOCOL_V3,
+        }
+    }
+}
 
 /// Frame the server sends first on every request stream (protocol v2):
 /// the route hostname plus the visitor's address as seen by the edge.
@@ -311,6 +333,44 @@ pub struct StreamHello {
 /// Frame the server sends first on every request stream (protocol v1):
 /// just the route hostname. Kept for rolling upgrades from 0.1.x clients.
 pub type StreamHelloV1 = String;
+
+/// Frame the server sends first on every request stream (protocol v3, #61).
+/// Carries only edge-side facts — what the visitor connected to at the
+/// edge. Backend addresses never leave the client: the client maps the
+/// route identity (hostname, or port when no hostname is present) to its
+/// configured backend locally. The fields are independent so all listener
+/// modes compose orthogonally (https, sni, passthrough, future http):
+///
+/// | mode        | port | hostname    | tls_terminated |
+/// |-------------|------|-------------|----------------|
+/// | https       | 443  | Host header | true           |
+/// | sni         | 465  | SNI         | true           |
+/// | passthrough | 2525 | —           | false          |
+/// | http (future)| 80 | Host header | false          |
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct StreamOpenV3 {
+    /// Edge port the visitor connected to. Doubles as the route identifier
+    /// for port-based routes and as the PROXY destination port.
+    pub port: u16,
+    /// Hostname when the listener routes by host (Host header or SNI);
+    /// absent for pure port forwarding (passthrough).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// Visitor address as "ip:port" (IPv6 bracketed), server-authoritative.
+    pub peer: String,
+    /// Whether the edge terminated the visitor's TLS session — decides
+    /// whether the payload is plaintext and whether the client may inject
+    /// a PROXY line / set the PROXY v2 SSL flag.
+    pub tls_terminated: bool,
+}
+
+/// Routing-table key of a raw-TCP passthrough route (#61): `"tcp:<port>"`.
+/// Hostnames can never contain ':', so TCP keys cannot collide with
+/// hostname keys in the shared routing table — ownership, conflict,
+/// eviction and cleanup semantics are identical for both.
+pub fn tcp_route_key(port: u16) -> String {
+    format!("tcp:{port}")
+}
 
 /// Maximum accepted frame size (1 MiB) — the per-stream hostname header is tiny.
 pub const MAX_FRAME_LEN: u32 = 1 << 20;
@@ -455,6 +515,52 @@ pub fn principal_id(rule: &AuthRule, index: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_version_as_str_matches_constants() {
+        assert_eq!(ControlVersion::V1.as_str(), CONTROL_PROTOCOL_V1);
+        assert_eq!(ControlVersion::V2.as_str(), CONTROL_PROTOCOL_V2);
+        assert_eq!(ControlVersion::V3.as_str(), CONTROL_PROTOCOL_V3);
+    }
+
+    #[test]
+    fn stream_open_v3_hostname_frame_roundtrip() {
+        let frame = StreamOpenV3 {
+            port: 443,
+            hostname: Some("toolb.example.com".into()),
+            peer: "203.0.113.7:51234".into(),
+            tls_terminated: true,
+        };
+        let json = serde_json::to_string(&frame).unwrap();
+        assert_eq!(
+            json,
+            r#"{"port":443,"hostname":"toolb.example.com","peer":"203.0.113.7:51234","tls_terminated":true}"#
+        );
+        assert_eq!(serde_json::from_str::<StreamOpenV3>(&json).unwrap(), frame);
+    }
+
+    #[test]
+    fn stream_open_v3_passthrough_frame_omits_hostname() {
+        let frame = StreamOpenV3 {
+            port: 2525,
+            hostname: None,
+            peer: "203.0.113.7:51234".into(),
+            tls_terminated: false,
+        };
+        let json = serde_json::to_string(&frame).unwrap();
+        assert_eq!(
+            json,
+            r#"{"port":2525,"peer":"203.0.113.7:51234","tls_terminated":false}"#
+        );
+        assert_eq!(serde_json::from_str::<StreamOpenV3>(&json).unwrap(), frame);
+    }
+
+    #[test]
+    fn tcp_route_key_cannot_collide_with_hostnames() {
+        assert_eq!(tcp_route_key(25), "tcp:25");
+        assert!(!is_valid_hostname(&tcp_route_key(25)));
+        assert!(!is_valid_hostname(&tcp_route_key(65535)));
+    }
 
     #[test]
     fn token_key_is_hex_sha256() {

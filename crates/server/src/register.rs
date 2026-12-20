@@ -8,24 +8,35 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use jumar_common::{is_authorized, is_valid_hostname, normalize_hostname};
+use jumar_common::{is_authorized, is_valid_hostname, normalize_hostname, tcp_route_key};
 use tokio::sync::Notify;
 
 use crate::state::{ClientDest, ConnHandle, Dest, Owner, RouteEntry};
 
 /// Outcome of one registration attempt.
 pub struct Registration {
-    /// Requested hostnames that were accepted (granted + valid + free),
-    /// normalized.
+    /// Requested routes that were accepted (granted + valid + free):
+    /// normalized hostnames, and `tcp:<port>` keys for TCP routes (#61).
     pub accepted: Vec<String>,
-    /// Rejected requests as `"hostname:reason"` entries (the raw request
-    /// echoed for invalid hostnames, so a typo is visible in the response).
+    /// Rejected requests as `"route:reason"` entries (the raw request
+    /// echoed for invalid hostnames/ports, so a typo is visible in the
+    /// response).
     pub rejected: Vec<String>,
     /// The previous connection holding the same owner, if it was evicted.
     /// The caller must `notify_one()` it AFTER releasing the locks
     /// (issue #23: `notify_one` stores the permit, so this is safe even if
     /// the old driver task is not yet waiting).
     pub evicted: Option<ConnHandle>,
+}
+
+/// One route requested in the control handshake (#61): a hostname route
+/// (X-Jumar-Route) or a raw-TCP port route (X-Jumar-TCP-Route, v3 only).
+/// Both share one registration path — accept/reject/evict semantics are
+/// identical, only the validation differs.
+#[derive(Debug, Clone, Copy)]
+pub enum RouteRequest<'a> {
+    Hostname(&'a str),
+    TcpPort(&'a str),
 }
 
 /// Decide and apply a registration atomically under the caller's locks.
@@ -40,27 +51,53 @@ pub fn register(
     routes: &mut HashMap<String, RouteEntry>,
     allowed_hostnames: &[String],
     owner: &Owner,
-    requested: &[&str],
+    requested: &[RouteRequest<'_>],
     handle: ConnHandle,
     dest: ClientDest,
 ) -> Registration {
     let mut accepted: Vec<String> = Vec::new();
     let mut rejected: Vec<String> = Vec::new();
-    for h in requested {
-        let host = normalize_hostname(h);
-        if !is_valid_hostname(&host) {
-            rejected.push(format!("{h}:invalid_hostname"));
-        } else if !is_authorized(allowed_hostnames, &host) {
-            rejected.push(format!("{host}:not_authorized"));
-        } else if routes
-            .get(&host)
-            .is_some_and(|e| e.owner.as_ref() != Some(owner))
-        {
-            // The internal control route has owner None, which never
-            // equals an external Some(owner) → always a conflict.
-            rejected.push(format!("{host}:conflict"));
-        } else {
-            accepted.push(host);
+    for req in requested {
+        match req {
+            RouteRequest::Hostname(h) => {
+                let host = normalize_hostname(h);
+                if !is_valid_hostname(&host) {
+                    rejected.push(format!("{h}:invalid_hostname"));
+                } else if !is_authorized(allowed_hostnames, &host) {
+                    rejected.push(format!("{host}:not_authorized"));
+                } else if routes
+                    .get(&host)
+                    .is_some_and(|e| e.owner.as_ref() != Some(owner))
+                {
+                    // The internal control route has owner None, which never
+                    // equals an external Some(owner) → always a conflict.
+                    rejected.push(format!("{host}:conflict"));
+                } else {
+                    accepted.push(host);
+                }
+            }
+            RouteRequest::TcpPort(p) => {
+                // Raw-TCP passthrough routes (#61) live in the SAME routing
+                // table under synthetic "tcp:<port>" keys, so ownership,
+                // conflict, eviction and cleanup semantics are identical to
+                // hostname routes. Per-principal port authorization
+                // (allowed_tcp_ports) lands with the listeners in #62.
+                let key = match p.parse::<u16>() {
+                    Ok(port) if port != 0 => tcp_route_key(port),
+                    _ => {
+                        rejected.push(format!("{p}:invalid_port"));
+                        continue;
+                    }
+                };
+                if routes
+                    .get(&key)
+                    .is_some_and(|e| e.owner.as_ref() != Some(owner))
+                {
+                    rejected.push(format!("{key}:conflict"));
+                } else {
+                    accepted.push(key);
+                }
+            }
         }
     }
 
@@ -89,9 +126,9 @@ pub fn register(
     // A handshake that accepts no route never evicts (#14).
     let evicted = conns.insert(owner.clone(), handle);
     routes.retain(|_, e| e.owner.as_ref() != Some(owner));
-    for host in &accepted {
+    for key in &accepted {
         routes.insert(
-            host.clone(),
+            key.clone(),
             RouteEntry {
                 owner: Some(owner.clone()),
                 dest: Dest::Client(dest.clone()),
@@ -159,12 +196,28 @@ mod tests {
         ClientDest {
             open: tx,
             streams: Arc::new(Semaphore::new(4)),
-            v2: true,
+            version: jumar_common::ControlVersion::V2,
         }
     }
 
     fn grants() -> Vec<String> {
         vec!["*.example.com".to_string(), "exact.example.org".to_string()]
+    }
+
+    fn hosts<'a>(requested: &'a [&'a str]) -> Vec<RouteRequest<'a>> {
+        requested
+            .iter()
+            .copied()
+            .map(RouteRequest::Hostname)
+            .collect()
+    }
+
+    fn tcp<'a>(ports: &'a [&'a str]) -> Vec<RouteRequest<'a>> {
+        ports.iter().copied().map(RouteRequest::TcpPort).collect()
+    }
+
+    fn both<'a>(hostnames: &'a [&'a str], ports: &'a [&'a str]) -> Vec<RouteRequest<'a>> {
+        hosts(hostnames).into_iter().chain(tcp(ports)).collect()
     }
 
     fn seeded_route(owner: Option<Owner>) -> RouteEntry {
@@ -184,7 +237,7 @@ mod tests {
             &mut routes,
             &grants(),
             &o,
-            &["app.example.com"],
+            &hosts(&["app.example.com"]),
             handle(),
             dest(),
         );
@@ -207,7 +260,7 @@ mod tests {
             &mut routes,
             &grants(),
             &owner(P1, "stack-a"),
-            &["evil.other.net"],
+            &hosts(&["evil.other.net"]),
             handle(),
             dest(),
         );
@@ -225,7 +278,7 @@ mod tests {
             &mut routes,
             &grants(),
             &owner(P1, "stack-a"),
-            &["bad host!.example.com"],
+            &hosts(&["bad host!.example.com"]),
             handle(),
             dest(),
         );
@@ -246,7 +299,7 @@ mod tests {
             &mut routes,
             &grants(),
             &owner(P1, "stack-a"),
-            &["app.example.com"],
+            &hosts(&["app.example.com"]),
             handle(),
             dest(),
         );
@@ -276,7 +329,7 @@ mod tests {
             &mut routes,
             &grants(),
             &attacker,
-            &["app.example.com"],
+            &hosts(&["app.example.com"]),
             handle(),
             dest(),
         );
@@ -306,7 +359,7 @@ mod tests {
             &mut routes,
             &grants(),
             &attacker,
-            &["other.example.com"],
+            &hosts(&["other.example.com"]),
             handle(),
             dest(),
         );
@@ -335,7 +388,7 @@ mod tests {
             &mut routes,
             &grants(),
             &owner(P1, "stack-a"),
-            &["app.example.com"],
+            &hosts(&["app.example.com"]),
             handle(),
             dest(),
         );
@@ -358,7 +411,7 @@ mod tests {
             &mut routes,
             &grants(),
             &o,
-            &["new.example.com"],
+            &hosts(&["new.example.com"]),
             conn(new_shutdown.clone()),
             dest(),
         );
@@ -390,7 +443,7 @@ mod tests {
             &mut routes,
             &grants(),
             &o,
-            &["evil.other.net"],
+            &hosts(&["evil.other.net"]),
             handle(),
             dest(),
         );
@@ -437,7 +490,7 @@ mod tests {
             &mut routes,
             &grants(),
             &o,
-            &["good.example.com", "evil.other.net"],
+            &hosts(&["good.example.com", "evil.other.net"]),
             handle(),
             dest(),
         );
@@ -491,5 +544,180 @@ mod tests {
         ));
         assert!(conns.contains_key(&o));
         assert!(routes.contains_key("fresh.example.com"));
+    }
+
+    #[test]
+    fn tcp_route_accepted_under_synthetic_key() {
+        // #61: a free port is accepted into the same table as hostnames.
+        let mut conns = HashMap::new();
+        let mut routes = HashMap::new();
+        let o = owner(P1, "stack-a");
+        let reg = register(
+            &mut conns,
+            &mut routes,
+            &grants(),
+            &o,
+            &tcp(&["2525"]),
+            handle(),
+            dest(),
+        );
+        assert_eq!(reg.accepted, vec!["tcp:2525"]);
+        assert!(reg.rejected.is_empty());
+        assert_eq!(routes.get("tcp:2525").unwrap().owner, Some(o.clone()));
+        assert!(conns.contains_key(&o));
+    }
+
+    #[test]
+    fn tcp_route_invalid_ports_rejected_echoing_raw_input() {
+        let mut conns = HashMap::new();
+        let mut routes = HashMap::new();
+        let reg = register(
+            &mut conns,
+            &mut routes,
+            &grants(),
+            &owner(P1, "stack-a"),
+            &tcp(&["abc", "0", "70000", "-1"]),
+            handle(),
+            dest(),
+        );
+        assert!(reg.accepted.is_empty());
+        assert_eq!(
+            reg.rejected,
+            vec![
+                "abc:invalid_port",
+                "0:invalid_port",
+                "70000:invalid_port",
+                "-1:invalid_port"
+            ]
+        );
+        assert!(conns.is_empty() && routes.is_empty());
+    }
+
+    #[test]
+    fn tcp_route_conflict_with_other_owner() {
+        let mut conns = HashMap::new();
+        let mut routes = HashMap::new();
+        routes.insert(
+            "tcp:2525".to_string(),
+            seeded_route(Some(owner(P1, "stack-b"))),
+        );
+        let reg = register(
+            &mut conns,
+            &mut routes,
+            &grants(),
+            &owner(P1, "stack-a"),
+            &tcp(&["2525"]),
+            handle(),
+            dest(),
+        );
+        assert_eq!(reg.rejected, vec!["tcp:2525:conflict"]);
+        assert_eq!(
+            routes.get("tcp:2525").unwrap().owner,
+            Some(owner(P1, "stack-b"))
+        );
+    }
+
+    #[test]
+    fn cross_principal_tcp_conflict_never_evicts() {
+        // #58/#61: a different principal naming the victim's label and
+        // port must conflict, not evict — same guarantee as hostnames.
+        let mut conns = HashMap::new();
+        let mut routes = HashMap::new();
+        let victim = owner(P1, "stack-a");
+        conns.insert(victim.clone(), handle());
+        routes.insert("tcp:2525".to_string(), seeded_route(Some(victim.clone())));
+        let attacker = owner(P2, "stack-a");
+        let reg = register(
+            &mut conns,
+            &mut routes,
+            &grants(),
+            &attacker,
+            &tcp(&["2525"]),
+            handle(),
+            dest(),
+        );
+        assert_eq!(reg.rejected, vec!["tcp:2525:conflict"]);
+        assert!(reg.evicted.is_none());
+        assert_eq!(routes.get("tcp:2525").unwrap().owner, Some(victim));
+        assert!(!conns.contains_key(&attacker));
+    }
+
+    #[test]
+    fn same_owner_reregistration_replaces_tcp_routes() {
+        // Last-one-wins applies to TCP routes too: the reconnect purges
+        // the owner's old tcp keys along with its hostname routes.
+        let mut conns = HashMap::new();
+        let mut routes = HashMap::new();
+        let o = owner(P1, "stack-a");
+        let old_shutdown = Arc::new(Notify::new());
+        conns.insert(o.clone(), conn(old_shutdown.clone()));
+        routes.insert("tcp:2525".to_string(), seeded_route(Some(o.clone())));
+        routes.insert("old.example.com".to_string(), seeded_route(Some(o.clone())));
+
+        let reg = register(
+            &mut conns,
+            &mut routes,
+            &grants(),
+            &o,
+            &both(&["new.example.com"], &["2526"]),
+            handle(),
+            dest(),
+        );
+
+        assert_eq!(reg.accepted, vec!["new.example.com", "tcp:2526"]);
+        assert!(reg.evicted.is_some());
+        assert!(!routes.contains_key("tcp:2525"));
+        assert!(!routes.contains_key("old.example.com"));
+        assert!(routes.contains_key("tcp:2526"));
+        assert!(routes.contains_key("new.example.com"));
+    }
+
+    #[test]
+    fn all_rejected_tcp_handshake_does_not_evict() {
+        // #14 analog for TCP: a handshake whose only TCP request conflicts
+        // must leave the existing connection and routes untouched.
+        let mut conns = HashMap::new();
+        let mut routes = HashMap::new();
+        let o = owner(P1, "stack-a");
+        let old_shutdown = Arc::new(Notify::new());
+        conns.insert(o.clone(), conn(old_shutdown.clone()));
+        routes.insert(
+            "tcp:2525".to_string(),
+            seeded_route(Some(owner(P1, "stack-b"))),
+        );
+
+        let reg = register(
+            &mut conns,
+            &mut routes,
+            &grants(),
+            &o,
+            &tcp(&["2525"]),
+            handle(),
+            dest(),
+        );
+
+        assert!(reg.accepted.is_empty());
+        assert!(reg.evicted.is_none());
+        assert!(Arc::ptr_eq(&conns.get(&o).unwrap().shutdown, &old_shutdown));
+        assert!(routes.contains_key("tcp:2525"));
+    }
+
+    #[test]
+    fn unregister_removes_tcp_routes_too() {
+        let mut conns = HashMap::new();
+        let mut routes = HashMap::new();
+        let o = owner(P1, "stack-a");
+        let shutdown = Arc::new(Notify::new());
+        conns.insert(o.clone(), conn(shutdown.clone()));
+        routes.insert("tcp:2525".to_string(), seeded_route(Some(o.clone())));
+
+        assert!(unregister_if_current(
+            &mut conns,
+            &mut routes,
+            &o,
+            &shutdown
+        ));
+        assert!(conns.is_empty());
+        assert!(routes.is_empty());
     }
 }

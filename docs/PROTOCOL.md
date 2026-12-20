@@ -25,6 +25,7 @@ client →  GET / HTTP/1.1
           Authorization: Bearer <token>
           X-Jumar-Client: <client-chosen ownership label>
           X-Jumar-Route: toolb.example.com        (repeatable)
+          X-Jumar-TCP-Route: 2525                 (repeatable, v3 only, #61)
           Connection: Upgrade
           Upgrade: jumar-control-v2
 
@@ -34,7 +35,8 @@ server →  401 Unauthorized + WWW-Authenticate: Bearer   (bad/unknown token;
                                                        source IP change to 429
                                                        after a threshold)
    or     400 Bad Request                                 (missing/invalid X-Jumar-Client,
-                                                       no X-Jumar-Route headers, or
+                                                       no route headers, TCP routes on a
+                                                       pre-v3 connection, or
                                                        unsupported Upgrade version)
    or     403 Forbidden + X-Jumar-Rejected              (all routes rejected —
                                                        no upgrade into a dead tunnel)
@@ -50,7 +52,12 @@ server →  401 Unauthorized + WWW-Authenticate: Bearer   (bad/unknown token;
 **Protocol versions.** The `Upgrade` header negotiates the stream-frame
 format so servers and clients can be upgraded independently:
 
-- `jumar-control-v2` (current): stream-open frames are `StreamHello`
+- `jumar-control-v3` (0.3.0, #61): stream-open frames are `StreamOpenV3`
+  objects carrying edge-side facts — edge port, hostname (host-routed
+  listeners only), visitor address, TLS-terminated flag (see *Tunneling*).
+  Adds raw-TCP route registration via `X-Jumar-TCP-Route`. The server
+  accepts v3 from 0.3.0; clients offer it from 0.3.0 (#63).
+- `jumar-control-v2`: stream-open frames are `StreamHello`
   objects carrying the visitor address (see *Tunneling*).
 - `jumar-control-v1` (0.1.x): legacy hostname-only frames. The server
   still accepts v1 handshakes and serves v1 frames, so 0.1.x clients keep
@@ -74,6 +81,13 @@ clients never open streams.
   deeper subdomains).
 - Route registration checks, in order: `invalid_hostname`, `not_authorized`,
   `conflict` (owned by a different owner — different principal or label).
+- Raw-TCP routes (#61): `X-Jumar-TCP-Route: <port>`, v3 connections only
+  (pre-v3 → `400` + `X-Jumar-Error`). Checks: `invalid_port`, `conflict`.
+  Accepted entries are reported as `tcp:<port>` and live in the same
+  routing table under those synthetic keys (hostnames can never contain
+  ':', so no collision) — ownership, eviction and cleanup semantics are
+  identical to hostname routes. Per-principal port authorization arrives
+  with the listener table (#62).
 
 ## Tunneling
 
@@ -83,6 +97,24 @@ HTTP/1.1 request bytes; the client pipes the stream to the matching local
 backend and the response flows back on the same stream. The local backend
 address never leaves the client.
 
+- **v3 frame** — a `StreamOpenV3` object carrying only **edge-side facts**
+  (#61); backend addresses never leave the client — the client maps the
+  route identity to its configured backend locally:
+  `{"port": 443, "hostname": "toolb.example.com", "peer": "203.0.113.7:51234", "tls_terminated": true}`
+  - `port` — the edge port the visitor connected to. Doubles as the route
+    identifier for port-based routes and as the PROXY destination port.
+  - `hostname` — present when the listener routes by host (Host header or
+    SNI); absent for pure port forwarding (passthrough). Client rule:
+    hostname present → hostname-route lookup, absent → port-route lookup.
+  - `peer` — the visitor's address as observed by the server
+    (server-authoritative, the visitor cannot spoof it).
+  - `tls_terminated` — whether the edge terminated the visitor's TLS.
+    Decides whether the payload is plaintext and whether the client may
+    inject a PROXY line / set the PROXY v2 SSL flag.
+  The fields are independent, so listener modes compose orthogonally:
+  https (port + Host header + tls_terminated), sni (port + SNI +
+  tls_terminated), passthrough (port only), http (future: port + Host
+  header, no TLS).
 - **v2 frame** — a `StreamHello` object:
   `{"hostname": "toolb.example.com", "peer": "203.0.113.7:51234"}`.
   `peer` is the visitor's address as observed by the server (the TLS peer

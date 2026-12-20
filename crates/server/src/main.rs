@@ -28,8 +28,8 @@ use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 use config::validate_config;
 use http::{header, header_all, send_401, send_simple};
 use jumar_common::{
-    is_valid_client_label, normalize_hostname, ServerConfig, CONTROL_PROTOCOL_V1,
-    CONTROL_PROTOCOL_V2,
+    is_valid_client_label, normalize_hostname, ControlVersion, ServerConfig, CONTROL_PROTOCOL_V1,
+    CONTROL_PROTOCOL_V2, CONTROL_PROTOCOL_V3,
 };
 use limits::{ConnLimiter, FailureTracker, RateLimiter};
 use state::{ClientDest, ConnHandle, Dest, OpenRequest, Owner, Principal, RouteEntry, Shared};
@@ -69,13 +69,16 @@ async fn handle_control(
         .map(str::trim)
         .unwrap_or("");
     let routes: Vec<&str> = header_all(headers, "x-jumar-route");
+    let tcp_routes: Vec<&str> = header_all(headers, "x-jumar-tcp-route");
 
     // Protocol version negotiation (rolling upgrades from 0.1.x clients):
-    // v1 clients get the legacy hostname-only stream frame, v2 clients get
-    // StreamHello objects with the visitor address.
-    let v2 = match header(headers, "upgrade") {
-        Some(CONTROL_PROTOCOL_V2) => true,
-        Some(CONTROL_PROTOCOL_V1) => false,
+    // the version determines the stream-open frame type for ALL streams on
+    // the connection — v1 hostname string, v2 StreamHello, v3 StreamOpenV3
+    // (adds raw-TCP routes, #61).
+    let version = match header(headers, "upgrade") {
+        Some(CONTROL_PROTOCOL_V3) => ControlVersion::V3,
+        Some(CONTROL_PROTOCOL_V2) => ControlVersion::V2,
+        Some(CONTROL_PROTOCOL_V1) => ControlVersion::V1,
         other => {
             let _ = tls
                 .write_all(
@@ -125,10 +128,31 @@ async fn handle_control(
         label: client_id.clone(),
     };
 
+    // #61: raw-TCP routes exist only on v3 connections — fail fast with a
+    // clear error instead of silently ignoring the headers.
+    if !tcp_routes.is_empty() && version != ControlVersion::V3 {
+        let _ = tls
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\nX-Jumar-Error: TCP routes require jumar-control-v3\r\n\r\n",
+            )
+            .await;
+        warn!(
+            "control {peer}: TCP routes requested on {} — require jumar-control-v3",
+            version.as_str()
+        );
+        return;
+    }
+
     // Register the requested routes atomically: check + replace-own + insert
     // under one hold of both locks (lock order everywhere: conns → routes),
     // so two racing clients can never both pass a conflict check.
-    let route_count = routes.len();
+    let route_count = routes.len() + tcp_routes.len();
+    // One ordered list of route requests (#61): hostnames, then TCP ports.
+    let requested: Vec<register::RouteRequest<'_>> = routes
+        .into_iter()
+        .map(register::RouteRequest::Hostname)
+        .chain(tcp_routes.into_iter().map(register::RouteRequest::TcpPort))
+        .collect();
     let shutdown = Arc::new(Notify::new());
     let (out_tx, out_rx) = mpsc::channel::<OpenRequest>(64);
     // #13: bounds concurrent request streams on this connection.
@@ -141,7 +165,7 @@ async fn handle_control(
             &mut routes_map,
             &principal.allowed_hostnames,
             &owner,
-            &routes,
+            &requested,
             ConnHandle {
                 shutdown: shutdown.clone(),
                 streams: streams.clone(),
@@ -149,7 +173,7 @@ async fn handle_control(
             ClientDest {
                 open: out_tx.clone(),
                 streams: streams.clone(),
-                v2,
+                version,
             },
         )
     };
@@ -165,7 +189,7 @@ async fn handle_control(
     // dead tunnel: 400 if no routes were requested, 403 if all were rejected.
     if accepted.is_empty() {
         let (code, _reason) = if route_count == 0 {
-            ("400 Bad Request", "no X-Jumar-Route headers")
+            ("400 Bad Request", "no route headers")
         } else {
             ("403 Forbidden", "all routes rejected")
         };
@@ -181,11 +205,7 @@ async fn handle_control(
 
     // Answer 101 with the per-route result headers, echoing the negotiated
     // protocol version so the client can verify it.
-    let protocol = if v2 {
-        CONTROL_PROTOCOL_V2
-    } else {
-        CONTROL_PROTOCOL_V1
-    };
+    let protocol = version.as_str();
     let mut resp = String::from("HTTP/1.1 101 Switching Protocols\r\n");
     resp.push_str(&format!("Upgrade: {protocol}\r\nConnection: Upgrade\r\n"));
     resp.push_str(&format!("X-Jumar-Accepted: {}\r\n", accepted.join(", ")));

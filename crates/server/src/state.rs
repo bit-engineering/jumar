@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot, Mutex, Notify, Semaphore};
 
-use jumar_common::LimitsConfig;
+use jumar_common::{ControlVersion, LimitsConfig};
 
 use crate::limits::{ConnLimiter, FailureTracker, RateLimiter};
 
@@ -35,14 +35,14 @@ pub enum Dest {
     Client(ClientDest),
 }
 
-/// A client connection as a routing destination. `v2` records which stream
-/// frame version the connection negotiated; `streams` bounds the number of
-/// concurrent request streams (issue #13).
+/// A client connection as a routing destination. `version` records which
+/// stream-open frame version the connection negotiated; `streams` bounds
+/// the number of concurrent request streams (issue #13).
 #[derive(Clone)]
 pub struct ClientDest {
     pub open: mpsc::Sender<OpenRequest>,
     pub streams: Arc<Semaphore>,
-    pub v2: bool,
+    pub version: ControlVersion,
 }
 
 /// Request to open a new stream on a client's connection; the driver task
@@ -67,6 +67,9 @@ pub struct Principal {
 
 pub struct Shared {
     /// hostname → destination. Pre-seeded with the control hostname.
+    /// Raw-TCP passthrough routes live in the same table under synthetic
+    /// `"tcp:<port>"` keys (#61) — hostnames can never contain ':', so
+    /// the two keyspaces cannot collide (see `tcp_route_key` in common).
     pub routes: Mutex<HashMap<String, RouteEntry>>,
     /// token_key → principal, built from config at startup (#58). Raw
     /// tokens are not stored here — only their SHA-256 keys.

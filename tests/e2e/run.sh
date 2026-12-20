@@ -319,6 +319,57 @@ hs_v99=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Beare
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP' | head -1 | tr -d '\r')
 case "$hs_v99" in *"400"*) ok "unknown protocol version gets 400";; *) bad "unknown version: $hs_v99";; esac
 
+# #61: v3 wire protocol — raw-TCP route registration (protocol slice; no
+# listeners yet, so these exercise handshake + registration only).
+TK_A=e2e-secret-a-0123456789abcdef0123456789
+
+# v3 + TCP route -> 101, version echoed, route accepted as tcp:<port>.
+hs_v3tcp=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v3tcp\r\nX-Jumar-TCP-Route: 2525\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^Upgrade|^X-Jumar' | tr -d '\r' | paste -sd' ')
+case "$hs_v3tcp" in *"101"*"jumar-control-v3"*"tcp:2525"*) ok "v3 handshake registers TCP route tcp:2525 (#61)";; *) bad "v3 TCP handshake: $hs_v3tcp";; esac
+
+# v3 + hostname route still works (v3 is a superset of v2).
+hs_v3host=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v3host\r\nX-Jumar-Route: v3test.apps.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Accepted' | tr -d '\r' | paste -sd' ')
+case "$hs_v3host" in *"101"*"v3test.apps.jumar.test"*) ok "v3 handshake registers hostname route (#61)";; *) bad "v3 hostname handshake: $hs_v3host";; esac
+
+# TCP routes on pre-v3 connections -> 400 with a clear error.
+hs_v2tcp=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v2tcp\r\nX-Jumar-TCP-Route: 2525\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v2\r\n\r\n' "$TK_A" \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Error' | tr -d '\r' | paste -sd' ')
+case "$hs_v2tcp" in *"400"*"jumar-control-v3"*) ok "TCP route on v2 connection rejected with clear error (#61)";; *) bad "v2 TCP handshake: $hs_v2tcp";; esac
+
+hs_v1tcp=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v1tcp\r\nX-Jumar-TCP-Route: 2525\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' "$TK_A" \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Error' | tr -d '\r' | paste -sd' ')
+case "$hs_v1tcp" in *"400"*"jumar-control-v3"*) ok "TCP route on v1 connection rejected with clear error (#61)";; *) bad "v1 TCP handshake: $hs_v1tcp";; esac
+
+# Invalid port -> 403, raw request echoed in X-Jumar-Rejected.
+hs_v3badport=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v3badport\r\nX-Jumar-TCP-Route: abc\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
+case "$hs_v3badport" in *"403"*"abc:invalid_port"*) ok "invalid TCP port rejected (#61)";; *) bad "v3 bad port: $hs_v3badport";; esac
+
+# TCP port conflict across owners: the holder keeps its connection open in
+# the background so the route stays registered during the contender
+# handshake (same principal, different label -> different owner).
+(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-hold\r\nX-Jumar-TCP-Route: 2526\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A"; sleep 8) \
+    | timeout 12 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet >/dev/null 2>&1 &
+holder=$!
+sleep 1
+hs_tcpconf=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-other\r\nX-Jumar-TCP-Route: 2526\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
+case "$hs_tcpconf" in *"403"*"tcp:2526:conflict"*) ok "TCP port conflict across owners rejected (#61)";; *) bad "TCP conflict: $hs_tcpconf";; esac
+kill $holder 2>/dev/null; wait $holder 2>/dev/null || true
+
+# Last-one-wins applies to TCP routes too: the same owner reconnecting
+# replaces its registration (evicts the holder's connection).
+(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-evict\r\nX-Jumar-TCP-Route: 2527\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A"; sleep 8) \
+    | timeout 12 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet >/dev/null 2>&1 &
+holder2=$!
+sleep 1
+hs_tcpevict=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-evict\r\nX-Jumar-TCP-Route: 2527\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Accepted' | tr -d '\r' | paste -sd' ')
+case "$hs_tcpevict" in *"101"*"tcp:2527"*) ok "same-owner TCP re-registration evicts, last wins (#61)";; *) bad "TCP eviction: $hs_tcpevict";; esac
+kill $holder2 2>/dev/null; wait $holder2 2>/dev/null || true
+
 # #4: JSON log format — the main server runs with [log] format = "json"
 # (server.toml); it must emit structured JSON lines.
 if docker compose logs server 2>/dev/null | grep -q '"level":"INFO"'; then

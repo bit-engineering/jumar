@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use jumar_common::headers::{read_headers, HeaderReadError};
-use jumar_common::{host_from_header, write_frame, StreamHello};
+use jumar_common::{host_from_header, write_frame, ControlVersion, StreamHello, StreamOpenV3};
 
 use crate::http::{header, respond_not_found, RESP_400, RESP_431, RESP_502, RESP_503};
 use crate::state::{ClientDest, Dest, RouteEntry, Shared};
@@ -26,6 +26,16 @@ pub async fn handle_https(
     // dual-stack listener appear as plain IPv4 — in logs and in the
     // StreamHello frame's visitor address.
     let peer = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port()).to_string();
+
+    // The edge port the visitor connected to — carried in v3 stream-open
+    // frames (#61) as route identifier and PROXY destination port.
+    let edge_port = match tls.get_ref().0.local_addr() {
+        Ok(a) => a.port(),
+        Err(e) => {
+            warn!("https {peer}: cannot determine local address: {e}");
+            return;
+        }
+    };
 
     // Read until the end of the HTTP request headers, then route by Host.
     // #13: one total deadline, so a slowloris drip-feeding bytes cannot
@@ -108,20 +118,34 @@ pub async fn handle_https(
                     return;
                 }
             };
-            // Stream-open frame: v2 carries the visitor address (server-
-            // authoritative) for PROXY protocol / XFF at the client; v1
-            // keeps the legacy hostname-only frame for 0.1.x clients.
-            let frame_sent = if dest.v2 {
-                write_frame(
-                    &mut stream,
-                    &StreamHello {
-                        hostname: host.clone(),
-                        peer,
-                    },
-                )
-                .await
-            } else {
-                write_frame(&mut stream, &host).await
+            // Stream-open frame, by negotiated version (#61): v3 carries
+            // the edge-side facts (port, hostname, tls_terminated) plus the
+            // server-authoritative visitor address; v2 the StreamHello; v1
+            // the legacy hostname-only frame for 0.1.x clients.
+            let frame_sent = match dest.version {
+                ControlVersion::V3 => {
+                    write_frame(
+                        &mut stream,
+                        &StreamOpenV3 {
+                            port: edge_port,
+                            hostname: Some(host.clone()),
+                            peer,
+                            tls_terminated: true, // handle_https terminates TLS
+                        },
+                    )
+                    .await
+                }
+                ControlVersion::V2 => {
+                    write_frame(
+                        &mut stream,
+                        &StreamHello {
+                            hostname: host.clone(),
+                            peer,
+                        },
+                    )
+                    .await
+                }
+                ControlVersion::V1 => write_frame(&mut stream, &host).await,
             };
             if frame_sent.is_err() {
                 return;
