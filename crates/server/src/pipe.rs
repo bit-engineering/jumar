@@ -13,8 +13,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// Pipe `a` <-> `b` bidirectionally. If `idle` is zero this is a plain
 /// copy_bidirectional. Otherwise the pipe is torn down when no bytes have
 /// moved in either direction for `idle` (#22): idle connections must not
-/// hold the per-client stream budget forever. Off by default because
-/// long-lived streams (WebSockets, downloads, SSE) are legitimate.
+/// hold the per-client stream budget forever. The default is 300 s (#72);
+/// 0 opts out explicitly for long-lived streams (WebSockets, downloads,
+/// SSE).
 pub async fn pipe_with_idle_timeout<A, B>(
     mut a: A,
     mut b: B,

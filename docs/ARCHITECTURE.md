@@ -50,11 +50,12 @@ optional `[limits]` section of the server config (defaults in
   response from `401` to `429` after a configurable threshold; a successful
   auth resets the counter, so legitimate clients behind the same IP
   (NAT, docker gateway) are never locked out.
-- **Optional idle timeout for piped streams** (`stream_idle_timeout_secs`,
-  default 0 = off): no traffic in either direction for N seconds tears the
-  pipe down, so idle connections cannot hold a stack's stream budget
-  forever. Off by default because long-lived streams (WebSockets,
-  downloads, SSE) are legitimate. The client similarly bounds its backend
+- **Idle timeout for piped streams** (`stream_idle_timeout_secs`,
+  default 300 s since #72, 0 = off): no traffic in either direction for
+  N seconds tears the pipe down, so silent connections cannot hold a
+  stack's stream budget forever (#72). Operators serving long-idle
+  protocols (WebSockets, downloads, SSE) can raise it or set it to 0.
+  The client similarly bounds its backend
   connect (`backend_connect_timeout_secs`, default 10 s).
 - **Authenticated growth bounds** (#70): client labels are capped at 128
   bytes, each connection's owner is stored once and shared by its routes

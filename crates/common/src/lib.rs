@@ -126,9 +126,11 @@ pub struct LimitsConfig {
     /// Window for auth-failure counting, in seconds.
     pub auth_fail_window_secs: u64,
     /// Idle timeout for piped streams: no traffic in either direction for
-    /// this many seconds tears the pipe down (#22). 0 disables it (the
-    /// default) — long-lived streams (WebSockets, downloads, SSE) are
-    /// legitimate.
+    /// this many seconds tears the pipe down (#22, default changed to 300
+    /// in #72). 0 disables it explicitly — long-lived streams (WebSockets,
+    /// downloads, SSE) are legitimate, so operators serving them can opt
+    /// out. The default bounds how long a silent connection can hold a
+    /// per-client stream permit (#72).
     pub stream_idle_timeout_secs: u64,
     /// Max routes accepted per control handshake (#70). The 64-header
     /// parse cap bounds this implicitly; this knob lets operators lower
@@ -153,7 +155,7 @@ impl Default for LimitsConfig {
             conn_rate_per_sec: 20,
             auth_fail_threshold: 5,
             auth_fail_window_secs: 60,
-            stream_idle_timeout_secs: 0,
+            stream_idle_timeout_secs: 300,
             max_routes_per_handshake: 64,
             max_owners_per_principal: 256,
             max_control_connections: 1024,

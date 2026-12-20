@@ -73,10 +73,15 @@ are accepted design decisions (so they are not re-reported as findings).
 - **Per-IP tracker maps clear beyond 10k entries** — a deliberate
   bounded-memory tradeoff; with /64 keying (#20) reaching it needs 10k
   distinct /64 networks, not 10k addresses.
-- **Idle timeout on piped connections is opt-in**
-  (`stream_idle_timeout_secs`, default 0) — long-lived streams
-  (WebSockets, downloads) are legitimate; enable it where idle
-  connections are a concern (#22).
+- **Idle timeout on piped connections defaults to 300 s**
+  (`stream_idle_timeout_secs`, #22/#72) — a connection silent in both
+  directions for 5 minutes is torn down, so the cheap "connect and go
+  silent" variant of the stream-permit DoS (#72) is bounded. Residual
+  risk: a determined attacker can still hold permits by sending a byte
+  every few minutes — that variant is bounded by the per-IP limits and
+  visible in logs/traffic. Operators serving genuinely long-idle
+  protocols (WebSocket apps without pings, idle SSH, paused downloads)
+  should raise the knob or set it to 0 explicitly.
 - **Tokens are plaintext in the TOML** (the server must compare them);
   config file permissions are the operator's responsibility. Minimum
   length 32 characters is enforced at config validation (#31).

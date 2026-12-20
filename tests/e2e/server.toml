@@ -100,8 +100,8 @@ allowed_hostnames = ["edge.jumar.test"]
 [limits]
 control_rate_per_min = 600
 conn_rate_per_sec = 100
-# #22: idle timeout enabled for the e2e idle-phase test (default is 0/off).
-# All other suite requests are fast, so 2 s does not disturb them.
+# #22: idle timeout enabled for the e2e idle-phase test (default is 300 s
+# since #72). All other suite requests are fast, so 2 s does not disturb them.
 stream_idle_timeout_secs = 2
 
 # #4: JSON logging — asserted in run.sh via docker compose logs server.

@@ -196,7 +196,7 @@ pub async fn handle_sni(
                 return;
             }
             // Pipe raw from the first byte — the edge read nothing (#83).
-            // Optional idle timeout (#22, off by default).
+            // Idle timeout (#22, default 300 s since #72; 0 opts out).
             let _ = crate::pipe::pipe_with_idle_timeout(
                 &mut tls,
                 &mut stream,
