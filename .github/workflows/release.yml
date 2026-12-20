@@ -64,7 +64,12 @@ jobs:
       - name: Build and push images (this arch)
         run: |
           for BIN in jumar-server jumar-client; do
-            docker build --build-arg BINARY=$BIN \
+            # #81: the client image runs as non-root (uid/gid 65534);
+            # the server image stays root (binds :443, reads root-owned
+            # certificate keys).
+            RUN_USER=root
+            [ "$BIN" = jumar-client ] && RUN_USER=65534:65534
+            docker build --build-arg BINARY=$BIN --build-arg RUN_USER=$RUN_USER \
               -t $REGISTRY/$IMAGE_REPO/$BIN:${GITHUB_REF_NAME}-${{ matrix.arch }} .
             docker push $REGISTRY/$IMAGE_REPO/$BIN:${GITHUB_REF_NAME}-${{ matrix.arch }}
           done

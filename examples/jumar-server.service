@@ -45,5 +45,21 @@ RestartSec=5
 # jumar handles SIGTERM/SIGINT itself and exits promptly (#25), so the
 # default stop timeout is never waited out.
 
+# #81: standard hardening. The server keeps no state on disk (in-memory
+# routing table, logs to journald), so a read-only filesystem is fine.
+# Note: this sandbox applies only to the service process — a manual
+# `sudo jumar-server --self-update` from a shell runs outside it and is
+# unaffected, which is how updates are done (see the header comment).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+# Root keeps only the one capability the server needs (binding :443);
+# file access works via uid-0 ownership, not capabilities.
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+
 [Install]
 WantedBy=multi-user.target

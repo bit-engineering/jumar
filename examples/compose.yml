@@ -39,6 +39,9 @@ services:
 
   client:
     image: ghcr.io/bit-engineering/jumar/jumar-client:latest
+    # #81: the image runs as uid/gid 65534 (non-root). configs: mounts are
+    # world-readable (0444) by default, so the client can read its config;
+    # a bind-mounted config file must be readable by that uid instead.
     command: ["/etc/jumar/client.toml"]                   # config path = first argument
     configs:
       - source: jumar_client

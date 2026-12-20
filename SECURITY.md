@@ -6,7 +6,7 @@ Please report security issues privately rather than in a public issue:
 
 - Use GitHub's private vulnerability reporting (Security → Advisories →
   "Report a vulnerability" on this repository), or
-- contact BIT Engineering GmbH directly.
+- email **malte.bitter@bit-engineering.com** (BIT Engineering GmbH).
 
 Do not open public issues for unpatched security problems. We will
 acknowledge reports within a few days and credit reporters on request.
