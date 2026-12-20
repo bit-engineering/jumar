@@ -98,7 +98,7 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
     // or, when absent, the rule's array position. Two rules sharing a
     // principal would silently share route ownership.
     let mut principal_ids = std::collections::HashSet::new();
-    let mut by_token: HashMap<&str, (&Vec<String>, &Vec<u16>)> = HashMap::new();
+    let mut tokens: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (i, rule) in config.auth.iter().enumerate() {
         let pid = jumar_common::principal_id(rule, i);
         if !principal_ids.insert(pid.clone()) {
@@ -151,19 +151,14 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
                 _ => {}
             }
         }
-        // The same token may be shared by several clients, but only with
-        // identical grants.
-        match by_token.get(rule.token.as_str()) {
-            Some(existing) if *existing != (&rule.allowed_hostnames, &rule.allowed_tcp_ports) => {
-                return Err("token used with different grants".to_string());
-            }
-            Some(_) => {}
-            None => {
-                by_token.insert(
-                    &rule.token,
-                    (&rule.allowed_hostnames, &rule.allowed_tcp_ports),
-                );
-            }
+        // #80: a token may appear in exactly ONE [[auth]] rule. Two rules
+        // sharing a token would have different principal ids, and the
+        // principals map insert would silently make the last rule win —
+        // the token's identity becomes ambiguous. Fail fast instead.
+        // (One token shared by several CLIENTS is fine — that is one rule
+        // used by many clients, not two rules.)
+        if !tokens.insert(rule.token.as_str()) {
+            return Err("duplicate token in [[auth]] rules".to_string());
         }
     }
     // Limits of zero would lock the edge down completely — reject them as
@@ -320,15 +315,20 @@ allowed_hostnames = ["*.example.com"]
     }
 
     #[test]
-    fn same_token_requires_identical_grants() {
-        let different = format!(
+    fn rejects_duplicate_tokens() {
+        // #80: a token in two rules is ambiguous (different principal ids,
+        // last rule would silently win) — fail fast at startup.
+        let dup = format!(
             "{VALID}\n[[auth]]\ntoken = \"0123456789abcdef0123456789abcdef\"\nallowed_hostnames = [\"other.example.com\"]\n"
         );
-        assert!(check(&different).unwrap_err().contains("different grants"));
-        let same = format!(
+        assert!(check(&dup).unwrap_err().contains("duplicate token"));
+        // Same grants do not matter — the token itself is the duplicate.
+        let same_grants = format!(
             "{VALID}\n[[auth]]\ntoken = \"0123456789abcdef0123456789abcdef\"\nallowed_hostnames = [\"*.example.com\"]\n"
         );
-        assert!(check(&same).is_ok());
+        assert!(check(&same_grants)
+            .unwrap_err()
+            .contains("duplicate token"));
     }
 
     #[test]

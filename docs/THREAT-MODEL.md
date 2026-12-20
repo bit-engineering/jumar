@@ -17,7 +17,8 @@ are accepted design decisions (so they are not re-reported as findings).
   a principal (its `[[auth]]` rule, #58); one principal may serve
   several stacks.
 - **Network attackers** — passive observation is prevented by TLS;
-  active probing is met by the edge limits.
+  active probing is met by the edge limits (with one caveat: see
+  "Docker port-publishing" under Accepted limitations).
 
 ## Protections
 
@@ -72,7 +73,19 @@ are accepted design decisions (so they are not re-reported as findings).
   accepts no route never evicts (#14).
 - **Per-IP tracker maps clear beyond 10k entries** — a deliberate
   bounded-memory tradeoff; with /64 keying (#20) reaching it needs 10k
-  distinct /64 networks, not 10k addresses.
+  distinct /64 networks, not 10k addresses. This bound applies to the
+  rate-limit and auth-failure maps; the concurrent-connection map
+  (ConnLimiter) is bounded differently — its entries live only while
+  connections are open, so it is bounded by open connections, not by
+  history (#80).
+- **Docker port-publishing collapses per-IP limits to one bucket**
+  (#80) — when the edge runs in Docker with published ports (the
+  default `ports:` mapping), every visitor appears as the docker
+  gateway IP: all visitors share one connection/rate budget, one
+  visitor's auth failures can trip the 429 for everyone, and the
+  PROXY line names the gateway as the visitor. Run the edge with
+  `network_mode: host` (or otherwise preserve source IPs) where
+  per-IP limits matter.
 - **Idle timeout on piped connections defaults to 300 s**
   (`stream_idle_timeout_secs`, #22/#72) — a connection silent in both
   directions for 5 minutes is torn down, so the cheap "connect and go
@@ -82,6 +95,11 @@ are accepted design decisions (so they are not re-reported as findings).
   visible in logs/traffic. Operators serving genuinely long-idle
   protocols (WebSocket apps without pings, idle SSH, paused downloads)
   should raise the knob or set it to 0 explicitly.
+- **The control hostname is reserved only on its exact (port, hostname)
+  key** (#66/#80) — on other ports it behaves like any other hostname: a
+  principal whose grants cover it may register it there, but that
+  requires the client to configure the route explicitly (the same trust
+  decision as any other hostname or port).
 - **Tokens are plaintext in the TOML** (the server must compare them);
   config file permissions are the operator's responsibility. Minimum
   length 32 characters is enforced at config validation (#31).

@@ -216,8 +216,9 @@ pub struct CertificateConfig {
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
     /// The server's address, e.g. "jumar.example.com" (port defaults to
-    /// 443) or "jumar.example.com:8443". The host part is used for DNS,
-    /// TCP, TLS SNI and the Host header of the control handshake.
+    /// 443) or "jumar.example.com:8443". IPv6 literals use brackets:
+    /// "[::1]:443" (#80). The host part is used for DNS, TCP, TLS SNI
+    /// and the Host header of the control handshake.
     pub server_addr: String,
     /// This client's ownership label (sent as X-Jumar-Client). Chosen by the
     /// client; only used for route ownership on reconnect.
@@ -279,7 +280,36 @@ pub(crate) fn parse_port(addr: &str, port: &str) -> Result<u16, String> {
 /// Strict: a malformed port is an error, never a silent fallback — a
 /// typo'd port must fail at startup, not connect to the wrong port or
 /// loop on DNS errors forever.
+///
+/// IPv6 literals use the bracket form (#80): `[::1]:443` → `("::1", 443)`,
+/// `[::1]` → `("::1", 443)`. A bare IPv6 address is rejected with a clear
+/// message — its colons make host/port splitting ambiguous.
 pub fn parse_server_addr(addr: &str) -> Result<(String, u16), String> {
+    if let Some(rest) = addr.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err(format!("invalid server_addr {addr:?}: missing ']'"));
+        };
+        let host = &rest[..end];
+        if host.is_empty() {
+            return Err(format!("invalid server_addr {addr:?}: empty host"));
+        }
+        let after = &rest[end + 1..];
+        let port = if after.is_empty() {
+            443
+        } else if let Some(p) = after.strip_prefix(':') {
+            parse_port(addr, p)?
+        } else {
+            return Err(format!(
+                "invalid server_addr {addr:?}: expected ':port' after ']'"
+            ));
+        };
+        return Ok((host.to_string(), port));
+    }
+    if addr.matches(':').count() > 1 {
+        return Err(format!(
+            "invalid server_addr {addr:?}: IPv6 addresses must be bracketed, e.g. [::1]:443"
+        ));
+    }
     match addr.rsplit_once(':') {
         Some((host, port)) => {
             if host.is_empty() {
@@ -584,7 +614,8 @@ pub fn normalize_hostname(host: &str) -> String {
 }
 
 /// Basic hostname sanity check: dot-separated labels of letters, digits and
-/// hyphens (no leading/trailing hyphen), total length ≤ 253.
+/// hyphens (no leading/trailing hyphen), each label ≤ 63 bytes (the DNS
+/// limit — a longer label can never resolve, #80), total length ≤ 253.
 pub fn is_valid_hostname(host: &str) -> bool {
     let host = normalize_hostname(host);
     if host.is_empty() || host.len() > 253 || host.contains('*') {
@@ -592,6 +623,7 @@ pub fn is_valid_hostname(host: &str) -> bool {
     }
     host.split('.').all(|label| {
         !label.is_empty()
+            && label.len() <= 63
             && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
             && !label.starts_with('-')
             && !label.ends_with('-')
@@ -787,6 +819,10 @@ mod tests {
         assert!(validate_pattern("tool*.example.com").is_err());
         assert!(validate_pattern("").is_err());
         assert!(validate_pattern("-bad-.example.com").is_err());
+        // #80: DNS labels are at most 63 bytes — longer can never resolve.
+        assert!(validate_pattern(&format!("{}.example.com", "a".repeat(63))).is_ok());
+        assert!(validate_pattern(&format!("{}.example.com", "a".repeat(64))).is_err());
+        assert!(validate_pattern(&format!("*.{}", "a".repeat(64))).is_err());
     }
 
     #[test]
@@ -829,6 +865,35 @@ mod tests {
             parse_server_addr("127.0.0.1:17100").unwrap(),
             ("127.0.0.1".to_string(), 17100)
         );
+        // #80: bracketed IPv6 literals
+        assert_eq!(
+            parse_server_addr("[::1]:8443").unwrap(),
+            ("::1".to_string(), 8443)
+        );
+        assert_eq!(
+            parse_server_addr("[::1]").unwrap(),
+            ("::1".to_string(), 443)
+        );
+        assert_eq!(
+            parse_server_addr("[2001:db8::1]:443").unwrap(),
+            ("2001:db8::1".to_string(), 443)
+        );
+        // Bare IPv6 is rejected with a clear message, not misparsed.
+        assert!(parse_server_addr("::1")
+            .unwrap_err()
+            .contains("bracketed"));
+        assert!(parse_server_addr("::1:443")
+            .unwrap_err()
+            .contains("bracketed"));
+        assert!(parse_server_addr("[::1")
+            .unwrap_err()
+            .contains("missing ']'"));
+        assert!(parse_server_addr("[]:443")
+            .unwrap_err()
+            .contains("empty host"));
+        assert!(parse_server_addr("[::1]x")
+            .unwrap_err()
+            .contains("expected ':port'"));
     }
 
     #[test]

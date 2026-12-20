@@ -51,7 +51,12 @@ clients always own routes under `Some(owner)` — the (principal, label)
 pair, see below — so the control route can never match an external
 owner: registering that exact key always yields `conflict`. Lookups for
 the control hostname on other ports or modes simply miss it — no
-special-casing. A request to it performs the control handshake:
+special-casing. Per-port semantics (#80): the control hostname is
+reserved only on its exact **(port, hostname)** key; on any other port
+it behaves like any other hostname — a principal whose grants cover it
+may register it there, which requires the client to configure that
+route explicitly (the same trust decision as registering any other
+hostname). A request to it performs the control handshake:
 
 ```
 client →  GET / HTTP/1.1
@@ -110,7 +115,10 @@ clients never open streams.
   stacks join with just a token (zero server reconfiguration):
   `[[auth]] token = "..." allowed_hostnames = ["*.example.com", ...]`
 - Auth = the Bearer token, compared in constant time against all rules.
-  A token may appear in multiple rules only with identical grants.
+  Each token appears in exactly ONE `[[auth]]` rule (#80) — two rules
+  sharing a token would have different principal ids and an ambiguous
+  identity, so the config is rejected at startup. Sharing one token
+  across several clients means one rule used by many clients.
 - `allowed_hostnames` grants are exact hosts or single-level wildcards
   (`*.example.com` covers `toolb.example.com` but neither the apex nor
   deeper subdomains). They apply to host routes on any host-routed port.
