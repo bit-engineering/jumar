@@ -34,8 +34,19 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
             crate::MAX_CLIENT_LABEL_LEN
         ));
     }
-    if config.token.is_empty() {
-        return Err("auth token must not be empty".to_string());
+    // #77: the token is interpolated raw into the Authorization header —
+    // control characters would be header injection (self-harm via one's
+    // own config, but fail fast). The 32-char minimum is enforced
+    // server-side too; the client should fail at startup with a clear
+    // message instead of looping on a confusing 401.
+    if config.token.is_empty() || config.token.chars().any(|c| c.is_control()) {
+        return Err("auth token must be non-empty and free of control characters".to_string());
+    }
+    if config.token.len() < 32 {
+        return Err(format!(
+            "auth token too short ({} chars, minimum 32)",
+            config.token.len()
+        ));
     }
     if config.routes.is_empty() {
         return Err("at least one [[routes]] entry is required".to_string());
@@ -125,6 +136,45 @@ mod tests {
         let mut c = valid();
         c.token = String::new();
         assert!(validate_client_config(&c).unwrap_err().contains("token"));
+    }
+
+    #[test]
+    fn rejects_token_with_control_characters() {
+        // #77: the token is interpolated raw into the Authorization
+        // header — CRLF would be header injection.
+        let mut c = valid();
+        c.token = "0123456789abcdef0123456789ab\r\nX-Evil: 1".to_string();
+        assert!(validate_client_config(&c)
+            .unwrap_err()
+            .contains("control characters"));
+    }
+
+    #[test]
+    fn rejects_short_token() {
+        // #77: the 32-char minimum is enforced server-side; the client
+        // fails fast at startup instead of looping on a 401.
+        let mut c = valid();
+        c.token = "short".to_string();
+        assert!(validate_client_config(&c).unwrap_err().contains("too short"));
+    }
+
+    #[test]
+    fn debug_output_redacts_the_token() {
+        // #77: a derived Debug would print the plaintext token.
+        let c = valid();
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains(&c.token), "Debug leaked the token: {dbg}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+
+        let rule = crate::AuthRule {
+            id: None,
+            token: c.token.clone(),
+            allowed_hostnames: vec!["*.example.com".to_string()],
+            allowed_tcp_ports: vec![],
+        };
+        let dbg = format!("{rule:?}");
+        assert!(!dbg.contains(&rule.token), "Debug leaked the token: {dbg}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
     }
 
     #[test]

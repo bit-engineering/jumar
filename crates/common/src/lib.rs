@@ -180,7 +180,10 @@ impl LimitsConfig {
 
 /// One authentication rule: a bearer token and the hostnames/ports it may
 /// register (exact hosts or single-level wildcards).
-#[derive(Debug, Clone, Deserialize)]
+///
+/// Debug is hand-written (#77): the derived impl would print the plaintext
+/// token — a latent leak if anyone ever logs `{config:?}`.
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthRule {
     /// Stable principal identity (#58). Optional; defaults to the rule's
@@ -193,6 +196,17 @@ pub struct AuthRule {
     /// only configured passthrough listener ports can be granted.
     #[serde(default)]
     pub allowed_tcp_ports: Vec<u16>,
+}
+
+impl std::fmt::Debug for AuthRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthRule")
+            .field("id", &self.id)
+            .field("token", &"<redacted>")
+            .field("allowed_hostnames", &self.allowed_hostnames)
+            .field("allowed_tcp_ports", &self.allowed_tcp_ports)
+            .finish()
+    }
 }
 
 /// One certificate: a wildcard zone plus its PEM files. Certificates are
@@ -212,7 +226,10 @@ pub struct CertificateConfig {
 }
 
 /// Client-side configuration (`jumar client`).
-#[derive(Debug, Clone, Deserialize)]
+///
+/// Debug is hand-written (#77): the derived impl would print the plaintext
+/// token — a latent leak if anyone ever logs `{config:?}`.
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
     /// The server's address, e.g. "jumar.example.com" (port defaults to
@@ -237,6 +254,23 @@ pub struct ClientConfig {
     /// Routes this client serves (#66): one unified list. Each route's
     /// `edge` value is the route key — `host`, `host:port` or `:port`.
     pub routes: Vec<RouteConfig>,
+}
+
+impl std::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("server_addr", &self.server_addr)
+            .field("client_id", &self.client_id)
+            .field("token", &"<redacted>")
+            .field("ca_cert", &self.ca_cert)
+            .field(
+                "backend_connect_timeout_secs",
+                &self.backend_connect_timeout_secs,
+            )
+            .field("log", &self.log)
+            .field("routes", &self.routes)
+            .finish()
+    }
 }
 
 fn default_backend_connect_timeout_secs() -> u64 {

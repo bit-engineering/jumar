@@ -18,6 +18,9 @@ use crate::handshake::{build_handshake_request, parse_handshake_response, Handsh
 use crate::stream::PrefixedStream;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// #77: bound the TCP connect so a blackholed host cannot hang until the
+/// kernel SYN timeout (~2 min) instead of following the backoff cadence.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn tls_connector(ca_cert: &Option<String>) -> Result<tokio_rustls::TlsConnector, String> {
     let mut roots =
@@ -59,10 +62,19 @@ pub async fn run_connection(
             return (false, None);
         }
     };
-    let stream = match TcpStream::connect((host.as_str(), port)).await {
-        Ok(s) => s,
-        Err(e) => {
+    let stream = match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
             warn!("cannot connect to {host}:{port}: {e}");
+            return (false, None);
+        }
+        Err(_) => {
+            warn!("connect to {host}:{port} timed out after {CONNECT_TIMEOUT:?}");
             return (false, None);
         }
     };

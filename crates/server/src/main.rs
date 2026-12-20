@@ -429,6 +429,9 @@ async fn main() {
 
     // #4: structured logging — installed once the config is known.
     jumar_common::logging::init(&config.log);
+    // #77: the config holds plaintext tokens — warn if it is readable
+    // by group/others (after init; pre-init warn! is dropped).
+    jumar_common::startup::warn_if_config_exposed(&path);
 
     // #25/#35: graceful shutdown on SIGTERM/SIGINT — installed early,
     // before the certificate retry loop, so docker stop does not wait out the

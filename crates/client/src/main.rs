@@ -55,6 +55,9 @@ async fn main() {
 
     // #4: structured logging — installed once the config is known.
     jumar_common::logging::init(&config.log);
+    // #77: the config holds the plaintext token — warn if it is
+    // readable by group/others (after init; pre-init warn! is dropped).
+    jumar_common::startup::warn_if_config_exposed(&path);
 
     // #34: graceful shutdown on SIGTERM/SIGINT. The client usually runs as
     // PID 1 in its container, and the kernel only delivers signals to PID 1

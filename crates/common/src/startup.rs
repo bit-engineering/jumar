@@ -5,6 +5,7 @@
 
 use serde::de::DeserializeOwned;
 
+use crate::logging::warn;
 use crate::self_update::{breaking_refusal_message, self_update, UpdateOutcome};
 use crate::VERSION;
 
@@ -74,6 +75,27 @@ pub fn parse_arg(
                 .unwrap_or_else(|| default_config.to_string()),
         ),
     }
+}
+
+/// #77: warn if the config file is readable by group/others — it contains
+/// the plaintext token, so file permissions are its only protection.
+/// Call AFTER logging::init (pre-init warn! would be dropped, #76).
+/// No-op on non-unix platforms.
+pub fn warn_if_config_exposed(path: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                warn!(
+                    "config {path} is readable by group/others (mode {mode:o}) — it contains the plaintext token; chmod 600 recommended"
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Read and parse a TOML config file. The error string carries the exact
