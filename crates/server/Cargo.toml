@@ -22,6 +22,10 @@ yamux = "0.14"
 tokio-util = { version = "0.7", features = ["compat"] }
 futures = "0.3"
 httparse = "1"
-rcgen = "0.14"
 socket2 = "0.6"
 parking_lot = "0.12"
+
+[dev-dependencies]
+# Test-only: self-signed cert+key pairs in tls.rs tests. Kept out of
+# [dependencies] so release builds do not compile it (cargo lint).
+rcgen = "0.14"
