@@ -1,10 +1,11 @@
 //! jumar server — edge component.
 //!
-//! Terminates TLS on :443 (one or more wildcard certificates, selected by
-//! SNI). The reserved `control_hostname` dispatches to the control channel
-//! (HTTP Upgrade + Bearer auth + route headers, see docs/PROTOCOL.md); every
-//! other hostname is routed by Host header to the client that registered it,
-//! and the request is forwarded raw over that client's yamux connection.
+//! Terminates TLS on the configured https/sni listeners (one or more
+//! wildcard certificates, selected by SNI). The reserved `control` address
+//! dispatches to the control channel (HTTP Upgrade + Bearer auth + route
+//! headers, see docs/PROTOCOL.md); every other route is looked up by its
+//! (port, optional hostname) key (#66) and forwarded raw over the owning
+//! client's yamux connection.
 
 mod config;
 mod edge;
@@ -28,8 +29,9 @@ use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 use config::validate_config;
 use http::{header, header_all, send_401, send_simple};
 use jumar_common::{
-    is_valid_client_label, normalize_hostname, ControlVersion, ListenerMode, ServerConfig,
-    CONTROL_PROTOCOL_V1, CONTROL_PROTOCOL_V2, CONTROL_PROTOCOL_V3,
+    format_edge, is_valid_client_label, normalize_hostname, parse_edge, ControlVersion,
+    ListenerMode, RouteKey, ServerConfig, CONTROL_PROTOCOL_V1, CONTROL_PROTOCOL_V2,
+    CONTROL_PROTOCOL_V3,
 };
 use limits::{ConnLimiter, FailureTracker, RateLimiter};
 use state::{ClientDest, ConnHandle, Dest, OpenRequest, Owner, Principal, RouteEntry, Shared};
@@ -68,8 +70,7 @@ async fn handle_control(
     let client_id = header(headers, "x-jumar-client")
         .map(str::trim)
         .unwrap_or("");
-    let routes: Vec<&str> = header_all(headers, "x-jumar-route");
-    let tcp_routes: Vec<&str> = header_all(headers, "x-jumar-tcp-route");
+    let raw_routes: Vec<&str> = header_all(headers, "x-jumar-route");
 
     // Protocol version negotiation (rolling upgrades from 0.1.x clients):
     // the version determines the stream-open frame type for ALL streams on
@@ -128,36 +129,29 @@ async fn handle_control(
         label: client_id.clone(),
     };
 
-    // #61: raw-TCP routes exist only on v3 connections — fail fast with a
-    // clear error instead of silently ignoring the headers.
-    if !tcp_routes.is_empty() && version != ControlVersion::V3 {
-        let _ = tls
-            .write_all(
-                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\nX-Jumar-Error: TCP routes require jumar-control-v3\r\n\r\n",
-            )
-            .await;
-        warn!(
-            "control {peer}: TCP routes requested on {} — require jumar-control-v3",
-            version.as_str()
-        );
-        return;
+    // #66: parse every X-Jumar-Route header with the shared grammar.
+    // Malformed values are rejected per-route (echoed in X-Jumar-Rejected)
+    // instead of failing the whole handshake; the parsed keys go to
+    // registration, which validates them against grants and listeners.
+    let route_count = raw_routes.len();
+    let mut requested: Vec<RouteKey> = Vec::new();
+    let mut rejected: Vec<String> = Vec::new();
+    for raw in raw_routes {
+        match parse_edge(raw) {
+            Ok(key) => requested.push(key),
+            Err(e) => {
+                warn!("control {peer}: invalid route header {raw:?}: {e}");
+                rejected.push(format!("{}:invalid_route", raw.trim()));
+            }
+        }
     }
-
-    // Register the requested routes atomically: check + replace-own + insert
-    // under one hold of both locks (lock order everywhere: conns → routes),
-    // so two racing clients can never both pass a conflict check.
-    let route_count = routes.len() + tcp_routes.len();
-    // One ordered list of route requests (#61): hostnames, then TCP ports.
-    let requested: Vec<register::RouteRequest<'_>> = routes
-        .into_iter()
-        .map(register::RouteRequest::Hostname)
-        .chain(tcp_routes.into_iter().map(register::RouteRequest::TcpPort))
-        .collect();
-    // #62: registration policy = the principal's grants + the listener table.
+    // #62/#66: registration policy = the principal's grants + the listener
+    // table + the negotiated version.
     let policy = register::RoutePolicy {
         allowed_hostnames: principal.allowed_hostnames.clone(),
         allowed_tcp_ports: principal.allowed_tcp_ports.clone(),
         listener_modes: shared.listener_modes.clone(),
+        version,
     };
     let shutdown = Arc::new(Notify::new());
     let (out_tx, out_rx) = mpsc::channel::<OpenRequest>(64);
@@ -189,7 +183,8 @@ async fn handle_control(
         spawn_drain(old, shared.limits.max_streams_per_client);
     }
     let accepted = registration.accepted;
-    let rejected = registration.rejected;
+    // Grammar rejections from header parsing first, then registration's.
+    rejected.extend(registration.rejected);
 
     // No acceptable routes → fail the handshake instead of upgrading into a
     // dead tunnel: 400 if no routes were requested, 403 if all were rejected.
@@ -416,10 +411,23 @@ async fn main() {
     // are picked up without a restart.
     let _ = spawn_pem_watcher(pending_reloads);
 
-    let control = normalize_hostname(&config.control_hostname);
+    // #66: the control route is preseeded under its (port, hostname) key —
+    // exactly one route, on its configured https-mode port. Lookups on
+    // other ports or modes simply miss it (structural, no special-casing).
+    let control_host = normalize_hostname(
+        config
+            .control
+            .hostname
+            .as_deref()
+            .expect("control hostname validated at startup"),
+    );
+    let control_key = RouteKey {
+        port: config.control.port,
+        hostname: Some(control_host),
+    };
     let mut routes = HashMap::new();
     routes.insert(
-        control.clone(),
+        control_key.clone(),
         RouteEntry {
             owner: None, // internal control route — unclaimable by clients
             dest: Dest::Control,
@@ -460,7 +468,7 @@ async fn main() {
     for l in &config.listeners {
         info!("  listen   : {} ({})", l.bind_addr(), l.mode.as_str());
     }
-    info!("  control  : {control} (on https-mode listeners)");
+    info!("  control  : {} (https-mode listener)", format_edge(&control_key));
     for c in &config.certificates {
         info!(
             "  cert     : {} ({})",

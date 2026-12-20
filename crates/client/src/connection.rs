@@ -6,9 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jumar_common::headers::{read_headers, HeaderReadError};
-use jumar_common::{
-    parse_server_addr, ClientConfig, RouteConfig, TcpRouteConfig, CONTROL_PROTOCOL_V3,
-};
+use jumar_common::{parse_server_addr, ClientConfig, RouteConfig, CONTROL_PROTOCOL_V3};
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use std::net::IpAddr;
 use tokio::io::AsyncWriteExt;
@@ -52,7 +50,6 @@ fn tls_connector(ca_cert: &Option<String>) -> Result<tokio_rustls::TlsConnector,
 pub async fn run_connection(
     config: ClientConfig,
     routes: Arc<Vec<RouteConfig>>,
-    tcp_routes: Arc<Vec<TcpRouteConfig>>,
 ) -> (bool, Option<Duration>) {
     let (host, port) = match parse_server_addr(&config.server_addr) {
         Ok(hp) => hp,
@@ -104,13 +101,8 @@ pub async fn run_connection(
     // Protocol v3 (#61/#63): stream frames carry edge-side facts
     // (StreamOpenV3) — port, optional hostname, visitor address, and
     // whether the edge terminated TLS.
-    let request = build_handshake_request(
-        &host,
-        &config.token,
-        &config.client_id,
-        &routes,
-        &tcp_routes,
-    );
+    let request =
+        build_handshake_request(&host, &config.token, &config.client_id, &routes);
     if tls.write_all(request.as_bytes()).await.is_err() {
         return (false, None);
     }
@@ -173,7 +165,6 @@ pub async fn run_connection(
         tokio::spawn(handle_request(
             stream.compat(),
             routes.clone(),
-            tcp_routes.clone(),
             edge_ip,
             config.backend_connect_timeout(),
         ));

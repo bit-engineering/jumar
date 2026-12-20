@@ -2,7 +2,7 @@
 # Test tokens only, not real secrets. Rate limits are effectively disabled
 # on this instance (tested on server-ratelimit.toml instead); the connection,
 # stream, header-deadline and auth-failure limits are set low on purpose.
-control_hostname = "edge-limits.jumar.test"
+control = "edge-limits.jumar.test:8443"
 
 [[listeners]]
 port = 8443

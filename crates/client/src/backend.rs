@@ -3,10 +3,9 @@
 //! carrying the visitor address (#52/#63).
 //!
 //! Protocol v3 (#61/#63): every stream opens with a StreamOpenV3 frame
-//! carrying edge-side facts. The route identity is the hostname when
-//! present (https/sni listeners), otherwise the edge port (passthrough
-//! listeners) — the client maps it to its configured backend locally; the
-//! backend address never leaves the client.
+//! carrying edge-side facts. The route identity is the (port, optional
+//! hostname) key (#66) — the client maps it to its configured backend
+//! locally; the backend address never leaves the client.
 
 use jumar_common::logging::warn;
 use std::net::IpAddr;
@@ -16,17 +15,14 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
-use jumar_common::{
-    normalize_hostname, read_frame, ProxyMode, RouteConfig, StreamOpenV3, TcpRouteConfig,
-};
+use jumar_common::{format_edge, read_frame, ProxyMode, RouteConfig, RouteKey, StreamOpenV3};
 
-/// One inbound stream: read the StreamOpenV3 frame, resolve the route
-/// (hostname → [[routes]], port → [[tcp_routes]]), dial the local backend,
+/// One inbound stream: read the StreamOpenV3 frame, resolve the route by
+/// its exact (port, optional hostname) key (#66), dial the local backend,
 /// optionally prepend a PROXY header, then pipe raw bytes.
 pub async fn handle_request(
     mut stream: tokio_util::compat::Compat<yamux::Stream>,
     routes: Arc<Vec<RouteConfig>>,
-    tcp_routes: Arc<Vec<TcpRouteConfig>>,
     edge_ip: Option<IpAddr>,
     connect_timeout: Duration,
 ) {
@@ -34,34 +30,22 @@ pub async fn handle_request(
         Ok(f) => f,
         Err(_) => return,
     };
-    let (backend, mode, label) = match &frame.hostname {
-        Some(host) => {
-            let route = routes
-                .iter()
-                .find(|r| normalize_hostname(&r.hostname) == normalize_hostname(host))
-                .cloned();
-            let Some(route) = route else {
-                warn!("request for {host:?}: no local route, dropping stream");
-                return;
-            };
-            (route.backend, route.proxy_protocol, host.clone())
-        }
-        None => {
-            let route = tcp_routes.iter().find(|r| r.port == frame.port).cloned();
-            let Some(route) = route else {
-                warn!(
-                    "request for port {}: no local TCP route, dropping stream",
-                    frame.port
-                );
-                return;
-            };
-            (
-                route.backend,
-                route.proxy_protocol,
-                format!("tcp:{}", frame.port),
-            )
-        }
+    let key = RouteKey {
+        port: frame.port,
+        hostname: frame.hostname.clone(),
+    }
+    .normalized();
+    let label = format_edge(&key);
+    let Some(route) = routes
+        .iter()
+        .find(|r| r.edge.normalized() == key)
+        .cloned()
+    else {
+        warn!("request for {label:?}: no local route, dropping stream");
+        return;
     };
+    let backend = route.backend;
+    let mode = route.proxy_protocol;
     // #22: bound the backend connect so a dead backend cannot hold the
     // stream (and the visitor) indefinitely.
     match tokio::time::timeout(connect_timeout, TcpStream::connect(&backend)).await {

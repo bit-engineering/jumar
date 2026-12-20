@@ -1,14 +1,21 @@
 # e2e fixture — two wildcard certificates (SNI-selected), auth rules (no
-# per-client entries), reserved control hostname on the HTTPS port.
+# per-client entries), reserved control address on the main HTTPS port.
 # Test tokens only, not real secrets.
-control_hostname = "edge.jumar.test"
+# #66: control is a route key — hostname plus the port the clients dial.
+control = "edge.jumar.test:8443"
 
 # #62: listener table. 8443 = main https (published as 18443), 8444 =
-# second https port (published as 18444, multiple https ports are
-# transparent), 4465 = sni mode (published as 14465). The passthrough
-# ports back the #61/#62 registration tests (granted to token A below);
-# they are not published on the host — passthrough data-plane tests come
-# with client support (#63).
+# second https port (published as 18444; routes are per-port since #66 —
+# a hostname must be registered on each port explicitly), 4465 = sni mode
+# (published as 14465). 443 exists so legacy pre-v3 handshakes (bare
+# hostnames map to port 443) can still register; it is not published.
+# The passthrough ports back the #61/#62 registration tests (granted to
+# token A below); they are not published on the host — passthrough
+# data-plane tests use 2525-2527 via client-a (#63).
+[[listeners]]
+port = 443
+mode = "https"
+
 [[listeners]]
 port = 8443
 mode = "https"

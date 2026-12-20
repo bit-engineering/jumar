@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot, Mutex, Notify, Semaphore};
 
-use jumar_common::{ControlVersion, LimitsConfig, ListenerMode};
+use jumar_common::{ControlVersion, LimitsConfig, ListenerMode, RouteKey};
 
 use crate::limits::{ConnLimiter, FailureTracker, RateLimiter};
 
@@ -70,11 +70,11 @@ pub struct Principal {
 }
 
 pub struct Shared {
-    /// hostname → destination. Pre-seeded with the control hostname.
-    /// Raw-TCP passthrough routes live in the same table under synthetic
-    /// `"tcp:<port>"` keys (#61) — hostnames can never contain ':', so
-    /// the two keyspaces cannot collide (see `tcp_route_key` in common).
-    pub routes: Mutex<HashMap<String, RouteEntry>>,
+    /// (port, optional hostname) → destination (#66). Pre-seeded with the
+    /// control route. Host routes and port-only passthrough routes live in
+    /// the same table under the same key type — ownership, conflict,
+    /// eviction and cleanup semantics are identical for both.
+    pub routes: Mutex<HashMap<RouteKey, RouteEntry>>,
     /// token_key → principal, built from config at startup (#58). Raw
     /// tokens are not stored here — only their SHA-256 keys.
     pub principals: HashMap<String, Principal>,

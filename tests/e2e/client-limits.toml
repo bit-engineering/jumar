@@ -6,5 +6,5 @@ token = "e2e-secret-a-0123456789abcdef0123456789"
 ca_cert = "certs/ca.pem"
 
 [[routes]]
-hostname = "slow.apps.jumar.test"
+edge = "slow.apps.jumar.test:8443"
 backend = "backend-slow:3005"

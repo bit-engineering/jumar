@@ -25,13 +25,15 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     /// Listener table (#62): one entry per port, each with a fixed mode.
-    /// The control channel is served on https-mode listeners (see
-    /// `control_hostname`). Replaces the old `https_addr` — breaking
-    /// config change in 0.3.0.
+    /// The control channel is served on the https-mode listener named by
+    /// `control`. Replaces the old `https_addr` — breaking config change
+    /// in 0.3.0.
     pub listeners: Vec<ListenerConfig>,
-    /// Reserved hostname that dispatches to the control channel, e.g.
-    /// "jumar.example.com". Must be covered by one of the certificate zones.
-    pub control_hostname: String,
+    /// Control channel address (#66): `host` or `host:port` in the same
+    /// grammar as a route `edge` value (port default 443). The hostname is
+    /// reserved — it dispatches to the control channel on https-mode
+    /// listeners and must be covered by one of the certificate zones.
+    pub control: RouteKey,
     /// Certificates the edge terminates TLS with. Each entry covers one
     /// wildcard zone and is selected by SNI name; the first entry is the
     /// default when no SNI name matches.
@@ -82,10 +84,10 @@ pub enum ListenerMode {
     /// channel lives on https-mode listeners.
     Https,
     /// TLS terminated at the edge, routed by the TLS SNI name (implicit
-    /// TLS ports). Reuses hostname routes; works with any client version.
+    /// TLS ports). Host-routed like https; works with any client version.
     Sni,
-    /// Raw TCP piped end-to-end, routed by port (`tcp:<port>` routes,
-    /// protocol v3 only — #61).
+    /// Raw TCP piped end-to-end, routed by the port-only route key
+    /// (`(port, None)`, #66) — protocol v3 only (#61).
     Passthrough,
 }
 
@@ -215,13 +217,9 @@ pub struct ClientConfig {
     /// Logging format and level (#4). Optional — human/info by default.
     #[serde(default)]
     pub log: crate::logging::LogConfig,
-    /// Routes this client serves.
+    /// Routes this client serves (#66): one unified list. Each route's
+    /// `edge` value is the route key — `host`, `host:port` or `:port`.
     pub routes: Vec<RouteConfig>,
-    /// Raw-TCP routes this client serves (#63): edge port → local backend.
-    /// Registered via X-Jumar-TCP-Route (protocol v3); each port must be a
-    /// passthrough listener port granted to this client's principal (#62).
-    #[serde(default)]
-    pub tcp_routes: Vec<TcpRouteConfig>,
 }
 
 fn default_backend_connect_timeout_secs() -> u64 {
@@ -275,15 +273,21 @@ pub fn parse_server_addr(addr: &str) -> Result<(String, u16), String> {
     }
 }
 
-/// One route: a public hostname mapped to a local backend.
+/// One route (#66): an edge address mapped to a local backend.
 ///
-/// Client-side only — never sent over the wire. The server's routing table
-/// is hostname → client; the backend address stays in the client's config.
-#[derive(Debug, Deserialize, Serialize, Clone)]
+/// Client-side only — never sent over the wire in this form. The route
+/// identity is the [`RouteKey`] in `edge`; the backend address stays in
+/// the client's config. The same `[[routes]]` list covers host routes
+/// (`edge = "toolb.example.com:443"`) and port-only passthrough routes
+/// (`edge = ":25"`).
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct RouteConfig {
-    /// Public hostname this client answers for, e.g. "toolb.example.com".
-    pub hostname: String,
+    /// Edge-side address of this route: `host`, `host:port` or `:port`
+    /// (port-only). Same grammar as the `X-Jumar-Route` handshake header;
+    /// the port defaults to 443. Parsed into a [`RouteKey`] at
+    /// deserialization — malformed values fail the config load.
+    pub edge: RouteKey,
     /// Local backend, e.g. "127.0.0.1:3000".
     pub backend: String,
     /// PROXY protocol header prepended to the backend connection (#52):
@@ -303,7 +307,9 @@ pub enum ProxyMode {
     V1,
     V2,
     /// v2 with the PP2_CLIENT_SSL TLV: "visitor→edge was TLS, edge→backend
-    /// is plaintext" — accurate for all current HTTPS routes.
+    /// is plaintext". The flag is set only when the stream frame says the
+    /// edge terminated the visitor's TLS (#61) — over passthrough listeners
+    /// it stays off because the backend terminates TLS itself.
     V2Ssl,
 }
 
@@ -311,27 +317,6 @@ impl ProxyMode {
     pub fn is_off(&self) -> bool {
         matches!(self, ProxyMode::Off)
     }
-}
-
-/// One raw-TCP route (#63): the edge port visitors connect to, mapped to
-/// a local backend. The server never sees the backend address — the port
-/// is the route identity and the mapping stays in the client's config.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TcpRouteConfig {
-    /// Edge port this route answers for (a passthrough listener port
-    /// granted to this client's principal, #62).
-    pub port: u16,
-    /// Local backend, e.g. "127.0.0.1:25".
-    pub backend: String,
-    /// PROXY protocol header prepended to the backend connection (#52):
-    /// off | v1 | v2 | v2-ssl. Default off — backends that don't expect a
-    /// PROXY line would reject it. For v2-ssl the PP2_CLIENT_SSL flag is
-    /// set only when the stream frame says the edge terminated the
-    /// visitor's TLS (#61) — over passthrough listeners the flag stays
-    /// off because the backend terminates TLS itself.
-    #[serde(default)]
-    pub proxy_protocol: ProxyMode,
 }
 
 impl<'de> Deserialize<'de> for ProxyMode {
@@ -447,12 +432,83 @@ pub struct StreamOpenV3 {
     pub tls_terminated: bool,
 }
 
-/// Routing-table key of a raw-TCP passthrough route (#61): `"tcp:<port>"`.
-/// Hostnames can never contain ':', so TCP keys cannot collide with
-/// hostname keys in the shared routing table — ownership, conflict,
-/// eviction and cleanup semantics are identical for both.
-pub fn tcp_route_key(port: u16) -> String {
-    format!("tcp:{port}")
+/// Routing key (#66): the edge port plus the optional hostname. Every
+/// route — host-routed or port-only — is keyed by this pair, in the
+/// server's routing table and in the client's route list. Exact lookup
+/// only: no fallback, no any-port wildcard.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RouteKey {
+    pub port: u16,
+    pub hostname: Option<String>,
+}
+
+impl RouteKey {
+    /// Canonical form: hostname normalized (case, trailing dot) so
+    /// lookups, conflict checks and ownership comparisons use one form.
+    pub fn normalized(&self) -> RouteKey {
+        RouteKey {
+            port: self.port,
+            hostname: self.hostname.as_ref().map(|h| normalize_hostname(h)),
+        }
+    }
+}
+
+/// Port for host routes without an explicit port (#66): 443 was the only
+/// server port when host-only routing existed.
+pub const DEFAULT_ROUTE_PORT: u16 = 443;
+
+/// Parse an `edge` config value / `X-Jumar-Route` header value (#66):
+/// - `host`       → host route, port 443 (legacy v1/v2 form)
+/// - `host:port`  → host route on an explicit port
+/// - `:port`      → port-only route (leading colon mandatory, so bare
+///   numeric strings stay hostnames)
+///
+/// Syntactic only — hostname validity is checked by config/registration
+/// validation. Errors are clear and fail fast.
+pub fn parse_edge(value: &str) -> Result<RouteKey, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("empty route value".to_string());
+    }
+    match value.rsplit_once(':') {
+        None => Ok(RouteKey {
+            port: DEFAULT_ROUTE_PORT,
+            hostname: Some(value.to_string()),
+        }),
+        Some((host, port)) => {
+            if port.is_empty() {
+                return Err(format!("missing port after ':' in {value:?}"));
+            }
+            let port: u16 = port
+                .parse()
+                .map_err(|_| format!("invalid port {port:?} in {value:?}"))?;
+            if port == 0 {
+                return Err(format!("port must be 1-65535 in {value:?}"));
+            }
+            let hostname = if host.is_empty() {
+                None
+            } else {
+                Some(host.to_string())
+            };
+            Ok(RouteKey { port, hostname })
+        }
+    }
+}
+
+/// Format a key back to its canonical edge/header form: `host:port` or
+/// `:port`. Host routes always carry the explicit port.
+pub fn format_edge(key: &RouteKey) -> String {
+    match &key.hostname {
+        Some(host) => format!("{host}:{}", key.port),
+        None => format!(":{}", key.port),
+    }
+}
+
+impl<'de> Deserialize<'de> for RouteKey {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        parse_edge(&s).map_err(serde::de::Error::custom)
+    }
 }
 
 /// Maximum accepted frame size (1 MiB) — the per-stream hostname header is tiny.
@@ -639,10 +695,42 @@ mod tests {
     }
 
     #[test]
-    fn tcp_route_key_cannot_collide_with_hostnames() {
-        assert_eq!(tcp_route_key(25), "tcp:25");
-        assert!(!is_valid_hostname(&tcp_route_key(25)));
-        assert!(!is_valid_hostname(&tcp_route_key(65535)));
+    fn edge_grammar_parses_all_forms() {
+        assert_eq!(
+            parse_edge("toolb.example.com").unwrap(),
+            RouteKey { port: 443, hostname: Some("toolb.example.com".into()) }
+        );
+        assert_eq!(
+            parse_edge("toolb.example.com:8443").unwrap(),
+            RouteKey { port: 8443, hostname: Some("toolb.example.com".into()) }
+        );
+        assert_eq!(
+            parse_edge(":25").unwrap(),
+            RouteKey { port: 25, hostname: None }
+        );
+        assert_eq!(
+            parse_edge("  toolb.example.com:443 ").unwrap(),
+            RouteKey { port: 443, hostname: Some("toolb.example.com".into()) }
+        );
+    }
+
+    #[test]
+    fn edge_grammar_errors_are_clear() {
+        for bad in ["", "   ", "host:", ":", ":abc", ":0", "host:0", "host:99999", "a:b:c"] {
+            assert!(parse_edge(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn edge_format_roundtrip() {
+        for s in ["toolb.example.com:8443", ":25", "toolb.example.com:443"] {
+            assert_eq!(format_edge(&parse_edge(s).unwrap()), s);
+        }
+        // Bare host canonicalizes to the explicit port.
+        assert_eq!(
+            format_edge(&parse_edge("toolb.example.com").unwrap()),
+            "toolb.example.com:443"
+        );
     }
 
     #[test]

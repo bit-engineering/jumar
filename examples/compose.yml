@@ -20,15 +20,16 @@ configs:
       token = "change-me-please-use-a-long-random-token"  # must match the server's [[auth]] token
 
       [[routes]]
-      hostname = "app.example.com"
+      edge = "app.example.com:443"                      # route key: host:port (#66)
       backend = "web:80"                                  # the demo web server below
 
-      # Raw TCP route (0.3, optional): visitors reaching the edge's
-      # passthrough listener port 2525 are piped to this backend. The port
-      # must be a passthrough [[listeners]] entry on the server and granted
-      # via the server's [[auth]] allowed_tcp_ports for this token.
-      # [[tcp_routes]]
-      # port = 2525
+      # Raw TCP route (0.3, optional): a port-only edge key (`:port`).
+      # Visitors reaching the edge's passthrough listener port 2525 are
+      # piped to this backend. The port must be a passthrough [[listeners]]
+      # entry on the server and granted via the server's [[auth]]
+      # allowed_tcp_ports for this token.
+      # [[routes]]
+      # edge = ":2525"
       # backend = "web:80"
 
 services:

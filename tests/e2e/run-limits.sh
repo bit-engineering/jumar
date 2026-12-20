@@ -17,7 +17,7 @@ bad()  { FAIL=$((FAIL+1)); echo "FAIL: $1"; }
 # handshake <port> <servername> <token> <client-label> [extra-headers]
 # Prints the first HTTP status line of the control handshake response.
 handshake() {
-    printf 'GET / HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: %s\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v2\r\n%b\r\n' \
+    printf 'GET / HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: %s\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n%b\r\n' \
         "$2" "$3" "$4" "${5:-}" \
     | timeout 5 openssl s_client -connect "127.0.0.1:$1" -servername "$2" -CAfile "$CA" -quiet 2>/dev/null \
     | grep -a -E '^HTTP' | head -1 | tr -d '\r'
@@ -111,7 +111,7 @@ e3=$(handshake $LIM edge-limits.jumar.test wrong-token curl-lim3)
 case "$e1" in *401*) ok "bad token 1 -> 401";; *) bad "bad token 1: $e1";; esac
 case "$e2" in *401*) ok "bad token 2 -> 401";; *) bad "bad token 2: $e2";; esac
 case "$e3" in *429*) ok "bad token 3 over threshold -> 429";; *) bad "bad token 3: $e3";; esac
-e4=$(handshake $LIM edge-limits.jumar.test e2e-secret-a-0123456789abcdef0123456789 curl-lim-good 'X-Jumar-Route: limittest.apps.jumar.test\r\n')
+e4=$(handshake $LIM edge-limits.jumar.test e2e-secret-a-0123456789abcdef0123456789 curl-lim-good 'X-Jumar-Route: limittest.apps.jumar.test:8443\r\n')
 case "$e4" in *101*) ok "valid token unaffected by failure throttle (101)";; *) bad "valid token after failures: $e4";; esac
 
 echo "== assertions: server-ratelimit =="
@@ -159,7 +159,7 @@ curl -s --max-time 20 --cacert "$CA" --resolve "slow.apps.jumar.test:$LIM:127.0.
     -o /tmp/jumar-drain.out "https://slow.apps.jumar.test:$LIM/" &
 drain_pid=$!
 sleep 2 # let the request open its stream on the old connection
-h1=$(handshake $LIM edge-limits.jumar.test e2e-secret-a-0123456789abcdef0123456789 stack-limits 'X-Jumar-Route: slow.apps.jumar.test\r\n')
+h1=$(handshake $LIM edge-limits.jumar.test e2e-secret-a-0123456789abcdef0123456789 stack-limits 'X-Jumar-Route: slow.apps.jumar.test:8443\r\n')
 case "$h1" in *101*) ok "same-label re-registration accepted (101)";; *) bad "re-registration: $h1";; esac
 wait $drain_pid
 [ "$(cat /tmp/jumar-drain.out 2>/dev/null)" = "slow ok" ] \

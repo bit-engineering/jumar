@@ -162,7 +162,7 @@ sleep 2 # let the drip request get mid-flight
 cat >> client-a.toml << 'EOF'
 
 [[routes]]
-hostname = "newroute.jumar.test"
+edge = "newroute.jumar.test:8443"
 backend = "backend-a:3001"
 EOF
 up=0
@@ -192,15 +192,16 @@ hs_ok=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar' | tr -d '\r' | paste -sd' ')
 case "$hs_ok" in *"101"*X-Jumar-Accepted*curltest.apps.jumar.test*) ok "control handshake upgrades (101) and accepts route";; *) bad "good token handshake: $hs_ok";; esac
 
-# A route already owned by another client → conflict.
-hs_conf=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-a-0123456789abcdef0123456789\r\nX-Jumar-Client: curl-conflict\r\nX-Jumar-Route: toolb.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' \
+# A route already owned by another client → conflict. #66: the key is
+# (port, hostname), so the contender must name the exact held key.
+hs_conf=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-a-0123456789abcdef0123456789\r\nX-Jumar-Client: curl-conflict\r\nX-Jumar-Route: toolb.jumar.test:8443\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^X-Jumar-Rejected' | tr -d '\r')
-case "$hs_conf" in *toolb.jumar.test:conflict*) ok "owned route is conflict-protected across clients";; *) bad "conflict test: $hs_conf";; esac
+case "$hs_conf" in *toolb.jumar.test:8443:conflict*) ok "owned route is conflict-protected across clients";; *) bad "conflict test: $hs_conf";; esac
 
 # #58: ownership is (principal, label). Token B (a different principal)
 # using stack-a's label is a DIFFERENT owner: registering a free granted
 # host must not evict stack-a (label-only ownership would have).
-hs_xfree=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-b-0123456789abcdef0123456789\r\nX-Jumar-Client: stack-a\r\nX-Jumar-Route: other.vpn.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v2\r\n\r\n' \
+hs_xfree=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-b-0123456789abcdef0123456789\r\nX-Jumar-Client: stack-a\r\nX-Jumar-Route: other.vpn.jumar.test:8443\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar' | tr -d '\r' | paste -sd' ')
 case "$hs_xfree" in *"101"*X-Jumar-Accepted*other.vpn.jumar.test*) ok "cross-principal same-label registration of a free host accepted (#58)";; *) bad "cross-principal free registration: $hs_xfree";; esac
 [ "$(body toolb.jumar.test)" = "hello from backend-a" ] \
@@ -209,9 +210,9 @@ case "$hs_xfree" in *"101"*X-Jumar-Accepted*other.vpn.jumar.test*) ok "cross-pri
 
 # ... and registering the victim's own host (granted to B for this test)
 # must conflict instead of evicting.
-hs_xconf=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-b-0123456789abcdef0123456789\r\nX-Jumar-Client: stack-a\r\nX-Jumar-Route: toolb.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v2\r\n\r\n' \
+hs_xconf=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-b-0123456789abcdef0123456789\r\nX-Jumar-Client: stack-a\r\nX-Jumar-Route: toolb.jumar.test:8443\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
-case "$hs_xconf" in *"403"*toolb.jumar.test:conflict*) ok "cross-principal same-label registration of an owned host conflicts (#58)";; *) bad "cross-principal conflict: $hs_xconf";; esac
+case "$hs_xconf" in *"403"*toolb.jumar.test:8443:conflict*) ok "cross-principal same-label registration of an owned host conflicts (#58)";; *) bad "cross-principal conflict: $hs_xconf";; esac
 [ "$(body toolb.jumar.test)" = "hello from backend-a" ] \
     && ok "victim routes survive cross-principal conflict (#58)" \
     || bad "victim evicted by cross-principal conflict!"
@@ -219,18 +220,20 @@ case "$hs_xconf" in *"403"*toolb.jumar.test:conflict*) ok "cross-principal same-
 # All routes rejected → 403, no upgrade.
 hs_403=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-a-0123456789abcdef0123456789\r\nX-Jumar-Client: curl-403\r\nX-Jumar-Route: evil.vpn.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
-case "$hs_403" in *"403"*evil.vpn.jumar.test:not_authorized*) ok "all-rejected route set gets 403, no upgrade";; *) bad "403 test: $hs_403";; esac
+case "$hs_403" in *"403"*evil.vpn.jumar.test:443:not_authorized*) ok "all-rejected route set gets 403, no upgrade";; *) bad "403 test: $hs_403";; esac
 
-# Reserved control hostname cannot be registered even when granted.
-hs_res=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-c-0123456789abcdef0123456789\r\nX-Jumar-Client: curl-res\r\nX-Jumar-Route: edge.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' \
+# Reserved control address cannot be registered even when granted. #66:
+# the control route is the (port, hostname) key, so the attempt must name
+# the exact control key.
+hs_res=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-c-0123456789abcdef0123456789\r\nX-Jumar-Client: curl-res\r\nX-Jumar-Route: edge.jumar.test:8443\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^X-Jumar-Rejected' | tr -d '\r')
-case "$hs_res" in *edge.jumar.test:conflict*) ok "control hostname is conflict-protected";; *) bad "control host registration: $hs_res";; esac
+case "$hs_res" in *edge.jumar.test:8443:conflict*) ok "control address is conflict-protected";; *) bad "control host registration: $hs_res";; esac
 
-# Hijack attempt: any label trying to register the control host gets a
+# Hijack attempt: any label trying to register the control key gets a
 # conflict (internal owner is None, never equal to an external Some(label)).
-hs_hijack=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-c-0123456789abcdef0123456789\r\nX-Jumar-Client: __control__\r\nX-Jumar-Route: edge.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' \
+hs_hijack=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-c-0123456789abcdef0123456789\r\nX-Jumar-Client: __control__\r\nX-Jumar-Route: edge.jumar.test:8443\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
-case "$hs_hijack" in *"403"*edge.jumar.test:conflict*) ok "control host hijack via label gets 403 conflict";; *) bad "hijack attempt: $hs_hijack";; esac
+case "$hs_hijack" in *"403"*edge.jumar.test:8443:conflict*) ok "control host hijack via label gets 403 conflict";; *) bad "hijack attempt: $hs_hijack";; esac
 
 # Missing X-Jumar-Client label → 400, no upgrade.
 hs_nolabel=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer e2e-secret-a-0123456789abcdef0123456789\r\nX-Jumar-Route: toolb.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' \
@@ -319,67 +322,78 @@ hs_v99=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Beare
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP' | head -1 | tr -d '\r')
 case "$hs_v99" in *"400"*) ok "unknown protocol version gets 400";; *) bad "unknown version: $hs_v99";; esac
 
-# #61: v3 wire protocol — raw-TCP route registration via raw handshakes.
-# These use dedicated passthrough ports (2531-2533, granted to token A)
-# so they cannot collide with the real client-a's routes (2525-2527).
+# #61/#66: v3 wire protocol — port-only route registration via raw
+# handshakes. These use dedicated passthrough ports (2531-2533, granted to
+# token A) so they cannot collide with the real client-a's routes
+# (2525-2527). #66: port-only routes go out as `X-Jumar-Route: :port`.
 TK_A=e2e-secret-a-0123456789abcdef0123456789
 
-# v3 + TCP route -> 101, version echoed, route accepted as tcp:<port>.
-hs_v3tcp=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v3tcp\r\nX-Jumar-TCP-Route: 2531\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+# v3 + port-only route -> 101, version echoed, route accepted as :port.
+hs_v3tcp=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v3tcp\r\nX-Jumar-Route: :2531\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^Upgrade|^X-Jumar' | tr -d '\r' | paste -sd' ')
-case "$hs_v3tcp" in *"101"*"jumar-control-v3"*"tcp:2531"*) ok "v3 handshake registers TCP route tcp:2531 (#61)";; *) bad "v3 TCP handshake: $hs_v3tcp";; esac
+case "$hs_v3tcp" in *"101"*"jumar-control-v3"*":2531"*) ok "v3 handshake registers port-only route :2531 (#61/#66)";; *) bad "v3 TCP handshake: $hs_v3tcp";; esac
 
-# v3 + hostname route still works (v3 is a superset of v2).
+# v3 + hostname route still works (v3 is a superset of v2); a bare
+# hostname maps to port 443 (#66 default).
 hs_v3host=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v3host\r\nX-Jumar-Route: v3test.apps.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Accepted' | tr -d '\r' | paste -sd' ')
-case "$hs_v3host" in *"101"*"v3test.apps.jumar.test"*) ok "v3 handshake registers hostname route (#61)";; *) bad "v3 hostname handshake: $hs_v3host";; esac
+case "$hs_v3host" in *"101"*"v3test.apps.jumar.test:443"*) ok "v3 handshake registers hostname route, bare host defaults to :443 (#66)";; *) bad "v3 hostname handshake: $hs_v3host";; esac
 
-# TCP routes on pre-v3 connections -> 400 with a clear error.
-hs_v2tcp=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v2tcp\r\nX-Jumar-TCP-Route: 2531\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v2\r\n\r\n' "$TK_A" \
-    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Error' | tr -d '\r' | paste -sd' ')
-case "$hs_v2tcp" in *"400"*"jumar-control-v3"*) ok "TCP route on v2 connection rejected with clear error (#61)";; *) bad "v2 TCP handshake: $hs_v2tcp";; esac
-
-hs_v1tcp=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v1tcp\r\nX-Jumar-TCP-Route: 2531\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' "$TK_A" \
-    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Error' | tr -d '\r' | paste -sd' ')
-case "$hs_v1tcp" in *"400"*"jumar-control-v3"*) ok "TCP route on v1 connection rejected with clear error (#61)";; *) bad "v1 TCP handshake: $hs_v1tcp";; esac
-
-# Invalid port -> 403, raw request echoed in X-Jumar-Rejected.
-hs_v3badport=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v3badport\r\nX-Jumar-TCP-Route: abc\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+# Port-only routes on pre-v3 connections -> 403 with a clear per-route
+# reason (pre-v3 frames cannot represent them, #66).
+hs_v2tcp=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v2tcp\r\nX-Jumar-Route: :2531\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v2\r\n\r\n' "$TK_A" \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
-case "$hs_v3badport" in *"403"*"abc:invalid_port"*) ok "invalid TCP port rejected (#61)";; *) bad "v3 bad port: $hs_v3badport";; esac
+case "$hs_v2tcp" in *"403"*":2531:requires_v3"*) ok "port-only route on v2 connection rejected with clear reason (#66)";; *) bad "v2 TCP handshake: $hs_v2tcp";; esac
 
-# TCP port conflict across owners: the holder keeps its connection open in
+hs_v1tcp=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v1tcp\r\nX-Jumar-Route: :2531\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v1\r\n\r\n' "$TK_A" \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
+case "$hs_v1tcp" in *"403"*":2531:requires_v3"*) ok "port-only route on v1 connection rejected with clear reason (#66)";; *) bad "v1 TCP handshake: $hs_v1tcp";; esac
+
+# Malformed route header -> 403, raw request echoed in X-Jumar-Rejected.
+hs_v3badport=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-v3badport\r\nX-Jumar-Route: :abc\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
+case "$hs_v3badport" in *"403"*":abc:invalid_route"*) ok "malformed route header rejected (#66)";; *) bad "v3 bad port: $hs_v3badport";; esac
+
+# Port conflict across owners: the holder keeps its connection open in
 # the background so the route stays registered during the contender
 # handshake (same principal, different label -> different owner).
-(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-hold\r\nX-Jumar-TCP-Route: 2532\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A"; sleep 8) \
+(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-hold\r\nX-Jumar-Route: :2532\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A"; sleep 8) \
     | timeout 12 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet >/dev/null 2>&1 &
 holder=$!
 sleep 1
-hs_tcpconf=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-other\r\nX-Jumar-TCP-Route: 2532\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+hs_tcpconf=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-other\r\nX-Jumar-Route: :2532\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
-case "$hs_tcpconf" in *"403"*"tcp:2532:conflict"*) ok "TCP port conflict across owners rejected (#61)";; *) bad "TCP conflict: $hs_tcpconf";; esac
+case "$hs_tcpconf" in *"403"*":2532:conflict"*) ok "port-only route conflict across owners rejected (#61/#66)";; *) bad "TCP conflict: $hs_tcpconf";; esac
 kill $holder 2>/dev/null; wait $holder 2>/dev/null || true
 
-# Last-one-wins applies to TCP routes too: the same owner reconnecting
-# replaces its registration (evicts the holder's connection).
-(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-evict\r\nX-Jumar-TCP-Route: 2533\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A"; sleep 8) \
+# Last-one-wins applies to port-only routes too: the same owner
+# reconnecting replaces its registration (evicts the holder's connection).
+(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-evict\r\nX-Jumar-Route: :2533\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A"; sleep 8) \
     | timeout 12 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet >/dev/null 2>&1 &
 holder2=$!
 sleep 1
-hs_tcpevict=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-evict\r\nX-Jumar-TCP-Route: 2533\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+hs_tcpevict=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: tcp-evict\r\nX-Jumar-Route: :2533\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Accepted' | tr -d '\r' | paste -sd' ')
-case "$hs_tcpevict" in *"101"*"tcp:2533"*) ok "same-owner TCP re-registration evicts, last wins (#61)";; *) bad "TCP eviction: $hs_tcpevict";; esac
+case "$hs_tcpevict" in *"101"*":2533"*) ok "same-owner port-only re-registration evicts, last wins (#61/#66)";; *) bad "TCP eviction: $hs_tcpevict";; esac
 kill $holder2 2>/dev/null; wait $holder2 2>/dev/null || true
 
-# #62: listener table — a second https-mode port routes transparently.
+# #66: routes are keyed by (port, hostname) — the same hostname must be
+# registered on each port explicitly; there is no cross-port transparency.
+# client-a registers toolb on 8443, 8444 and 4465 (client-a.toml).
 body2=$(curl -s --cacert "$CA" --resolve "toolb.jumar.test:18444:127.0.0.1" "https://toolb.jumar.test:18444/")
 [ "$body2" = "hello from backend-a" ] \
-    && ok "second https-mode port routes transparently (#62)" \
+    && ok "same hostname explicitly registered on a second https port routes there (#66)" \
     || bad "second https port: $body2"
 
-# #62: sni-mode listener — TLS terminated at the edge, routed by SNI name
-# through the same hostname table. The existing v2 client dials its backend
-# by hostname, so this works without any client change.
+# ... while a hostname registered only on :8443 does NOT answer on :8444.
+wiki2=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$CA" --resolve "wiki.apps.jumar.test:18444:127.0.0.1" "https://wiki.apps.jumar.test:18444/")
+[ "$wiki2" = "404" ] \
+    && ok "hostname registered only on :8443 does not route on :8444 (no transparency) (#66)" \
+    || bad "cross-port transparency still present: $wiki2"
+
+# #62/#66: sni-mode listener — TLS terminated at the edge, routed by SNI
+# name under the (port, hostname) key. client-a registers toolb on the
+# sni port explicitly (client-a.toml).
 sni_body=$(printf 'GET / HTTP/1.0\r\nHost: toolb.jumar.test\r\n\r\n' \
     | timeout 5 openssl s_client -connect 127.0.0.1:14465 -servername toolb.jumar.test -CAfile "$CA" -quiet 2>/dev/null)
 case "$sni_body" in *"hello from backend-a"*) ok "sni-mode port routes by SNI name (#62)";; *) bad "sni routing: $sni_body";; esac
@@ -399,25 +413,37 @@ sni_control=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: 
     && ok "control channel not served on sni-mode ports (#62)" \
     || bad "sni control: $sni_control"
 
-# #62: TCP route on an https-mode port -> 403 naming the configured mode.
-hs_modemismatch=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-mode\r\nX-Jumar-TCP-Route: 8443\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+# #66: port-only route on an https-mode port -> 403 naming the configured
+# mode (a port-only key could never match there).
+hs_modemismatch=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-mode\r\nX-Jumar-Route: :8443\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
-case "$hs_modemismatch" in *"403"*"tcp:8443:mode_https"*) ok "TCP route on https-mode port rejected with mode (#62)";; *) bad "mode mismatch: $hs_modemismatch";; esac
+case "$hs_modemismatch" in *"403"*":8443:mode_https"*) ok "port-only route on https-mode port rejected with mode (#66)";; *) bad "mode mismatch: $hs_modemismatch";; esac
 
-# #62: TCP route on an unconfigured port -> 403 no_listener.
-hs_nolistener=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-nolistener\r\nX-Jumar-TCP-Route: 9999\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+# #66: hostname route on a passthrough port -> 403 mode_passthrough (no
+# hostname is ever extracted there, so the key could never match).
+hs_hostonpassthrough=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-hp\r\nX-Jumar-Route: x.apps.jumar.test:2531\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
-case "$hs_nolistener" in *"403"*"tcp:9999:no_listener"*) ok "TCP route on unconfigured port rejected (#62)";; *) bad "no listener: $hs_nolistener";; esac
+case "$hs_hostonpassthrough" in *"403"*"x.apps.jumar.test:2531:mode_passthrough"*) ok "hostname route on passthrough port rejected with mode (#66)";; *) bad "host-on-passthrough: $hs_hostonpassthrough";; esac
 
-# #62: TCP route without a port grant -> 403 not_authorized (token C has
-# no allowed_tcp_ports).
+# #66: port-only route on an sni-mode port -> 403 mode_sni.
+hs_portonsni=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-ps\r\nX-Jumar-Route: :4465\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
+case "$hs_portonsni" in *"403"*":4465:mode_sni"*) ok "port-only route on sni-mode port rejected with mode (#66)";; *) bad "port-on-sni: $hs_portonsni";; esac
+
+# #62/#66: route on an unconfigured port -> 403 no_listener.
+hs_nolistener=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-nolistener\r\nX-Jumar-Route: :9999\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
+case "$hs_nolistener" in *"403"*":9999:no_listener"*) ok "route on unconfigured port rejected (#62/#66)";; *) bad "no listener: $hs_nolistener";; esac
+
+# #62/#66: port-only route without a port grant -> 403 not_authorized
+# (token C has no allowed_tcp_ports).
 TK_C=e2e-secret-c-0123456789abcdef0123456789
-hs_noauthz=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-noauthz\r\nX-Jumar-TCP-Route: 2525\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_C" \
+hs_noauthz=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-noauthz\r\nX-Jumar-Route: :2525\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_C" \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
-case "$hs_noauthz" in *"403"*"tcp:2525:not_authorized"*) ok "TCP route without port grant rejected (#62)";; *) bad "no authz: $hs_noauthz";; esac
+case "$hs_noauthz" in *"403"*":2525:not_authorized"*) ok "port-only route without port grant rejected (#62/#66)";; *) bad "no authz: $hs_noauthz";; esac
 
 # #63: client v3 — passthrough data plane. client-a now offers
-# jumar-control-v3 and registers its [[tcp_routes]] (ports 2525-2527,
+# jumar-control-v3 and registers its port-only routes (ports 2525-2527,
 # published as 12525-12527).
 tcp_up=0
 i=0

@@ -4,17 +4,17 @@
 
 use std::time::Duration;
 
-use jumar_common::{normalize_hostname, RouteConfig, TcpRouteConfig, CONTROL_PROTOCOL_V3};
+use jumar_common::{format_edge, RouteConfig, CONTROL_PROTOCOL_V3};
 
 /// Build the control handshake request: HTTP/1.1 Upgrade with Bearer auth,
-/// the client label, and one X-Jumar-Route / X-Jumar-TCP-Route header per
-/// route (hostnames normalized). Pure; unit-tested.
+/// the client label, and one X-Jumar-Route header per route in canonical
+/// `host:port` / `:port` form (#66, hostnames normalized). Pure;
+/// unit-tested.
 pub fn build_handshake_request(
     host: &str,
     token: &str,
     client_id: &str,
     routes: &[RouteConfig],
-    tcp_routes: &[TcpRouteConfig],
 ) -> String {
     let mut request = format!(
         "GET / HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jumar-Client: {client_id}\r\nConnection: Upgrade\r\nUpgrade: {CONTROL_PROTOCOL_V3}\r\n"
@@ -22,11 +22,8 @@ pub fn build_handshake_request(
     for r in routes {
         request.push_str(&format!(
             "X-Jumar-Route: {}\r\n",
-            normalize_hostname(&r.hostname)
+            format_edge(&r.edge.normalized())
         ));
-    }
-    for r in tcp_routes {
-        request.push_str(&format!("X-Jumar-TCP-Route: {}\r\n", r.port));
     }
     request.push_str("\r\n");
     request
@@ -105,9 +102,9 @@ pub fn parse_handshake_response(buf: &[u8]) -> Result<HandshakeOutcome, String> 
 mod tests {
     use super::*;
 
-    fn route(hostname: &str) -> RouteConfig {
+    fn route(edge: &str) -> RouteConfig {
         RouteConfig {
-            hostname: hostname.to_string(),
+            edge: jumar_common::parse_edge(edge).unwrap(),
             backend: "127.0.0.1:3000".to_string(),
             proxy_protocol: jumar_common::ProxyMode::Off,
         }
@@ -115,41 +112,38 @@ mod tests {
 
     #[test]
     fn handshake_request_has_auth_label_routes_and_terminator() {
-        let tcp = TcpRouteConfig {
-            port: 25,
-            backend: "127.0.0.1:2525".to_string(),
-            proxy_protocol: jumar_common::ProxyMode::Off,
-        };
         let req = build_handshake_request(
             "edge.example.com",
             "secret-token",
             "stack-a",
-            &[route("App.Example.COM"), route("toolb.example.com")],
-            &[tcp],
+            &[
+                route("App.Example.COM"),
+                route("toolb.example.com:8443"),
+                route(":25"),
+            ],
         );
         assert!(req.starts_with("GET / HTTP/1.1\r\nHost: edge.example.com\r\n"));
         assert!(req.contains("Authorization: Bearer secret-token\r\n"));
         assert!(req.contains("X-Jumar-Client: stack-a\r\n"));
         assert!(req.contains("Upgrade: jumar-control-v3\r\n"));
-        // Route hostnames are normalized.
-        assert!(req.contains("X-Jumar-Route: app.example.com\r\n"));
-        assert!(req.contains("X-Jumar-Route: toolb.example.com\r\n"));
-        assert_eq!(req.matches("X-Jumar-Route:").count(), 2);
-        // #63: TCP routes go out as X-Jumar-TCP-Route headers.
-        assert!(req.contains("X-Jumar-TCP-Route: 25\r\n"));
-        assert_eq!(req.matches("X-Jumar-TCP-Route:").count(), 1);
+        // #66: one header per route, canonical host:port / :port form,
+        // hostnames normalized.
+        assert!(req.contains("X-Jumar-Route: app.example.com:443\r\n"));
+        assert!(req.contains("X-Jumar-Route: toolb.example.com:8443\r\n"));
+        assert!(req.contains("X-Jumar-Route: :25\r\n"));
+        assert_eq!(req.matches("X-Jumar-Route:").count(), 3);
         assert!(req.ends_with("\r\n\r\n"));
     }
 
     #[test]
     fn handshake_response_101_v3_with_route_results() {
         let buf = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: {CONTROL_PROTOCOL_V3}\r\nConnection: Upgrade\r\nX-Jumar-Accepted: a.example.com, tcp:25\r\nX-Jumar-Rejected: b.example.com:conflict\r\n\r\n"
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: {CONTROL_PROTOCOL_V3}\r\nConnection: Upgrade\r\nX-Jumar-Accepted: a.example.com:443, :25\r\nX-Jumar-Rejected: b.example.com:443:conflict\r\n\r\n"
         );
         match parse_handshake_response(buf.as_bytes()).unwrap() {
             HandshakeOutcome::Upgraded { accepted, rejected } => {
-                assert_eq!(accepted.as_deref(), Some("a.example.com, tcp:25"));
-                assert_eq!(rejected.as_deref(), Some("b.example.com:conflict"));
+                assert_eq!(accepted.as_deref(), Some("a.example.com:443, :25"));
+                assert_eq!(rejected.as_deref(), Some("b.example.com:443:conflict"));
             }
             _ => panic!("expected Upgraded"),
         }

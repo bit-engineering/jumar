@@ -3,25 +3,25 @@
 ## Components
 
 **jumar server (edge)** — runs on a host with a public IP (or inside a VPN):
-- Listens on the ports declared in the config's `[[listeners]]` table — one entry per port, each with a fixed mode (#62): `https` (TLS + Host-header routing), `sni` (TLS + SNI routing), `passthrough` (raw TCP, port-based routing). Multiple https ports are transparent.
+- Listens on the ports declared in the config's `[[listeners]]` table — one entry per port, each with a fixed mode (#62): `https` (TLS + Host-header routing), `sni` (TLS + SNI routing), `passthrough` (raw TCP, port-based routing). Routes are per-port since #66 — a hostname must be registered on each port explicitly.
 - Terminates TLS on https/sni listeners using one or more wildcard certificates, selected by SNI — each is a PEM file pair renewed by an external ACME client (acme.sh, lego, certbot, ...); jumar reloads renewed files automatically via a file watcher (#55). Native ACME was removed in 0.3 (#56).
-- Keeps an in-memory routing table: hostname → destination, plus raw-TCP routes under synthetic `tcp:<port>` keys (#61). The reserved `control_hostname` is pre-seeded with an internal destination for the control channel; all other entries point at clients
-- Control channel lives on https-mode listeners via HTTP Upgrade (Bearer token + route headers) — no separate control port
+- Keeps an in-memory routing table keyed by **(edge port, optional hostname)** (#66) — exact lookup, no cross-port transparency; the same hostname on two ports is two independent routes. The reserved `control` address is pre-seeded under its (port, hostname) key with an internal destination for the control channel; all other entries point at clients
+- Control channel lives on its configured https-mode listener via HTTP Upgrade (Bearer token + route headers) — no separate control port
 - Authorizes each registration against the `[[auth]]` rules' `allowed_hostnames` grants (exact host or single-level wildcard) and `allowed_tcp_ports` grants (strict allowlist: configured passthrough listener ports only, #62)
-- Forwards incoming requests to the client that registered the route — by Host header (https), SNI name (sni), or port (passthrough)
+- Forwards incoming requests to the client that registered the route — by (port, Host header) on https, (port, SNI name) on sni, or (port, none) on passthrough
 
 **jumar client (agent)** — runs once per Docker stack (or per host):
 - Dials out to the server's https listener (no inbound ports required)
-- Authenticates with its bearer token and declares the hostnames (`[[routes]]`) and raw-TCP ports (`[[tcp_routes]]`, #63) it serves; the route → local backend mapping stays in the client's own config
+- Authenticates with its bearer token and declares the routes it serves from one unified `[[routes]]` list (#66) — `edge` (the route key: `host:port` or `:port`) + `backend`; the route → local backend mapping stays in the client's own config
 - Forwards tunneled streams to local containers, optionally prepending a PROXY protocol header with the real visitor IP (#52/#63)
 
 ## Request flow
 
 1. Client connects to the server's https listener with TLS and performs the control handshake (Upgrade + Bearer + `X-Jumar-Route` headers)
-2. Client registers the hostnames it serves (e.g. `toolb.example.com`); the mapping to its local backend (`127.0.0.1:3000`) stays on the client
+2. Client registers the route keys it serves (e.g. `toolb.example.com:443`); the mapping to its local backend (`127.0.0.1:3000`) stays on the client
 3. Incoming request to an https listener → server terminates TLS, reads the Host header (sni listeners route by SNI name instead; passthrough listeners by port)
-4. Server looks up the routing table and forwards the request over the client's yamux connection
-5. Client forwards to the local backend
+4. Server looks up the (port, hostname) key in the routing table and forwards the request over the client's yamux connection
+5. Client resolves the same key in its own route list and forwards to the local backend
 
 ## Deployment contexts
 

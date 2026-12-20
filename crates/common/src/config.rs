@@ -36,27 +36,27 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
     if config.token.is_empty() {
         return Err("auth token must not be empty".to_string());
     }
-    if config.routes.is_empty() && config.tcp_routes.is_empty() {
-        return Err("at least one [[routes]] or [[tcp_routes]] entry is required".to_string());
+    if config.routes.is_empty() {
+        return Err("at least one [[routes]] entry is required".to_string());
     }
     if config.backend_connect_timeout_secs == 0 {
         return Err("backend_connect_timeout_secs must be > 0".to_string());
     }
+    // #66: unified routes — hostname (if present) must be valid, route
+    // keys must be unique, backends must parse. (Server-side listener and
+    // grant checks happen at registration.)
+    let mut keys = std::collections::HashSet::new();
     for r in &config.routes {
-        if !is_valid_hostname(&r.hostname) {
-            return Err(format!("invalid route hostname {:?}", r.hostname));
+        if let Some(host) = &r.edge.hostname {
+            if !is_valid_hostname(host) {
+                return Err(format!("invalid route hostname {host:?}"));
+            }
         }
-        validate_backend(&r.backend)?;
-    }
-    // #63: raw-TCP routes — port must be valid and unique, backend must
-    // parse. (Server-side allowlist checks happen at registration.)
-    let mut tcp_ports = std::collections::HashSet::new();
-    for r in &config.tcp_routes {
-        if r.port == 0 {
-            return Err("tcp route port must be between 1 and 65535".to_string());
-        }
-        if !tcp_ports.insert(r.port) {
-            return Err(format!("duplicate tcp route port {}", r.port));
+        if !keys.insert(r.edge.clone()) {
+            return Err(format!(
+                "duplicate route edge {:?}",
+                crate::format_edge(&r.edge)
+            ));
         }
         validate_backend(&r.backend)?;
     }
@@ -77,11 +77,10 @@ mod tests {
             backend_connect_timeout_secs: 10,
             log: crate::logging::LogConfig::default(),
             routes: vec![RouteConfig {
-                hostname: "app.example.com".to_string(),
+                edge: crate::parse_edge("app.example.com").unwrap(),
                 backend: "127.0.0.1:3000".to_string(),
                 proxy_protocol: crate::ProxyMode::Off,
             }],
-            tcp_routes: vec![],
         }
     }
 
@@ -152,7 +151,7 @@ client_id = "stack-a"
 token = "0123456789abcdef0123456789abcdef"
 
 [[routes]]
-hostname = "app.example.com"
+edge = "app.example.com"
 backend = "127.0.0.1:3000"
 "#;
         let c: ClientConfig = toml::from_str(toml).unwrap();
@@ -169,7 +168,7 @@ client_id = "stack-a"
 token = "0123456789abcdef0123456789abcdef"
 
 [[routes]]
-hostname = "app.example.com"
+edge = "app.example.com"
 backend = "127.0.0.1:3000"
 "#;
         let c: ClientConfig = toml::from_str(base).unwrap();
@@ -197,7 +196,7 @@ client_id = "stack-a"
 token = "0123456789abcdef0123456789abcdef"
 
 [[routes]]
-hostname = "app.example.com"
+edge = "app.example.com"
 backend = "127.0.0.1:3000"
 {toml_field}
 "#
@@ -235,7 +234,9 @@ backend = "127.0.0.1:3000"
     #[test]
     fn rejects_invalid_route_hostname() {
         let mut c = valid();
-        c.routes[0].hostname = "bad host!".to_string();
+        // Syntactically parseable, but not a valid hostname — validation
+        // catches it, not the grammar parser.
+        c.routes[0].edge = crate::parse_edge("bad host!").unwrap();
         assert!(validate_client_config(&c).unwrap_err().contains("hostname"));
     }
 
@@ -259,12 +260,12 @@ backend = "127.0.0.1:3000"
     }
 
     #[test]
-    fn accepts_tcp_only_config() {
-        // #63: a client may serve only raw-TCP routes.
+    fn accepts_port_only_routes() {
+        // #66: a client may serve only port-only (passthrough) routes.
         let mut c = valid();
         c.routes.clear();
-        c.tcp_routes.push(crate::TcpRouteConfig {
-            port: 25,
+        c.routes.push(RouteConfig {
+            edge: crate::parse_edge(":25").unwrap(),
             backend: "127.0.0.1:2525".to_string(),
             proxy_protocol: crate::ProxyMode::V2,
         });
@@ -272,36 +273,50 @@ backend = "127.0.0.1:3000"
     }
 
     #[test]
-    fn rejects_bad_tcp_routes() {
-        // Port zero.
+    fn rejects_duplicate_route_keys() {
+        // Same key written two ways: bare host and explicit :443.
         let mut c = valid();
-        c.tcp_routes.push(crate::TcpRouteConfig {
-            port: 0,
-            backend: "127.0.0.1:25".to_string(),
+        c.routes.push(RouteConfig {
+            edge: crate::parse_edge("app.example.com:443").unwrap(),
+            backend: "127.0.0.1:3001".to_string(),
             proxy_protocol: crate::ProxyMode::Off,
         });
         assert!(validate_client_config(&c)
             .unwrap_err()
-            .contains("between 1 and 65535"));
-        // Duplicate port.
+            .contains("duplicate route edge"));
+        // Duplicate port-only key.
         let mut c = valid();
         for backend in ["127.0.0.1:25", "127.0.0.1:26"] {
-            c.tcp_routes.push(crate::TcpRouteConfig {
-                port: 25,
+            c.routes.push(RouteConfig {
+                edge: crate::parse_edge(":25").unwrap(),
                 backend: backend.to_string(),
                 proxy_protocol: crate::ProxyMode::Off,
             });
         }
         assert!(validate_client_config(&c)
             .unwrap_err()
-            .contains("duplicate tcp route port"));
-        // Unparseable backend.
-        let mut c = valid();
-        c.tcp_routes.push(crate::TcpRouteConfig {
-            port: 25,
-            backend: "no-port".to_string(),
-            proxy_protocol: crate::ProxyMode::Off,
-        });
-        assert!(validate_client_config(&c).is_err());
+            .contains("duplicate route edge"));
+    }
+
+    #[test]
+    fn malformed_edge_fails_at_deserialize() {
+        // #66: grammar errors fail the config load with a clear message.
+        for bad in ["host:", ":", ":abc", "host:0"] {
+            let toml = format!(
+                r#"
+server_addr = "jumar.example.com"
+client_id = "stack-a"
+token = "0123456789abcdef0123456789abcdef"
+
+[[routes]]
+edge = "{bad}"
+backend = "127.0.0.1:3000"
+"#
+            );
+            assert!(
+                toml::from_str::<ClientConfig>(&toml).is_err(),
+                "edge {bad:?} must fail deserialization"
+            );
+        }
     }
 }

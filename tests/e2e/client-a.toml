@@ -1,70 +1,92 @@
-# e2e fixture — stack-a serves toolb + a wildcard apps host, and tries one
-# host outside its auth rule (must be rejected in the 101 response).
+# e2e fixture — stack-a serves toolb (on three ports, #66) + a wildcard
+# apps host, and tries one host outside its auth rule (must be rejected in
+# the 101 response).
 server_addr = "edge.jumar.test:8443"
 client_id = "stack-a"
 token = "e2e-secret-a-0123456789abcdef0123456789"
 ca_cert = "certs/ca.pem"
 
+# #66: one unified [[routes]] list; `edge` is the route key in
+# `host:port` / `:port` form. The same hostname on different ports maps
+# to independent routes.
 [[routes]]
-hostname = "toolb.jumar.test"
+edge = "toolb.jumar.test:8443"
+backend = "backend-a:3001"
+
+# #66: the same hostname explicitly registered on the second https port
+# (asserted via 18444 in run.sh) and on the sni-mode port (14465).
+[[routes]]
+edge = "toolb.jumar.test:8444"
 backend = "backend-a:3001"
 
 [[routes]]
-hostname = "wiki.apps.jumar.test"
+edge = "toolb.jumar.test:4465"
 backend = "backend-a:3001"
 
 [[routes]]
-hostname = "evil.vpn.jumar.test"
+edge = "wiki.apps.jumar.test:8443"
+backend = "backend-a:3001"
+
+[[routes]]
+edge = "evil.vpn.jumar.test:8443"
 backend = "backend-a:3001"
 
 # PROXY protocol opt-in: the client prepends a PROXY v1 line carrying the
 # visitor address (from the v2 stream frame) before piping. Caddy terminates
 # it and sets X-Forwarded-For — asserted by run.sh incl. an XFF-spoof case.
 [[routes]]
-hostname = "proxied.jumar.test"
+edge = "proxied.jumar.test:8443"
 backend = "caddy:3003"
 proxy_protocol = true
 
 # #22 idle-timeout test: backend accepts but never sends a byte.
 [[routes]]
-hostname = "silent.jumar.test"
+edge = "silent.jumar.test:8443"
 backend = "backend-silent:3005"
 
 # #52 PROXY v2 / v2-ssl: binary header to a parsing backend. The v1 route
 # above keeps the legacy `proxy_protocol = true` form on purpose — it is
 # the backward-compatibility regression test.
 [[routes]]
-hostname = "proxied2.jumar.test"
+edge = "proxied2.jumar.test:8443"
 backend = "backend-proxyv2:3006"
 proxy_protocol = "v2"
 
 [[routes]]
-hostname = "proxied2ssl.jumar.test"
+edge = "proxied2ssl.jumar.test:8443"
+backend = "backend-proxyv2:3006"
+proxy_protocol = "v2-ssl"
+
+# #63: the same v2-ssl route on the sni-mode port — the SSL flag follows
+# the frame's tls_terminated (asserted via 14465 in run.sh).
+[[routes]]
+edge = "proxied2ssl.jumar.test:4465"
 backend = "backend-proxyv2:3006"
 proxy_protocol = "v2-ssl"
 
 # #6 live-reload test: drip-feed backend; the reload phase adds
 # newroute.jumar.test to this file at runtime (mounted rw).
 [[routes]]
-hostname = "drip.jumar.test"
+edge = "drip.jumar.test:8443"
 backend = "backend-drip:3007"
 
-# #63 raw-TCP routes (protocol v3): edge port -> local backend. The server
-# grants token A the passthrough listener ports 2525-2527 (server.toml).
-[[tcp_routes]]
-port = 2525
+# #63 raw-TCP routes (protocol v3): port-only edge keys (`:port`) map to
+# local backends. The server grants token A the passthrough listener ports
+# 2525-2527 (server.toml).
+[[routes]]
+edge = ":2525"
 backend = "backend-tcp:3008"
 
 # PROXY v1 over passthrough: the echo backend returns the prepended line,
 # so the visitor sees it (asserted in run.sh).
-[[tcp_routes]]
-port = 2526
+[[routes]]
+edge = ":2526"
 backend = "backend-tcp:3008"
 proxy_protocol = "v1"
 
 # v2-ssl over passthrough must NOT set the SSL flag (TLS is end-to-end;
 # the parsing backend reports ssl=0) — asserted in run.sh.
-[[tcp_routes]]
-port = 2527
+[[routes]]
+edge = ":2527"
 backend = "backend-proxyv2:3006"
 proxy_protocol = "v2-ssl"

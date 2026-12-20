@@ -5,8 +5,8 @@ are accepted design decisions (so they are not re-reported as findings).
 
 ## Assets
 
-- **Bearer tokens** in the server config — grant hostname registration.
-- **The routing table** — which client serves which hostname.
+- **Bearer tokens** in the server config — grant route registration.
+- **The routing table** — which client serves which (port, hostname) key (#66).
 - **Visitor traffic** — piped raw between visitors and client backends.
 - **Certificate private keys** on the server (PEM files, reloaded by the file watcher #55).
 
@@ -24,8 +24,9 @@ are accepted design decisions (so they are not re-reported as findings).
 - TLS everywhere (edge terminates wildcard certs; clients verify the
   server against webpki roots plus an optional private CA).
 - Tokens compared in constant time; never logged.
-- The control hostname is owned internally (`None`) and can never be
-  claimed, conflict-matched or cleaned up by an external label.
+- The control route is owned internally (`None`) under its (port,
+  hostname) key (#66) and can never be claimed, conflict-matched or
+  cleaned up by an external label.
 - Visitor addresses in the v2 `StreamHello` frame are observed by the
   server — visitors cannot spoof them; the PROXY line carries them to
   the stack, where the reverse proxy must overwrite (not append) any

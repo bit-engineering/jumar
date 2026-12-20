@@ -97,7 +97,7 @@ client_id = "stack-a"
 token = "0123456789abcdef0123456789abcdef"
 
 [[routes]]
-hostname = "app.example.com"
+edge = "app.example.com"
 backend = "127.0.0.1:3000"
 "#;
 

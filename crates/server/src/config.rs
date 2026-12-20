@@ -59,12 +59,30 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
             return Err(format!("duplicate certificate zone {:?}", c.zone));
         }
     }
-    let control = normalize_hostname(&config.control_hostname);
+    // #66: the control channel address is a route key — hostname mandatory,
+    // port default 443 — and its port must be an https-mode listener.
+    let Some(control_host) = config.control.hostname.as_deref() else {
+        return Err("control requires a hostname, e.g. \"jumar.example.com:443\"".into());
+    };
+    let control = normalize_hostname(control_host);
     if !is_valid_hostname(&control) {
-        return Err(format!(
-            "invalid control_hostname {:?}",
-            config.control_hostname
-        ));
+        return Err(format!("invalid control hostname {control_host:?}"));
+    }
+    match listener_modes.get(&config.control.port) {
+        None => {
+            return Err(format!(
+                "control port {} has no configured listener",
+                config.control.port
+            ));
+        }
+        Some(m) if *m != ListenerMode::Https => {
+            return Err(format!(
+                "control port {} is {} mode; the control channel requires an https-mode listener",
+                config.control.port,
+                m.as_str()
+            ));
+        }
+        _ => {}
     }
     if !config
         .certificates
@@ -72,7 +90,7 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
         .any(|c| host_matches(&c.zone, &control))
     {
         return Err(format!(
-            "control_hostname {control:?} is not covered by any certificate zone"
+            "control hostname {control:?} is not covered by any certificate zone"
         ));
     }
     // #58: principal ids must be unique across rules — the explicit `id`
@@ -184,7 +202,7 @@ mod tests {
     use super::*;
 
     const VALID: &str = r#"
-control_hostname = "jumar.example.com"
+control = "jumar.example.com"
 
 [[listeners]]
 port = 443
@@ -234,6 +252,37 @@ allowed_hostnames = ["*.example.com"]
     fn control_hostname_must_be_covered_by_a_zone() {
         let toml = VALID.replace("jumar.example.com", "jumar.other.com");
         assert!(check(&toml).unwrap_err().contains("not covered"));
+    }
+
+    #[test]
+    fn control_requires_a_hostname() {
+        let toml = VALID.replace("control = \"jumar.example.com\"", "control = \":443\"");
+        assert!(check(&toml).unwrap_err().contains("requires a hostname"));
+    }
+
+    #[test]
+    fn control_port_must_be_a_configured_listener() {
+        let toml = VALID.replace("control = \"jumar.example.com\"", "control = \"jumar.example.com:8443\"");
+        assert!(check(&toml).unwrap_err().contains("no configured listener"));
+    }
+
+    #[test]
+    fn control_port_must_be_https_mode() {
+        let toml = format!(
+            "{VALID}\n[[listeners]]\nport = 4465\nmode = \"sni\"\n"
+        )
+        .replace("control = \"jumar.example.com\"", "control = \"jumar.example.com:4465\"");
+        assert!(check(&toml).unwrap_err().contains("https-mode"));
+    }
+
+    #[test]
+    fn control_port_defaults_to_443() {
+        let cfg: ServerConfig = toml::from_str(VALID).unwrap();
+        assert_eq!(cfg.control.port, 443);
+        assert_eq!(
+            cfg.control.hostname.as_deref(),
+            Some("jumar.example.com")
+        );
     }
 
     #[test]

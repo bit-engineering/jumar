@@ -5,5 +5,5 @@ token = "e2e-secret-b-0123456789abcdef0123456789"
 ca_cert = "certs/ca.pem"
 
 [[routes]]
-hostname = "nas.vpn.jumar.test"
+edge = "nas.vpn.jumar.test:8443"
 backend = "backend-b:3002"

@@ -8,29 +8,52 @@ Status: implemented; e2e-covered in `tests/e2e/run.sh`.
   **`[[listeners]]` table** (#62) — one entry per port, each with a fixed
   mode: `https` (TLS + Host-header routing), `sni` (TLS + SNI routing),
   `passthrough` (raw TCP, port-based routing). There is no separate control
-  port: the control channel lives on https-mode listeners via
-  `control_hostname`. TLS is terminated by the server on https/sni
+  port: the control channel lives on its configured https-mode listener
+  via the `control` address. TLS is terminated by the server on https/sni
   listeners (one or more wildcard certificates, selected by SNI);
   passthrough listeners pipe raw TCP end-to-end.
 - HTTP/1.1 only on https-mode listeners (ALPN `http/1.1`).
 
+## Route keys (#66)
+
+Every route — host-routed or port-only — is keyed by the pair
+**(edge port, optional hostname)** in the server's routing table and in
+the client's route list. Lookup is **exact**: no fallback, no any-port
+wildcard, no cross-port transparency. The same hostname on two ports is
+two independent routes and may map to two different backends.
+
+The key's text form (config `edge` values and the `X-Jumar-Route`
+header) uses one shared grammar, parsed once in `common`:
+
+| Form | Meaning |
+|---|---|
+| `host` | host route, port 443 (legacy v1/v2 form) |
+| `host:port` | host route on an explicit port |
+| `:port` | port-only route (leading colon mandatory, so bare numeric strings stay hostnames) |
+
+The canonical form always carries the port (`host:port` / `:port`);
+accepted routes are echoed back in it. Malformed values (`host:`, `:`,
+`:abc`, port 0) are rejected with a clear error.
+
 ## Control channel (client → server)
 
-The reserved `control_hostname` (e.g. `jumar.example.com`, covered by a
-wildcard certificate) is pre-seeded in the server's routing table with
-owner `None` (internal). External clients always own routes under
-`Some(owner)` — the (principal, label) pair, see below — so the control
-route can never match an external owner —
-registering it always yields `conflict`.
-A request to it performs the control handshake:
+The reserved `control` address (e.g. `jumar.example.com:443` — hostname
+mandatory, port default 443, same grammar as above) is pre-seeded in the
+server's routing table under its **(port, hostname)** key with owner
+`None` (internal), on its configured https-mode listener. External
+clients always own routes under `Some(owner)` — the (principal, label)
+pair, see below — so the control route can never match an external
+owner: registering that exact key always yields `conflict`. Lookups for
+the control hostname on other ports or modes simply miss it — no
+special-casing. A request to it performs the control handshake:
 
 ```
 client →  GET / HTTP/1.1
           Host: jumar.example.com
           Authorization: Bearer <token>
           X-Jumar-Client: <client-chosen ownership label>
-          X-Jumar-Route: toolb.example.com        (repeatable)
-          X-Jumar-TCP-Route: 2525                 (repeatable, v3 only, #61)
+          X-Jumar-Route: toolb.example.com:443     (repeatable, #66 grammar)
+          X-Jumar-Route: :2525                     (port-only route, v3 only)
           Connection: Upgrade
           Upgrade: jumar-control-v3
 
@@ -40,8 +63,7 @@ server →  401 Unauthorized + WWW-Authenticate: Bearer   (bad/unknown token;
                                                        source IP change to 429
                                                        after a threshold)
    or     400 Bad Request                                 (missing/invalid X-Jumar-Client,
-                                                       no route headers, TCP routes on a
-                                                       pre-v3 connection, or
+                                                       no route headers, or
                                                        unsupported Upgrade version)
    or     403 Forbidden + X-Jumar-Rejected              (all routes rejected —
                                                        no upgrade into a dead tunnel)
@@ -50,19 +72,20 @@ server →  401 Unauthorized + WWW-Authenticate: Bearer   (bad/unknown token;
                                                        exceeded for this source IP)
    or     101 Switching Protocols
           Upgrade: jumar-control-v3                      (echoes the negotiated version)
-          X-Jumar-Accepted: toolb.example.com
-          X-Jumar-Rejected: evil.example.com:not_authorized
+          X-Jumar-Accepted: toolb.example.com:443, :2525
+          X-Jumar-Rejected: evil.example.com:443:not_authorized
 ```
 
 **Protocol versions.** The `Upgrade` header negotiates the stream-frame
 format so servers and clients can be upgraded independently:
 
-- `jumar-control-v3` (0.3.0, #61/#63): stream-open frames are `StreamOpenV3`
+- `jumar-control-v3` (0.3.0, #61/#63/#66): stream-open frames are `StreamOpenV3`
   objects carrying edge-side facts — edge port, hostname (host-routed
   listeners only), visitor address, TLS-terminated flag (see *Tunneling*).
-  Adds raw-TCP route registration via `X-Jumar-TCP-Route`. Current servers
-  and clients negotiate v3; a client refuses a server that does not echo
-  `jumar-control-v3` in the `101` (upgrade the server first).
+  Route registration uses the unified (port, optional hostname) key model
+  (#66): one `X-Jumar-Route` header per route in the grammar above.
+  Current servers and clients negotiate v3; a client refuses a server that
+  does not echo `jumar-control-v3` in the `101` (upgrade the server first).
 - `jumar-control-v2`: stream-open frames are `StreamHello`
   objects carrying the visitor address (see *Tunneling*).
 - `jumar-control-v1` (0.1.x): legacy hostname-only frames. The server
@@ -84,21 +107,22 @@ clients never open streams.
   A token may appear in multiple rules only with identical grants.
 - `allowed_hostnames` grants are exact hosts or single-level wildcards
   (`*.example.com` covers `toolb.example.com` but neither the apex nor
-  deeper subdomains).
-- Route registration checks, in order: `invalid_hostname`, `not_authorized`,
-  `conflict` (owned by a different owner — different principal or label).
-- Raw-TCP routes (#61/#62): `X-Jumar-TCP-Route: <port>`, v3 connections only
-  (pre-v3 → `400` + `X-Jumar-Error`). Checks, in order: `invalid_port`,
-  `no_listener` (port not in `[[listeners]]`), `mode_<mode>` (listener mode
-  is not `passthrough` — client-visible: the configured mode),
-  `not_authorized` (port not in the auth rule's `allowed_tcp_ports`),
-  `conflict`. Accepted entries are reported as `tcp:<port>` and live in the
-  same routing table under those synthetic keys (hostnames can never contain
-  ':', so no collision) — ownership, eviction and cleanup semantics are
-  identical to hostname routes. Registration is a strict allowlist: only
-  configured passthrough listener ports granted to the principal. Clients
-  declare TCP routes from their `[[tcp_routes]]` config (edge port → local
-  backend); the backend mapping never leaves the client.
+  deeper subdomains). They apply to host routes on any host-routed port.
+- Route registration checks, in order (#66): `requires_v3` (port-only
+  routes and non-443 ports need a v3 connection — pre-v3 frames cannot
+  represent them), `no_listener` (port not in `[[listeners]]`),
+  `mode_<mode>` (fail fast on keys that could never match: a hostname
+  route on a passthrough port, a port-only route on a host-routed port —
+  client-visible: the configured mode), `invalid_hostname`,
+  `not_authorized` (hostname outside `allowed_hostnames`, or port-only
+  route's port outside `allowed_tcp_ports`), `conflict` (key owned by a
+  different owner — different principal or label). Malformed header
+  values are rejected per route as `invalid_route` before registration.
+- Port-only routes are a strict allowlist: only configured passthrough
+  listener ports granted to the principal via `allowed_tcp_ports`.
+  Clients declare all routes — host and port-only — from one unified
+  `[[routes]]` list (`edge` + `backend`); the backend mapping never
+  leaves the client.
 
 ## Tunneling
 
@@ -112,11 +136,12 @@ address never leaves the client.
   (#61); backend addresses never leave the client — the client maps the
   route identity to its configured backend locally:
   `{"port": 443, "hostname": "toolb.example.com", "peer": "203.0.113.7:51234", "tls_terminated": true}`
-  - `port` — the edge port the visitor connected to. Doubles as the route
-    identifier for port-based routes and as the PROXY destination port.
+  - `port` — the edge port the visitor connected to. Part of the route
+    key and the PROXY destination port.
   - `hostname` — present when the listener routes by host (Host header or
-    SNI); absent for pure port forwarding (passthrough). Client rule:
-    hostname present → hostname-route lookup, absent → port-route lookup.
+    SNI); absent for pure port forwarding (passthrough). Client rule (#66):
+    the frame's (port, hostname) pair is looked up **exactly** in the
+    client's route list — the same key model as the server's table.
   - `peer` — the visitor's address as observed by the server
     (server-authoritative, the visitor cannot spoof it).
   - `tls_terminated` — whether the edge terminated the visitor's TLS.
@@ -125,9 +150,9 @@ address never leaves the client.
   The fields are independent, so listener modes compose orthogonally:
   https (port + Host header + tls_terminated), sni (port + SNI +
   tls_terminated), passthrough (port only), http (future: port + Host
-  header, no TLS). sni-mode listeners reuse hostname routes and work with
-  any client version (v1/v2 frames carry the hostname); passthrough
-  listeners require v3 clients.
+  header, no TLS). Since #66 every listener looks up its own port's keys
+  — a hostname route is valid on any host-routed port (https or sni) it
+  is explicitly registered on; passthrough listeners require v3 clients.
 - **v2 frame** — a `StreamHello` object:
   `{"hostname": "toolb.example.com", "peer": "203.0.113.7:51234"}`.
   `peer` is the visitor's address as observed by the server (the TLS peer

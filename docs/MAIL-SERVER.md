@@ -42,7 +42,7 @@ control/web hostname is `edge.example.com`.
 ## Server config (edge)
 
 ```toml
-control_hostname = "edge.example.com"
+control = "edge.example.com:443"
 
 [[listeners]]
 port = 443
@@ -88,16 +88,18 @@ server_addr = "edge.example.com:443"
 client_id = "mail"
 token = "change-me-please-use-a-long-random-token"
 
-# SNI-routed implicit TLS (465/993): the edge terminates the visitor's TLS
-# and pipes plaintext; the MTA listener expects PROXY v2 with the SSL flag
-# (useTls = false, trusted networks = this client — see below).
+# One unified [[routes]] list (#66); `edge` is the route key in
+# `host:port` / `:port` form. SNI-routed implicit TLS (465/993): the edge
+# terminates the visitor's TLS and pipes plaintext; the MTA listener
+# expects PROXY v2 with the SSL flag (useTls = false, trusted networks =
+# this client — see below).
 [[routes]]
-hostname = "smtp.example.com"
+edge = "smtp.example.com:465"
 backend = "stalwart:1465"
 proxy_protocol = "v2-ssl"
 
 [[routes]]
-hostname = "imap.example.com"
+edge = "imap.example.com:993"
 backend = "stalwart:1993"
 proxy_protocol = "v2-ssl"
 
@@ -105,25 +107,21 @@ proxy_protocol = "v2-ssl"
 # the MTA terminates TLS itself with its own certificate (DNS-01 challenge
 # on the client site — jumar stays out of it). PROXY v1/v2 WITHOUT the SSL
 # flag; the real visitor IP reaches the MTA for spam scoring.
-[[tcp_routes]]
-port = 25
+[[routes]]
+edge = ":25"
 backend = "stalwart:25"
 proxy_protocol = "v1"
 ```
 
 Operational notes:
 
-- **Hostname routes resolve by hostname only (0.3).** On `sni` listeners
-  the server's routing table has one entry per hostname (one owning
-  client), and the client resolves hostname frames by hostname — so the
-  same hostname on ports 465 and 993 reaches the same backend. The frame
-  does carry the edge port (and the PROXY line's destination port), so a
-  single backend can demux per port via PROXY. Per-port backends for the
-  same hostname need dedicated hostnames for now (e.g. `smtp.`/`imap.`),
-  or use **passthrough** listeners instead: port-keyed `[[tcp_routes]]`
-  are independent per port and per owner, so two ports can map to two
-  backends — even on two different jumar clients — at the cost of TLS
-  being end-to-end (the MTA terminates it and needs its own certificates).
+- **Routes are keyed by (port, hostname) (#66)** — exact lookup, no
+  cross-port transparency. The same hostname on two ports maps to two
+  independent routes, so `mail.example.com:465` and `mail.example.com:993`
+  can reach two different backends (even on two different jumar clients)
+  with one hostname; dedicated hostnames per protocol (`smtp.`/`imap.`,
+  as above) are optional, not required. Each route must be registered on
+  every port it should answer on.
 - **MTA listeners (Stalwart terms):** for the sni-routed ports, bind
   dedicated listeners to private addresses with `useTls = false` and
   `overrideProxyTrustedNetworks` limited to the jumar client IP — the edge

@@ -14,8 +14,8 @@ use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 
 use jumar_common::headers::{read_headers, HeaderReadError};
 use jumar_common::{
-    host_from_header, is_valid_hostname, normalize_hostname, tcp_route_key, write_frame,
-    ControlVersion, StreamHello, StreamOpenV3,
+    host_from_header, is_valid_hostname, normalize_hostname, write_frame, ControlVersion,
+    RouteKey, StreamHello, StreamOpenV3,
 };
 
 use crate::http::{header, respond_not_found, RESP_400, RESP_431, RESP_502, RESP_503};
@@ -97,8 +97,9 @@ async fn send_open_frame(
     }
 }
 
-/// Look up a route destination under the routes lock.
-async fn lookup(shared: &Shared, key: &str) -> Option<Dest> {
+/// Look up a route destination under the routes lock (#66: exact key
+/// match — no fallback, no any-port wildcard).
+async fn lookup(shared: &Shared, key: &RouteKey) -> Option<Dest> {
     shared.routes.lock().await.get(key).map(|e| e.dest.clone())
 }
 
@@ -108,7 +109,8 @@ fn peer_string(peer_addr: SocketAddr) -> String {
 }
 
 /// https-mode listener: TLS terminated at the edge, routed by HTTP Host
-/// header. Hosts the control channel (via control_hostname).
+/// header under the (port, hostname) key (#66). Hosts the control channel
+/// (via the preseeded control route on its configured port).
 pub async fn handle_https(
     mut tls: tokio_rustls::server::TlsStream<TcpStream>,
     shared: Arc<Shared>,
@@ -153,8 +155,12 @@ pub async fn handle_https(
         NotFound,
     }
     let action = {
+        let key = RouteKey {
+            port,
+            hostname: Some(host.clone()),
+        };
         let routes = shared.routes.lock().await;
-        match routes.get(&host) {
+        match routes.get(&key) {
             Some(RouteEntry {
                 dest: Dest::Control,
                 ..
@@ -212,9 +218,10 @@ pub async fn handle_https(
 }
 
 /// sni-mode listener (#62): TLS terminated at the edge, routed by the SNI
-/// name through the same hostname table as https mode. No HTTP parsing —
-/// after the handshake the decrypted bytes pipe raw to the client. Works
-/// with any client version (v1/v2 frames carry the hostname).
+/// name under the (port, hostname) key (#66) — the same key shape as
+/// https mode. No HTTP parsing — after the handshake the decrypted bytes
+/// pipe raw to the client. Works with any client version (v1/v2 frames
+/// carry the hostname).
 pub async fn handle_sni(
     mut tls: tokio_rustls::server::TlsStream<TcpStream>,
     shared: Arc<Shared>,
@@ -234,11 +241,16 @@ pub async fn handle_sni(
         return;
     }
 
-    match lookup(&shared, &host).await {
-        None => warn!("sni {peer}: no route for {host:?} — closing"),
+    let key = RouteKey {
+        port,
+        hostname: Some(host.clone()),
+    };
+    match lookup(&shared, &key).await {
+        None => warn!("sni {peer}: no route for {host:?} on port {port} — closing"),
         Some(Dest::Control) => {
-            // The control channel is served on https-mode listeners only.
-            warn!("sni {peer}: control hostname on an sni listener — closing");
+            // Structurally unreachable: the control route is seeded only
+            // on its https-mode port (#66). Defensive close, not a panic.
+            warn!("sni {peer}: unexpected control route on port {port} — closing");
         }
         Some(Dest::Client(dest)) => {
             let (_permit, mut stream) = match open_stream(&dest).await {
@@ -266,9 +278,9 @@ pub async fn handle_sni(
 }
 
 /// passthrough-mode listener (#62): raw TCP, no TLS at the edge. Routed by
-/// port via the synthetic `tcp:<port>` key; the visitor's bytes (typically
-/// a TLS session terminated at the backend) pipe end-to-end. Protocol v3
-/// only — TCP routes cannot exist on pre-v3 connections (#61).
+/// the (port, no hostname) key (#66); the visitor's bytes (typically a TLS
+/// session terminated at the backend) pipe end-to-end. Protocol v3 only —
+/// port-only routes cannot exist on pre-v3 connections (#61).
 pub async fn handle_passthrough(
     mut visitor: TcpStream,
     shared: Arc<Shared>,
@@ -276,7 +288,10 @@ pub async fn handle_passthrough(
     port: u16,
 ) {
     let peer = peer_string(peer_addr);
-    let key = tcp_route_key(port);
+    let key = RouteKey {
+        port,
+        hostname: None,
+    };
 
     let Some(Dest::Client(dest)) = lookup(&shared, &key).await else {
         warn!("passthrough {peer}: no client route on port {port} — closing");

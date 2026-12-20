@@ -63,7 +63,7 @@ sudo certbot certonly --dns-cloudflare \
 # jumar follows certbot's renewal symlinks automatically)
 sudo mkdir -p /etc/jumar
 sudo tee /etc/jumar/server.toml > /dev/null << 'EOF'
-control_hostname = "edge.example.com"
+control = "edge.example.com:443"
 
 [[listeners]]
 port = 443
@@ -120,7 +120,7 @@ curl https://app.example.com/    # "Welcome to nginx" from the demo web server
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md) — components, deployment contexts, design principles, logging
-- [Registration Protocol](docs/PROTOCOL.md) — client authentication, hostname registration, conflict and reconnect rules
+- [Registration Protocol](docs/PROTOCOL.md) — client authentication, route keys, conflict and reconnect rules
 - [Hosting a mail server](docs/MAIL-SERVER.md) — listener/client configs, outbound relay (OpenSMTPD), SPF/DKIM/DMARC hints
 - [Threat model](docs/THREAT-MODEL.md) — protections and accepted limitations
 - [Roadmap](docs/ROADMAP.md) — what's next and explicit non-goals
