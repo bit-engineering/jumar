@@ -144,14 +144,21 @@ by default; verified by an e2e spoof test).
 
 ## Versioning & compatibility
 
-Wire-protocol changes — control-channel headers, stream frames, routing
-semantics — happen only at **minor version bumps** (0.x.0). Patch
-releases (0.x.y) are wire-protocol stable.
+**Pre-1.0 versions are `0.a.b`: `a` is the breaking line, `b` is the
+release counter within that line.** Breaking changes increment `a` and
+reset `b` to 0; everything else increments `b`. From 1.0.0 on, standard
+semver applies (`a.b.c`: breaking / feature / bugfix). Example: v0.2.0
+opened breaking line 2 (protocol v2), v0.2.1 was a feature release
+within it.
 
-What does not count as a protocol change: visitor-facing edge behavior
-(the edge's responses to arbitrary HTTP clients are not part of this
-protocol), additive optional configuration knobs (backward compatible,
-defaults unchanged), and internal behavior or bug fixes.
+What counts as breaking: wire-protocol changes (control-channel headers,
+stream frames, routing semantics) and removals of documented behavior.
+Everything else — features, bug fixes, additive optional configuration
+knobs (backward compatible, defaults unchanged), internal changes — is
+not breaking and increments `b`; the release notes state whether a
+release is a feature or a bugfix release. Visitor-facing edge behavior
+(the edge's responses to arbitrary HTTP clients) is not part of the
+wire protocol.
 
 Compatibility is enforced mechanically, not just by policy: the control
 handshake negotiates the protocol version via the `Upgrade` header
