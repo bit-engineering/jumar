@@ -114,13 +114,7 @@ async fn handle_control(
         Some(CONTROL_PROTOCOL_V1) => ControlVersion::V1,
         other => {
             let _ = tls
-                .write_all(
-                    format!(
-                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\nX-Jumar-Error: unsupported protocol version {:?}\r\n\r\n",
-                        other
-                    )
-                    .as_bytes(),
-                )
+                .write_all(http::unsupported_version_response(other).as_bytes())
                 .await;
             warn!("control {peer}: unsupported protocol version {other:?}");
             return;
@@ -253,11 +247,7 @@ async fn handle_control(
         } else {
             ("403 Forbidden", "all routes rejected")
         };
-        let mut resp = format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: close\r\n");
-        if !rejected.is_empty() {
-            resp.push_str(&format!("X-Jumar-Rejected: {}\r\n", rejected.join(", ")));
-        }
-        resp.push_str("\r\n");
+        let resp = http::rejected_response(code, &rejected);
         let _ = tls.write_all(resp.as_bytes()).await;
         warn!("control {peer}: {client_id:?} rejected all routes ({code}): {rejected:?}");
         return;
@@ -266,13 +256,7 @@ async fn handle_control(
     // Answer 101 with the per-route result headers, echoing the negotiated
     // protocol version so the client can verify it.
     let protocol = version.as_str();
-    let mut resp = String::from("HTTP/1.1 101 Switching Protocols\r\n");
-    resp.push_str(&format!("Upgrade: {protocol}\r\nConnection: Upgrade\r\n"));
-    resp.push_str(&format!("X-Jumar-Accepted: {}\r\n", accepted.join(", ")));
-    if !rejected.is_empty() {
-        resp.push_str(&format!("X-Jumar-Rejected: {}\r\n", rejected.join(", ")));
-    }
-    resp.push_str("\r\n");
+    let resp = http::switching_protocols_response(protocol, &accepted, &rejected);
     if tls.write_all(resp.as_bytes()).await.is_err() {
         // Roll back the registration we just made (guarded inside:
         // a newer connection may already have taken over in the meantime).
@@ -472,8 +456,17 @@ async fn main() {
     }
     let tls_config = tls_config.unwrap_or_else(|| std::process::exit(1));
     // #55: watch PEM certificate files so externally renewed certificates
-    // are picked up without a restart.
-    let _ = spawn_pem_watcher(pending_reloads);
+    // are picked up without a restart. #82/C8: supervise the handle — the
+    // watcher loop never exits normally, so any exit means reloads stopped
+    // (e.g. a panic) and must be logged, not swallowed.
+    if let Some(handle) = spawn_pem_watcher(pending_reloads) {
+        tokio::spawn(async move {
+            match handle.await {
+                Ok(()) => warn!("tls: PEM watcher exited — certificate reloads stopped"),
+                Err(e) => warn!("tls: PEM watcher failed: {e} — certificate reloads stopped"),
+            }
+        });
+    }
 
     // #66: the control route is preseeded under its (port, hostname) key —
     // exactly one route, on its configured sni-mode port. Lookups on

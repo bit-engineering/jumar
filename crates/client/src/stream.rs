@@ -2,9 +2,6 @@
 //! stream — used to hand bytes read past the 101 response headers to yamux
 //! instead of discarding them (issue #10).
 
-/// A stream that first yields `prefix` bytes, then delegates to the inner
-/// stream — used to hand bytes read past the 101 response headers to yamux
-/// instead of discarding them (issue #10).
 pub struct PrefixedStream<S> {
     pub prefix: std::io::Cursor<Vec<u8>>,
     pub inner: S,

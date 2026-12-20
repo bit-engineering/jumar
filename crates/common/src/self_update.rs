@@ -153,8 +153,14 @@ fn breaking_line(v: (u64, u64, u64)) -> u64 {
 }
 
 /// Do `latest` and `current` sit on different breaking lines?
+///
+/// #82/C1: defined in terms of `breaking_line` so the line numbering has
+/// one source of truth — plus the scheme-change rule: pre-1.0 (`0.a.b`)
+/// and post-1.0 versioning are different schemes, so e.g. 0.1.9 -> 1.0.0
+/// crosses even though both map to line 1. (A plain line-number
+/// comparison would miss that reachable case.)
 fn crosses_breaking_line(latest: (u64, u64, u64), current: (u64, u64, u64)) -> bool {
-    latest.0 != current.0 || (latest.0 == 0 && current.0 == 0 && latest.1 != current.1)
+    breaking_line(latest) != breaking_line(current) || (latest.0 == 0) != (current.0 == 0)
 }
 
 enum Decision {
@@ -256,6 +262,10 @@ mod tests {
         assert!(crosses_breaking_line((0, 3, 0), (0, 2, 1))); // 0.2.x -> 0.3.0
         assert!(crosses_breaking_line((1, 0, 0), (0, 9, 9))); // 0.9.x -> 1.0.0
         assert!(crosses_breaking_line((2, 0, 0), (1, 9, 9))); // post-1.0 major bump
+        // #82/C1: scheme change with EQUAL line numbers still crosses —
+        // 0.1.9 (pre-1.0 line 1) -> 1.0.0 (post-1.0 line 1). A plain
+        // breaking_line comparison would miss this reachable case.
+        assert!(crosses_breaking_line((1, 0, 0), (0, 1, 9)));
     }
 
     #[test]

@@ -32,6 +32,10 @@ pub async fn read_headers<S: AsyncRead + Unpin>(
 ) -> Result<(Vec<u8>, usize), HeaderReadError> {
     let deadline = Instant::now() + timeout;
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    // #82/C2: everything before `scanned` was already searched and cannot
+    // start a terminator — rescanning the whole buffer after every read
+    // would be O(n²) on drip-fed headers.
+    let mut scanned = 0usize;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -50,9 +54,13 @@ pub async fn read_headers<S: AsyncRead + Unpin>(
         if buf.len() > cap {
             return Err(HeaderReadError::TooLarge);
         }
-        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            return Ok((buf, p + 4));
+        // Search only the new bytes plus a 3-byte overlap: a terminator
+        // can straddle the previous read boundary by at most 3 bytes.
+        let from = scanned.saturating_sub(3);
+        if let Some(p) = buf[from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            return Ok((buf, from + p + 4));
         }
+        scanned = buf.len();
     }
 }
 
@@ -82,6 +90,25 @@ mod tests {
         let (buf, end) = read_headers(&mut a, Duration::from_secs(5), 64 * 1024)
             .await
             .unwrap();
+        assert_eq!(&buf[..end], b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    }
+
+    #[tokio::test]
+    async fn drip_fed_byte_by_byte_still_finds_the_terminator() {
+        // #82/C2: the scan-offset optimization must find a terminator
+        // straddling ANY read boundary. A capacity-1 duplex forces exactly
+        // one byte per read, so the \r\n\r\n straddles three boundaries.
+        let (mut a, mut b) = tokio::io::duplex(1);
+        let header = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        let writer = tokio::spawn(async move {
+            for &byte in header {
+                b.write_all(&[byte]).await.unwrap();
+            }
+        });
+        let (buf, end) = read_headers(&mut a, Duration::from_secs(5), 64 * 1024)
+            .await
+            .unwrap();
+        writer.await.unwrap();
         assert_eq!(&buf[..end], b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
     }
 

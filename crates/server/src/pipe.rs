@@ -41,6 +41,12 @@ where
         tokio::select! {
             r = &mut copy => return r,
             _ = tokio::time::sleep(check) => {
+                // #82/C9: `last` holds the milliseconds since `base` of the
+                // most recent byte in EITHER direction (both ActivityStream
+                // wrappers share it). So `base.elapsed() - last` is the
+                // current silence duration: time since the last activity.
+                // saturating_sub guards the (impossible) case of `last`
+                // being ahead of the clock reading.
                 let silent = base
                     .elapsed()
                     .saturating_sub(Duration::from_millis(last.load(Ordering::Relaxed)));

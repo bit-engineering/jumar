@@ -58,6 +58,13 @@ fn limit_key(ip: IpAddr) -> IpAddr {
 
 /// Per-source-IP concurrent connection limit. The guard decrements on drop,
 /// so a connection slot is held for exactly the connection's lifetime.
+///
+/// #82/C7: unlike the rate/failure maps, `counts` deliberately has NO
+/// MAX_TRACKED_IPS bound — an entry exists only while a connection is
+/// open (guards self-remove on drop), so the map is bounded by actual
+/// open connections (each already holding a socket and a task), not by
+/// history. A cap here would evict live accounting and corrupt the
+/// per-IP counts, protecting nothing.
 pub struct ConnLimiter {
     max: usize,
     counts: Mutex<HashMap<IpAddr, usize>>,

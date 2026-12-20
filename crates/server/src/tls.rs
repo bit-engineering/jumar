@@ -154,11 +154,17 @@ fn poll_pem_slot(state: &mut PemSlot) -> PollOutcome {
 
 /// Background task: pick up externally renewed PEM certificates without a
 /// restart (#55). Spawned once, after the TLS config builds successfully.
+///
+/// #82/C8: the watcher is pure blocking I/O (stat + read + parse once a
+/// minute) — it runs on the blocking threadpool via spawn_blocking, so
+/// the async executor never waits on file I/O. The returned handle is
+/// supervised by the caller: a panic would otherwise stop certificate
+/// reloads silently.
 pub fn spawn_pem_watcher(pending: Vec<PendingReload>) -> Option<tokio::task::JoinHandle<()>> {
     if pending.is_empty() {
         return None;
     }
-    Some(tokio::spawn(async move {
+    Some(tokio::task::spawn_blocking(move || {
         let mut states: Vec<PemSlot> = pending
             .into_iter()
             .map(|p| {
@@ -173,7 +179,7 @@ pub fn spawn_pem_watcher(pending: Vec<PendingReload>) -> Option<tokio::task::Joi
             })
             .collect();
         loop {
-            tokio::time::sleep(PEM_POLL_INTERVAL).await;
+            std::thread::sleep(PEM_POLL_INTERVAL);
             for state in &mut states {
                 poll_pem_slot(state);
             }
