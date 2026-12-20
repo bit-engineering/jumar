@@ -1,25 +1,29 @@
-//! The edge listeners (#62): terminate the visitor's connection (TLS for
-//! https/sni modes, raw TCP for passthrough), route it, and either hand it
+//! The edge listeners (#62, #83): terminate the visitor's connection (TLS
+//! for sni mode, raw TCP for passthrough), route it, and either hand it
 //! to the control channel or forward it raw over the owning client's yamux
 //! connection.
+//!
+//! Since #83 the edge never parses visitor HTTP: sni-mode listeners route
+//! exclusively by the TLS SNI name under the (port, hostname) key (#66),
+//! with strict refusal of unmatched SNI names at the handshake (#73).
 
 use jumar_common::logging::warn;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, OwnedSemaphorePermit};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 
-use jumar_common::headers::{read_headers, HeaderReadError};
 use jumar_common::{
-    host_from_header, is_valid_hostname, normalize_hostname, write_frame, ControlVersion,
-    RouteKey, StreamHello, StreamOpenV3,
+    is_valid_hostname, normalize_hostname, write_frame, ControlVersion, RouteKey, StreamHello,
+    StreamOpenV3,
 };
 
-use crate::http::{header, respond_not_found, RESP_400, RESP_431, RESP_502, RESP_503};
-use crate::state::{ClientDest, Dest, RouteEntry, Shared};
+use crate::http::{RESP_502, RESP_503};
+use crate::state::{ClientDest, Dest, Shared};
 
 /// Why a client stream could not be opened (#13).
 #[derive(Debug)]
@@ -108,120 +112,38 @@ fn peer_string(peer_addr: SocketAddr) -> String {
     SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port()).to_string()
 }
 
-/// https-mode listener: TLS terminated at the edge, routed by HTTP Host
-/// header under the (port, hostname) key (#66). Hosts the control channel
-/// (via the preseeded control route on its configured port).
-pub async fn handle_https(
-    mut tls: tokio_rustls::server::TlsStream<TcpStream>,
-    shared: Arc<Shared>,
-    peer_addr: SocketAddr,
-    port: u16,
-) {
-    let peer = peer_string(peer_addr);
-
-    // Read until the end of the HTTP request headers, then route by Host.
-    // #13: one total deadline, so a slowloris drip-feeding bytes cannot
-    // hold the connection open forever.
-    let (buf, _) = match read_headers(&mut tls, shared.limits.header_timeout(), 64 * 1024).await {
-        Ok(r) => r,
-        Err(HeaderReadError::Deadline) => {
-            warn!("https {peer}: total header deadline exceeded");
-            return;
-        }
-        Err(HeaderReadError::TooLarge) => {
-            let _ = tls.write_all(RESP_431).await;
-            return;
-        }
-        Err(HeaderReadError::Closed) => return,
-    };
-
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let host = {
-        let mut req = httparse::Request::new(&mut headers);
-        let parsed = req.parse(&buf);
-        match parsed {
-            Ok(_) => header(&headers, "host").map(host_from_header),
-            Err(_) => None,
-        }
-    };
-    let Some(host) = host else {
-        let _ = tls.write_all(RESP_400).await;
-        return;
-    };
-
-    enum Action {
-        Control,
-        Forward(ClientDest),
-        NotFound,
-    }
-    let action = {
-        let key = RouteKey {
-            port,
-            hostname: Some(host.clone()),
-        };
-        let routes = shared.routes.lock().await;
-        match routes.get(&key) {
-            Some(RouteEntry {
-                dest: Dest::Control,
-                ..
-            }) => Action::Control,
-            Some(RouteEntry {
-                dest: Dest::Client(c),
-                ..
-            }) => Action::Forward(c.clone()),
-            None => Action::NotFound,
-        }
-    };
-    match action {
-        Action::Control => {
-            crate::handle_control(tls, &headers, shared, peer_addr).await;
-        }
-        Action::NotFound => {
-            warn!("https {peer}: no route for {host:?}");
-            respond_not_found(&mut tls).await;
-        }
-        Action::Forward(dest) => {
-            let (_permit, mut stream) = match open_stream(&dest).await {
-                Ok(s) => s,
-                Err(OpenError::Limit) => {
-                    warn!("https {peer}: stream limit reached for {host:?}");
-                    let _ = tls.write_all(RESP_503).await;
-                    return;
-                }
-                Err(OpenError::Gone) => {
-                    warn!("https {peer}: owner of {host:?} is gone");
-                    let _ = tls.write_all(RESP_502).await;
-                    return;
-                }
-            };
-            // tls_terminated: handle_https terminates the visitor's TLS.
-            if send_open_frame(&mut stream, dest.version, port, Some(&host), &peer, true)
-                .await
-                .is_err()
-            {
-                return;
+/// Write an edge error response and close gracefully (#83). The edge reads
+/// no visitor bytes on data routes, so the request may still be unread in
+/// the receive buffer — dropping the socket right after the write would
+/// turn the close into a TCP RST and the visitor would never see the
+/// response. Send close_notify, then drain the read side briefly (ends
+/// early when the visitor closes after `Connection: close`) before
+/// dropping.
+async fn respond_and_close(tls: &mut tokio_rustls::server::TlsStream<TcpStream>, resp: &[u8]) {
+    let _ = tls.write_all(resp).await;
+    let _ = tls.shutdown().await;
+    let mut sink = [0u8; 1024];
+    let drain = async {
+        loop {
+            match tls.read(&mut sink).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
             }
-            // Forward the bytes we already read (request line + headers +
-            // any body bytes), then pipe both directions — with the
-            // optional idle timeout (#22, off by default).
-            if stream.write_all(&buf).await.is_err() {
-                return;
-            }
-            let _ = crate::pipe::pipe_with_idle_timeout(
-                &mut tls,
-                &mut stream,
-                shared.limits.stream_idle_timeout(),
-            )
-            .await;
         }
-    }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
 }
 
-/// sni-mode listener (#62): TLS terminated at the edge, routed by the SNI
-/// name under the (port, hostname) key (#66) — the same key shape as
-/// https mode. No HTTP parsing — after the handshake the decrypted bytes
-/// pipe raw to the client. Works with any client version (v1/v2 frames
-/// carry the hostname).
+/// sni-mode listener (#62, #83): TLS terminated at the edge, routed by the
+/// SNI name under the (port, hostname) key (#66) — the ONLY routing input;
+/// the edge never parses visitor HTTP, so there is no Host-header confusion
+/// and no header-parsing attack surface on data routes (#67).
+///
+/// Hosts the control channel when the lookup returns the preseeded control
+/// route — which exists only on its configured port, so dispatch needs no
+/// mode knowledge (#83). A covered SNI name without a route is closed after
+/// the handshake; an SNI name matching no certificate zone never completes
+/// the handshake at all (strict resolver, #73).
 pub async fn handle_sni(
     mut tls: tokio_rustls::server::TlsStream<TcpStream>,
     shared: Arc<Shared>,
@@ -248,15 +170,21 @@ pub async fn handle_sni(
     match lookup(&shared, &key).await {
         None => warn!("sni {peer}: no route for {host:?} on port {port} — closing"),
         Some(Dest::Control) => {
-            // Structurally unreachable: the control route is seeded only
-            // on its https-mode port (#66). Defensive close, not a panic.
-            warn!("sni {peer}: unexpected control route on port {port} — closing");
+            // Reachable only on the control route's configured port (#83:
+            // dispatch by SNI, not by Host header).
+            crate::handle_control(tls, shared, peer_addr).await;
         }
         Some(Dest::Client(dest)) => {
             let (_permit, mut stream) = match open_stream(&dest).await {
                 Ok(s) => s,
-                Err(e) => {
-                    warn!("sni {peer}: cannot open stream for {host:?}: {e:?}");
+                Err(OpenError::Limit) => {
+                    warn!("sni {peer}: stream limit reached for {host:?}");
+                    respond_and_close(&mut tls, RESP_503).await;
+                    return;
+                }
+                Err(OpenError::Gone) => {
+                    warn!("sni {peer}: owner of {host:?} is gone");
+                    respond_and_close(&mut tls, RESP_502).await;
                     return;
                 }
             };
@@ -267,6 +195,8 @@ pub async fn handle_sni(
             {
                 return;
             }
+            // Pipe raw from the first byte — the edge read nothing (#83).
+            // Optional idle timeout (#22, off by default).
             let _ = crate::pipe::pipe_with_idle_timeout(
                 &mut tls,
                 &mut stream,

@@ -12,7 +12,7 @@ use jumar_common::{
 // ---------------------------------------------------------------------------
 
 pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
-    // #62: listener table — one entry per port, at least one https-mode
+    // #62/#83: listener table — one entry per port, at least one sni-mode
     // listener (the control channel lives on it).
     if config.listeners.is_empty() {
         return Err("at least one [[listeners]] entry is required".into());
@@ -40,10 +40,10 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
     if !config
         .listeners
         .iter()
-        .any(|l| l.mode == ListenerMode::Https)
+        .any(|l| l.mode == ListenerMode::Sni)
     {
         return Err(
-            "at least one https-mode listener is required (the control channel lives on it)".into(),
+            "at least one sni-mode listener is required (the control channel lives on it)".into(),
         );
     }
     if config.certificates.is_empty() {
@@ -59,8 +59,9 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
             return Err(format!("duplicate certificate zone {:?}", c.zone));
         }
     }
-    // #66: the control channel address is a route key — hostname mandatory,
-    // port default 443 — and its port must be an https-mode listener.
+    // #66/#83: the control channel address is a route key — hostname
+    // mandatory, port default 443 — and its port must be an sni-mode
+    // listener (the only TLS-terminating mode).
     let Some(control_host) = config.control.hostname.as_deref() else {
         return Err("control requires a hostname, e.g. \"jumar.example.com:443\"".into());
     };
@@ -75,9 +76,9 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
                 config.control.port
             ));
         }
-        Some(m) if *m != ListenerMode::Https => {
+        Some(m) if *m != ListenerMode::Sni => {
             return Err(format!(
-                "control port {} is {} mode; the control channel requires an https-mode listener",
+                "control port {} is {} mode; the control channel requires an sni-mode listener",
                 config.control.port,
                 m.as_str()
             ));
@@ -206,7 +207,7 @@ control = "jumar.example.com"
 
 [[listeners]]
 port = 443
-mode = "https"
+mode = "sni"
 
 [[certificates]]
 zone = "*.example.com"
@@ -267,12 +268,13 @@ allowed_hostnames = ["*.example.com"]
     }
 
     #[test]
-    fn control_port_must_be_https_mode() {
+    fn control_port_must_be_sni_mode() {
+        // A passthrough port cannot host the control channel (#83).
         let toml = format!(
-            "{VALID}\n[[listeners]]\nport = 4465\nmode = \"sni\"\n"
+            "{VALID}\n[[listeners]]\nport = 2525\nmode = \"passthrough\"\n"
         )
-        .replace("control = \"jumar.example.com\"", "control = \"jumar.example.com:4465\"");
-        assert!(check(&toml).unwrap_err().contains("https-mode"));
+        .replace("control = \"jumar.example.com\"", "control = \"jumar.example.com:2525\"");
+        assert!(check(&toml).unwrap_err().contains("sni-mode"));
     }
 
     #[test]
@@ -340,10 +342,10 @@ allowed_hostnames = ["*.example.com"]
     }
 
     #[test]
-    fn requires_an_https_mode_listener() {
-        // The control channel is served on https-mode listeners only.
-        let toml = VALID.replace("mode = \"https\"", "mode = \"passthrough\"");
-        assert!(check(&toml).unwrap_err().contains("https-mode"));
+    fn requires_an_sni_mode_listener() {
+        // The control channel is served on sni-mode listeners only (#83).
+        let toml = VALID.replace("mode = \"sni\"", "mode = \"passthrough\"");
+        assert!(check(&toml).unwrap_err().contains("sni-mode"));
     }
 
     #[test]
@@ -378,7 +380,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn rejects_tcp_grant_on_non_passthrough_port() {
-        // VALID's listener 443 is https-mode.
+        // VALID's listener 443 is sni-mode (#83).
         let toml = format!(
             "{VALID}\n[[auth]]\ntoken = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nallowed_hostnames = [\"a.example.com\"]\nallowed_tcp_ports = [443]\n"
         );

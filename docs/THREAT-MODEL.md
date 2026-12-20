@@ -42,10 +42,15 @@ are accepted design decisions (so they are not re-reported as findings).
 
 ## Accepted limitations (design decisions)
 
-- **Routing is per connection, not per request.** The first Host header
-  of a keep-alive connection selects the backend; the edge never parses
-  individual requests. Consequence: request-level rate limiting is
-  impossible at the edge — it is the stack's reverse proxy job.
+- **Routing is per connection, not per request, and by SNI only (#83).**
+  The TLS SNI name of a connection selects the backend; the edge never
+  parses visitor HTTP on data routes, so there is no Host-header
+  confusion (#67) and no header-parsing attack surface on data routes.
+  Consequence: request-level rate limiting is impossible at the edge —
+  it is the stack's reverse proxy job. A covered SNI name without a
+  route is closed after the handshake; an SNI name matching no
+  certificate zone is refused at the handshake (#73/#83) — no
+  default-certificate fallback, no response page.
 - **Route ownership is (principal, label), last-wins within that pair
   (#58).** A token authenticates a *principal* (the `[[auth]]` rule it
   matches); `X-Jumar-Client` is a label *within* that principal.

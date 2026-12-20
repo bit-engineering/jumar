@@ -3,24 +3,24 @@
 ## Components
 
 **jumar server (edge)** — runs on a host with a public IP (or inside a VPN):
-- Listens on the ports declared in the config's `[[listeners]]` table — one entry per port, each with a fixed mode (#62): `https` (TLS + Host-header routing), `sni` (TLS + SNI routing), `passthrough` (raw TCP, port-based routing). Routes are per-port since #66 — a hostname must be registered on each port explicitly.
-- Terminates TLS on https/sni listeners using one or more wildcard certificates, selected by SNI — each is a PEM file pair renewed by an external ACME client (acme.sh, lego, certbot, ...); jumar reloads renewed files automatically via a file watcher (#55). Native ACME was removed in 0.3 (#56).
+- Listens on the ports declared in the config's `[[listeners]]` table — one entry per port, each with a fixed mode (#62): `sni` (TLS terminated at the edge, routing by the TLS SNI name only, #83) or `passthrough` (raw TCP, port-based routing). Routes are per-port since #66 — a hostname must be registered on each port explicitly.
+- Terminates TLS on sni listeners using one or more wildcard certificates, selected by SNI — unmatched SNI names are refused at the handshake (#73/#83). Each certificate is a PEM file pair renewed by an external ACME client (acme.sh, lego, certbot, ...); jumar reloads renewed files automatically via a file watcher (#55). Native ACME was removed in 0.3 (#56).
 - Keeps an in-memory routing table keyed by **(edge port, optional hostname)** (#66) — exact lookup, no cross-port transparency; the same hostname on two ports is two independent routes. The reserved `control` address is pre-seeded under its (port, hostname) key with an internal destination for the control channel; all other entries point at clients
-- Control channel lives on its configured https-mode listener via HTTP Upgrade (Bearer token + route headers) — no separate control port
+- Control channel lives on its configured sni-mode listener via HTTP Upgrade (Bearer token + route headers), dispatched by SNI name (#83) — no separate control port
 - Authorizes each registration against the `[[auth]]` rules' `allowed_hostnames` grants (exact host or single-level wildcard) and `allowed_tcp_ports` grants (strict allowlist: configured passthrough listener ports only, #62)
-- Forwards incoming requests to the client that registered the route — by (port, Host header) on https, (port, SNI name) on sni, or (port, none) on passthrough
+- Forwards incoming connections to the client that registered the route — by (port, SNI name) on sni listeners or (port, none) on passthrough; the edge never parses visitor HTTP on data routes (#83)
 
 **jumar client (agent)** — runs once per Docker stack (or per host):
-- Dials out to the server's https listener (no inbound ports required)
+- Dials out to the server's sni-mode listener (no inbound ports required)
 - Authenticates with its bearer token and declares the routes it serves from one unified `[[routes]]` list (#66) — `edge` (the route key: `host:port` or `:port`) + `backend`; the route → local backend mapping stays in the client's own config
 - Forwards tunneled streams to local containers, optionally prepending a PROXY protocol header with the real visitor IP (#52/#63)
 
 ## Request flow
 
-1. Client connects to the server's https listener with TLS and performs the control handshake (Upgrade + Bearer + `X-Jumar-Route` headers)
+1. Client connects to the server's sni-mode listener with TLS (SNI = the control hostname) and performs the control handshake (Upgrade + Bearer + `X-Jumar-Route` headers)
 2. Client registers the route keys it serves (e.g. `toolb.example.com:443`); the mapping to its local backend (`127.0.0.1:3000`) stays on the client
-3. Incoming request to an https listener → server terminates TLS, reads the Host header (sni listeners route by SNI name instead; passthrough listeners by port)
-4. Server looks up the (port, hostname) key in the routing table and forwards the request over the client's yamux connection
+3. Incoming connection to an sni listener → server terminates TLS and routes by the SNI name only (passthrough listeners route by port); the edge reads no visitor HTTP (#83)
+4. Server looks up the (port, hostname) key in the routing table and forwards the connection over the client's yamux connection
 5. Client resolves the same key in its own route list and forwards to the local backend
 
 ## Deployment contexts
@@ -87,12 +87,12 @@ at `warn`; fatal startup errors at `error`. CLI output (`--version`,
 
 ## Scope
 
-jumar tunnels **HTTP(S) traffic** today. **Decided for 0.3 (#51): inbound raw TCP on dedicated, configured ports**, in two modes:
+jumar tunnels **any TCP traffic** on dedicated, configured ports (#51/#62), in two modes:
 
-- **Passthrough with port-based routing** — the edge listens on a configured port and pipes raw bytes to one client backend; no host-name routing (plaintext protocols have no Host header and no SNI). TLS stays end-to-end at the client (e.g. STARTTLS).
-- **Edge TLS termination with SNI routing** — for implicit-TLS ports the edge terminates TLS and routes by SNI, exactly like HTTPS today.
+- **Passthrough with port-based routing** — the edge listens on a configured port and pipes raw bytes to one client backend; no host-name routing (plaintext protocols have no SNI). TLS stays end-to-end at the client (e.g. STARTTLS).
+- **Edge TLS termination with SNI routing** (`sni` mode) — for implicit-TLS ports the edge terminates TLS and routes by SNI. This is also how HTTPS works since #83: the edge routes by SNI only and never parses visitor HTTP, so web traffic and implicit-TLS mail ports share one mechanism.
 
-**Protocol knowledge is limited to HTTP and TLS SNI** — the edge reads the first Host header of a connection and the SNI of a TLS ClientHello for routing, nothing else. Any other protocol knowledge (SMTP commands, STARTTLS negotiation, IMAP, …) is out of scope: jumar pipes bytes unexamined, and application-protocol handling stays at the client backend.
+**Protocol knowledge is limited to TLS SNI** — the edge reads the SNI of a TLS ClientHello for routing, nothing else. Any other protocol knowledge (HTTP headers, SMTP commands, STARTTLS negotiation, IMAP, …) is out of scope: jumar pipes bytes unexamined, and application-protocol handling stays at the client backend.
 
 Primary use case: hosting a **mail server** (SMTP/IMAP) behind NAT. What jumar deliberately does not do for mail: certificate management (STARTTLS certificates live at the client, renewed by its own ACME client) and outbound deliverability (relay, SPF/PTR/DKIM setup) — both are the operator's job.
 

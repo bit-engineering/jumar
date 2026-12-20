@@ -1,11 +1,13 @@
 //! jumar server — edge component.
 //!
-//! Terminates TLS on the configured https/sni listeners (one or more
-//! wildcard certificates, selected by SNI). The reserved `control` address
-//! dispatches to the control channel (HTTP Upgrade + Bearer auth + route
-//! headers, see docs/PROTOCOL.md); every other route is looked up by its
-//! (port, optional hostname) key (#66) and forwarded raw over the owning
-//! client's yamux connection.
+//! Terminates TLS on the configured sni-mode listeners (one or more
+//! wildcard certificates, selected by SNI; unmatched SNI names are refused
+//! at the handshake, #73/#83). Listeners route exclusively by the SNI name
+//! under the (port, optional hostname) key (#66) — the edge never parses
+//! visitor HTTP (#83). The reserved `control` address dispatches to the
+//! control channel (HTTP Upgrade + Bearer auth + route headers, see
+//! docs/PROTOCOL.md) on its configured port; passthrough listeners pipe
+//! raw TCP end-to-end.
 
 mod config;
 mod edge;
@@ -27,7 +29,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 
 use config::validate_config;
-use http::{header, header_all, send_401, send_simple};
+use http::{header, header_all, send_401, send_simple, RESP_400, RESP_431};
+use jumar_common::headers::{read_headers, HeaderReadError};
 use jumar_common::{
     format_edge, is_valid_client_label, normalize_hostname, parse_edge, ControlVersion,
     ListenerMode, RouteKey, ServerConfig, CONTROL_PROTOCOL_V1, CONTROL_PROTOCOL_V2,
@@ -42,12 +45,12 @@ use tokio_util::compat::TokioAsyncReadCompatExt;
 // Control channel (on :443, via HTTP Upgrade)
 // ---------------------------------------------------------------------------
 
-/// Handle a request to the reserved control hostname: authenticate via
+/// Handle a request to the reserved control address: authenticate via
 /// Bearer token, register the X-Jumar-Route headers, answer 101, then run
-/// the yamux data plane on the TLS stream.
+/// the yamux data plane on the TLS stream. Dispatched by SNI (#83), so the
+/// handshake header block is read here.
 async fn handle_control(
     mut tls: tokio_rustls::server::TlsStream<TcpStream>,
-    headers: &[httparse::Header<'_>],
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
 ) {
@@ -56,6 +59,35 @@ async fn handle_control(
     // StreamHello frame's visitor address.
     let peer = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port()).to_string();
     let ip = peer_addr.ip();
+
+    // #83: read the handshake header block here (previously read by
+    // handle_https for Host-based dispatch). Same caps as before: one total
+    // deadline, 64 KiB, 64 headers.
+    let (buf, _) = match read_headers(&mut tls, shared.limits.header_timeout(), 64 * 1024).await {
+        Ok(r) => r,
+        Err(HeaderReadError::Deadline) => {
+            warn!("control {peer}: total header deadline exceeded");
+            return;
+        }
+        Err(HeaderReadError::TooLarge) => {
+            let _ = tls.write_all(RESP_431).await;
+            return;
+        }
+        Err(HeaderReadError::Closed) => return,
+    };
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    {
+        let mut req = httparse::Request::new(&mut headers);
+        match req.parse(&buf) {
+            Ok(httparse::Status::Complete(_)) => {}
+            _ => {
+                let _ = tls.write_all(RESP_400).await;
+                warn!("control {peer}: unparseable handshake request");
+                return;
+            }
+        }
+    }
+    let headers = &headers[..];
 
     // #3: per-IP handshake rate limit, before any auth work.
     if !shared.control_rate.allow(ip) {
@@ -412,7 +444,7 @@ async fn main() {
     let _ = spawn_pem_watcher(pending_reloads);
 
     // #66: the control route is preseeded under its (port, hostname) key —
-    // exactly one route, on its configured https-mode port. Lookups on
+    // exactly one route, on its configured sni-mode port. Lookups on
     // other ports or modes simply miss it (structural, no special-casing).
     let control_host = normalize_hostname(
         config
@@ -468,7 +500,7 @@ async fn main() {
     for l in &config.listeners {
         info!("  listen   : {} ({})", l.bind_addr(), l.mode.as_str());
     }
-    info!("  control  : {} (https-mode listener)", format_edge(&control_key));
+    info!("  control  : {} (sni-mode listener)", format_edge(&control_key));
     for c in &config.certificates {
         info!(
             "  cert     : {} ({})",
@@ -558,13 +590,9 @@ async fn accept_loop(
                             return;
                         }
                     };
-                    match mode {
-                        ListenerMode::Https => {
-                            edge::handle_https(tls, shared, peer_addr, port).await
-                        }
-                        ListenerMode::Sni => edge::handle_sni(tls, shared, peer_addr, port).await,
-                        ListenerMode::Passthrough => unreachable!("returned above"),
-                    }
+                    // #83: single TLS-terminating mode — SNI routing, no
+                    // visitor HTTP parsing on data routes.
+                    edge::handle_sni(tls, shared, peer_addr, port).await;
                 });
             }
             Err(e) => warn!("accept failed: {e}"),

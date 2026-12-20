@@ -1,28 +1,30 @@
 # e2e fixture — two wildcard certificates (SNI-selected), auth rules (no
-# per-client entries), reserved control address on the main HTTPS port.
+# per-client entries), reserved control address on the main TLS port.
 # Test tokens only, not real secrets.
 # #66: control is a route key — hostname plus the port the clients dial.
 control = "edge.jumar.test:8443"
 
-# #62: listener table. 8443 = main https (published as 18443), 8444 =
-# second https port (published as 18444; routes are per-port since #66 —
-# a hostname must be registered on each port explicitly), 4465 = sni mode
-# (published as 14465). 443 exists so legacy pre-v3 handshakes (bare
-# hostnames map to port 443) can still register; it is not published.
+# #62/#83: listener table — all TLS listeners are sni-mode (routing by SNI
+# only, strict refusal of uncovered names; the edge never parses visitor
+# HTTP). 8443 = main TLS port (published as 18443), 8444 = second TLS port
+# (published as 18444; routes are per-port since #66 — a hostname must be
+# registered on each port explicitly), 4465 = another TLS port (published
+# as 14465). 443 exists so legacy pre-v3 handshakes (bare hostnames map to
+# port 443) can still register; it is not published.
 # The passthrough ports back the #61/#62 registration tests (granted to
 # token A below); they are not published on the host — passthrough
 # data-plane tests use 2525-2527 via client-a (#63).
 [[listeners]]
 port = 443
-mode = "https"
+mode = "sni"
 
 [[listeners]]
 port = 8443
-mode = "https"
+mode = "sni"
 
 [[listeners]]
 port = 8444
-mode = "https"
+mode = "sni"
 
 [[listeners]]
 port = 4465
@@ -64,6 +66,14 @@ key_file = "certs/wildcard.key"
 zone = "*.vpn.jumar.test"
 cert_file = "certs/vpn.pem"
 key_file = "certs/vpn.key"
+
+# #73/#83: the strict SNI resolver matches the configured zone, not the
+# cert SANs — every SNI name used in the tests needs a zone entry (the
+# wildcard cert's SANs already cover *.apps.jumar.test).
+[[certificates]]
+zone = "*.apps.jumar.test"
+cert_file = "certs/wildcard.pem"
+key_file = "certs/wildcard.key"
 
 [[auth]]
 token = "e2e-secret-a-0123456789abcdef0123456789"

@@ -6,13 +6,17 @@ Status: implemented; e2e-covered in `tests/e2e/run.sh`.
 
 - The edge listens on the ports declared in the server config's
   **`[[listeners]]` table** (#62) — one entry per port, each with a fixed
-  mode: `https` (TLS + Host-header routing), `sni` (TLS + SNI routing),
-  `passthrough` (raw TCP, port-based routing). There is no separate control
-  port: the control channel lives on its configured https-mode listener
-  via the `control` address. TLS is terminated by the server on https/sni
-  listeners (one or more wildcard certificates, selected by SNI);
-  passthrough listeners pipe raw TCP end-to-end.
-- HTTP/1.1 only on https-mode listeners (ALPN `http/1.1`).
+  mode: `sni` (TLS terminated at the edge, routing by the TLS SNI name
+  only) or `passthrough` (raw TCP, port-based routing). There is no
+  separate control port: the control channel lives on its configured
+  sni-mode listener via the `control` address, dispatched by SNI (#83).
+  TLS is terminated by the server on sni listeners (one or more wildcard
+  certificates, selected by SNI — unmatched SNI names are refused at the
+  handshake, #73/#83); passthrough listeners pipe raw TCP end-to-end.
+- Since #83 the edge never parses visitor HTTP on data routes: sni-mode
+  routing uses the SNI name exclusively, so there is no Host-header
+  confusion and no header-parsing attack surface (#67). HTTP appears only
+  in the control handshake itself (an HTTP/1.1 Upgrade request).
 
 ## Route keys (#66)
 
@@ -40,7 +44,9 @@ accepted routes are echoed back in it. Malformed values (`host:`, `:`,
 The reserved `control` address (e.g. `jumar.example.com:443` — hostname
 mandatory, port default 443, same grammar as above) is pre-seeded in the
 server's routing table under its **(port, hostname)** key with owner
-`None` (internal), on its configured https-mode listener. External
+`None` (internal), on its configured sni-mode listener; a connection
+whose SNI name matches it is dispatched to the control handshake (#83).
+External
 clients always own routes under `Some(owner)` — the (principal, label)
 pair, see below — so the control route can never match an external
 owner: registering that exact key always yields `conflict`. Lookups for
@@ -126,11 +132,11 @@ clients never open streams.
 
 ## Tunneling
 
-Each stream the server opens for an incoming request starts with one
-length-prefixed frame (u32 big-endian length + JSON), followed by the raw
-HTTP/1.1 request bytes; the client pipes the stream to the matching local
-backend and the response flows back on the same stream. The local backend
-address never leaves the client.
+Each stream the server opens for an incoming connection starts with one
+length-prefixed frame (u32 big-endian length + JSON), followed by the
+raw visitor bytes (unexamined by the edge); the client pipes the stream
+to the matching local backend and the response flows back on the same
+stream. The local backend address never leaves the client.
 
 - **v3 frame** — a `StreamOpenV3` object carrying only **edge-side facts**
   (#61); backend addresses never leave the client — the client maps the
@@ -138,8 +144,8 @@ address never leaves the client.
   `{"port": 443, "hostname": "toolb.example.com", "peer": "203.0.113.7:51234", "tls_terminated": true}`
   - `port` — the edge port the visitor connected to. Part of the route
     key and the PROXY destination port.
-  - `hostname` — present when the listener routes by host (Host header or
-    SNI); absent for pure port forwarding (passthrough). Client rule (#66):
+  - `hostname` — the SNI name the visitor used (sni-mode listeners);
+    absent for pure port forwarding (passthrough). Client rule (#66):
     the frame's (port, hostname) pair is looked up **exactly** in the
     client's route list — the same key model as the server's table.
   - `peer` — the visitor's address as observed by the server
@@ -148,11 +154,11 @@ address never leaves the client.
     Decides whether the payload is plaintext and whether the client may
     inject a PROXY line / set the PROXY v2 SSL flag.
   The fields are independent, so listener modes compose orthogonally:
-  https (port + Host header + tls_terminated), sni (port + SNI +
-  tls_terminated), passthrough (port only), http (future: port + Host
-  header, no TLS). Since #66 every listener looks up its own port's keys
-  — a hostname route is valid on any host-routed port (https or sni) it
-  is explicitly registered on; passthrough listeners require v3 clients.
+  sni (port + SNI + tls_terminated), passthrough (port only),
+  http (future: port + Host header, no TLS). Since #66 every listener
+  looks up its own port's keys — a hostname route is valid on any
+  sni-mode port it is explicitly registered on; passthrough listeners
+  require v3 clients.
 - **v2 frame** — a `StreamHello` object:
   `{"hostname": "toolb.example.com", "peer": "203.0.113.7:51234"}`.
   `peer` is the visitor's address as observed by the server (the TLS peer
@@ -178,7 +184,7 @@ optionally prepends a PROXY protocol header to the backend connection
 | `off` (default) | none | backends that don't expect a PROXY line would reject it |
 | `v1` | `PROXY TCP4 203.0.113.7 192.0.2.10 51234 443\r\n` | text line; legacy `proxy_protocol = true` means v1 |
 | `v2` | binary header (signature, family, src/dst addr+ports) | compact, binary-safe |
-| `v2-ssl` | v2 + PP2_CLIENT_SSL TLV | marks "visitor→edge was TLS, edge→backend is plaintext" — accurate for all current HTTPS routes |
+| `v2-ssl` | v2 + PP2_CLIENT_SSL TLV | marks "visitor→edge was TLS, edge→backend is plaintext" — accurate for all current sni-mode routes |
 
 (source = visitor from the frame, destination = the edge address as
 connected by the client; on address-family mismatch the destination is a

@@ -26,7 +26,8 @@ struct CertSlot {
 
 #[derive(Debug)]
 struct SniResolver {
-    /// Certificate slots; first entry is the default.
+    /// Certificate slots. Since #83 there is no default slot: an SNI name
+    /// matching no zone is refused at the handshake (strict, #73).
     slots: Vec<CertSlot>,
 }
 
@@ -47,9 +48,10 @@ impl ResolvesServerCert for SniResolver {
                 return Some(slot.key.read().clone());
             }
         }
-        // SNI present but matched no zone: serve the default (first)
-        // certificate.
-        self.slots.first().map(|s| s.key.read().clone())
+        // #73/#83: strict — an SNI name matching no configured zone is
+        // refused. No default-certificate fallback: routing and certificate
+        // validity bind to the same name.
+        None
     }
 }
 

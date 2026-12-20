@@ -44,13 +44,15 @@ RAT=18446   # server-ratelimit: token-bucket rate limits
 
 echo "== assertions: server-limits =="
 
-# A. Slowloris header deadline: drip-feed headers, pause past the 3s total
-# deadline, then complete them. The server must have closed the connection
-# (no 404 response), not waited for the complete headers.
-slow_resp=$( { printf 'GET / HTTP/1.1\r\nHost: nope.jumar.test\r\n'; sleep 5; printf 'X-A: b\r\n\r\n'; sleep 1; } \
-    | timeout 8 openssl s_client -connect 127.0.0.1:$LIM -servername nope.jumar.test -CAfile "$CA" -quiet 2>/dev/null )
+# A. Slowloris header deadline: #83 — data routes pipe raw from the first
+# byte, so the only header-reading path left is the CONTROL handshake.
+# Drip-feed a control handshake, pause past the 3s total deadline, then
+# complete it. The server must have closed the connection (no 401/400),
+# not waited for the complete headers.
+slow_resp=$( { printf 'GET / HTTP/1.1\r\nHost: edge-limits.jumar.test\r\n'; sleep 5; printf 'X-A: b\r\n\r\n'; sleep 1; } \
+    | timeout 8 openssl s_client -connect 127.0.0.1:$LIM -servername edge-limits.jumar.test -CAfile "$CA" -quiet 2>/dev/null )
 [ -z "$slow_resp" ] \
-    && ok "slowloris drip cut at the total header deadline" \
+    && ok "slowloris drip cut at the total header deadline (control handshake)" \
     || bad "slowloris connection survived the deadline: $slow_resp"
 
 # B. TLS handshake timeout: stall the handshake with a partial ClientHello;
@@ -75,17 +77,29 @@ EOF
     || bad "stalled TLS handshake still open: $tls_stall"
 
 # C. Per-IP concurrent connection limit (max 5): hold 5 connections open
-# with partial headers, then a 6th must be dropped before TLS (no response).
-for i in 1 2 3 4 5; do
-    ( { printf 'GET / HTTP/1.1\r\nHost: nope.jumar.test\r\n'; sleep 6; } \
-      | timeout 8 openssl s_client -connect 127.0.0.1:$LIM -servername nope.jumar.test -CAfile "$CA" -quiet >/dev/null 2>&1 ) &
-done
+# at the TLS handshake (partial ClientHello — each holds its connection
+# slot until the 3s handshake deadline; #83: data routes no longer read
+# headers, so the hold happens at the handshake layer). A 6th handshake
+# attempt must be dropped before TLS (no response line).
+python3 - << 'EOF' &
+import socket, time
+socks = []
+for _ in range(5):
+    s = socket.create_connection(("127.0.0.1", 18445), timeout=5)
+    s.send(b"\x16\x03\x01\x00\x2f")  # partial TLS record
+    socks.append(s)
+time.sleep(6)  # server handshake deadline is 3s
+for s in socks:
+    s.close()
+EOF
+holder=$!
 sleep 2
-sixth=$(curl -s --max-time 4 --cacert "$CA" --resolve "nope.jumar.test:$LIM:127.0.0.1" "https://nope.jumar.test:$LIM/" 2>/dev/null)
-wait
-[ -z "$sixth" ] \
-    && ok "6th concurrent connection from one IP dropped" \
-    || bad "6th concurrent connection got through: $sixth"
+sixth=$(handshake $LIM edge-limits.jumar.test wrong-token curl-6th)
+wait $holder 2>/dev/null
+case "$sixth" in
+    "") ok "6th concurrent connection from one IP dropped";;
+    *) bad "6th concurrent connection got through: $sixth";;
+esac
 
 # D. Per-client stream limit (max 2): three concurrent requests to the slow
 # backend (5s each) — two succeed, one gets 503.
@@ -133,22 +147,21 @@ done
     && ok "control handshake rate limit: $f400 allowed (400), $f429 throttled (429)" \
     || bad "control rate limit: 400=$f400 429=$f429 other=$fother"
 
-# G. Connection rate limit (2/s, burst 20): 60 rapid sequential requests ->
-# some get the normal 404, some are dropped at accept (curl fails, no body).
-g404=0; gdrop=0
+# G. Connection rate limit (2/s, burst 20): 60 rapid sequential requests.
+# #83: unknown hosts no longer get a 404 body (SNI routing, strict refusal)
+# — count drops via the server's log lines instead of response bodies.
+gdrop_before=$($COMPOSE logs server-ratelimit 2>/dev/null | grep -c 'connection rate limit exceeded')
 i=0
 while [ $i -lt 60 ]; do
-    body=$(curl -s --max-time 4 --cacert "$CA" --resolve "nope.jumar.test:$RAT:127.0.0.1" "https://nope.jumar.test:$RAT/" 2>/dev/null)
-    case "$body" in
-        *"no route"*) g404=$((g404+1));;
-        "") gdrop=$((gdrop+1));;
-        *) :;;
-    esac
+    curl -s --max-time 4 --cacert "$CA" --resolve "nope.jumar.test:$RAT:127.0.0.1" "https://nope.jumar.test:$RAT/" >/dev/null 2>&1
     i=$((i+1))
 done
-[ "$gdrop" -ge 1 ] && [ "$g404" -ge 1 ] \
-    && ok "connection rate limit: $g404 served (404), $gdrop dropped at accept" \
-    || bad "connection rate limit: 404=$g404 dropped=$gdrop"
+gdrop_after=$($COMPOSE logs server-ratelimit 2>/dev/null | grep -c 'connection rate limit exceeded')
+gdrop=$((gdrop_after - gdrop_before))
+gserved=$((60 - gdrop))
+[ "$gdrop" -ge 1 ] && [ "$gserved" -ge 1 ] \
+    && ok "connection rate limit: $gserved served, $gdrop dropped at accept" \
+    || bad "connection rate limit: served=$gserved dropped=$gdrop"
 
 # H. Soft-drain on re-registration (#6): an in-flight request on the old
 # connection must finish undisturbed when the same label re-registers.

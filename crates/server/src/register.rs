@@ -90,7 +90,7 @@ pub fn register(
                 continue;
             }
             Some(mode) => {
-                let host_routed = matches!(mode, ListenerMode::Https | ListenerMode::Sni);
+                let host_routed = *mode == ListenerMode::Sni;
                 if host_routed != key.hostname.is_some() {
                     rejected.push(format!("{edge}:mode_{}", mode.as_str()));
                     continue;
@@ -249,8 +249,8 @@ mod tests {
             allowed_hostnames: grants(),
             allowed_tcp_ports: vec![],
             listener_modes: [
-                (443, ListenerMode::Https),
-                (8443, ListenerMode::Https),
+                (443, ListenerMode::Sni),
+                (8443, ListenerMode::Sni),
                 (4465, ListenerMode::Sni),
                 (25, ListenerMode::Passthrough),
             ]
@@ -727,7 +727,7 @@ mod tests {
             handle(),
             dest(),
         );
-        assert_eq!(reg.rejected, vec![":443:mode_https", ":4465:mode_sni"]);
+        assert_eq!(reg.rejected, vec![":443:mode_sni", ":4465:mode_sni"]);
         assert!(conns.is_empty() && routes.is_empty());
     }
 

@@ -6,10 +6,17 @@ control = "edge-limits.jumar.test:8443"
 
 [[listeners]]
 port = 8443
-mode = "https"
+mode = "sni"
 
 [[certificates]]
 zone = "*.jumar.test"
+cert_file = "certs/wildcard.pem"
+key_file = "certs/wildcard.key"
+
+# #73/#83: strict resolver matches the configured zone — every SNI name
+# used in the tests needs a zone entry (SANs already cover *.apps.jumar.test).
+[[certificates]]
+zone = "*.apps.jumar.test"
 cert_file = "certs/wildcard.pem"
 key_file = "certs/wildcard.key"
 

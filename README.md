@@ -67,7 +67,7 @@ control = "edge.example.com:443"
 
 [[listeners]]
 port = 443
-mode = "https"
+mode = "sni"
 
 [[certificates]]
 zone = "*.example.com"

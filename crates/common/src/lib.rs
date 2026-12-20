@@ -25,18 +25,20 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     /// Listener table (#62): one entry per port, each with a fixed mode.
-    /// The control channel is served on the https-mode listener named by
+    /// The control channel is served on the sni-mode listener named by
     /// `control`. Replaces the old `https_addr` — breaking config change
     /// in 0.3.0.
     pub listeners: Vec<ListenerConfig>,
     /// Control channel address (#66): `host` or `host:port` in the same
     /// grammar as a route `edge` value (port default 443). The hostname is
-    /// reserved — it dispatches to the control channel on https-mode
-    /// listeners and must be covered by one of the certificate zones.
+    /// reserved — it dispatches to the control channel on its sni-mode
+    /// listener (dispatch is by SNI, #83) and must be covered by one of
+    /// the certificate zones.
     pub control: RouteKey,
     /// Certificates the edge terminates TLS with. Each entry covers one
-    /// wildcard zone and is selected by SNI name; the first entry is the
-    /// default when no SNI name matches.
+    /// wildcard zone and is selected by SNI name. Since #83 an SNI name
+    /// matching no zone is refused at the handshake (strict, #73) — there
+    /// is no default-certificate fallback.
     pub certificates: Vec<CertificateConfig>,
     /// Authentication rules: token → allowed hostnames. No per-client
     /// entries — new stacks join with just a token.
@@ -75,16 +77,16 @@ impl ListenerConfig {
     }
 }
 
-/// Listener routing mode (#62). Fixed per port in the server config — a
-/// client requesting a mismatched mode gets a clear conflict error.
+/// Listener routing mode (#62, #83). Fixed per port in the server config —
+/// a client requesting a mismatched mode gets a clear conflict error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ListenerMode {
-    /// TLS terminated at the edge, routed by HTTP Host header. The control
-    /// channel lives on https-mode listeners.
-    Https,
-    /// TLS terminated at the edge, routed by the TLS SNI name (implicit
-    /// TLS ports). Host-routed like https; works with any client version.
+    /// TLS terminated at the edge, routed by the TLS SNI name under the
+    /// (port, hostname) key (#66). The only host-routed mode; hosts the
+    /// control channel on its configured port. Since #83 the edge never
+    /// parses visitor HTTP — SNI is the only routing input, and unmatched
+    /// SNI names are refused at the handshake (strict, #73).
     Sni,
     /// Raw TCP piped end-to-end, routed by the port-only route key
     /// (`(port, None)`, #66) — protocol v3 only (#61).
@@ -94,7 +96,6 @@ pub enum ListenerMode {
 impl ListenerMode {
     pub fn as_str(self) -> &'static str {
         match self {
-            ListenerMode::Https => "https",
             ListenerMode::Sni => "sni",
             ListenerMode::Passthrough => "passthrough",
         }
@@ -407,14 +408,13 @@ pub type StreamHelloV1 = String;
 /// edge. Backend addresses never leave the client: the client maps the
 /// route identity (hostname, or port when no hostname is present) to its
 /// configured backend locally. The fields are independent so all listener
-/// modes compose orthogonally (https, sni, passthrough, future http):
+/// modes compose orthogonally (sni, passthrough, future http):
 ///
-/// | mode        | port | hostname    | tls_terminated |
-/// |-------------|------|-------------|----------------|
-/// | https       | 443  | Host header | true           |
-/// | sni         | 465  | SNI         | true           |
-/// | passthrough | 2525 | —           | false          |
-/// | http (future)| 80 | Host header | false          |
+/// | mode         | port | hostname    | tls_terminated |
+/// |--------------|------|-------------|----------------|
+/// | sni          | 443  | SNI         | true           |
+/// | passthrough  | 2525 | —           | false          |
+/// | http (future)| 80   | Host header | false          |
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct StreamOpenV3 {
     /// Edge port the visitor connected to. Doubles as the route identifier
@@ -559,24 +559,6 @@ where
 /// Normalize a hostname for comparison: trim, lowercase, strip trailing dot.
 pub fn normalize_hostname(host: &str) -> String {
     host.trim().trim_end_matches('.').to_lowercase()
-}
-
-/// Extract the bare hostname from an HTTP Host header value: strips an
-/// optional `:port` suffix (and IPv6 brackets), then normalizes.
-pub fn host_from_header(header: &str) -> String {
-    let h = header.trim();
-    let without_port = if let Some(rest) = h.strip_prefix('[') {
-        // IPv6 literal: [::1]:8080
-        rest.split(']').next().unwrap_or("").to_string()
-    } else {
-        match h.rsplit_once(':') {
-            Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
-                host.to_string()
-            }
-            _ => h.to_string(),
-        }
-    };
-    normalize_hostname(&without_port)
 }
 
 /// Basic hostname sanity check: dot-separated labels of letters, digits and
@@ -783,17 +765,6 @@ mod tests {
         assert!(validate_pattern("tool*.example.com").is_err());
         assert!(validate_pattern("").is_err());
         assert!(validate_pattern("-bad-.example.com").is_err());
-    }
-
-    #[test]
-    fn host_header_strips_port() {
-        assert_eq!(
-            host_from_header("toolb.jumar.test:18443"),
-            "toolb.jumar.test"
-        );
-        assert_eq!(host_from_header("ToolB.Jumar.Test."), "toolb.jumar.test");
-        assert_eq!(host_from_header("[::1]:8443"), "::1");
-        assert_eq!(host_from_header("toolb.jumar.test"), "toolb.jumar.test");
     }
 
     #[test]

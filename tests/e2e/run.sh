@@ -47,17 +47,31 @@ echo "== assertions =="
 [ "$(body nas.vpn.jumar.test)" = "hello from backend-b" ] \
     && ok "vpn zone routed to stack-b backend" || bad "vpn zone routing"
 
-[ "$(status unknown.jumar.test)" = "404" ] \
-    && ok "unknown hostname -> 404" || bad "unknown hostname status: $(status unknown.jumar.test)"
+# #83: routing is by SNI only, with strict refusal — an unknown hostname
+# whose SNI matches a cert zone completes the handshake but has no route,
+# so the edge closes the connection without any HTTP response (the branded
+# 404 page was removed with Host-based routing, #83).
+[ "$(status unknown.jumar.test)" = "000" ] \
+    && ok "unknown hostname -> connection closed, no response (#83)" \
+    || bad "unknown hostname status: $(status unknown.jumar.test)"
 
-# #46: the 404 body is the branded static jumar page (project link, no
-# version info, no hostname echo).
-page=$(body unknown.jumar.test)
-case "$page" in
-    *"github.com/bit-engineering/jumar"*)
-        ok "unknown hostname -> branded jumar 404 page (#46)";;
+# #73/#83: an SNI name matching NO certificate zone is refused at the
+# handshake — no default-certificate fallback anymore.
+refused=$(echo | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername notcovered.invalid -CAfile "$CA" 2>&1)
+case "$refused" in
+    *"alert"*|*"handshake failure"*|*"no peer certificate"*)
+        ok "SNI outside all cert zones refused at handshake (#73/#83)";;
     *)
-        bad "unknown hostname 404 page not branded: $page";;
+        bad "uncovered SNI not refused: $refused";;
+esac
+
+# #83: routing follows SNI, not the Host header — SNI=toolb (backend-a)
+# with Host=nas.vpn (backend-b) must reach backend-a.
+sni_wins=$(printf 'GET / HTTP/1.0\r\nHost: nas.vpn.jumar.test\r\n\r\n' \
+    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername toolb.jumar.test -CAfile "$CA" -quiet 2>/dev/null)
+case "$sni_wins" in
+    *"hello from backend-a"*) ok "routing follows SNI, not the Host header (#83)";;
+    *) bad "SNI/Host routing: $sni_wins";;
 esac
 
 # stack-a tried to register evil.vpn.jumar.test, which is outside its grant
@@ -66,7 +80,7 @@ if docker compose logs client-a 2>/dev/null | grep -q 'not_authorized'; then
 else
     bad "no not_authorized rejection in client-a logs"
 fi
-[ "$(status evil.vpn.jumar.test)" = "404" ] \
+[ "$(status evil.vpn.jumar.test)" = "000" ] \
     && ok "unauthorized hostname not routable" || bad "evil.vpn.jumar.test routable!"
 
 # SNI certificate selection: the vpn zone must be served by the vpn cert
@@ -150,7 +164,7 @@ done
 # mid-flight across the reload; the server soft-drain (60 s grace) keeps
 # the evicted connection alive for it.
 echo "== live config reload phase (#6) =="
-[ "$(status newroute.jumar.test)" = "404" ] \
+[ "$(status newroute.jumar.test)" = "000" ] \
     && ok "newroute not registered before reload" \
     || bad "newroute unexpectedly routable before reload"
 
@@ -382,12 +396,12 @@ kill $holder2 2>/dev/null; wait $holder2 2>/dev/null || true
 # client-a registers toolb on 8443, 8444 and 4465 (client-a.toml).
 body2=$(curl -s --cacert "$CA" --resolve "toolb.jumar.test:18444:127.0.0.1" "https://toolb.jumar.test:18444/")
 [ "$body2" = "hello from backend-a" ] \
-    && ok "same hostname explicitly registered on a second https port routes there (#66)" \
-    || bad "second https port: $body2"
+    && ok "same hostname explicitly registered on a second TLS port routes there (#66)" \
+    || bad "second TLS port: $body2"
 
 # ... while a hostname registered only on :8443 does NOT answer on :8444.
 wiki2=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$CA" --resolve "wiki.apps.jumar.test:18444:127.0.0.1" "https://wiki.apps.jumar.test:18444/")
-[ "$wiki2" = "404" ] \
+[ "$wiki2" = "000" ] \
     && ok "hostname registered only on :8443 does not route on :8444 (no transparency) (#66)" \
     || bad "cross-port transparency still present: $wiki2"
 
@@ -406,18 +420,19 @@ sni_unknown=$(printf 'GET / HTTP/1.0\r\n\r\n' \
     && ok "sni-mode port closes unregistered names (#62)" \
     || bad "sni unknown host: $sni_unknown"
 
-# #62: the control channel is served on https-mode listeners only.
+# #83: the control channel is served only on its configured port — on any
+# other port the SNI lookup for the control hostname simply misses.
 sni_control=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-snictrl\r\nX-Jumar-Route: x.apps.jumar.test\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v2\r\n\r\n' "$TK_A" \
     | timeout 5 openssl s_client -connect 127.0.0.1:14465 -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -c '101' || true)
 [ "$sni_control" = "0" ] \
-    && ok "control channel not served on sni-mode ports (#62)" \
+    && ok "control channel not served on other ports (#83)" \
     || bad "sni control: $sni_control"
 
-# #66: port-only route on an https-mode port -> 403 naming the configured
-# mode (a port-only key could never match there).
+# #66/#83: port-only route on an sni-mode (host-routed) port -> 403 naming
+# the configured mode (a port-only key could never match there).
 hs_modemismatch=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: curl-mode\r\nX-Jumar-Route: :8443\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Rejected' | tr -d '\r' | paste -sd' ')
-case "$hs_modemismatch" in *"403"*":8443:mode_https"*) ok "port-only route on https-mode port rejected with mode (#66)";; *) bad "mode mismatch: $hs_modemismatch";; esac
+case "$hs_modemismatch" in *"403"*":8443:mode_sni"*) ok "port-only route on sni-mode port rejected with mode (#66/#83)";; *) bad "mode mismatch: $hs_modemismatch";; esac
 
 # #66: hostname route on a passthrough port -> 403 mode_passthrough (no
 # hostname is ever extracted there, so the key could never match).

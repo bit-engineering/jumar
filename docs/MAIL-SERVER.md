@@ -49,7 +49,7 @@ control = "edge.example.com:443"
 
 [[listeners]]
 port = 443
-mode = "https"
+mode = "sni"               # HTTPS, TLS terminated at the edge, routed by SNI
 
 [[listeners]]
 port = 25
