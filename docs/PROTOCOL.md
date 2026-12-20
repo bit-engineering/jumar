@@ -114,7 +114,10 @@ clients never open streams.
 - Server config holds **auth rules only** — no per-client entries, so new
   stacks join with just a token (zero server reconfiguration):
   `[[auth]] token = "..." allowed_hostnames = ["*.example.com", ...]`
-- Auth = the Bearer token, compared in constant time against all rules.
+- Auth = the Bearer token. The server SHA-256-hashes the candidate and
+  looks the digest up in the principal table (ordinary HashMap
+  equality, not a constant-time comparison — #71; safety rests on
+  preimage resistance and randomized bucket placement).
   Each token appears in exactly ONE `[[auth]]` rule (#80) — two rules
   sharing a token would have different principal ids and an ambiguous
   identity, so the config is rejected at startup. Sharing one token

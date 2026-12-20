@@ -24,7 +24,12 @@ are accepted design decisions (so they are not re-reported as findings).
 
 - TLS everywhere (edge terminates wildcard certs; clients verify the
   server against webpki roots plus an optional private CA).
-- Tokens compared in constant time; never logged.
+- Tokens are never logged. Comparison is a SHA-256-keyed HashMap
+  lookup (#71): the candidate token is hashed and the digest looked up
+  with ordinary string equality — NOT a constant-time comparison.
+  Safety rests on SHA-256 preimage resistance plus the map's
+  randomized bucket placement; a timing side channel would reveal at
+  most digest-prefix length, not the token.
 - The control route is owned internally (`None`) under its (port,
   hostname) key (#66) and can never be claimed, conflict-matched or
   cleaned up by an external label.
