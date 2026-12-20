@@ -417,11 +417,13 @@ async fn main() {
         jumar_common::startup::Action::Config(p) => p,
     };
     let config: ServerConfig = jumar_common::startup::load_config(&path).unwrap_or_else(|e| {
-        error!("{e}");
+        // #76: pre-init — no logging subscriber yet, error! would be dropped.
+        eprintln!("{e}");
         std::process::exit(1);
     });
     if let Err(e) = validate_config(&config) {
-        error!("invalid config {path}: {e}");
+        // #76: pre-init, see above.
+        eprintln!("invalid config {path}: {e}");
         std::process::exit(1);
     }
 

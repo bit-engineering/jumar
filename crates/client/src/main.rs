@@ -11,7 +11,7 @@ mod handshake;
 mod reload;
 mod stream;
 
-use jumar_common::logging::{error, info};
+use jumar_common::logging::info;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,11 +43,13 @@ async fn main() {
         jumar_common::startup::Action::Config(p) => p,
     };
     let mut config: ClientConfig = jumar_common::startup::load_config(&path).unwrap_or_else(|e| {
-        error!("{e}");
+        // #76: pre-init — no logging subscriber yet, error! would be dropped.
+        eprintln!("{e}");
         std::process::exit(1);
     });
     if let Err(e) = jumar_common::config::validate_client_config(&config) {
-        error!("invalid config {path}: {e}");
+        // #76: pre-init, see above.
+        eprintln!("invalid config {path}: {e}");
         std::process::exit(1);
     }
 
