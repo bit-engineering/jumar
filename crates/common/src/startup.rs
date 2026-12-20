@@ -88,8 +88,11 @@ pub fn warn_if_config_exposed(path: &str) {
         if let Ok(meta) = std::fs::metadata(path) {
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
+                // #81 follow-up: the non-root client image (uid 65534)
+                // needs its bind-mounted config readable by that uid —
+                // plain "chmod 600" would break it, so name the alternative.
                 warn!(
-                    "config {path} is readable by group/others (mode {mode:o}) — it contains the plaintext token; chmod 600 recommended"
+                    "config {path} is readable by group/others (mode {mode:o}) — it contains the plaintext token; chmod 600 recommended (bind-mounted client config for the non-root client image: chown 65534:65534 and keep 600)"
                 );
             }
         }
