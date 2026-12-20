@@ -1,13 +1,27 @@
 #!/bin/sh
 # Generate a throwaway test CA and two self-signed wildcard certificates
 # for local e2e tests. NOT for production use.
+#
+# Regenerates everything when the CA is missing or expires within
+# MIN_VALID_SECS: the certs are short-lived (-days 2), and a stale CA
+# fails every TLS assertion in run.sh / run-limits.sh with a confusing
+# certificate error instead of a clear test failure.
 set -eu
 mkdir -p "$(dirname "$0")/certs"
 cd "$(dirname "$0")/certs"
 
-if [ -f ca.pem ]; then
-    echo "certs already exist, remove tests/e2e/certs to regenerate"
+# Keep certs that stay valid for at least another day; regenerate otherwise.
+MIN_VALID_SECS=86400
+
+if [ -f ca.pem ] && openssl x509 -in ca.pem -noout -checkend "$MIN_VALID_SECS" >/dev/null 2>&1; then
+    echo "certs still valid for more than 24h, keeping them"
     exit 0
+fi
+
+if [ -f ca.pem ]; then
+    echo "certs expired or expiring within 24h — regenerating"
+    # The certs directory holds only generated throwaway files (gitignored).
+    rm -f ./*
 fi
 
 openssl req -x509 -newkey rsa:2048 -keyout ca.key -out ca.pem -days 2 -nodes \
