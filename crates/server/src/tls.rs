@@ -12,14 +12,12 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::ServerConfig as RustlsConfig;
 
-use crate::acme;
-
 // ---------------------------------------------------------------------------
 // TLS: certificate selection by SNI
 // ---------------------------------------------------------------------------
 
-/// One swappable certificate slot: the ACME renewal task or the PEM file
-/// watcher (#55) replaces the key in place when a fresh certificate arrives.
+/// One swappable certificate slot: the PEM file watcher (#55) replaces
+/// the key in place when a fresh certificate arrives.
 #[derive(Debug)]
 struct CertSlot {
     zone: String,
@@ -87,15 +85,6 @@ fn load_certified_key(cert_file: &str, key_file: &str) -> std::io::Result<Arc<Ce
     })?;
     Ok(Arc::new(ck))
 }
-
-/// Pending renewal task: (acme config, zone, resolver slot). Spawned by main
-/// only after the TLS config builds successfully, so startup retries never
-/// spawn duplicate renewal tasks.
-pub type PendingRenewal = (
-    jumar_common::AcmeConfig,
-    String,
-    Arc<RwLock<Arc<CertifiedKey>>>,
-);
 
 /// One PEM-sourced certificate slot to watch for file changes (#55).
 pub struct PendingReload {
@@ -192,16 +181,15 @@ pub fn spawn_pem_watcher(pending: Vec<PendingReload>) -> Option<tokio::task::Joi
 
 pub async fn build_tls_config(
     config: &ServerConfig,
-) -> std::io::Result<(RustlsConfig, Vec<PendingRenewal>, Vec<PendingReload>)> {
+) -> std::io::Result<(RustlsConfig, Vec<PendingReload>)> {
     let mut slots = Vec::new();
-    let mut pending: Vec<PendingRenewal> = Vec::new();
     let mut reloads: Vec<PendingReload> = Vec::new();
     for c in &config.certificates {
         validate_pattern(&c.zone).map_err(|e| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("zone: {e}"))
         })?;
-        let key: Arc<RwLock<Arc<CertifiedKey>>> = match (&c.cert_file, &c.key_file, &c.acme) {
-            (Some(cf), Some(kf), None) => {
+        let key: Arc<RwLock<Arc<CertifiedKey>>> = match (&c.cert_file, &c.key_file) {
+            (Some(cf), Some(kf)) => {
                 let slot = Arc::new(RwLock::new(load_certified_key(cf, kf)?));
                 reloads.push(PendingReload {
                     zone: c.zone.clone(),
@@ -211,18 +199,11 @@ pub async fn build_tls_config(
                 });
                 slot
             }
-            (None, None, Some(acme_cfg)) => {
-                let (certs, key) = acme::load_or_issue(acme_cfg, &c.zone).await?;
-                let ck = acme::certified_key(certs, key)?;
-                let slot = Arc::new(RwLock::new(ck));
-                pending.push((acme_cfg.clone(), c.zone.clone(), slot.clone()));
-                slot
-            }
             _ => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!(
-                        "certificate {}: set exactly one of cert_file/key_file or acme",
+                        "certificate {}: set both cert_file and key_file (PEM pair)",
                         c.zone
                     ),
                 ))
@@ -247,7 +228,7 @@ pub async fn build_tls_config(
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(SniResolver::new(slots)));
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok((tls, pending, reloads))
+    Ok((tls, reloads))
 }
 
 #[cfg(test)]

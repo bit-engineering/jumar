@@ -98,6 +98,7 @@ curl https://app.example.com/    # "Welcome to nginx" from the demo web server
 ## Good to know
 
 - **Other ACME clients work identically** — acme.sh (150+ DNS providers), lego (single static binary), or anything that writes PEM files: point `cert_file`/`key_file` at its output and renewals are picked up automatically within a minute.
+- **Migrating from native ACME (0.2.x):** remove the `[certificates.acme]` table and point `cert_file`/`key_file` at your external ACME client's PEM output (e.g. certbot's `/etc/letsencrypt/live/<name>/`) — renewals are picked up automatically within a minute. The `dns_command` hook contract is gone; use your ACME client's own DNS provider integration (#56).
 - **No domain for a quick test?** Any self-signed PEM pair works locally — map the names in `/etc/hosts`, expect certificate warnings, or pass `--cacert` to curl.
 - **Server in Docker instead of systemd:**
 

@@ -3,7 +3,7 @@
 ## Components
 
 **jumar server (edge)** — runs on a host with a public IP (or inside a VPN):
-- Terminates TLS on :443 using one or more wildcard certificates, selected by SNI — each is either a manually provisioned PEM file or obtained automatically via ACME DNS-01 (hook command publishes the TXT record; certs are cached on disk and renewed before expiry)
+- Terminates TLS on :443 using one or more wildcard certificates, selected by SNI — each is a PEM file pair renewed by an external ACME client (acme.sh, lego, certbot, ...); jumar reloads renewed files automatically via a file watcher (#55). Native ACME was removed in 0.3 (#56).
 - Keeps an in-memory routing table: hostname → destination. The reserved `control_hostname` is pre-seeded with an internal destination for the control channel; all other entries point at clients
 - Control channel lives on :443 via HTTP Upgrade (Bearer token + route headers) — no separate control port
 - Authorizes each registration against the `[[auth]]` rules' `allowed_hostnames` grants (exact host or single-level wildcard)

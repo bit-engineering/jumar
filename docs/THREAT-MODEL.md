@@ -8,7 +8,7 @@ are accepted design decisions (so they are not re-reported as findings).
 - **Bearer tokens** in the server config — grant hostname registration.
 - **The routing table** — which client serves which hostname.
 - **Visitor traffic** — piped raw between visitors and client backends.
-- **ACME account key and certificate private keys** on the server.
+- **Certificate private keys** on the server (PEM files, reloaded by the file watcher #55).
 
 ## Actors
 
@@ -35,8 +35,8 @@ are accepted design decisions (so they are not re-reported as findings).
   keep separate buckets), per-client stream limit, auth-failure
   throttling (401 → 429; a successful auth resets the counter so
   legitimate clients behind the same IP are never locked out).
-- ACME cache writes are atomic (tmp + rename), key/account files 0600,
-  renewal with backoff and live cert swap.
+- PEM certificate reloads verify the key matches the certificate before
+  swapping; a failed reload keeps the previous certificate serving (#55).
 
 ## Accepted limitations (design decisions)
 

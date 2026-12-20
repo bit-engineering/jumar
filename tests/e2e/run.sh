@@ -23,21 +23,9 @@ status() {
 }
 
 sh gen-certs.sh
-chmod +x dns-hook.sh
-
-COMPOSE="docker compose -f docker-compose.yml -f docker-compose.acme.yml"
 
 echo "== building and starting topology =="
-# Start the ACME test PKI first so we can hand its root to the ACME server.
-$COMPOSE up -d --build pebble challtestsrv || { echo "compose up (pebble) failed"; exit 1; }
-i=0; while [ $i -lt 30 ]; do
-    curl -sk https://127.0.0.1:14000/dir >/dev/null 2>&1 && break
-    i=$((i+1)); sleep 1
-done
-$COMPOSE cp pebble:/test/test/certs/pebble.minica.pem certs/pebble-root.pem \
-    || { echo "cannot extract pebble root cert"; exit 1; }
 docker compose up -d --build || { echo "compose up failed"; exit 1; }
-$COMPOSE up -d --build server-acme client-acme || { echo "compose up (acme) failed"; exit 1; }
 
 echo "== waiting for routes to register =="
 up=0
@@ -312,62 +300,13 @@ hs_v99=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Beare
     | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP' | head -1 | tr -d '\r')
 case "$hs_v99" in *"400"*) ok "unknown protocol version gets 400";; *) bad "unknown version: $hs_v99";; esac
 
-echo "== ACME phase =="
-ACME_PORT=18444
-
-# Wait for the ACME server to serve its cert, then build a CA bundle
-# (pebble root + served intermediate) that the client can verify.
-i=0; served=0
-while [ $i -lt 60 ]; do
-    if echo | timeout 5 openssl s_client -connect 127.0.0.1:$ACME_PORT -servername www.acme.jumar.test -showcerts 2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then
-        served=1; break
-    fi
-    i=$((i+1)); sleep 1
-done
-[ $served -eq 1 ] && ok "ACME server is serving a certificate" || bad "ACME server never served a cert"
-
-# #55: a native ACME config must log the deprecation warning at startup.
-if $COMPOSE logs server-acme 2>/dev/null | grep -q 'deprecated'; then
-    ok "native ACME config logs deprecation warning (#55)"
-else
-    bad "no deprecation warning in server-acme logs"
-fi
-
-# #4: JSON log format — server-acme and client-acme run with
-# [log] format = "json"; both must emit structured JSON lines.
-if $COMPOSE logs server-acme 2>/dev/null | grep -q '"level":"INFO"'; then
+# #4: JSON log format — the main server runs with [log] format = "json"
+# (server.toml); it must emit structured JSON lines.
+if docker compose logs server 2>/dev/null | grep -q '"level":"INFO"'; then
     ok "server emits JSON logs when configured (#4)"
 else
-    bad "no JSON log lines from server-acme"
+    bad "no JSON log lines from server"
 fi
-if $COMPOSE logs client-acme 2>/dev/null | grep -q '"level":"INFO"'; then
-    ok "client emits JSON logs when configured (#4)"
-else
-    bad "no JSON log lines from client-acme"
-fi
-if [ $served -eq 1 ]; then
-    echo | timeout 5 openssl s_client -connect 127.0.0.1:$ACME_PORT -servername www.acme.jumar.test -showcerts 2>/dev/null \
-        | awk '/BEGIN CERTIFICATE/{n++} n{print > ("served" n ".pem")}'
-    cat certs/pebble-root.pem served2.pem > certs/acme-ca.pem 2>/dev/null || cp certs/pebble-root.pem certs/acme-ca.pem
-    rm -f served1.pem served2.pem
-fi
-
-acme_up=0
-i=0
-while [ $i -lt 90 ]; do
-    # -k: chain verification against Pebble's test PKI is covered by the
-    # SAN/issuer assertions below; this checks the routed HTTP path.
-    if [ "$(curl -sk --resolve "www.acme.jumar.test:$ACME_PORT:127.0.0.1" "https://www.acme.jumar.test:$ACME_PORT/")" = "hello from backend-a" ]; then
-        acme_up=1; break
-    fi
-    i=$((i+1)); sleep 1
-done
-[ $acme_up -eq 1 ] && ok "ACME-issued wildcard cert serves routed HTTPS" || bad "ACME route did not come up"
-
-sni_cert=$(echo | openssl s_client -connect 127.0.0.1:$ACME_PORT -servername www.acme.jumar.test -CAfile certs/pebble-root.pem 2>/dev/null \
-    | openssl x509 -noout -issuer -ext subjectAltName 2>/dev/null)
-case "$sni_cert" in *"DNS:*.acme.jumar.test"*) ok "served cert is the ACME wildcard ($sni_cert)";; *) bad "ACME cert: $sni_cert";; esac
-case "$sni_cert" in *Pebble*|*pebble*) ok "served cert issued by Pebble CA";; *) bad "ACME issuer: $sni_cert";; esac
 
 echo
 echo "== result: $PASS passed, $FAIL failed =="

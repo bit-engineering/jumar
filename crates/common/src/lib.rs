@@ -116,38 +116,20 @@ pub struct AuthRule {
     pub allowed_hostnames: Vec<String>,
 }
 
-/// One certificate: a wildcard zone plus its source — either manually
-/// provisioned PEM files or ACME DNS-01. Exactly one source must be set.
+/// One certificate: a wildcard zone plus its PEM files. Certificates are
+/// renewed by an external ACME client (acme.sh, lego, certbot, ...) and
+/// picked up automatically by the file watcher (#55); native ACME was
+/// removed in 0.3 (#56).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CertificateConfig {
     /// Wildcard zone this certificate covers, e.g. "*.example.com".
     /// Also used to select the certificate for an incoming SNI name.
     pub zone: String,
-    /// PEM certificate chain file (manual source).
+    /// PEM certificate chain file.
     pub cert_file: Option<String>,
-    /// PEM private key file (manual source).
+    /// PEM private key file.
     pub key_file: Option<String>,
-    /// ACME DNS-01 source.
-    pub acme: Option<AcmeConfig>,
-}
-
-/// ACME DNS-01 settings for one certificate.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AcmeConfig {
-    /// ACME directory URL, e.g. "https://acme-v02.api.letsencrypt.org/directory".
-    pub directory_url: String,
-    /// Contact email registered with the ACME account (mailto: is added).
-    pub email: String,
-    /// Optional extra root CA PEM to trust the ACME server itself
-    /// (needed for private/test ACME servers like Pebble).
-    pub ca_root_cert: Option<String>,
-    /// DNS-01 hook: command invoked with JUMAR_ACME_FQDN and JUMAR_ACME_VALUE
-    /// in the environment; must publish the TXT record and exit 0.
-    pub dns_command: String,
-    /// Where the issued certificate, key, and ACME account are cached.
-    pub cache_dir: String,
 }
 
 /// Client-side configuration (`jumar client`).

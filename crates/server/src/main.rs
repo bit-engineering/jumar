@@ -6,7 +6,6 @@
 //! other hostname is routed by Host header to the client that registered it,
 //! and the request is forwarded raw over that client's yamux connection.
 
-mod acme;
 mod config;
 mod edge;
 mod http;
@@ -35,7 +34,7 @@ use jumar_common::{
 use limits::{ConnLimiter, FailureTracker, RateLimiter};
 use state::{ClientDest, ConnHandle, Dest, OpenRequest, RouteEntry, Shared};
 use subtle::ConstantTimeEq;
-use tls::{build_tls_config, spawn_pem_watcher, PendingReload, PendingRenewal};
+use tls::{build_tls_config, spawn_pem_watcher, PendingReload};
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
 // ---------------------------------------------------------------------------
@@ -315,8 +314,8 @@ fn spawn_drain(old: ConnHandle, max_streams: usize) {
 
 #[tokio::main]
 async fn main() {
-    // Process-level rustls provider (ring) — needed by the TLS stack, by
-    // instant-acme, and by ureq for the self-update download (#38).
+    // Process-level rustls provider (ring) — needed by the TLS stack
+    // and by ureq for the self-update download (#38).
     // Must be installed before any TLS use, including the flags below.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -343,17 +342,8 @@ async fn main() {
     // #4: structured logging — installed once the config is known.
     jumar_common::logging::init(&config.log);
 
-    // #55/#56: native ACME is deprecated and will be removed in 0.3.0.
-    // The config keeps working until then; the warning points to the
-    // replacement path (external ACME client writing PEM files, which the
-    // file watcher reloads at runtime).
-    if config.certificates.iter().any(|c| c.acme.is_some()) {
-        warn!("WARNING: native ACME ([certificates.acme] / dns_command hook) is deprecated and will be removed in the 0.3.0 release");
-        warn!("WARNING: use an external ACME client (acme.sh, lego, certbot) writing PEM files — cert_file/key_file certificates are reloaded automatically at runtime");
-    }
-
     // #25/#35: graceful shutdown on SIGTERM/SIGINT — installed early,
-    // before the ACME retry loop, so docker stop does not wait out the
+    // before the certificate retry loop, so docker stop does not wait out the
     // SIGKILL grace period even while certificates are still loading.
     // Exiting directly is fine: the routing table is in-memory and
     // clients re-register on reconnect.
@@ -369,17 +359,16 @@ async fn main() {
         std::process::exit(0);
     });
 
-    // ACME issuance can fail transiently (CA not reachable yet at startup);
-    // retry with backoff before giving up.
+    // Certificate files may not be readable yet at startup (freshly mounted
+    // volume, an external ACME client mid-renewal); retry with backoff
+    // before giving up.
     let mut tls_config = None;
-    let mut pending_renewals: Vec<PendingRenewal> = Vec::new();
     let mut pending_reloads: Vec<PendingReload> = Vec::new();
     let mut wait = Duration::from_secs(2);
     for attempt in 1..=30 {
         match build_tls_config(&config).await {
-            Ok((c, pending, reloads)) => {
+            Ok((c, reloads)) => {
                 tls_config = Some(c);
-                pending_renewals = pending;
                 pending_reloads = reloads;
                 break;
             }
@@ -391,10 +380,6 @@ async fn main() {
         }
     }
     let tls_config = tls_config.unwrap_or_else(|| std::process::exit(1));
-    // Spawn renewal tasks exactly once, after startup succeeded.
-    for (acme_cfg, zone, slot) in pending_renewals {
-        acme::spawn_renewal(acme_cfg, zone, slot);
-    }
     // #55: watch PEM certificate files so externally renewed certificates
     // are picked up without a restart.
     let _ = spawn_pem_watcher(pending_reloads);
@@ -424,12 +409,11 @@ async fn main() {
     info!("  https    : {}", config.https_addr);
     info!("  control  : {control} (on the HTTPS port)");
     for c in &config.certificates {
-        let source = match (&c.cert_file, &c.acme) {
-            (Some(f), _) => f.clone(),
-            (None, Some(_)) => "acme".to_string(),
-            _ => "?".to_string(),
-        };
-        info!("  cert     : {} ({})", c.zone, source);
+        info!(
+            "  cert     : {} ({})",
+            c.zone,
+            c.cert_file.as_deref().unwrap_or("?")
+        );
     }
     info!("  auth     : {} rule(s)", config.auth.len());
 
