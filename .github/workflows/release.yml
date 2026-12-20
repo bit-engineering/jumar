@@ -11,9 +11,10 @@ on:
     branches: [main, dev]
     tags: ['v*']
 
-permissions:
-  contents: write # release assets via the gh CLI
-  packages: write # ghcr.io image push
+# Permissions are scoped per job (#79). Consider additionally putting tag
+# releases behind a GitHub Environment with required reviewers
+# (repo Settings -> Environments) — that is a repo-settings change, not
+# a workflow file change.
 
 env:
   REGISTRY: ghcr.io
@@ -21,6 +22,9 @@ env:
 
 jobs:
   build:
+    permissions:
+      contents: write # release assets via the gh CLI
+      packages: write # ghcr.io image push
     strategy:
       matrix:
         include:
@@ -35,7 +39,11 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # #79: pin the compiler for reproducible release builds (CI tracks
+      # floating stable; releases must not).
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build binaries
@@ -70,19 +78,23 @@ jobs:
           for F in jumar-server-${{ matrix.triple }} jumar-client-${{ matrix.triple }}; do
             sha256sum "$F" > "$F.sha256"
           done
-          # first arch creates the release, the second uploads into it
+          # first arch creates the release, the second uploads into it.
+          # No --clobber (#79): re-running a tag workflow fails loudly
+          # instead of silently overwriting published assets.
           gh release create "${GITHUB_REF_NAME}" \
             jumar-server-${{ matrix.triple }} jumar-server-${{ matrix.triple }}.sha256 \
             jumar-client-${{ matrix.triple }} jumar-client-${{ matrix.triple }}.sha256 \
             --title "${GITHUB_REF_NAME}" --generate-notes \
           || gh release upload "${GITHUB_REF_NAME}" \
             jumar-server-${{ matrix.triple }} jumar-server-${{ matrix.triple }}.sha256 \
-            jumar-client-${{ matrix.triple }} jumar-client-${{ matrix.triple }}.sha256 \
-            --clobber
+            jumar-client-${{ matrix.triple }} jumar-client-${{ matrix.triple }}.sha256
 
   images:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # ghcr.io manifest push
     steps:
       - name: Log in to ghcr.io
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin

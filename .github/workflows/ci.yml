@@ -6,15 +6,14 @@ on:
     tags: ['v*']
   pull_request:
 
-# audit-check files issues for advisory warnings; the default token
-# cannot do that ("Resource not accessible by integration").
-permissions:
-  contents: read
-  issues: write
-
+# Permissions are scoped per job (#79): test and e2e build and execute
+# repo-controlled code on pull_request, so they get contents:read only.
+# Only audit needs issues:write (audit-check files advisory issues).
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       # Actions pinned by commit SHA (#26); Dependabot (github-actions
       # ecosystem) opens PRs to update them.
@@ -30,15 +29,20 @@ jobs:
 
   audit:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write # audit-check files issues for advisory warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v1
+      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   e2e:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sh tests/e2e/run.sh
