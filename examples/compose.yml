@@ -17,7 +17,7 @@ configs:
     content: |
       server_addr = "edge.example.com:443"
       client_id = "stack-a"
-      token = "change-me-please-use-a-long-random-token"  # must match the server's [[auth]] token
+      token = "change-me-please-use-a-long-random-token"  # generate: openssl rand -hex 32; must match the server's [[auth]] token
 
       [[routes]]
       edge = "app.example.com:443"                      # route key: host:port (#66)

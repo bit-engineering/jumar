@@ -75,9 +75,11 @@ cert_file = "/etc/letsencrypt/live/edge/fullchain.pem"
 key_file = "/etc/letsencrypt/live/edge/privkey.pem"
 
 [[auth]]
+# generate a real one: openssl rand -hex 32
 token = "change-me-please-use-a-long-random-token"
 allowed_hostnames = ["*.example.com"]
 EOF
+sudo chmod 600 /etc/jumar/server.toml   # contains the plaintext token
 
 # run as a service (unit from the repo) and open the firewall
 sudo curl -Lo /etc/systemd/system/jumar-server.service \
@@ -106,14 +108,20 @@ curl https://app.example.com/    # "Welcome to nginx" from the demo web server
 - **Other ACME clients work identically** — acme.sh (150+ DNS providers), lego (single static binary), or anything that writes PEM files: point `cert_file`/`key_file` at its output and renewals are picked up automatically within a minute.
 - **Migrating from native ACME (0.2.x):** remove the `[certificates.acme]` table and point `cert_file`/`key_file` at your external ACME client's PEM output (e.g. certbot's `/etc/letsencrypt/live/<name>/`) — renewals are picked up automatically within a minute. The `dns_command` hook contract is gone; use your ACME client's own DNS provider integration (#56).
 - **No domain for a quick test?** Any self-signed PEM pair works locally — map the names in `/etc/hosts`, expect certificate warnings, or pass `--cacert` to curl.
-- **Server in Docker instead of systemd:**
+- **Server in Docker instead of systemd** (Linux only — `--network host`
+  does not exist on Docker Desktop):
 
   ```bash
-  docker run -d --name jumar-server --restart unless-stopped -p 443:443 \
+  docker run -d --name jumar-server --restart unless-stopped --network host \
     -v /etc/jumar/server.toml:/etc/jumar/server.toml:ro \
     -v /etc/letsencrypt:/etc/letsencrypt:ro \
     ghcr.io/bit-engineering/jumar/jumar-server:latest /etc/jumar/server.toml
   ```
+
+  Use `--network host`, not `-p 443:443`: with port-publishing every
+  visitor appears as the docker gateway IP, so the per-IP limits collapse
+  into one shared budget and PROXY lines name the gateway (see
+  [THREAT-MODEL.md](docs/THREAT-MODEL.md)).
 
 - **Updating a bare-metal server:** `sudo jumar-server --self-update && sudo systemctl restart jumar-server`. An update that crosses a breaking line (e.g. 0.2.x → 0.3.0) is refused with a pointer to the release notes unless you add `--force` (#57).
 

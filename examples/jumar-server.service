@@ -5,9 +5,11 @@
 # Install:
 #   1. Download jumar-server-<target> from the releases page and install it:
 #        sudo install -m 0755 jumar-server-<target> /usr/local/bin/jumar-server
-#   2. Config + certificates (private keys chmod 600):
+#   2. Config + certificates (private keys and config chmod 600 — the
+#      config contains the plaintext token):
 #        sudo mkdir -p /etc/jumar/certs
 #        sudo cp server.toml /etc/jumar/server.toml
+#        sudo chmod 600 /etc/jumar/server.toml
 #        # point cert_file/key_file in server.toml at /etc/jumar/certs/*.pem
 #   3. Install this unit and start the service:
 #        sudo cp jumar-server.service /etc/systemd/system/jumar-server.service
