@@ -121,6 +121,7 @@ curl https://app.example.com/    # "Welcome to nginx" from the demo web server
 
 - [Architecture](docs/ARCHITECTURE.md) — components, deployment contexts, design principles, logging
 - [Registration Protocol](docs/PROTOCOL.md) — client authentication, hostname registration, conflict and reconnect rules
+- [Hosting a mail server](docs/MAIL-SERVER.md) — listener/client configs, outbound relay (OpenSMTPD), SPF/DKIM/DMARC hints
 - [Threat model](docs/THREAT-MODEL.md) — protections and accepted limitations
 - [Roadmap](docs/ROADMAP.md) — what's next and explicit non-goals
 - [Dependency policy](docs/DEPENDENCIES.md) — newest-stable dependencies, Dependabot, cargo audit in CI
