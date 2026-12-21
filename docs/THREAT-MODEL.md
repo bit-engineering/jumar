@@ -70,6 +70,18 @@ are accepted design decisions (so they are not re-reported as findings).
   route is closed after the handshake; an SNI name matching no
   certificate zone is refused at the handshake (#73/#83) — no
   default-certificate fallback, no response page.
+- **Backends must validate the Host header themselves (#83 follow-up).**
+  The visitor controls the Host header the backend sees through the raw
+  pipe, and backends never see the SNI name — they cannot cross-check
+  the two. Concrete case: one reverse proxy behind jumar serving both a
+  public vhost and a VPN-only vhost (e.g. Vaultwarden) on the same
+  listener. A visitor connects with the public vhost's SNI (the edge
+  routes there), then sends `Host: <vpn-only vhost>` — the backend
+  proxy routes by Host and serves the VPN-only vhost to a public
+  visitor. Mitigations are backend-side: validate Host per connection,
+  or use passthrough mode so the backend terminates TLS and sees the
+  SNI itself. A future PROXY v2 authority TLV (PP2_TYPE_AUTHORITY)
+  could carry the SNI name to the backend (#91).
 - **Route ownership is (principal, label), last-wins within that pair
   (#58).** A token authenticates a *principal* (the `[[auth]]` rule it
   matches); `X-Jumar-Client` is a label *within* that principal.
