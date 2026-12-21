@@ -230,12 +230,18 @@ pub async fn build_tls_config(
     }
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = RustlsConfig::builder_with_provider(provider)
+    let tls = RustlsConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(SniResolver::new(slots)));
-    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // #89: no ALPN advertisement. The edge serves a single protocol and
+    // http/1.1 is the implicit fallback when no ALPN happens, so the
+    // advertisement bought nothing; on mail ports it was also semantically
+    // wrong. (Empirically, rustls 0.23 completes handshakes on ALPN
+    // mismatch without negotiating — verified by e2e against the old
+    // code — so this is hygiene, not a handshake-abort fix.) Per-route
+    // ALPN registration is future work on the control stream (#91).
     Ok((tls, reloads))
 }
 

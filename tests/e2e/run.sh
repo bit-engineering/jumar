@@ -92,6 +92,21 @@ sni_cn2=$(echo | openssl s_client -connect 127.0.0.1:$PORT -servername toolb.jum
     | openssl x509 -noout -subject 2>/dev/null)
 case "$sni_cn2" in *"*.jumar.test"*) ok "SNI selects main wildcard cert ($sni_cn2)";; *) bad "SNI cert: $sni_cn2";; esac
 
+# #89: no ALPN is advertised. A client offering http/1.1 must get NO
+# selection (the old global advertisement selected http/1.1); a client
+# offering only h2 must still complete the handshake — rustls 0.23 does
+# not abort on ALPN mismatch, it completes with nothing negotiated.
+alpn_http=$(echo | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername toolb.jumar.test -CAfile "$CA" -alpn http/1.1 2>&1)
+case "$alpn_http" in
+    *"No ALPN negotiated"*) ok "no ALPN advertised: http/1.1 offer gets no selection (#89)";;
+    *) bad "ALPN still advertised: $(echo "$alpn_http" | grep -i 'ALPN' | head -2)";;
+esac
+alpn_h2=$(echo | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername toolb.jumar.test -CAfile "$CA" -alpn h2 2>&1)
+case "$alpn_h2" in
+    *"No ALPN negotiated"*) ok "ALPN h2-only client: handshake completes, nothing negotiated (#89)";;
+    *) bad "ALPN h2-only client handshake failed: $(echo "$alpn_h2" | grep -i 'alert\|error' | head -2)";;
+esac
+
 # #55: PEM file-watch reload. Replace the main wildcard pair on the host
 # (the certs volume is rw); the server must serve the new cert on new
 # connections without a restart. A fresh pair is generated each run so the
