@@ -574,6 +574,15 @@ async fn main() {
     std::future::pending::<()>().await;
 }
 
+/// #87: delay before retrying a failed accept — 10 ms, doubling with each
+/// consecutive failure up to a 1 s cap, so a persistent error (EMFILE: fd
+/// exhaustion) cannot spin the loop at 100% CPU and flood the logs.
+/// Reset by the next successful accept.
+fn accept_retry_delay(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(7);
+    Duration::from_millis(10u64 << shift).min(Duration::from_secs(1))
+}
+
 /// Accept loop for one configured listener (#62). Applies the per-IP
 /// connection limits before any protocol work, then dispatches by mode.
 async fn accept_loop(
@@ -583,9 +592,11 @@ async fn accept_loop(
     shared: Arc<Shared>,
     acceptor: tokio_rustls::TlsAcceptor,
 ) {
+    let mut accept_errors = 0u32;
     loop {
         match listener.accept().await {
             Ok((stream, peer_addr)) => {
+                accept_errors = 0;
                 let ip = peer_addr.ip();
                 // #3: connection-rate limit per source IP — before TLS, the
                 // most expensive part. Excess connections are dropped.
@@ -633,7 +644,42 @@ async fn accept_loop(
                     edge::handle_sni(tls, shared, peer_addr, port).await;
                 });
             }
-            Err(e) => warn!("accept failed: {e}"),
+            Err(e) => {
+                // #87: backoff instead of an instant retry (see
+                // accept_retry_delay); transient errors cost one small
+                // sleep, persistent ones back off to the cap.
+                accept_errors = accept_errors.saturating_add(1);
+                let delay = accept_retry_delay(accept_errors);
+                warn!("accept failed: {e}; retrying in {delay:?}");
+                tokio::time::sleep(delay).await;
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_retry_delay_starts_small_and_doubles() {
+        assert_eq!(accept_retry_delay(1), Duration::from_millis(10));
+        assert_eq!(accept_retry_delay(2), Duration::from_millis(20));
+        assert_eq!(accept_retry_delay(3), Duration::from_millis(40));
+    }
+
+    #[test]
+    fn accept_retry_delay_caps_at_one_second() {
+        assert_eq!(accept_retry_delay(7), Duration::from_millis(640));
+        assert_eq!(accept_retry_delay(8), Duration::from_secs(1));
+        assert_eq!(accept_retry_delay(100), Duration::from_secs(1));
+        // No overflow panic on absurd counts.
+        assert_eq!(accept_retry_delay(u32::MAX), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn accept_retry_delay_handles_zero() {
+        // Defensive: never called with 0, but must not panic or underflow.
+        assert_eq!(accept_retry_delay(0), Duration::from_millis(10));
     }
 }

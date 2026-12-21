@@ -89,6 +89,11 @@ sudo systemctl enable --now jumar-server
 sudo ufw allow 443/tcp
 ```
 
+The unit sets `LimitNOFILE=65535` — size the fd budget for your peak
+concurrent connections + streams (the systemd default of 1024 is reached
+quickly under load; without headroom new connections are refused until
+fds free up, #87).
+
 ### 2. Client stack + demo web server (any machine with outbound internet)
 
 ```bash

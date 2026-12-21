@@ -44,6 +44,12 @@ Restart=on-failure
 RestartSec=5
 # jumar handles SIGTERM/SIGINT itself and exits promptly (#25), so the
 # default stop timeout is never waited out.
+# #87: fd budget. Each visitor connection and each tunneled stream holds
+# fds; the systemd default (1024) is reached quickly under load, and
+# without headroom accept() fails with EMFILE (the server backs off and
+# retries per #87, but new connections are refused until fds free up).
+# Size for peak concurrent connections + streams, e.g. 65535.
+LimitNOFILE=65535
 
 # #81: standard hardening. The server keeps no state on disk (in-memory
 # routing table, logs to journald), so a read-only filesystem is fine.
