@@ -69,8 +69,9 @@ Deliberate limitation: **request-level** rate limiting is not possible at
 the edge — the server pipes raw bytes and routes per connection, never per
 request. That belongs to the stack's reverse proxy, which (with the PROXY
 protocol opt-in) even sees the real visitor IP. Per-IP tracker maps are
-bounded (cleared beyond 10k entries) so a botnet cannot grow memory
-without bound.
+bounded at 10k entries with oldest-first batch eviction (#74) — never a
+wholesale clear, which would reset every client's buckets at once — so a
+botnet cannot grow memory without bound.
 
 **Docker networking note (#19):** all per-IP features depend on the server
 seeing the real visitor source address. In setups where Docker masquerades

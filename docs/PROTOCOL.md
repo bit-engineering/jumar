@@ -169,8 +169,10 @@ stream. The local backend address never leaves the client.
     Decides whether the payload is plaintext and whether the client may
     inject a PROXY line / set the PROXY v2 SSL flag.
   The fields are independent, so listener modes compose orthogonally:
-  sni (port + SNI + tls_terminated), passthrough (port only),
-  http (future: port + Host header, no TLS). Since #66 every listener
+  sni (port + SNI + tls_terminated), passthrough (port only). A
+  plaintext http mode (port + Host header) was considered and cut with
+  #83 — the edge never parses visitor HTTP on data routes (#64, closed
+  not planned). Since #66 every listener
   looks up its own port's keys — a hostname route is valid on any
   sni-mode port it is explicitly registered on; passthrough listeners
   require v3 clients.
@@ -190,7 +192,8 @@ Unavailable` + `Retry-After` instead of opening a stream.
 
 Backends often need the visitor's real IP (logs, fail2ban, rate limiting).
 Since the server pipes raw bytes and must stay simple, the visitor
-address is delivered in the v2 `StreamHello` frame and the **client**
+address is delivered in the stream-open frame (`peer` field; the v2
+`StreamHello` on legacy clients) and the **client**
 optionally prepends a PROXY protocol header to the backend connection
 (#52). Per route, `proxy_protocol` selects the mode:
 
