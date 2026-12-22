@@ -27,6 +27,10 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+# Default perpendicular distance between an arrow and its label: labels sit
+# beside the line (not on it), so they need no halo in either color scheme.
+LABEL_GAP = 14
+
 
 def esc(s):
     return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
@@ -61,6 +65,26 @@ class Svg:
         self.parts = []
         self.dark_css = dark_css
         self.markers = {}
+        self.patterns = {}
+
+    def stripe_pattern(self, kind, arrow, line_angle=0.0):
+        """Alternating two-color stripes at 45 degrees to the line edge.
+        `line_angle` is the direction of the arrow in the current user space
+        (degrees); markers and legend lines pass 0."""
+        rot = round(line_angle - 45, 2)
+        key = (kind, rot)
+        if key in self.patterns:
+            return self.patterns[key]
+        pid = f"p-{kind}" if not self.patterns else f"p-{kind}-{len(self.patterns)}"
+        c1, c2 = arrow["stripes"]
+        self.add(
+            f'<pattern id="{pid}" width="8" height="8" patternUnits="userSpaceOnUse" '
+            f'patternTransform="rotate({rot})">'
+            f'<rect width="8" height="8" fill="{c2}"/>'
+            f'<rect width="4" height="8" fill="{c1}"/></pattern>'
+        )
+        self.patterns[key] = pid
+        return pid
 
     def add(self, s):
         self.parts.append(s)
@@ -70,7 +94,7 @@ class Svg:
             return self.markers[kind]
         mid = f"m-{kind}"
         ratio = arrow.get("head", 1.4)
-        color = arrow["color"]
+        color = f"url(#{self.stripe_pattern(kind, arrow)})" if arrow.get("stripes") else arrow["color"]
         self.add(
             f'<marker id="{mid}" viewBox="0 0 10 10" refX="1" refY="5" '
             f'markerWidth="{ratio}" markerHeight="{ratio}" orient="auto-start-reverse">'
@@ -241,7 +265,11 @@ def flow_points(fl, arrow, parent, parent_arrow, anchors):
 
 
 def draw_arrow_shape(svg, e, pts, arrow, kind, dark):
-    color = e.get("color", arrow["color"])
+    if arrow.get("stripes"):
+        theta = math.degrees(math.atan2(pts[-1][1] - pts[0][1], pts[-1][0] - pts[0][0]))
+        color = e.get("color", f"url(#{svg.stripe_pattern(kind, arrow, theta)})")
+    else:
+        color = e.get("color", arrow["color"])
     width = arrow["width"]
     path = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
     cls = f' class="a-{kind}"' if dark else ""
@@ -292,7 +320,7 @@ def draw_edge_label(svg, e, pts, dark):
         cx = pts[0][0] + (pts[-1][0] - pts[0][0]) * t
         cy = pts[0][1] + (pts[-1][1] - pts[0][1]) * t
     seg = nearest_segment(pts, cx, cy)
-    draw_rotated_label(svg, label, cx, cy, seg, size, e.get("label_offset", 0), dark)
+    draw_rotated_label(svg, label, cx, cy, seg, size, e.get("label_offset", LABEL_GAP), dark)
 
 
 def draw_port_label(svg, text, box, side, anchor, dark):
@@ -316,7 +344,7 @@ def draw_legend(svg, legend, arrows, dark):
     for ent in legend["entries"]:
         kind = ent["kind"]
         arrow = arrows[kind]
-        color = arrow["color"]
+        color = f"url(#{svg.stripe_pattern(kind, arrow)})" if arrow.get("stripes") else arrow["color"]
         width = arrow["width"]
         mid = svg.marker(kind, arrow)
         cls = f' class="a-{kind}"' if dark else ""
@@ -343,7 +371,7 @@ def dark_css(spec):
         if st.get("dark_fill"):
             rules.append(f'.b-{name} {{ fill: {st["dark_fill"]}; }}')
     for name, a in spec["arrows"].items():
-        if a.get("dark_color"):
+        if a.get("dark_color") and not a.get("stripes"):
             rules.append(f'.a-{name} {{ stroke: {a["dark_color"]}; }}')
             rules.append(f'.c-{name} {{ fill: {a["dark_color"]}; }}')
     rules.append("}")
@@ -388,7 +416,7 @@ def generate(spec):
                         cy = fpts[0][1] + (fpts[-1][1] - fpts[0][1]) * t
                     seg = (fpts[0], fpts[-1])
                     draw_rotated_label(svg, fl["label"], cx, cy, seg,
-                                       fl.get("label_size", 12), fl.get("label_offset", 0),
+                                       fl.get("label_size", 12), fl.get("label_offset", LABEL_GAP),
                                        spec.get("dark", True))
         if "legend" in d:
             draw_legend(svg, d["legend"], arrows, spec.get("dark", True))

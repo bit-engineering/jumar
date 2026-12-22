@@ -88,6 +88,15 @@
    "head": 3,
    "dashed": true,
    "dark_color": "#d9a05b"
+  },
+  "starttls": {
+   "color": "#9cbbe3",
+   "width": 10,
+   "head": 1.4,
+   "stripes": [
+    "#9cbbe3",
+    "#c9c9c9"
+   ]
   }
  },
  "diagrams": [
@@ -480,11 +489,11 @@
     "entries": [
      {
       "kind": "https",
-      "label": "HTTPS connection"
+      "label": "TLS connection"
      },
      {
       "kind": "http",
-      "label": "HTTP connection"
+      "label": "unencrypted connection"
      },
      {
       "kind": "flow",
@@ -903,11 +912,11 @@
     "entries": [
      {
       "kind": "https",
-      "label": "HTTPS connection"
+      "label": "TLS connection"
      },
      {
       "kind": "http",
-      "label": "HTTP connection"
+      "label": "unencrypted connection"
      },
      {
       "kind": "flow",
@@ -1126,7 +1135,7 @@
    "edges": [
     {
      "id": "relay",
-     "kind": "plain",
+     "kind": "tls",
      "from": {
       "box": "stalwart",
       "side": "n"
@@ -1151,11 +1160,12 @@
       597,
       85
      ],
-     "end_label": ":587"
+     "end_label": ":587",
+     "label_size": 11
     },
     {
      "id": "out",
-     "kind": "plain",
+     "kind": "starttls",
      "from": {
       "box": "smtpd",
       "side": "w"
@@ -1165,12 +1175,13 @@
       "side": "e",
       "slot": 1
      },
-     "label": "outbound mail",
-     "end_label": ":25"
+     "label": "outbound",
+     "end_label": ":25",
+     "label_size": 11
     },
     {
      "id": "in1",
-     "kind": "tls",
+     "kind": "starttls",
      "from": {
       "box": "servers",
       "side": "e",
@@ -1181,8 +1192,9 @@
       "side": "w",
       "slot": 1
      },
-     "label": "SMTP (STARTTLS)",
-     "end_label": ":25"
+     "label": "STARTTLS",
+     "end_label": ":25",
+     "label_size": 11
     },
     {
      "id": "in2",
@@ -1196,8 +1208,9 @@
       "side": "w",
       "slot": 2
      },
-     "label": "SMTPS / IMAPS",
-     "end_label": ":465 / :993"
+     "label": "SMTPS/IMAPS",
+     "end_label": ":465 / :993",
+     "label_size": 11
     },
     {
      "id": "tunnel",
@@ -1228,7 +1241,7 @@
     },
     {
      "id": "g1",
-     "kind": "plain",
+     "kind": "starttls",
      "from": {
       "box": "client",
       "side": "e"
@@ -1352,8 +1365,8 @@
     }
    ],
    "legend": {
-    "at": 436,
-    "row": 18,
+    "at": 434,
+    "row": 14,
     "entries": [
      {
       "kind": "tls",
@@ -1362,6 +1375,10 @@
      {
       "kind": "plain",
       "label": "plain TCP connection"
+     },
+     {
+      "kind": "starttls",
+      "label": "STARTTLS: TLS or plain"
      },
      {
       "kind": "flow",
