@@ -30,7 +30,10 @@ is deterministic: same JSON, byte-identical SVGs.
     round start cap's outer edge exactly on the start anchor.
   - `kind`: arrow style from the palette (color, stroke width, `head`
     length as a multiple of the stroke width, dark-mode color). Optional
-    `color` override, `no_arrow` + `dashed` for plain helper lines.
+    `color` override, `no_arrow` + `dashed` for plain helper lines, and
+    `stripes`: `[colorA, colorB]` renders the line as two-color 45°
+    stripes rotated onto the line axis instead of a solid color (used by
+    the `starttls` kind for "TLS or plain").
   - `waypoints`: bends (absolute coordinates).
   - `label`: rotated onto the arrow axis; `label_pos` / `label_t` /
     `label_offset` (orthogonal) for placement.
