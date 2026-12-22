@@ -55,6 +55,70 @@ impl ResolvesServerCert for SniResolver {
     }
 }
 
+/// What the per-connection resolver wrapper recorded about the requested
+/// SNI, for handshake-failure logging. `Unknown` (the default) means the
+/// resolver never ran: the connection died before a ClientHello arrived
+/// (port scanners, TCP-only health checks, plain-HTTP clients on :443).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RequestedSni {
+    Unknown,
+    Absent,
+    Name(String),
+}
+
+impl std::fmt::Display for RequestedSni {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RequestedSni::Unknown => write!(f, "<no ClientHello received>"),
+            RequestedSni::Absent => write!(f, "<absent>"),
+            RequestedSni::Name(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+/// Cloneable handle to the SNI recorded for one connection.
+#[derive(Clone, Debug)]
+pub struct SniLog {
+    requested: Arc<RwLock<RequestedSni>>,
+}
+
+impl SniLog {
+    pub fn get(&self) -> RequestedSni {
+        self.requested.read().clone()
+    }
+}
+
+/// Per-connection resolver wrapper: records the requested SNI (normalized)
+/// before delegating, so a failed handshake can be logged with the domain
+/// that was asked for. Without this, "no server certificate chain
+/// resolved" is indistinguishable in the logs between "no SNI sent",
+/// "SNI matched no configured zone" (#73/#83 strict refusal) and
+/// "connection closed before any ClientHello".
+#[derive(Debug)]
+pub struct SniRecorder {
+    inner: Arc<dyn ResolvesServerCert>,
+    log: SniLog,
+}
+
+impl SniRecorder {
+    pub fn new(inner: Arc<dyn ResolvesServerCert>) -> (Self, SniLog) {
+        let log = SniLog {
+            requested: Arc::new(RwLock::new(RequestedSni::Unknown)),
+        };
+        (Self { inner, log: log.clone() }, log)
+    }
+}
+
+impl ResolvesServerCert for SniRecorder {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        *self.log.requested.write() = match client_hello.server_name() {
+            Some(sni) => RequestedSni::Name(normalize_hostname(sni)),
+            None => RequestedSni::Absent,
+        };
+        self.inner.resolve(client_hello)
+    }
+}
+
 fn load_certified_key(cert_file: &str, key_file: &str) -> std::io::Result<Arc<CertifiedKey>> {
     // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile (#42).
     let certs: Vec<CertificateDer> = CertificateDer::pem_file_iter(cert_file)

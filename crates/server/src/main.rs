@@ -38,7 +38,7 @@ use jumar_common::{
 };
 use limits::{ConnLimiter, FailureTracker, RateLimiter};
 use state::{ClientDest, ConnHandle, Dest, OpenRequest, Owner, Principal, RouteEntry, Shared};
-use tls::{build_tls_config, spawn_pem_watcher, PendingReload};
+use tls::{build_tls_config, spawn_pem_watcher, PendingReload, SniRecorder};
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
 // ---------------------------------------------------------------------------
@@ -548,7 +548,10 @@ async fn main() {
     }
     info!("  auth     : {} rule(s)", config.auth.len());
 
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
+    // Kept as Arc<ServerConfig> (not a prebuilt acceptor): each connection
+    // clones the config to wrap the cert resolver with an SniRecorder, so a
+    // failed handshake can be logged with the requested SNI (see tls.rs).
+    let tls_config = Arc::new(tls_config);
 
     // #62: one accept loop per configured listener, each dispatching by
     // its fixed mode. Bind failures are fatal (fail fast).
@@ -559,11 +562,11 @@ async fn main() {
             std::process::exit(1);
         });
         let shared = shared.clone();
-        let acceptor = acceptor.clone();
+        let tls_config = tls_config.clone();
         let mode = l.mode;
         let port = l.port;
         tokio::spawn(async move {
-            accept_loop(tcp, mode, port, shared, acceptor).await;
+            accept_loop(tcp, mode, port, shared, tls_config).await;
         });
     }
 
@@ -590,7 +593,7 @@ async fn accept_loop(
     mode: ListenerMode,
     port: u16,
     shared: Arc<Shared>,
-    acceptor: tokio_rustls::TlsAcceptor,
+    tls_config: Arc<rustls::ServerConfig>,
 ) {
     let mut accept_errors = 0u32;
     loop {
@@ -616,7 +619,7 @@ async fn accept_loop(
                     .with_time(Duration::from_secs(60))
                     .with_interval(Duration::from_secs(15));
                 let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
-                let acceptor = acceptor.clone();
+                let tls_config = tls_config.clone();
                 let shared = shared.clone();
                 let handshake_timeout = shared.limits.tls_handshake_timeout();
                 tokio::spawn(async move {
@@ -625,17 +628,25 @@ async fn accept_loop(
                         edge::handle_passthrough(stream, shared, peer_addr, port).await;
                         return;
                     }
+                    // Per-connection acceptor: clone the shared config and
+                    // wrap the cert resolver so the requested SNI is recorded
+                    // for the failure log below (normalized hostname; see
+                    // SniRecorder in tls.rs).
+                    let (recorder, sni_log) = SniRecorder::new(tls_config.cert_resolver.clone());
+                    let mut conn_config = (*tls_config).clone();
+                    conn_config.cert_resolver = Arc::new(recorder);
+                    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(conn_config));
                     // #13: deadline for the TLS handshake itself.
                     let tls = match tokio::time::timeout(handshake_timeout, acceptor.accept(stream))
                         .await
                     {
                         Ok(Ok(tls)) => tls,
                         Ok(Err(e)) => {
-                            warn!("tls handshake failed: {e}");
+                            warn!("edge {ip}: tls handshake failed: {e}; sni: {}", sni_log.get());
                             return;
                         }
                         Err(_) => {
-                            warn!("edge {ip}: tls handshake timeout");
+                            warn!("edge {ip}: tls handshake timeout; sni: {}", sni_log.get());
                             return;
                         }
                     };
