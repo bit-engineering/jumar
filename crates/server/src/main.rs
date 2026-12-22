@@ -596,6 +596,12 @@ async fn accept_loop(
     tls_config: Arc<rustls::ServerConfig>,
 ) {
     let mut accept_errors = 0u32;
+    // #97: with several listeners configured (#62), the failing one must
+    // be identifiable in the accept-failed warning below.
+    let local = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "<unknown>".to_string());
     loop {
         match listener.accept().await {
             Ok((stream, peer_addr)) => {
@@ -661,7 +667,7 @@ async fn accept_loop(
                 // sleep, persistent ones back off to the cap.
                 accept_errors = accept_errors.saturating_add(1);
                 let delay = accept_retry_delay(accept_errors);
-                warn!("accept failed: {e}; retrying in {delay:?}");
+                warn!("accept on {local} failed: {e}; retrying in {delay:?}");
                 tokio::time::sleep(delay).await;
             }
         }

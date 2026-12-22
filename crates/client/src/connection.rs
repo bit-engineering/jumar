@@ -58,7 +58,7 @@ pub async fn run_connection(
         Ok(hp) => hp,
         Err(e) => {
             // Unreachable after startup validation; fail the attempt honestly.
-            warn!("{e}");
+            warn!("cannot parse server address {:?}: {e}", config.server_addr);
             return (false, None);
         }
     };
@@ -88,7 +88,7 @@ pub async fn run_connection(
     let connector = match tls_connector(&config.ca_cert) {
         Ok(c) => c,
         Err(e) => {
-            warn!("tls setup failed: {e}");
+            warn!("tls setup for {host}:{port} failed: {e}");
             return (false, None); // retry with backoff (ca_cert may appear later)
         }
     };
@@ -103,8 +103,14 @@ pub async fn run_connection(
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, stream)).await
         {
             Ok(Ok(t)) => t,
-            _ => {
-                warn!("tls handshake with {host}:{port} failed");
+            // #95: log the actual error — cert validation, reset and
+            // timeout must be distinguishable in the logs.
+            Ok(Err(e)) => {
+                warn!("tls handshake with {host}:{port} failed: {e}");
+                return (false, None);
+            }
+            Err(_) => {
+                warn!("tls handshake with {host}:{port} timed out after {HANDSHAKE_TIMEOUT:?}");
                 return (false, None);
             }
         };
@@ -114,7 +120,9 @@ pub async fn run_connection(
     // (StreamOpenV3) — port, optional hostname, visitor address, and
     // whether the edge terminated TLS.
     let request = build_handshake_request(&host, &config.token, &config.client_id, &routes);
-    if tls.write_all(request.as_bytes()).await.is_err() {
+    // #95: a failed write was previously silent — log it.
+    if let Err(e) = tls.write_all(request.as_bytes()).await {
+        warn!("cannot send handshake request to {host}:{port}: {e}");
         return (false, None);
     }
 
@@ -130,8 +138,10 @@ pub async fn run_connection(
             warn!("handshake response headers too large from {host}:{port}");
             return (false, None);
         }
-        Err(_) => {
-            warn!("no handshake response from {host}:{port}");
+        Err(e) => {
+            // #95: keep the reason — Closed vs Deadline look identical
+            // without it (HeaderReadError is Debug-only).
+            warn!("no handshake response from {host}:{port}: {e:?}");
             return (false, None);
         }
     };
@@ -154,7 +164,7 @@ pub async fn run_connection(
             return (false, retry_after);
         }
         Err(msg) => {
-            warn!("{msg}");
+            warn!("handshake with {host}:{port} failed: {msg}");
             return (false, None);
         }
     }
@@ -172,14 +182,28 @@ pub async fn run_connection(
     let edge_ip: Option<IpAddr> = io.inner.get_ref().0.peer_addr().ok().map(|a| a.ip());
     let mut conn =
         yamux::Connection::new(io.compat(), yamux::Config::default(), yamux::Mode::Client);
-    while let Some(Ok(stream)) = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await {
-        tokio::spawn(handle_request(
-            stream.compat(),
-            routes.clone(),
-            edge_ip,
-            config.backend_connect_timeout(),
-        ));
+    // #96: an explicit loop instead of `while let Some(Ok(..))` — the
+    // terminal error (reset, TLS failure, yamux protocol error) is the
+    // reason the tunnel dropped and must reach the log; a clean close
+    // (None) is logged distinctly. Reconnect behavior is unchanged.
+    loop {
+        match futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await {
+            Some(Ok(stream)) => {
+                tokio::spawn(handle_request(
+                    stream.compat(),
+                    routes.clone(),
+                    edge_ip,
+                    config.backend_connect_timeout(),
+                ));
+            }
+            Some(Err(e)) => {
+                warn!("connection to {host}:{port} lost: {e}");
+                return (true, None);
+            }
+            None => {
+                warn!("connection to {host}:{port} closed cleanly by peer");
+                return (true, None);
+            }
+        }
     }
-    warn!("connection to {host}:{port} lost");
-    (true, None)
 }

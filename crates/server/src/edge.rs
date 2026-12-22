@@ -154,12 +154,12 @@ pub async fn handle_sni(
 
     let sni = tls.get_ref().1.server_name().map(str::to_owned);
     let Some(sni) = sni else {
-        warn!("sni {peer}: no SNI name — closing");
+        warn!("sni {peer}: no SNI name on port {port} — closing");
         return;
     };
     let host = normalize_hostname(&sni);
     if !is_valid_hostname(&host) {
-        warn!("sni {peer}: invalid SNI name {sni:?} — closing");
+        warn!("sni {peer}: invalid SNI name {sni:?} on port {port} — closing");
         return;
     }
 
