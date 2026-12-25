@@ -232,6 +232,13 @@ pub struct Machine {
     wait_deadline: Option<Instant>,
     /// Client: seqs of snapshots awaiting their SnapshotAck (FIFO).
     outstanding_snapshots: VecDeque<u32>,
+    /// Client: seq of our Hello, for Result correlation (#113).
+    hello_seq: u32,
+    /// Server: seqs of received snapshots awaiting the adapter's
+    /// SnapshotDecision (#113 correlation; membership-checked, not
+    /// strictly FIFO — the adapter may deliberately drop a stale
+    /// update without a decision).
+    awaiting_decision: VecDeque<u32>,
     /// Server: the deferred connection's Hello seq (for the final Result).
     deferred_hello_seq: u32,
     /// Server: the client's capabilities from Hello (for the intersection).
@@ -255,6 +262,11 @@ impl Machine {
             }),
             &mut actions,
         );
+        // #113: remember the Hello's seq so a terminal Result can be
+        // correlated against it (in_reply_to).
+        if let Some(Action::Send { seq, .. }) = actions.last() {
+            m.hello_seq = *seq;
+        }
         (m, actions)
     }
 
@@ -279,6 +291,8 @@ impl Machine {
             nonce_counter: 0,
             wait_deadline: None,
             outstanding_snapshots: VecDeque::new(),
+            hello_seq: 0,
+            awaiting_decision: VecDeque::new(),
             deferred_hello_seq: 0,
             peer_capabilities: 0,
         }
@@ -513,6 +527,10 @@ impl Machine {
                 }
             }
             (Role::Client, State::Established, Message::SnapshotAck(ack)) => {
+                // #113: SnapshotAck carries no in_reply_to — correlation
+                // is FIFO over the ordered control stream (one ack per
+                // snapshot, in order). This assumption is documented in
+                // PROTOCOL.md; the popped seq is discarded by design.
                 if self.outstanding_snapshots.pop_front().is_none() {
                     self.protocol_error(actions, "SnapshotAck without outstanding snapshot".into());
                     return;
@@ -545,11 +563,16 @@ impl Machine {
             (Role::Server, State::AwaitSnapshot, Message::RouteSnapshot(_))
             | (Role::Server, State::Established, Message::RouteSnapshot(_)) => {
                 match self.parse_snapshot(payload) {
-                    Ok((routes, malformed)) => actions.push(Action::SnapshotReceived {
-                        seq,
-                        routes,
-                        malformed,
-                    }),
+                    Ok((routes, malformed)) => {
+                        // #113: track the seq so the adapter's
+                        // SnapshotDecision can be correlated.
+                        self.awaiting_decision.push_back(seq);
+                        actions.push(Action::SnapshotReceived {
+                            seq,
+                            routes,
+                            malformed,
+                        })
+                    }
                     Err(detail) => self.protocol_error(actions, detail),
                 }
             }
@@ -574,12 +597,21 @@ impl Machine {
         let terminal = match (self.role, self.state, code) {
             // The peer's seq-exhaustion farewell: log and reconnect.
             (_, _, Some(ErrorCode::SeqExhausted)) => Some(CloseReason::SeqExhausted),
-            // A rejected Hello is terminal for the client.
+            // A rejected Hello is terminal for the client — but only
+            // when the Result actually answers OUR Hello (#113:
+            // correlation via in_reply_to). An uncorrelated Result is
+            // surfaced via ResultReceived but must not terminate the
+            // negotiation. (The unsolicited SEQ_EXHAUSTED farewell,
+            // in_reply_to == 0, is handled by the arm above.)
             (Role::Client, State::AwaitHelloAck | State::AwaitFinalAck, Some(c)) => {
-                Some(CloseReason::Rejected {
-                    code: c,
-                    detail: r.detail.clone(),
-                })
+                if r.in_reply_to == self.hello_seq {
+                    Some(CloseReason::Rejected {
+                        code: c,
+                        detail: r.detail.clone(),
+                    })
+                } else {
+                    None
+                }
             }
             (Role::Client, State::Established, Some(ErrorCode::Superseded)) => {
                 Some(CloseReason::Superseded)
@@ -758,7 +790,7 @@ impl Machine {
 
     fn on_snapshot_decision(
         &mut self,
-        _seq: u32,
+        seq: u32,
         accepted: Vec<RouteKey>,
         rejected: Vec<RejectedRoute>,
         actions: &mut Vec<Action>,
@@ -769,6 +801,17 @@ impl Machine {
         if self.state != State::AwaitSnapshot && self.state != State::Established {
             return;
         }
+        // #113: the decision must correlate to a snapshot we actually
+        // received (membership, not strict FIFO — the adapter may
+        // deliberately drop a stale update without a decision).
+        if !self.awaiting_decision.contains(&seq) {
+            self.protocol_error(
+                actions,
+                format!("snapshot decision for uncorrelated seq {seq}"),
+            );
+            return;
+        }
+        self.awaiting_decision.retain(|&s| s != seq);
         let first = self.state == State::AwaitSnapshot;
         let ack = SnapshotAck {
             accepted: accepted.iter().map(Route::from_key).collect(),

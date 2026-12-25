@@ -968,3 +968,96 @@ fn receiver_rejects_farewell_shaped_impostor_beyond_threshold() {
         [CloseReason::ProtocolError(e)] if e.contains("exhaustion threshold")
     ));
 }
+
+// ---------------------------------------------------------------------------
+// #113: correlation validation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn uncorrelated_result_does_not_terminate_hello_negotiation() {
+    let now = t0();
+    let (mut m, actions) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    let hello_seq = sends(&actions)[0].0;
+    // A Result answering some OTHER seq must not close the negotiation.
+    let stray = Message::Result(ResultMsg {
+        in_reply_to: hello_seq + 100,
+        code: ErrorCode::LabelInvalid as i32,
+        detail: "uncorrelated".into(),
+    });
+    let actions = m.handle(frame(now, 1, &stray));
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, Action::ResultReceived { .. })));
+    assert!(!m.is_closed(), "uncorrelated Result must not terminate");
+    // The correlated rejection (in_reply_to == our Hello seq) still does.
+    let rejected = Message::Result(ResultMsg {
+        in_reply_to: hello_seq,
+        code: ErrorCode::LabelInvalid as i32,
+        detail: "bad label".into(),
+    });
+    let actions = m.handle(frame(now, 2, &rejected));
+    assert!(closes(&actions).iter().any(|c| matches!(
+        c,
+        CloseReason::Rejected {
+            code: ErrorCode::LabelInvalid,
+            ..
+        }
+    )));
+    assert!(m.is_closed());
+}
+
+#[test]
+fn server_snapshot_decision_must_correlate() {
+    let (mut m, now) = server_ready();
+    let identity = proto::Identity {
+        listen_match: "a.example.com".into(),
+        listen_port: 443,
+    }
+    .encode_to_vec();
+    let payload = snapshot_payload(vec![ld_field(1, &identity)]);
+    let actions = m.handle(Event::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, Action::SnapshotReceived { seq: 2, .. })));
+    // A decision for a seq we never received a snapshot for → protocol error.
+    let actions = m.handle(Event::SnapshotDecision {
+        seq: 99,
+        accepted: vec![],
+        rejected: vec![],
+    });
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(e)] if e.contains("uncorrelated seq")
+    ));
+}
+
+#[test]
+fn server_snapshot_decision_correlated_sends_ack() {
+    let (mut m, now) = server_ready();
+    let identity = proto::Identity {
+        listen_match: "a.example.com".into(),
+        listen_port: 443,
+    }
+    .encode_to_vec();
+    let payload = snapshot_payload(vec![ld_field(1, &identity)]);
+    m.handle(Event::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    let actions = m.handle(Event::SnapshotDecision {
+        seq: 2,
+        accepted: vec![key("a.example.com", 443)],
+        rejected: vec![],
+    });
+    assert!(!m.is_closed());
+    assert!(sends(&actions)
+        .iter()
+        .any(|(_, msg)| matches!(msg, Message::SnapshotAck(_))));
+}
