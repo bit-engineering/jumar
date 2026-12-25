@@ -110,6 +110,16 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
         if rule.token.is_empty() {
             return Err("auth rule with empty token".into());
         }
+        // #116: candidate tokens are trimmed before hashing while rule
+        // tokens are hashed raw — a whitespace-padded rule token would
+        // resolve as its trimmed twin (credential confusion between two
+        // rules). Reject at validation, fail fast. The token itself is
+        // never echoed in the error (#115: tokens never logged).
+        if rule.token.trim() != rule.token {
+            return Err(format!(
+                "auth rule {pid:?} token has leading/trailing whitespace"
+            ));
+        }
         // #31: short tokens are brute-forceable within the rate limits.
         // #124: the minimum is 32 BYTES (UTF-8), not characters — the
         // message must say bytes (THREAT-MODEL aligned in the docs pass).
@@ -291,6 +301,26 @@ allowed_hostnames = ["*.example.com"]
         assert!(check(&short).unwrap_err().contains("too short"));
         let empty = VALID.replace("0123456789abcdef0123456789abcdef", "");
         assert!(check(&empty).unwrap_err().contains("empty token"));
+    }
+
+    #[test]
+    fn rejects_whitespace_padded_tokens() {
+        // #116: candidate tokens are trimmed before hashing but rule
+        // tokens are hashed raw — a padded rule token would resolve as
+        // its trimmed twin. Rejected at validation.
+        let leading = VALID.replace(
+            "0123456789abcdef0123456789abcdef",
+            " 0123456789abcdef0123456789abcdef",
+        );
+        assert!(check(&leading).unwrap_err().contains("whitespace"));
+        let trailing = VALID.replace(
+            "0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdef ",
+        );
+        assert!(check(&trailing).unwrap_err().contains("whitespace"));
+        // The error must not echo the token itself (#115).
+        let err = check(&trailing).unwrap_err();
+        assert!(!err.contains("0123456789abcdef"));
     }
 
     #[test]
