@@ -670,6 +670,14 @@ impl Machine {
                 reject("missing_identity", &mut malformed);
                 continue;
             };
+            // #108: reject duplicate Identity occurrences outright —
+            // prost merges them, so checking only the first occurrence
+            // could miss content hidden in a later one (defeats the
+            // identity evolution boundary, #91 §6).
+            if identity_raw.len() > 1 {
+                reject("duplicate_identity", &mut malformed);
+                continue;
+            }
             // Unknown-content check on the raw identity bytes.
             if let Some(raw) = identity_raw.first() {
                 match frame::has_unknown_content::<proto::Identity>(raw) {

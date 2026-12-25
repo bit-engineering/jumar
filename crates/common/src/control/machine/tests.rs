@@ -1061,3 +1061,48 @@ fn server_snapshot_decision_correlated_sends_ack() {
         .iter()
         .any(|(_, msg)| matches!(msg, Message::SnapshotAck(_))));
 }
+
+// ---------------------------------------------------------------------------
+// #108: duplicate Identity occurrences are rejected outright
+// ---------------------------------------------------------------------------
+
+#[test]
+fn duplicate_identity_occurrences_are_rejected() {
+    let (mut m, now) = server_ready();
+    let first = proto::Identity {
+        listen_match: "a.example.com".into(),
+        listen_port: 443,
+    }
+    .encode_to_vec();
+    // Second occurrence carries unknown content (field 15) — prost would
+    // merge it into the decoded identity; the first occurrence alone
+    // looks canonical.
+    let mut second = proto::Identity {
+        listen_match: String::new(),
+        listen_port: 0,
+    }
+    .encode_to_vec();
+    second.extend_from_slice(&varint(15 << 3));
+    second.push(1);
+    // One Route with TWO field-1 Identity occurrences.
+    let mut route = ld_field(1, &first);
+    route.extend_from_slice(&ld_field(1, &second));
+    let payload = snapshot_payload(vec![route]);
+    let actions = m.handle(Event::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    match actions.as_slice() {
+        [Action::SnapshotReceived {
+            routes, malformed, ..
+        }] => {
+            assert!(routes.is_empty(), "duplicate identity must not be accepted");
+            assert_eq!(malformed.len(), 1);
+            assert_eq!(malformed[0].detail, "duplicate_identity");
+            assert_eq!(malformed[0].code, ErrorCode::IdentityUnsupported);
+        }
+        other => panic!("expected SnapshotReceived, got {other:?}"),
+    }
+}
