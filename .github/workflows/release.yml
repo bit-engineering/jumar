@@ -5,16 +5,22 @@ name: Release
 #   release, multi-arch images tagged vX.Y.Z and latest
 # - dev pushes: images tagged dev for pre-release testing
 # - main pushes: images tagged main (main moves only at releases)
+#
+# #85: split into build (NO write tokens — it compiles repo-controlled
+# code, build scripts execute) and publish (the only job holding write
+# tokens; it never executes repo code before the registry login, and tag
+# publishes are gated on CI success for the same SHA via the gate job).
+# Consider additionally putting tag releases behind a GitHub Environment
+# with required reviewers (repo Settings -> Environments) — that is a
+# repo-settings change, not a workflow file change. Complements #68
+# (signing).
 
 on:
   push:
     branches: [main, dev]
     tags: ['v*']
 
-# Permissions are scoped per job (#79). Consider additionally putting tag
-# releases behind a GitHub Environment with required reviewers
-# (repo Settings -> Environments) — that is a repo-settings change, not
-# a workflow file change.
+# Permissions are scoped per job (#79, #85).
 
 env:
   REGISTRY: ghcr.io
@@ -22,9 +28,12 @@ env:
 
 jobs:
   build:
+    # #85: compiles repo-controlled code (cargo build executes build
+    # scripts) — read-only token, credentials not persisted, no cache
+    # (a poisoned cache could inject into published binaries; release
+    # builds are infrequent, the cold-build cost is acceptable).
     permissions:
-      contents: write # release assets via the gh CLI
-      packages: write # ghcr.io image push
+      contents: read
     strategy:
       matrix:
         include:
@@ -39,12 +48,14 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # #85
       # #79: pin the compiler for reproducible release builds (CI tracks
       # floating stable; releases must not).
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.100.1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # #85: Swatinem/rust-cache deliberately NOT used here (see above).
 
       - name: Build binaries
         run: cargo build --release --workspace
@@ -58,19 +69,92 @@ jobs:
           cp target/release/jumar-server out/jumar-server-${{ matrix.triple }}
           cp target/release/jumar-client out/jumar-client-${{ matrix.triple }}
 
-      - name: Log in to ghcr.io
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: binaries-${{ matrix.arch }}
+          path: out/
+          retention-days: 7
 
-      - name: Build and push images (this arch)
+  gate:
+    # #85: tag publishes only when CI (test/audit/e2e) has concluded
+    # successfully for the same SHA. Skipped for branch pushes (dev/main
+    # images are pre-release testing artifacts); a skipped needed job does
+    # not block publish.
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read # check-runs query
+    steps:
+      - name: Require CI green for this SHA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for i in $(seq 1 120); do
+            read total pending <<<$(gh api \
+              "repos/${{ github.repository }}/commits/${{ github.sha }}/check-runs?per_page=100" \
+              --jq '[.check_runs[] | select(.name == "test" or .name == "audit" or .name == "e2e")]
+                    | "\(length) \(map(select(.status != "completed" or .conclusion != "success")) | length)"')
+            if [ "$total" -ge 3 ] && [ "$pending" -eq 0 ]; then
+              echo "CI green for ${{ github.sha }} — release may proceed"
+              exit 0
+            fi
+            echo "waiting for CI ($total/3 check runs present, $pending not green)..."
+            sleep 10
+          done
+          echo "CI not green for ${{ github.sha }} — refusing to publish (#85)"
+          exit 1
+
+  publish:
+    # #85: the ONLY job holding write tokens. It never executes repo code
+    # before the registry login: artifacts are downloaded, the checkout
+    # persists no credentials, and image builds (the only repo-controlled
+    # execution — the Dockerfile) happen BEFORE the login, so even a
+    # future malicious Dockerfile RUN step finds no credentials.
+    needs: [build, gate]
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            triple: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            triple: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write # release assets via the gh CLI
+      packages: write # ghcr.io image push
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: binaries-${{ matrix.arch }}
+          path: out
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # #85
+
+      - name: Build image (this arch, before any login — #85)
         run: |
           for BIN in jumar-server jumar-client; do
+            RUN_USER=root
+            [ "$BIN" = jumar-client ] && RUN_USER=65534:65534
             # #81: the client image runs as non-root (uid/gid 65534);
             # the server image stays root (binds :443, reads root-owned
             # certificate keys).
-            RUN_USER=root
-            [ "$BIN" = jumar-client ] && RUN_USER=65534:65534
             docker build --build-arg BINARY=$BIN --build-arg RUN_USER=$RUN_USER \
               -t $REGISTRY/$IMAGE_REPO/$BIN:${GITHUB_REF_NAME}-${{ matrix.arch }} .
+          done
+
+      - name: Log in to ghcr.io
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+      - name: Push image (this arch)
+        run: |
+          for BIN in jumar-server jumar-client; do
             docker push $REGISTRY/$IMAGE_REPO/$BIN:${GITHUB_REF_NAME}-${{ matrix.arch }}
           done
 
@@ -95,7 +179,7 @@ jobs:
             jumar-client-${{ matrix.triple }} jumar-client-${{ matrix.triple }}.sha256
 
   images:
-    needs: build
+    needs: publish
     runs-on: ubuntu-latest
     permissions:
       contents: read
