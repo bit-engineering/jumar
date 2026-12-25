@@ -105,7 +105,13 @@ impl SniRecorder {
         let log = SniLog {
             requested: Arc::new(RwLock::new(RequestedSni::Unknown)),
         };
-        (Self { inner, log: log.clone() }, log)
+        (
+            Self {
+                inner,
+                log: log.clone(),
+            },
+            log,
+        )
     }
 }
 
