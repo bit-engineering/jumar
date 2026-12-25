@@ -148,6 +148,12 @@ pub struct LimitsConfig {
     /// Global cap on live control connections across all principals
     /// (#70 backstop): a handshake beyond the cap is refused with 429.
     pub max_control_connections: usize,
+    /// Global cap on concurrently live edge connections (#125): bounds
+    /// task/socket accumulation from visitors across many source IPs —
+    /// per-IP limits alone do not bound the global total. Acquired at
+    /// accept, so it also bounds TLS-handshake holders; control
+    /// connections are additionally capped by max_control_connections.
+    pub max_data_connections: usize,
 }
 
 impl Default for LimitsConfig {
@@ -166,6 +172,7 @@ impl Default for LimitsConfig {
             max_routes_per_snapshot: 64,
             max_owners_per_principal: 256,
             max_control_connections: 1024,
+            max_data_connections: 4096,
         }
     }
 }

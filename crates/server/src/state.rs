@@ -151,6 +151,10 @@ pub struct Shared {
     /// Global backstop on live control connections (#70): one permit per
     /// in-flight control handshake/connection, across all principals.
     pub control_semaphore: Arc<Semaphore>,
+    /// Global backstop on live edge connections (#125): one permit per
+    /// accepted TCP connection, held for the connection task's lifetime —
+    /// bounds task/socket accumulation across many source IPs.
+    pub data_semaphore: Arc<Semaphore>,
     /// Edge hardening limits and their per-IP trackers.
     pub limits: LimitsConfig,
     pub conn_limiter: Arc<ConnLimiter>,

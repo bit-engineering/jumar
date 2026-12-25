@@ -1165,6 +1165,7 @@ async fn main() {
         arbitrator: Mutex::new(Arbitrator::new(&control_cfg)),
         next_conn_id: AtomicU64::new(1),
         control_semaphore: Arc::new(Semaphore::new(limits.max_control_connections)),
+        data_semaphore: Arc::new(Semaphore::new(limits.max_data_connections)),
         conn_limiter: Arc::new(ConnLimiter::new(limits.max_connections_per_ip)),
         conn_rate: RateLimiter::new(limits.conn_rate_per_sec as f64),
         control_rate: RateLimiter::new(limits.control_rate_per_min as f64 / 60.0),
@@ -1260,6 +1261,14 @@ async fn accept_loop(
                     warn!("edge {ip}: concurrent connection limit exceeded");
                     continue;
                 };
+                // #125: global cap on live edge connections — visitors from
+                // many source IPs (or IPv6 /64s) must not accumulate
+                // tasks/sockets without bound. The permit lives as long as
+                // the connection task, like the per-IP guard.
+                let Ok(data_permit) = shared.data_semaphore.clone().try_acquire_owned() else {
+                    warn!("edge {ip}: global data-connection limit exceeded");
+                    continue;
+                };
                 // TCP keepalive so silently dead control/data connections
                 // are noticed (issue #8). Best effort.
                 let keepalive = socket2::TcpKeepalive::new()
@@ -1271,6 +1280,7 @@ async fn accept_loop(
                 let handshake_timeout = shared.limits.tls_handshake_timeout();
                 tokio::spawn(async move {
                     let _guard = guard;
+                    let _data_permit = data_permit;
                     if mode == ListenerMode::Passthrough {
                         edge::handle_passthrough(stream, shared, peer_addr, port).await;
                         return;

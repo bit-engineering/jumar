@@ -51,7 +51,10 @@ are accepted design decisions (so they are not re-reported as findings).
 - Edge limits: header/TLS-handshake deadlines (slowloris), per-IP
   connection and rate limits (IPv6 sources keyed by /64 network, #20;
   addresses canonicalized first so IPv4 visitors on dual-stack listeners
-  keep separate buckets), per-client stream limit, auth-failure
+  keep separate buckets), a global semaphore capping concurrently live
+  edge connections (`limits.max_data_connections`, default 4096 — beyond
+  it new connections are dropped; acquired at accept, so it also bounds
+  TLS-handshake holders, #125), per-client stream limit, auth-failure
   throttling (401 → 429; a successful auth resets the counter so
   legitimate clients behind the same IP are never locked out).
 - Authenticated memory growth is bounded (#70): client labels are capped

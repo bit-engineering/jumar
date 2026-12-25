@@ -208,6 +208,7 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
         ("max_routes_per_snapshot", l.max_routes_per_snapshot),
         ("max_owners_per_principal", l.max_owners_per_principal),
         ("max_control_connections", l.max_control_connections),
+        ("max_data_connections", l.max_data_connections),
     ] {
         if v == 0 {
             return Err(format!("limits.{name} must be > 0"));
@@ -399,6 +400,19 @@ allowed_hostnames = ["*.example.com"]
     fn rejects_zero_limits() {
         let toml = format!("{VALID}\n[limits]\nmax_connections_per_ip = 0\n");
         assert!(check(&toml).unwrap_err().contains("must be > 0"));
+        // #125: the global data-connection cap is validated too.
+        let toml = format!("{VALID}\n[limits]\nmax_data_connections = 0\n");
+        assert!(check(&toml).unwrap_err().contains("must be > 0"));
+    }
+
+    #[test]
+    fn data_connection_cap_defaults_and_parses() {
+        // #125: absent → generous default; explicit value parses.
+        let cfg: ServerConfig = toml::from_str(VALID).unwrap();
+        assert_eq!(cfg.limits.max_data_connections, 4096);
+        let cfg: ServerConfig =
+            toml::from_str(&format!("{VALID}\n[limits]\nmax_data_connections = 100\n")).unwrap();
+        assert_eq!(cfg.limits.max_data_connections, 100);
     }
 
     #[test]
