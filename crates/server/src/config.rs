@@ -48,11 +48,31 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
     let mut zones = std::collections::HashSet::new();
     for c in &config.certificates {
         validate_pattern(&c.zone)?;
-        // With single-level wildcard semantics, two distinct zones can only
-        // overlap by being identical — reject duplicate zones (SNI picks
-        // the first match, so duplicates would silently shadow).
+        // Reject duplicate zones (SNI picks the first match, so
+        // duplicates would silently shadow).
         if !zones.insert(normalize_hostname(&c.zone)) {
             return Err(format!("duplicate certificate zone {:?}", c.zone));
+        }
+    }
+    // #117: distinct zones can still overlap — an exact host covered by
+    // a configured wildcard zone. (Under single-level wildcard semantics
+    // two distinct wildcards never overlap: a host matching `*.a.b` has
+    // two labels before `b`, which `*.b` does not match.) SNI picks the
+    // first matching slot, so the shadowed certificate is unreachable.
+    // Settled decision: reject overlapping pairs at validation, for now;
+    // defining precedence would be a follow-up if ever needed.
+    let normalized: Vec<String> = config
+        .certificates
+        .iter()
+        .map(|c| normalize_hostname(&c.zone))
+        .collect();
+    for (i, a) in normalized.iter().enumerate() {
+        for b in &normalized[i + 1..] {
+            if host_matches(a, b) || host_matches(b, a) {
+                return Err(format!(
+                    "certificate zones {a:?} and {b:?} overlap — SNI picks the first match, so one certificate would silently shadow the other"
+                ));
+            }
         }
     }
     // #66/#83: the control channel address is a route key — hostname
@@ -248,6 +268,22 @@ allowed_hostnames = ["*.example.com"]
     fn rejects_duplicate_zones() {
         let toml = format!("{VALID}\n[[certificates]]\nzone = \"*.example.com\"\ncert_file = \"a\"\nkey_file = \"b\"\n");
         assert!(check(&toml).unwrap_err().contains("duplicate"));
+    }
+
+    #[test]
+    fn rejects_overlapping_zones() {
+        // #117: an exact host covered by a configured wildcard zone
+        // silently shadows the exact certificate (SNI picks first match).
+        let toml = format!("{VALID}\n[[certificates]]\nzone = \"a.example.com\"\ncert_file = \"a\"\nkey_file = \"b\"\n");
+        assert!(check(&toml).unwrap_err().contains("overlap"));
+        // Two labels below the wildcard suffix: NOT covered (single-level
+        // wildcard semantics) — accepted.
+        let toml = format!("{VALID}\n[[certificates]]\nzone = \"a.b.example.com\"\ncert_file = \"a\"\nkey_file = \"b\"\n");
+        assert!(check(&toml).is_ok());
+        // Distinct wildcards never overlap under single-level semantics
+        // (mirrors the e2e configs) — accepted.
+        let toml = format!("{VALID}\n[[certificates]]\nzone = \"*.apps.example.com\"\ncert_file = \"a\"\nkey_file = \"b\"\n");
+        assert!(check(&toml).is_ok());
     }
 
     #[test]
