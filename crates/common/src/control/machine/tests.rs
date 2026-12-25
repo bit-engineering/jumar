@@ -543,13 +543,20 @@ fn ping_schedule_and_pong_matching() {
         vec![(3, Message::Pong(Liveness { nonce: 77 }))]
     );
 
-    // A Pong matching the outstanding ping → PongMatched, and NOT answered.
+    // A Pong matching the outstanding ping → PongMatched (carrying the
+    // frame-arrival time, #110), and NOT answered.
     let actions = m.handle(frame(
         now + Duration::from_secs(6),
         2,
         &Message::Pong(Liveness { nonce }),
     ));
-    assert_eq!(actions, vec![Action::PongMatched { nonce }]);
+    assert_eq!(
+        actions,
+        vec![Action::PongMatched {
+            nonce,
+            at: now + Duration::from_secs(6),
+        }]
+    );
 
     // An unmatched Pong is ignored entirely.
     let actions = m.handle(frame(
@@ -629,13 +636,20 @@ fn probe_event_sends_ping_with_the_given_nonce() {
         sends(&actions),
         vec![(1, Message::Ping(Liveness { nonce: probe_nonce }))]
     );
-    // The Pong for it is surfaced as PongMatched (adapter → arbitrator).
+    // The Pong for it is surfaced as PongMatched (adapter → arbitrator),
+    // carrying the frame-arrival time (#110).
     let actions = m.handle(frame(
         now,
         1,
         &Message::Pong(Liveness { nonce: probe_nonce }),
     ));
-    assert_eq!(actions, vec![Action::PongMatched { nonce: probe_nonce }]);
+    assert_eq!(
+        actions,
+        vec![Action::PongMatched {
+            nonce: probe_nonce,
+            at: now,
+        }]
+    );
 }
 
 // ---------------------------------------------------------------------------

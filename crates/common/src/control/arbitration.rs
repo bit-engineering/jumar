@@ -66,7 +66,13 @@ pub enum ArbEvent {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ArbAction {
     /// Send a Ping with this nonce on the incumbent (proof of life).
-    Probe { incumbent: ConnId, nonce: u64 },
+    /// Carries the owner key so the adapter can report a demonstrable
+    /// death (Closed) when the probe is undeliverable (#110 race 1).
+    Probe {
+        key: OwnerKey,
+        incumbent: ConnId,
+        nonce: u64,
+    },
     /// Answer the contender's Hello with this wait hint.
     WaitHint {
         contender: ConnId,
@@ -76,10 +82,15 @@ pub enum ArbAction {
     },
     /// Incumbent proved live: the contender gets Result{SUPERSEDED}.
     SupersedeContender { contender: ConnId },
-    /// Incumbent lost: purge its routes and connection…
-    PurgeIncumbent { key: OwnerKey, incumbent: ConnId },
-    /// …then accept the contender (final HelloAck{wait:0}).
-    AcceptContender { contender: ConnId },
+    /// Incumbent lost: the winner's driver purges the loser and claims
+    /// the owner key atomically under one lock hold (#110 race 3) —
+    /// delivered as a driver message, not two separate actions, so no
+    /// third Hello can register the freed key in between.
+    ContenderWon {
+        key: OwnerKey,
+        incumbent: ConnId,
+        contender: ConnId,
+    },
     /// A third connection mid-arbitration: reject it (serialized per key).
     RejectThird {
         contender: ConnId,
@@ -150,7 +161,7 @@ impl Arbitrator {
                 }
                 let nonce = self.fresh_probe_nonce();
                 self.in_progress.insert(
-                    key,
+                    key.clone(),
                     Arbitration {
                         incumbent,
                         contender,
@@ -159,7 +170,11 @@ impl Arbitrator {
                     },
                 );
                 vec![
-                    ArbAction::Probe { incumbent, nonce },
+                    ArbAction::Probe {
+                        key,
+                        incumbent,
+                        nonce,
+                    },
                     ArbAction::WaitHint {
                         contender,
                         hint_secs: self.liveness_timeout.as_secs() as u32,
@@ -186,15 +201,11 @@ impl Arbitrator {
                     }]
                 } else {
                     // Late Pong: the deadline already decided.
-                    vec![
-                        ArbAction::PurgeIncumbent {
-                            key,
-                            incumbent: arb.incumbent,
-                        },
-                        ArbAction::AcceptContender {
-                            contender: arb.contender,
-                        },
-                    ]
+                    vec![ArbAction::ContenderWon {
+                        key,
+                        incumbent: arb.incumbent,
+                        contender: arb.contender,
+                    }]
                 }
             }
             ArbEvent::Closed { key, conn } => {
@@ -207,15 +218,11 @@ impl Arbitrator {
                 } else if conn == arb.incumbent {
                     // Demonstrable death — no need to wait out the probe.
                     let arb = self.in_progress.remove(&key).expect("checked above");
-                    vec![
-                        ArbAction::PurgeIncumbent {
-                            key,
-                            incumbent: arb.incumbent,
-                        },
-                        ArbAction::AcceptContender {
-                            contender: arb.contender,
-                        },
-                    ]
+                    vec![ArbAction::ContenderWon {
+                        key,
+                        incumbent: arb.incumbent,
+                        contender: arb.contender,
+                    }]
                 } else {
                     vec![]
                 }
@@ -230,11 +237,9 @@ impl Arbitrator {
                 let mut actions = Vec::new();
                 for key in expired {
                     let arb = self.in_progress.remove(&key).expect("collected above");
-                    actions.push(ArbAction::PurgeIncumbent {
+                    actions.push(ArbAction::ContenderWon {
                         key,
                         incumbent: arb.incumbent,
-                    });
-                    actions.push(ArbAction::AcceptContender {
                         contender: arb.contender,
                     });
                 }
@@ -279,7 +284,12 @@ mod tests {
         });
         assert_eq!(actions.len(), 2);
         match &actions[0] {
-            ArbAction::Probe { incumbent, nonce } => {
+            ArbAction::Probe {
+                key: k,
+                incumbent,
+                nonce,
+            } => {
+                assert_eq!(*k, key());
                 assert_eq!(*incumbent, 1);
                 assert_eq!(nonce >> 63, 1, "probe nonces carry the top bit");
             }
@@ -352,13 +362,11 @@ mod tests {
         });
         assert_eq!(
             actions,
-            vec![
-                ArbAction::PurgeIncumbent {
-                    key: key(),
-                    incumbent: 1
-                },
-                ArbAction::AcceptContender { contender: 2 },
-            ]
+            vec![ArbAction::ContenderWon {
+                key: key(),
+                incumbent: 1,
+                contender: 2,
+            }]
         );
     }
 
@@ -379,19 +387,18 @@ mod tests {
                 now: now + Duration::from_secs(14)
             })
             .is_empty());
-        // Past it: purge + accept.
+        // Past it: the contender wins (purge+claim is delegated to the
+        // winner's driver as one atomic action, #110).
         let actions = a.handle(ArbEvent::Tick {
             now: now + Duration::from_secs(16),
         });
         assert_eq!(
             actions,
-            vec![
-                ArbAction::PurgeIncumbent {
-                    key: key(),
-                    incumbent: 1
-                },
-                ArbAction::AcceptContender { contender: 2 },
-            ]
+            vec![ArbAction::ContenderWon {
+                key: key(),
+                incumbent: 1,
+                contender: 2,
+            }]
         );
     }
 
@@ -483,13 +490,11 @@ mod tests {
         });
         assert_eq!(
             actions,
-            vec![
-                ArbAction::PurgeIncumbent {
-                    key: key(),
-                    incumbent: 1
-                },
-                ArbAction::AcceptContender { contender: 2 },
-            ]
+            vec![ArbAction::ContenderWon {
+                key: key(),
+                incumbent: 1,
+                contender: 2,
+            }]
         );
     }
 
@@ -504,12 +509,12 @@ mod tests {
             hello_seq: 1,
             now,
         });
-        // Incumbent closes first: purge + accept actions…
+        // Incumbent closes first: the contender-wins action…
         let first = a.handle(ArbEvent::Closed {
             key: key(),
             conn: 1,
         });
-        assert_eq!(first.len(), 2);
+        assert_eq!(first.len(), 1);
         // …then the contender closes: the arbitration is already gone, so
         // this is a no-op (the adapter drops actions for dead connections).
         assert!(a
@@ -551,7 +556,7 @@ mod tests {
         let nonce_actions = a.handle(ArbEvent::Tick {
             now: now + Duration::from_secs(16),
         });
-        assert_eq!(nonce_actions.len(), 2, "original arbitration still runs");
+        assert_eq!(nonce_actions.len(), 1, "original arbitration still runs");
     }
 
     #[test]
@@ -620,6 +625,10 @@ mod tests {
         let actions = a.handle(ArbEvent::Tick {
             now: now + Duration::from_secs(16),
         });
-        assert_eq!(actions.len(), 4, "both arbitrations expire");
+        assert_eq!(
+            actions.len(),
+            2,
+            "both arbitrations expire (one ContenderWon each)"
+        );
     }
 }

@@ -17,6 +17,12 @@ use crate::limits::{ConnLimiter, FailureTracker, RateLimiter};
 /// drivers, ticks) and control-stream lifecycle notices.
 pub enum DriverMsg {
     Event(MachineEvent),
+    /// #110 race 3: this connection WON an arbitration — purge the loser
+    /// (conn id) and claim the owner key atomically under one lock hold,
+    /// then accept. Sent on the arbitration channel only.
+    ArbitrationWon {
+        incumbent: ConnId,
+    },
     /// The control stream reached EOF or a read error.
     ControlStreamEof,
     /// A frame-level protocol error detected by the reader (bad version,

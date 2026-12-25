@@ -174,8 +174,11 @@ pub enum Action {
         in_reply_to: u32,
     },
     /// A Pong matched an outstanding ping — liveness proof (the server
-    /// adapter routes it to the arbitrator).
-    PongMatched { nonce: u64 },
+    /// adapter routes it to the arbitrator). `at` is the FRAME-ARRIVAL
+    /// time carried from the reader, not the processing time (#110
+    /// race 2: under queue backlog the two differ, and the arbitrator
+    /// must compare arrival against the deadline).
+    PongMatched { nonce: u64, at: Instant },
     /// Liveness deadline missed — the adapter tears down (server: purge;
     /// client: reconnect).
     PeerDead,
@@ -493,7 +496,13 @@ impl Machine {
                     .position(|(n, _)| *n == l.nonce)
                 {
                     self.outstanding_pings.remove(pos);
-                    actions.push(Action::PongMatched { nonce: l.nonce });
+                    // #110: carry the frame-arrival time (on_frame's
+                    // `now`, stamped by the reader at TCP read) through
+                    // to the adapter.
+                    actions.push(Action::PongMatched {
+                        nonce: l.nonce,
+                        at: now,
+                    });
                 }
                 // Unmatched/late Pong: ignored, never answered.
                 return;

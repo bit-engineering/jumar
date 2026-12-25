@@ -306,14 +306,18 @@ impl ControlDriver {
                         return false;
                     }
                 }
-                machine::Action::PongMatched { nonce } => {
+                machine::Action::PongMatched { nonce, at } => {
                     if let Some(owner) = &self.owner {
-                        let now = Instant::now();
+                        // #110 race 2: the arbitrator compares the Pong's
+                        // ARRIVAL time (carried from the reader's frame
+                        // timestamp) against the deadline — not the
+                        // processing time, which under queue backlog
+                        // could purge a live incumbent.
                         let actions = self.shared.arbitrator.lock().await.handle(ArbEvent::Pong {
                             key: owner.key(),
                             conn: self.conn_id,
                             nonce,
-                            now,
+                            now: at,
                         });
                         self.route_arb_actions(actions).await;
                     }
@@ -439,23 +443,28 @@ impl ControlDriver {
         }
     }
 
-    /// Domain registration for a contender that WON arbitration (#102):
-    /// the incumbent was purged, so claim the owner key now — BEFORE the
-    /// machine sends the final HelloAck and the client's first snapshot
-    /// arrives (otherwise every snapshot hits the "snapshot before
-    /// registration" drop). Returns false when the claim failed; the
-    /// connection closes and the client reconnects and re-arbitrates.
-    async fn register_after_arbitration(&mut self) -> bool {
+    /// #110 race 3: the winner purges the arbitration loser and claims
+    /// the owner key atomically under ONE lock hold (conns → routes →
+    /// generations), so no third Hello can register the freed key
+    /// between purge and claim. Runs in the winner's own driver BEFORE
+    /// the machine sends the final HelloAck (otherwise the first
+    /// snapshots hit the "snapshot before registration" drop).
+    /// Returns false when the claim failed; the connection closes and
+    /// the client reconnects and re-arbitrates.
+    async fn claim_after_arbitration_win(&mut self, incumbent: ConnId) -> bool {
         let Some(owner) = self.hello_owner.clone() else {
             warn!(
-                "control {}: arbitration accept without a Hello owner key",
+                "control {}: arbitration win without a Hello owner key",
                 self.peer
             );
             return false;
         };
-        // Lock order: conns → generations (register.rs contract).
         let mut conns = self.shared.conns.lock().await;
+        let mut routes_map = self.shared.routes.lock().await;
         let mut generations = self.shared.generations.lock().await;
+        // conn_id-guarded: a no-op when the incumbent is already gone or
+        // a third connection holds the key (the claim below fails then).
+        let purged = register::purge_conn(&mut conns, &mut routes_map, &owner, incumbent);
         let handle = ConnHandle {
             shutdown: self.shutdown.clone(),
         };
@@ -468,7 +477,17 @@ impl ControlDriver {
             self.shared.limits.max_owners_per_principal,
         );
         drop(generations);
+        drop(routes_map);
         drop(conns);
+        if let Some(entry) = purged {
+            warn!(
+                "control {}: purged conn {incumbent} (owner {}/{}, gen {}) — arbitration loss",
+                self.peer, owner.principal, owner.label, entry.generation
+            );
+            // #23: notify_one stores a permit when no one is waiting, so
+            // the signal cannot be lost.
+            entry.handle.shutdown.notify_one();
+        }
         match result {
             Ok(g) => {
                 self.owner = Some(owner.clone());
@@ -565,19 +584,53 @@ impl ControlDriver {
 
     /// Route arbitrator actions: self-targeted ones become pending machine
     /// events, remote ones go through the drivers map, purges apply
-    /// domain state directly.
+    /// domain state directly. Iterative work queue (not recursion): the
+    /// Probe arm can report a demonstrable death whose resulting actions
+    /// are appended here (#110 race 1).
     async fn route_arb_actions(&mut self, actions: Vec<ArbAction>) {
-        for action in actions {
+        let mut queue: std::collections::VecDeque<ArbAction> = actions.into();
+        while let Some(action) = queue.pop_front() {
             match action {
-                ArbAction::Probe { incumbent, nonce } => {
-                    self.feed_conn(
-                        incumbent,
-                        machine::Event::Probe {
-                            nonce,
-                            now: Instant::now(),
-                        },
-                    )
-                    .await;
+                ArbAction::Probe {
+                    key,
+                    incumbent,
+                    nonce,
+                } => {
+                    // #110 race 1: the incumbent may have died between the
+                    // duplicate-Hello read and the arbitration insert — its
+                    // Closed event was lost because no arbitration existed
+                    // yet. Revalidate against conns, and treat an
+                    // undeliverable probe as demonstrable death: report
+                    // Closed so the arbitrator resolves immediately instead
+                    // of waiting out the full liveness deadline.
+                    let incumbent_live = {
+                        let conns = self.shared.conns.lock().await;
+                        conns.values().any(|e| e.conn_id == incumbent)
+                    };
+                    let delivered = incumbent_live
+                        && self
+                            .feed_conn(
+                                incumbent,
+                                machine::Event::Probe {
+                                    nonce,
+                                    now: Instant::now(),
+                                },
+                            )
+                            .await;
+                    if !delivered {
+                        let actions =
+                            self.shared
+                                .arbitrator
+                                .lock()
+                                .await
+                                .handle(ArbEvent::Closed {
+                                    key,
+                                    conn: incumbent,
+                                });
+                        // Appended to the work queue — processed iteratively
+                        // in this same call (no async recursion).
+                        queue.extend(actions);
+                    }
                 }
                 ArbAction::WaitHint {
                     contender,
@@ -606,18 +659,26 @@ impl ControlDriver {
                     )
                     .await;
                 }
-                ArbAction::AcceptContender { contender } => {
+                ArbAction::ContenderWon {
+                    key: _,
+                    incumbent,
+                    contender,
+                } => {
                     info!(
-                        "control {}: arbitration lost by incumbent — conn {contender} accepted",
+                        "control {}: arbitration lost by incumbent {incumbent} — conn {contender} won",
                         self.peer
                     );
-                    self.feed_conn(
-                        contender,
-                        machine::Event::ArbitrationResolved {
-                            outcome: machine::ArbitrationOutcome::Accept,
-                        },
-                    )
-                    .await;
+                    // #110 race 3: the WINNER's driver executes purge+claim
+                    // atomically under one lock hold (see
+                    // claim_after_arbitration_win) — delegated via the
+                    // arbitration channel so no third Hello can register
+                    // the freed key in between. If the winner is already
+                    // gone, the incumbent keeps its registration (the
+                    // purge now happens only with a successful claim).
+                    let tx = self.shared.drivers.lock().await.get(&contender).cloned();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(DriverMsg::ArbitrationWon { incumbent });
+                    }
                 }
                 ArbAction::RejectThird {
                     contender,
@@ -638,36 +699,6 @@ impl ControlDriver {
                     )
                     .await;
                 }
-                ArbAction::PurgeIncumbent { key: _, incumbent } => {
-                    // Find the owner Arc for this conn id, then purge
-                    // routes + registration (conn_id-guarded).
-                    let mut conns = self.shared.conns.lock().await;
-                    let owner = conns
-                        .iter()
-                        .find(|(_, e)| e.conn_id == incumbent)
-                        .map(|(o, _)| o.clone());
-                    let Some(owner) = owner else {
-                        warn!(
-                            "control {}: arbitration purge for conn {incumbent} — already gone",
-                            self.peer
-                        );
-                        continue;
-                    };
-                    let mut routes_map = self.shared.routes.lock().await;
-                    let removed =
-                        register::purge_conn(&mut conns, &mut routes_map, &owner, incumbent);
-                    drop(routes_map);
-                    drop(conns);
-                    if let Some(entry) = removed {
-                        warn!(
-                            "control {}: purged conn {incumbent} (owner {}/{}, gen {}) — arbitration loss or liveness death",
-                            self.peer, owner.principal, owner.label, entry.generation
-                        );
-                        // #23: notify_one stores a permit when no one is
-                        // waiting, so the signal cannot be lost.
-                        entry.handle.shutdown.notify_one();
-                    }
-                }
                 ArbAction::Aborted { key } => {
                     info!(
                         "control {}: arbitration for {}/{} aborted — contender gone, incumbent keeps everything",
@@ -680,19 +711,17 @@ impl ControlDriver {
 
     /// Feed a machine event to a connection: locally (pending) when it is
     /// this driver, remotely through the drivers map otherwise.
-    async fn feed_conn(&mut self, target: ConnId, event: machine::Event) {
+    /// Returns false when the target is already gone (#110 race 1: an
+    /// undeliverable probe means demonstrable death).
+    async fn feed_conn(&mut self, target: ConnId, event: machine::Event) -> bool {
         if target == self.conn_id {
             self.pending.push_back(event);
-            return;
+            return true;
         }
         let tx = self.shared.drivers.lock().await.get(&target).cloned();
         match tx {
-            Some(tx) => {
-                let _ = tx.send(DriverMsg::Event(event));
-            }
-            None => {
-                // Target already gone — its close path fed the arbitrator.
-            }
+            Some(tx) => tx.send(DriverMsg::Event(event)).is_ok(),
+            None => false,
         }
     }
 }
@@ -805,18 +834,9 @@ async fn drive_control_v4(
     let reason: String = 'drive: loop {
         // Process self-targeted feedback first.
         while let Some(ev) = driver.pending.pop_front() {
-            // #102: a contender that won arbitration must claim the owner
-            // key BEFORE the machine sends the final HelloAck — otherwise
-            // its snapshots hit the "snapshot before registration" drop.
-            if matches!(
-                ev,
-                machine::Event::ArbitrationResolved {
-                    outcome: machine::ArbitrationOutcome::Accept
-                }
-            ) && !driver.register_after_arbitration().await
-            {
-                break 'drive "arbitration accept: owner-key claim failed".to_string();
-            }
+            // #110: an ArbitrationResolved::Accept event only enters
+            // pending AFTER the winner's purge+claim succeeded (arb_rx
+            // arm), so the claim-before-HelloAck invariant holds here.
             if !driver.process(ev).await {
                 break 'drive "machine closed the connection".to_string();
             }
@@ -829,17 +849,27 @@ async fn drive_control_v4(
             _ = &mut control_deadline, if driver.control_w.is_none() => {
                 break 'drive "client never opened the control stream".to_string();
             }
-            _ = tick.tick(), if driver.control_w.is_some() => {
-                let now = Instant::now();
-                driver.pending.push_back(machine::Event::Tick { now });
-                let actions = shared.arbitrator.lock().await.handle(ArbEvent::Tick { now });
-                driver.route_arb_actions(actions).await;
-            }
+            // #110 race 2: channel messages are drained BEFORE the tick
+            // fires (biased select) — a Pong that already arrived must be
+            // processed before the tick can expire the arbitration it
+            // answers. Deadline expiry only matters for dead incumbents,
+            // whose drivers are not flooded and keep ticking.
             msg = arb_rx.recv() => {
                 // #105: arbitration feedback channel — tiny, rate-limited
                 // messages that must not queue behind a reader flood.
                 match msg {
                     Some(DriverMsg::Event(ev)) => driver.pending.push_back(ev),
+                    Some(DriverMsg::ArbitrationWon { incumbent }) => {
+                        // #110 race 3: purge the loser and claim the owner
+                        // key atomically under one lock hold, BEFORE the
+                        // machine sends the final HelloAck.
+                        if !driver.claim_after_arbitration_win(incumbent).await {
+                            break 'drive "arbitration win: purge+claim failed".to_string();
+                        }
+                        driver.pending.push_back(machine::Event::ArbitrationResolved {
+                            outcome: machine::ArbitrationOutcome::Accept,
+                        });
+                    }
                     Some(_) => {
                         warn!("control {peer}: unexpected message on the arbitration channel")
                     }
@@ -849,6 +879,9 @@ async fn drive_control_v4(
             msg = driver_rx.recv() => {
                 match msg {
                     Some(DriverMsg::Event(ev)) => driver.pending.push_back(ev),
+                    Some(DriverMsg::ArbitrationWon { .. }) => {
+                        warn!("control {peer}: ArbitrationWon on the reader channel — unexpected")
+                    }
                     Some(DriverMsg::ControlStreamEof) => {
                         break 'drive "control stream closed".to_string();
                     }
@@ -858,6 +891,12 @@ async fn drive_control_v4(
                     }
                     None => break 'drive "driver channel closed".to_string(),
                 }
+            }
+            _ = tick.tick(), if driver.control_w.is_some() => {
+                let now = Instant::now();
+                driver.pending.push_back(machine::Event::Tick { now });
+                let actions = shared.arbitrator.lock().await.handle(ArbEvent::Tick { now });
+                driver.route_arb_actions(actions).await;
             }
             req = out_rx.recv() => {
                 match req {
