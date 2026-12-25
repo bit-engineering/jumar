@@ -161,6 +161,13 @@ enum ErrorCode {
 (`not_authorized`, `no_listener`, `mode_passthrough`, `conflict`,
 `too_many_routes`, …) — the granularity the v3 header strings had.
 
+**SnapshotAck correlation (#113)**: `SnapshotAck` carries no
+`in_reply_to` — the client correlates acks to snapshots **FIFO over the
+ordered control stream** (exactly one ack per snapshot, in send order).
+`Result.in_reply_to`, by contrast, is validated against the outstanding
+request where one exists (e.g. a Hello rejection must answer the Hello's
+seq; the unsolicited `SEQ_EXHAUSTED` farewell uses `in_reply_to = 0`).
+
 ## Semantics (#91 §5 + amendment)
 
 - **Owner key** = `(principal, client_id)`: principal from the token's
