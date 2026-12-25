@@ -187,6 +187,11 @@ jobs:
 
   images:
     needs: publish
+    # Same skip-cascade as publish (#85 follow-up): a skipped upstream
+    # job (gate on branch pushes) skips dependents unless they state an
+    # explicit condition. Run the manifest merge whenever publish
+    # succeeded; skip it when publish failed or was skipped.
+    if: ${{ always() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
