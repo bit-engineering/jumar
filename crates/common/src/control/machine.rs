@@ -407,6 +407,30 @@ impl Machine {
         }
         self.seq_recv = self.seq_recv.wrapping_add(1);
 
+        // #112: receiver-side seq-exhaustion enforcement, symmetric with
+        // the sender (#91 §5): beyond the close threshold the only
+        // acceptable frame is the SEQ_EXHAUSTED farewell (unsolicited
+        // Result, in_reply_to == 0). Anything else — including a wrapped
+        // seq — is a protocol error. With this check seq_recv can never
+        // advance past the threshold, so the wrap case is unreachable by
+        // construction (previously only the sender enforced the threshold
+        // while PROTOCOL.md claimed the receiver does too).
+        if seq > self.cfg.seq_close_threshold {
+            let is_farewell = msg_type == proto::msg_type::RESULT
+                && proto::ResultMsg::decode(payload)
+                    .map(|r| r.code == ErrorCode::SeqExhausted as i32 && r.in_reply_to == 0)
+                    .unwrap_or(false);
+            if !is_farewell {
+                self.protocol_error(
+                    actions,
+                    format!(
+                        "seq {seq} beyond the exhaustion threshold without a SEQ_EXHAUSTED farewell"
+                    ),
+                );
+                return;
+            }
+        }
+
         // #104: bound the work an adversarial RouteSnapshot can force
         // before decoding — count routes on the raw bytes with an early
         // bail, and close on abuse beyond the hard cap (4× the soft cap,

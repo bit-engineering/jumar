@@ -896,3 +896,75 @@ fn snapshot_between_soft_and_hard_cap_is_processed_normally() {
         Action::SnapshotReceived { malformed, .. } if malformed.len() == 100
     )));
 }
+
+// ---------------------------------------------------------------------------
+// #112: receiver-side seq-exhaustion enforcement
+// ---------------------------------------------------------------------------
+
+#[test]
+fn receiver_rejects_beyond_threshold_without_farewell() {
+    let now = t0();
+    let cfg = Config {
+        seq_close_threshold: 3,
+        ..cfg()
+    };
+    let (mut m, _) = Machine::new_client(cfg, now, "stack-a".into(), 0);
+    m.handle(frame(now, 1, &hello_ack(0)));
+    // Advance seq_recv to 4 with in-threshold frames.
+    m.handle(frame(now, 2, &Message::Ping(Liveness { nonce: 1 })));
+    m.handle(frame(now, 3, &Message::Ping(Liveness { nonce: 2 })));
+    // seq 4 is beyond the threshold and is NOT the farewell → protocol error.
+    let actions = m.handle(frame(now, 4, &Message::Ping(Liveness { nonce: 3 })));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(e)] if e.contains("exhaustion threshold")
+    ));
+    assert!(m.is_closed());
+}
+
+#[test]
+fn receiver_accepts_the_farewell_beyond_threshold() {
+    let now = t0();
+    let cfg = Config {
+        seq_close_threshold: 3,
+        ..cfg()
+    };
+    let (mut m, _) = Machine::new_client(cfg, now, "stack-a".into(), 0);
+    m.handle(frame(now, 1, &hello_ack(0)));
+    m.handle(frame(now, 2, &Message::Ping(Liveness { nonce: 1 })));
+    m.handle(frame(now, 3, &Message::Ping(Liveness { nonce: 2 })));
+    // The farewell itself (unsolicited Result, in_reply_to == 0) at seq 4.
+    let farewell = Message::Result(ResultMsg {
+        in_reply_to: 0,
+        code: ErrorCode::SeqExhausted as i32,
+        detail: "sequence space exhausted — reconnect".into(),
+    });
+    let actions = m.handle(frame(now, 4, &farewell));
+    assert!(closes(&actions).contains(&CloseReason::SeqExhausted));
+    assert!(m.is_closed());
+}
+
+#[test]
+fn receiver_rejects_farewell_shaped_impostor_beyond_threshold() {
+    // Beyond the threshold, a Result with a different code (or a
+    // correlated in_reply_to) is not the farewell → protocol error.
+    let now = t0();
+    let cfg = Config {
+        seq_close_threshold: 3,
+        ..cfg()
+    };
+    let (mut m, _) = Machine::new_client(cfg, now, "stack-a".into(), 0);
+    m.handle(frame(now, 1, &hello_ack(0)));
+    m.handle(frame(now, 2, &Message::Ping(Liveness { nonce: 1 })));
+    m.handle(frame(now, 3, &Message::Ping(Liveness { nonce: 2 })));
+    let impostor = Message::Result(ResultMsg {
+        in_reply_to: 0,
+        code: ErrorCode::GrantMissing as i32,
+        detail: "not the farewell".into(),
+    });
+    let actions = m.handle(frame(now, 4, &impostor));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(e)] if e.contains("exhaustion threshold")
+    ));
+}
