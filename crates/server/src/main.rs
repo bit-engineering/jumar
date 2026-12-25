@@ -648,7 +648,10 @@ async fn accept_loop(
                     {
                         Ok(Ok(tls)) => tls,
                         Ok(Err(e)) => {
-                            warn!("edge {ip}: tls handshake failed: {e}; sni: {}", sni_log.get());
+                            warn!(
+                                "edge {ip}: tls handshake failed: {e}; sni: {}",
+                                sni_log.get()
+                            );
                             return;
                         }
                         Err(_) => {
