@@ -28,6 +28,19 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// malicious server cannot park the client indefinitely.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 
+/// #111/#120: does this reload notice change the connection identity
+/// (server/token/label/CA path, or CA content at the same path)? Identity
+/// changes tear the connection down first; routes-only changes are pushed
+/// on the live stream.
+fn is_identity_change(notice: &reload::ReloadNotice, config: &ClientConfig) -> bool {
+    let new_config = &notice.config;
+    new_config.server_addr != config.server_addr
+        || new_config.token != config.token
+        || new_config.client_id != config.client_id
+        || new_config.ca_cert != config.ca_cert
+        || notice.ca_content_changed
+}
+
 #[tokio::main]
 async fn main() {
     // Process-level rustls provider (ring) — also used by ureq for the
@@ -147,8 +160,44 @@ async fn main() {
                     None => backoff,
                 };
                 info!("reconnecting in {delay:?}");
-                tokio::time::sleep(delay).await;
-                backoff = if retry_after.is_some() {
+                // #120: pick up reloads during the backoff sleep. An
+                // IDENTITY change (corrected token/CA/server/label)
+                // interrupts it — the operator must not wait out up to
+                // MAX_RETRY_AFTER for a credential fix; routes-only
+                // changes apply without defeating the backoff.
+                let sleep_start = std::time::Instant::now();
+                let mut interrupted = false;
+                loop {
+                    let remaining = delay.saturating_sub(sleep_start.elapsed());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(remaining) => break,
+                        res = reload_rx.changed() => {
+                            match res {
+                                Ok(()) => {
+                                    let notice = reload_rx.borrow_and_update().clone();
+                                    let identity = is_identity_change(&notice, &config);
+                                    config = notice.config;
+                                    routes = Arc::new(config.routes.clone());
+                                    if identity {
+                                        info!("identity config reloaded during backoff — reconnecting immediately (#120)");
+                                        interrupted = true;
+                                        break;
+                                    }
+                                    info!("routes reloaded during backoff — applied, backoff continues (#120)");
+                                }
+                                Err(_) => {
+                                    // Watcher gone: sleep out the remainder.
+                                    tokio::time::sleep(remaining).await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                backoff = if interrupted || retry_after.is_some() {
                     MIN_BACKOFF
                 } else {
                     std::cmp::min(backoff * 2, MAX_BACKOFF)
@@ -157,14 +206,8 @@ async fn main() {
             res = reload_rx.changed() => {
                 if res.is_ok() {
                     let notice = reload_rx.borrow_and_update().clone();
-                    let new_config = notice.config;
-                    let identity_changed = new_config.server_addr != config.server_addr
-                        || new_config.token != config.token
-                        || new_config.client_id != config.client_id
-                        || new_config.ca_cert != config.ca_cert
-                        // #111: CA content changed at the same path.
-                        || notice.ca_content_changed;
-                    config = new_config;
+                    let identity_changed = is_identity_change(&notice, &config);
+                    config = notice.config;
                     routes = Arc::new(config.routes.clone());
                     if identity_changed {
                         // Tear down first, then redial (#91 amendment): a
