@@ -642,7 +642,12 @@ impl Machine {
         // is field 1.
         for raw_route in frame::length_delimited_fields(payload, 1) {
             let echo_key = |identity: Option<&proto::Identity>| RouteKey {
-                port: identity.map(|i| i.listen_port as u16).unwrap_or(0),
+                // #123: never truncate an out-of-range port into a wrong
+                // echo value — echo 0 (clearly invalid) when it does not
+                // fit u16. Accepted routes echo the validated RouteKey.
+                port: identity
+                    .and_then(|i| u16::try_from(i.listen_port).ok())
+                    .unwrap_or(0),
                 hostname: identity.and_then(|i| {
                     if i.listen_match.is_empty() {
                         None

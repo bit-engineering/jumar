@@ -1106,3 +1106,40 @@ fn duplicate_identity_occurrences_are_rejected() {
         other => panic!("expected SnapshotReceived, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// #123: invalid-port echo must not truncate into a wrong port
+// ---------------------------------------------------------------------------
+
+#[test]
+fn invalid_port_echo_does_not_truncate() {
+    let (mut m, now) = server_ready();
+    // Port 65537 does not fit u16; the old `as u16` cast echoed port 1.
+    let identity = proto::Identity {
+        listen_match: "a.example.com".into(),
+        listen_port: 65537,
+    }
+    .encode_to_vec();
+    let payload = snapshot_payload(vec![ld_field(1, &identity)]);
+    let actions = m.handle(Event::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    match actions.as_slice() {
+        [Action::SnapshotReceived {
+            routes, malformed, ..
+        }] => {
+            assert!(routes.is_empty());
+            assert_eq!(malformed.len(), 1);
+            assert_eq!(malformed[0].detail, "invalid_port");
+            assert_eq!(
+                malformed[0].key.port, 0,
+                "out-of-range port must echo as 0 (clearly invalid), not a truncated value"
+            );
+            assert_eq!(malformed[0].key.hostname, Some("a.example.com".into()));
+        }
+        other => panic!("expected SnapshotReceived, got {other:?}"),
+    }
+}
