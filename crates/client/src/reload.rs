@@ -5,7 +5,7 @@
 
 use jumar_common::logging::{info, warn};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use jumar_common::ClientConfig;
 
@@ -24,30 +24,31 @@ pub struct ReloadNotice {
 /// changes are rare; a few seconds of pickup delay is fine.
 const CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-/// mtime state of the watcher. A failed load does NOT advance `last_ok`:
-/// a writer may save in several steps, and the intermediate partial file
-/// must not stick — the completed file (new mtime) is retried. A failed
-/// mtime is remembered in `last_failed` so a genuinely invalid config is
-/// logged once, not every poll.
+/// Content state of the watcher (#119): the config file is compared by
+/// CONTENT, not mtime — a deployment tool that preserves timestamps can
+/// replace the config without any mtime event, and correcting an invalid
+/// file while preserving the failed mtime would leave the failure
+/// latched. A failed load does NOT advance `last_ok`: a writer may save
+/// in several steps, and the intermediate partial file must not stick —
+/// the completed file (new content) is retried. Failed content is
+/// remembered in `last_failed` so a genuinely invalid config is logged
+/// once, not every poll.
 #[derive(Default)]
 struct WatchState {
-    last_ok: Option<SystemTime>,
-    last_failed: Option<SystemTime>,
+    last_ok: Option<Vec<u8>>,
+    last_failed: Option<Vec<u8>>,
 }
 
+#[derive(Debug)]
 enum WatchOutcome {
     Unchanged,
     Reload(ClientConfig),
     Invalid(String),
 }
 
-fn mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
 fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
-    let cur = mtime(path);
-    if cur == state.last_ok || cur == state.last_failed {
+    let content = std::fs::read(path).ok();
+    if content == state.last_ok || content == state.last_failed {
         return WatchOutcome::Unchanged;
     }
     let loaded =
@@ -58,12 +59,12 @@ fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
             });
     match loaded {
         Ok(cfg) => {
-            state.last_ok = cur;
+            state.last_ok = content;
             state.last_failed = None;
             WatchOutcome::Reload(cfg)
         }
         Err(e) => {
-            state.last_failed = cur;
+            state.last_failed = content;
             WatchOutcome::Invalid(e)
         }
     }
@@ -99,7 +100,7 @@ pub fn spawn_config_watcher(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut state = WatchState {
-            last_ok: mtime(&path),
+            last_ok: std::fs::read(&path).ok(),
             last_failed: None,
         };
         let mut current = initial;
@@ -162,15 +163,15 @@ backend = "127.0.0.1:3000"
     fn valid_change_reloads() {
         let path = temp_file("valid", VALID);
         let mut state = WatchState {
-            last_ok: mtime(&path),
+            last_ok: std::fs::read(&path).ok(),
             last_failed: None,
         };
         assert!(matches!(
             poll_config(&path, &mut state),
             WatchOutcome::Unchanged
         ));
-        // A changed file with a valid config reloads.
-        std::thread::sleep(Duration::from_millis(20));
+        // A changed file with a valid config reloads — detected by
+        // content, no mtime separation needed (#119).
         std::fs::write(&path, VALID.replace("stack-a", "stack-b")).unwrap();
         match poll_config(&path, &mut state) {
             WatchOutcome::Reload(cfg) => assert_eq!(cfg.client_id, "stack-b"),
@@ -185,31 +186,71 @@ backend = "127.0.0.1:3000"
     }
 
     #[test]
+    fn identical_content_rewrite_is_not_a_reload() {
+        // #119: comparison is by CONTENT — rewriting the same bytes (new
+        // mtime) must NOT trigger a reload. This is the inverse of the
+        // timestamp-preserving-replace scenario and proves the comparison
+        // is content-based.
+        let path = temp_file("same", VALID);
+        let mut state = WatchState {
+            last_ok: std::fs::read(&path).ok(),
+            last_failed: None,
+        };
+        std::fs::write(&path, VALID).unwrap();
+        assert!(matches!(
+            poll_config(&path, &mut state),
+            WatchOutcome::Unchanged
+        ));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn invalid_change_keeps_old_and_is_not_repeated() {
         let path = temp_file("invalid", VALID);
         let mut state = WatchState {
-            last_ok: mtime(&path),
+            last_ok: std::fs::read(&path).ok(),
             last_failed: None,
         };
         // A broken edit: logged once, previous config keeps running.
-        std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&path, "this is not toml [[[").unwrap();
         assert!(matches!(
             poll_config(&path, &mut state),
             WatchOutcome::Invalid(_)
         ));
-        // Same broken file: not logged again every poll.
+        // Same broken content: not logged again every poll.
         assert!(matches!(
             poll_config(&path, &mut state),
             WatchOutcome::Unchanged
         ));
-        // The writer finishes with a valid file (new mtime): retried and
-        // accepted — a multi-step save must not stick.
-        std::thread::sleep(Duration::from_millis(20));
+        // The writer finishes with a DIFFERENT valid file (new content):
+        // retried and accepted — a multi-step save must not stick.
+        std::fs::write(&path, VALID.replace("stack-a", "stack-b")).unwrap();
+        match poll_config(&path, &mut state) {
+            WatchOutcome::Reload(cfg) => assert_eq!(cfg.client_id, "stack-b"),
+            other => panic!("expected Reload, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn restore_of_running_content_after_failure_is_not_a_reload() {
+        // #119 semantics: after a failed edit, restoring the content that
+        // is ALREADY running (last_ok) needs no reload — the file matches
+        // the live config again.
+        let path = temp_file("restore", VALID);
+        let mut state = WatchState {
+            last_ok: std::fs::read(&path).ok(),
+            last_failed: None,
+        };
+        std::fs::write(&path, "broken [[[").unwrap();
+        assert!(matches!(
+            poll_config(&path, &mut state),
+            WatchOutcome::Invalid(_)
+        ));
         std::fs::write(&path, VALID).unwrap();
         assert!(matches!(
             poll_config(&path, &mut state),
-            WatchOutcome::Reload(_)
+            WatchOutcome::Unchanged
         ));
         let _ = std::fs::remove_file(&path);
     }
