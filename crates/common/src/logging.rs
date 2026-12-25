@@ -69,3 +69,59 @@ pub fn init(log: &LogConfig) {
             .init(),
     }
 }
+
+/// #115: sanitize a PEER-CONTROLLED string for logging. Control
+/// characters are escaped visibly (no log forging via embedded
+/// newlines or ANSI escapes) and the result is capped at `max_len`
+/// bytes plus a truncation marker (no flooding via oversized fields).
+/// Config-side strings never need this — only data that arrived from
+/// the network (Result details, error headers, echoed route keys,
+/// client labels).
+pub fn sanitize_log_field(s: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_control() {
+            for e in c.escape_default() {
+                if out.len() + e.len_utf8() > max_len {
+                    out.push('…');
+                    return out;
+                }
+                out.push(e);
+            }
+        } else {
+            if out.len() + c.len_utf8() > max_len {
+                out.push('…');
+                return out;
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_log_field;
+
+    #[test]
+    fn sanitize_escapes_control_characters() {
+        // #115: no raw newlines/tabs/ANSI escapes may reach the log.
+        assert_eq!(
+            sanitize_log_field("a\nb\t\u{1b}[31mred", 256),
+            "a\\nb\\t\\u{1b}[31mred"
+        );
+        assert_eq!(sanitize_log_field("plain string", 256), "plain string");
+        assert_eq!(sanitize_log_field("", 256), "");
+    }
+
+    #[test]
+    fn sanitize_caps_length_with_marker() {
+        let long = "x".repeat(100);
+        let out = sanitize_log_field(&long, 10);
+        assert_eq!(out, format!("{}…", "x".repeat(10)));
+        // Multibyte chars are never cut mid-character.
+        let out = sanitize_log_field("ééééé", 5);
+        assert!(out.starts_with("éé"));
+        assert!(out.ends_with('…'));
+    }
+}

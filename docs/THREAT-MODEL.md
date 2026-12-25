@@ -24,9 +24,14 @@ are accepted design decisions (so they are not re-reported as findings).
 
 - TLS everywhere (edge terminates wildcard certs; clients verify the
   server against webpki roots plus an optional private CA).
-- Tokens are never logged — including via config handling: parse errors
-  are sanitized to message + line number without the source line, so a
+- Tokens are never logged from CONFIG handling: parse errors are
+  sanitized to message + line number without the source line, so a
   typo on a `token = "..."` line cannot echo the token (#75).
+  Peer-controlled log fields (Result details, error headers, echoed
+  route keys, client labels) are sanitized before logging — control
+  characters escaped, length-capped, rate-limited per connection
+  (#115) — but a peer can still choose to send secret-looking strings;
+  treat logs as potentially containing peer-provided data.
   Comparison is a SHA-256-keyed HashMap
   lookup (#71): the candidate token is hashed and the digest looked up
   with ordinary string equality — NOT a constant-time comparison.

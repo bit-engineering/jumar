@@ -18,7 +18,7 @@ mod register;
 mod state;
 mod tls;
 
-use jumar_common::logging::{error, info, warn};
+use jumar_common::logging::{error, info, sanitize_log_field, warn};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicU64;
@@ -202,6 +202,9 @@ struct ControlDriver {
     dest: ClientDest,
     shutdown: Arc<Notify>,
     unknown_types: u64,
+    /// #115: per-connection cap on logged peer-controlled Result details
+    /// (flooding protection — see the ResultReceived arm).
+    result_logs: u32,
 }
 
 impl ControlDriver {
@@ -271,7 +274,11 @@ impl ControlDriver {
                             )
                         }
                         machine::CloseReason::Rejected { code, detail } => {
-                            warn!("control {}: rejected ({code:?}): {detail}", self.peer)
+                            warn!(
+                                "control {}: rejected ({code:?}): {}",
+                                self.peer,
+                                sanitize_log_field(detail, 256)
+                            )
                         }
                         machine::CloseReason::PeerDead => {
                             warn!("control {}: peer dead (liveness timeout)", self.peer)
@@ -334,10 +341,22 @@ impl ControlDriver {
                     detail,
                     in_reply_to,
                 } => {
-                    warn!(
-                        "control {}: Result from client (code {code}, in_reply_to {in_reply_to}): {detail}",
-                        self.peer
-                    );
+                    // #115: peer-controlled detail — sanitized (no log
+                    // forging via control chars, no oversized fields) and
+                    // rate-limited per connection (no journald flooding).
+                    self.result_logs += 1;
+                    if self.result_logs <= 8 {
+                        warn!(
+                            "control {}: Result from client (code {code}, in_reply_to {in_reply_to}): {}",
+                            self.peer,
+                            sanitize_log_field(&detail, 256)
+                        );
+                    } else if self.result_logs == 9 {
+                        warn!(
+                            "control {}: further Result details from this client are not logged (#115)",
+                            self.peer
+                        );
+                    }
                 }
                 machine::Action::UnknownTypeSkipped { msg_type, seq, len } => {
                     // Rate-limited warn log (#91 amendment §12: metrics
@@ -385,7 +404,9 @@ impl ControlDriver {
             drop(conns);
             info!(
                 "control {}: duplicate Hello for owner {}/{} — arbitration vs conn {incumbent}",
-                self.peer, owner.principal, owner.label
+                self.peer,
+                owner.principal,
+                sanitize_log_field(&owner.label, 128)
             );
             let now = Instant::now();
             let actions = self
@@ -702,7 +723,9 @@ impl ControlDriver {
                 ArbAction::Aborted { key } => {
                     info!(
                         "control {}: arbitration for {}/{} aborted — contender gone, incumbent keeps everything",
-                        self.peer, key.principal, key.client_id
+                        self.peer,
+                        key.principal,
+                        sanitize_log_field(&key.client_id, 128)
                     );
                 }
             }
@@ -821,6 +844,7 @@ async fn drive_control_v4(
         },
         shutdown: Arc::new(Notify::new()),
         unknown_types: 0,
+        result_logs: 0,
     };
 
     let mut pending_out: VecDeque<OpenRequest> = VecDeque::new();

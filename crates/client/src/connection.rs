@@ -4,7 +4,7 @@
 //! machine. Route changes are pushed as RouteSnapshots on the live
 //! stream; identity changes tear the connection down first.
 
-use jumar_common::logging::{info, warn};
+use jumar_common::logging::{info, sanitize_log_field, warn};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -223,7 +223,12 @@ pub async fn run_connection(
             return (false, retry_after);
         }
         Err(msg) => {
-            warn!("handshake with {host}:{port} failed: {msg}");
+            // #115: msg can embed the server-controlled X-Jumar-Error
+            // header — sanitize before logging.
+            warn!(
+                "handshake with {host}:{port} failed: {}",
+                sanitize_log_field(&msg, 256)
+            );
             return (false, None);
         }
     }
@@ -447,7 +452,10 @@ async fn process(
                         warn!("connection to {host}:{port}: seq exhausted — reconnecting")
                     }
                     machine::CloseReason::Rejected { code, detail } => {
-                        warn!("connection to {host}:{port}: rejected ({code:?}): {detail}")
+                        warn!(
+                            "connection to {host}:{port}: rejected ({code:?}): {}",
+                            sanitize_log_field(detail, 256)
+                        )
                     }
                     machine::CloseReason::PeerDead => {
                         warn!("connection to {host}:{port}: server dead (liveness timeout)")
@@ -472,27 +480,27 @@ async fn process(
             }
             machine::Action::SnapshotApplied { accepted, rejected } => {
                 if !accepted.is_empty() {
-                    info!(
-                        "registered: {}",
-                        accepted
-                            .iter()
-                            .map(jumar_common::format_edge)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
+                    // #115: the ack echoes come from the server — a
+                    // malicious server controls these strings, so the
+                    // joined line is sanitized before logging.
+                    let joined = accepted
+                        .iter()
+                        .map(jumar_common::format_edge)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    info!("registered: {}", sanitize_log_field(&joined, 512));
                 }
                 if !rejected.is_empty() {
                     // Loud and precise: the client keeps its config as the
                     // truth and re-pushes on the next change (#91
-                    // amendment §5 — no rollback, KISS).
-                    warn!(
-                        "rejected routes: {}",
-                        rejected
-                            .iter()
-                            .map(|r| format!("{}:{}", jumar_common::format_edge(&r.key), r.detail))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
+                    // amendment §5 — no rollback, KISS). #115: sanitized —
+                    // keys and details arrive from the server.
+                    let joined = rejected
+                        .iter()
+                        .map(|r| format!("{}:{}", jumar_common::format_edge(&r.key), r.detail))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    warn!("rejected routes: {}", sanitize_log_field(&joined, 512));
                 }
             }
             machine::Action::ResultReceived {
@@ -500,8 +508,10 @@ async fn process(
                 detail,
                 in_reply_to,
             } => {
+                // #115: server-controlled detail — sanitize before logging.
                 warn!(
-                    "connection to {host}:{port}: Result from server (code {code}, in_reply_to {in_reply_to}): {detail}"
+                    "connection to {host}:{port}: Result from server (code {code}, in_reply_to {in_reply_to}): {}",
+                    sanitize_log_field(&detail, 256)
                 );
             }
             machine::Action::PongMatched { .. } => {
