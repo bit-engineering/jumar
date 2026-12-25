@@ -132,15 +132,17 @@ jobs:
       contents: write # release assets via the gh CLI
       packages: write # ghcr.io image push
     steps:
+      # Checkout FIRST: its default clean wipes untracked files, which
+      # would delete a previously downloaded out/ (#85 follow-up).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # #85
+
       - name: Download build artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: binaries-${{ matrix.arch }}
           path: out
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false # #85
 
       - name: Build image (this arch, before any login — #85)
         run: |
