@@ -172,6 +172,45 @@ pub fn register_conn(
     Ok(generation)
 }
 
+/// Why a post-arbitration owner-key claim was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimError {
+    /// #70: the live-owner cap was reached while the contender waited.
+    OwnerCapExceeded,
+    /// Another connection claimed the owner key between the incumbent's
+    /// purge and this claim (third-Hello race) — the loser must close and
+    /// re-arbitrate rather than silently overwrite the winner.
+    KeyClaimedElsewhere,
+}
+
+/// Claim an owner key for a contender that WON arbitration (#102): the
+/// incumbent was purged, so the key should be free — but a third Hello can
+/// race in between, so the claim is guarded and atomic under the caller's
+/// locks. Returns the new per-owner-key generation.
+///
+/// Locking: caller holds `conns` and `generations`.
+pub fn claim_after_arbitration(
+    conns: &mut HashMap<Arc<Owner>, ConnEntry>,
+    generations: &mut HashMap<Arc<Owner>, u64>,
+    owner: &Arc<Owner>,
+    conn_id: ConnId,
+    handle: ConnHandle,
+    max_owners_per_principal: usize,
+) -> Result<u64, ClaimError> {
+    if conns.contains_key(owner) {
+        return Err(ClaimError::KeyClaimedElsewhere);
+    }
+    register_conn(
+        conns,
+        generations,
+        owner,
+        conn_id,
+        handle,
+        max_owners_per_principal,
+    )
+    .map_err(|RegisterError::OwnerCapExceeded| ClaimError::OwnerCapExceeded)
+}
+
 /// Apply a validated snapshot atomically — WYSIWYG desired-state replace
 /// (#91 amendment §5): the owner's route set becomes EXACTLY the accepted
 /// routes. Rejected routes are dropped even if previously live (a

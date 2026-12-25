@@ -471,3 +471,64 @@ fn purge_removes_routes_and_returns_the_entry() {
     assert!(!conns.contains_key(&o));
     assert!(routes.is_empty());
 }
+
+#[test]
+fn claim_after_arbitration_registers_the_winner() {
+    // #102: the incumbent was purged, the key is free — the contender
+    // claims it and gets the next generation.
+    let mut conns = HashMap::new();
+    let mut generations = HashMap::new();
+    let o = owner("p", "a");
+    register_conn(&mut conns, &mut generations, &o, 1, handle(), 4).unwrap();
+    purge_conn(&mut conns, &mut HashMap::new(), &o, 1);
+
+    let g = claim_after_arbitration(&mut conns, &mut generations, &o, 2, handle(), 4).unwrap();
+    assert_eq!(g, 2, "generation counter persists across the purge");
+    assert_eq!(conns.get(&o).unwrap().conn_id, 2);
+    assert_eq!(conns.get(&o).unwrap().generation, 2);
+}
+
+#[test]
+fn claim_after_arbitration_refuses_to_overwrite_a_racing_claim() {
+    // #102 third-Hello race: another connection claimed the key between
+    // the purge and this claim — the loser must fail, not overwrite.
+    let mut conns = HashMap::new();
+    let mut generations = HashMap::new();
+    let o = owner("p", "a");
+    register_conn(&mut conns, &mut generations, &o, 7, handle(), 4).unwrap();
+
+    let err = claim_after_arbitration(&mut conns, &mut generations, &o, 2, handle(), 4);
+    assert_eq!(err, Err(ClaimError::KeyClaimedElsewhere));
+    assert_eq!(
+        conns.get(&o).unwrap().conn_id,
+        7,
+        "the racing winner's entry is untouched"
+    );
+}
+
+#[test]
+fn claim_after_arbitration_enforces_the_owner_cap() {
+    let mut conns = HashMap::new();
+    let mut generations = HashMap::new();
+    // Cap 1: principal "p" already has one live owner (a different key).
+    register_conn(
+        &mut conns,
+        &mut generations,
+        &owner("p", "b"),
+        1,
+        handle(),
+        1,
+    )
+    .unwrap();
+
+    let err = claim_after_arbitration(
+        &mut conns,
+        &mut generations,
+        &owner("p", "a"),
+        2,
+        handle(),
+        1,
+    );
+    assert_eq!(err, Err(ClaimError::OwnerCapExceeded));
+    assert!(!conns.contains_key(&owner("p", "a")));
+}

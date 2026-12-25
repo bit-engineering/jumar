@@ -190,7 +190,14 @@ struct ControlDriver {
     /// Self-targeted feedback events (domain decisions, arbitration
     /// resolutions) — processed at the top of the driver loop.
     pending: VecDeque<machine::Event>,
+    /// Registered owner — set only once the owner key is claimed
+    /// (Hello-accept or arbitration win). Drives unregistration.
     owner: Option<Arc<Owner>>,
+    /// Owner key from the Hello — set in BOTH Hello paths, decoupled from
+    /// registration state (#102/#103): a deferred contender knows its key
+    /// before it is registered, and cleanup must report its death to the
+    /// arbitrator even when it never registered.
+    hello_owner: Option<Arc<Owner>>,
     generation: u64,
     hello_seq: u32,
     dest: ClientDest,
@@ -335,6 +342,10 @@ impl ControlDriver {
             principal: self.principal.id.clone(),
             label: client_id,
         });
+        // #102/#103: remember the owner key in BOTH Hello paths — a
+        // deferred contender must be registerable on arbitration win and
+        // must report its death to the arbitrator on teardown.
+        self.hello_owner = Some(owner.clone());
         // Lock order everywhere: conns → routes, then generations.
         let mut conns = self.shared.conns.lock().await;
         if let Some(existing) = conns.get(&owner) {
@@ -396,6 +407,63 @@ impl ControlDriver {
                         detail: "too many live owners for this principal".into(),
                     },
                 });
+            }
+        }
+    }
+
+    /// Domain registration for a contender that WON arbitration (#102):
+    /// the incumbent was purged, so claim the owner key now — BEFORE the
+    /// machine sends the final HelloAck and the client's first snapshot
+    /// arrives (otherwise every snapshot hits the "snapshot before
+    /// registration" drop). Returns false when the claim failed; the
+    /// connection closes and the client reconnects and re-arbitrates.
+    async fn register_after_arbitration(&mut self) -> bool {
+        let Some(owner) = self.hello_owner.clone() else {
+            warn!(
+                "control {}: arbitration accept without a Hello owner key",
+                self.peer
+            );
+            return false;
+        };
+        // Lock order: conns → generations (register.rs contract).
+        let mut conns = self.shared.conns.lock().await;
+        let mut generations = self.shared.generations.lock().await;
+        let handle = ConnHandle {
+            shutdown: self.shutdown.clone(),
+        };
+        let result = register::claim_after_arbitration(
+            &mut conns,
+            &mut generations,
+            &owner,
+            self.conn_id,
+            handle,
+            self.shared.limits.max_owners_per_principal,
+        );
+        drop(generations);
+        drop(conns);
+        match result {
+            Ok(g) => {
+                self.owner = Some(owner.clone());
+                self.generation = g;
+                info!(
+                    "control {}: principal {} label {:?} registered after arbitration (conn {}, gen {})",
+                    self.peer, owner.principal, owner.label, self.conn_id, g
+                );
+                true
+            }
+            Err(register::ClaimError::KeyClaimedElsewhere) => {
+                warn!(
+                    "control {}: arbitration won but the owner key was claimed by another connection meanwhile — closing to re-arbitrate",
+                    self.peer
+                );
+                false
+            }
+            Err(register::ClaimError::OwnerCapExceeded) => {
+                warn!(
+                    "control {}: arbitration won but the live-owner cap was reached meanwhile — closing",
+                    self.peer
+                );
+                false
             }
         }
     }
@@ -678,6 +746,7 @@ async fn drive_control_v4(
         control_w: None,
         pending: VecDeque::new(),
         owner: None,
+        hello_owner: None,
         generation: 0,
         hello_seq: 0,
         dest: ClientDest {
@@ -699,6 +768,18 @@ async fn drive_control_v4(
     let reason: String = 'drive: loop {
         // Process self-targeted feedback first.
         while let Some(ev) = driver.pending.pop_front() {
+            // #102: a contender that won arbitration must claim the owner
+            // key BEFORE the machine sends the final HelloAck — otherwise
+            // its snapshots hit the "snapshot before registration" drop.
+            if matches!(
+                ev,
+                machine::Event::ArbitrationResolved {
+                    outcome: machine::ArbitrationOutcome::Accept
+                }
+            ) && !driver.register_after_arbitration().await
+            {
+                break 'drive "arbitration accept: owner-key claim failed".to_string();
+            }
             if !driver.process(ev).await {
                 break 'drive "machine closed the connection".to_string();
             }
@@ -800,17 +881,23 @@ async fn drive_control_v4(
         let removed = register::unregister_if_current(&mut conns, &mut routes_map, &owner, conn_id);
         drop(routes_map);
         drop(conns);
-        let actions = shared.arbitrator.lock().await.handle(ArbEvent::Closed {
-            key: owner.key(),
-            conn: conn_id,
-        });
-        driver.route_arb_actions(actions).await;
         warn!(
             "control {peer}: principal {} label {:?} disconnected ({reason}), routes removed: {removed}",
             owner.principal, owner.label
         );
     } else {
         warn!("control {peer}: connection ended before registration ({reason})");
+    }
+    // #103: report the death to the arbitrator whenever this connection
+    // ever sent a Hello — a deferred contender's death must ABORT the
+    // arbitration (incumbent keeps everything), not leave it running to
+    // the deadline, where it would purge a possibly-live incumbent.
+    if let Some(owner) = driver.hello_owner.clone() {
+        let actions = shared.arbitrator.lock().await.handle(ArbEvent::Closed {
+            key: owner.key(),
+            conn: conn_id,
+        });
+        driver.route_arb_actions(actions).await;
     }
 }
 

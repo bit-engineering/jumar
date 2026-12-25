@@ -280,7 +280,7 @@ ca_cert = "/etc/jumar/certs/ca.pem"
 edge = "evil-takeover.jumar.test:8443"
 backend = "backend-a:3001"
 EOF' >/dev/null 2>&1
-docker compose exec -d client-a sh -c 'timeout 30 jumar-client /tmp/evil.toml > /tmp/evil.log 2>&1' >/dev/null 2>&1
+docker compose exec -d client-a sh -c 'echo $$ > /tmp/evil.pid; exec timeout 30 jumar-client /tmp/evil.toml > /tmp/evil.log 2>&1' >/dev/null 2>&1
 # Poll the contender log: connect, Hello, probe answered by the
 # incumbent -> superseded (case-insensitive: the client logs
 # "rejected (Superseded)").
@@ -300,7 +300,105 @@ done
 [ "$(status evil-takeover.jumar.test)" = "000" ] \
     && ok "contender's route never registered (#91)" \
     || bad "takeover route routable!"
-docker compose exec -T client-a sh -c 'pkill -f "jumar-client /tmp/evil.toml"; rm -f /tmp/evil.toml /tmp/evil.log' >/dev/null 2>&1
+# pkill does not exist in the client image — kill via the PID file.
+docker compose exec -T client-a sh -c 'kill "$(cat /tmp/evil.pid 2>/dev/null)" 2>/dev/null; rm -f /tmp/evil.pid /tmp/evil.toml /tmp/evil.log' >/dev/null 2>&1
+
+# ── Arbitration ACCEPT path (#102): a contender that wins arbitration
+# (incumbent silent) must be REGISTERED — its snapshots applied and its
+# routes serving. Regression test for the "snapshot before registration"
+# drop: freeze the incumbent (TCP stays open, probes unanswered), let a
+# same-label contender win, then assert its route serves.
+echo "== arbitration accept phase (#102) =="
+# Backstop sweep for leftover contender processes (primary mechanism is
+# the PID file; pkill does not exist in the client image). Never touches
+# the main client (jumar-client client-a.toml).
+docker compose exec -T client-a sh -c 'for d in /proc/[0-9]*; do
+    [ -r "$d/cmdline" ] || continue
+    c=$(tr "\0" " " < "$d/cmdline" 2>/dev/null)
+    case "$c" in
+        *jumar-client\ /tmp/*) kill "${d#/proc/}" 2>/dev/null ;;
+    esac
+done' >/dev/null 2>&1
+docker compose kill -s STOP client-a >/dev/null 2>&1
+sleep 8 # server liveness starts detecting the frozen incumbent
+docker compose exec -T client-a sh -c 'cat > /tmp/accept.toml <<EOF
+server_addr = "edge.jumar.test:8443"
+client_id = "stack-a"
+token = "e2e-secret-a-0123456789abcdef0123456789"
+ca_cert = "/etc/jumar/certs/ca.pem"
+
+[[routes]]
+edge = "newroute.jumar.test:8443"
+backend = "backend-a:3001"
+EOF' >/dev/null 2>&1
+docker compose exec -d client-a sh -c 'echo $$ > /tmp/accept.pid; exec timeout 120 jumar-client /tmp/accept.toml > /tmp/accept.log 2>&1' >/dev/null 2>&1
+accept_ok=0
+i=0
+while [ $i -lt 45 ]; do
+    if [ "$(body newroute.jumar.test)" = "hello from backend-a" ]; then accept_ok=1; break; fi
+    i=$((i+1)); sleep 1
+done
+[ $accept_ok -eq 1 ] \
+    && ok "arbitration winner is registered and serves its routes (#102)" \
+    || bad "arbitration winner never served: $(docker compose exec -T client-a sh -c 'tail -3 /tmp/accept.log' 2>/dev/null)"
+snap_drop=$(docker compose logs server 2>/dev/null | grep -c "snapshot before registration")
+[ "$snap_drop" -eq 0 ] \
+    && ok "no snapshot dropped before registration (#102)" \
+    || bad "snapshot-before-registration drop fired ($snap_drop times)"
+# Cleanup: kill the contender, thaw the incumbent, wait for re-registration.
+docker compose exec -T client-a sh -c 'kill "$(cat /tmp/accept.pid 2>/dev/null)" 2>/dev/null; rm -f /tmp/accept.pid /tmp/accept.toml /tmp/accept.log' >/dev/null 2>&1
+docker compose kill -s CONT client-a >/dev/null 2>&1
+rec_ok=0
+i=0
+while [ $i -lt 40 ]; do
+    if [ "$(body toolb.jumar.test)" = "hello from backend-a" ]; then rec_ok=1; break; fi
+    i=$((i+1)); sleep 1
+done
+[ $rec_ok -eq 1 ] \
+    && ok "incumbent re-registers after the arbitration exercise (#102)" \
+    || bad "incumbent did not recover: $(body toolb.jumar.test)"
+
+# ── Arbitration ABORT path (#103): a contender that dies mid-arbitration
+# must ABORT it — the incumbent keeps everything. Without the fix the
+# death is never reported and the arbitration runs to its deadline.
+echo "== arbitration abort phase (#103) =="
+aborted_before=$(docker compose logs server 2>/dev/null | grep -c "aborted — contender gone")
+docker compose kill -s STOP client-a >/dev/null 2>&1 # freeze so the probe goes unanswered
+sleep 2
+docker compose exec -T client-a sh -c 'cat > /tmp/abort.toml <<EOF
+server_addr = "edge.jumar.test:8443"
+client_id = "stack-a"
+token = "e2e-secret-a-0123456789abcdef0123456789"
+ca_cert = "/etc/jumar/certs/ca.pem"
+
+[[routes]]
+edge = "newroute.jumar.test:8443"
+backend = "backend-a:3001"
+EOF' >/dev/null 2>&1
+docker compose exec -d client-a sh -c 'echo $$ > /tmp/abort.pid; exec timeout 60 jumar-client /tmp/abort.toml > /tmp/abort.log 2>&1' >/dev/null 2>&1
+sleep 4 # arbitration is running (probe unanswered), contender still alive
+docker compose exec -T client-a sh -c 'kill "$(cat /tmp/abort.pid 2>/dev/null)" 2>/dev/null' >/dev/null 2>&1
+abort_ok=0
+i=0
+while [ $i -lt 6 ]; do
+    aborted_now=$(docker compose logs server 2>/dev/null | grep -c "aborted — contender gone")
+    if [ "$aborted_now" -gt "$aborted_before" ]; then abort_ok=1; break; fi
+    i=$((i+1)); sleep 1
+done
+[ $abort_ok -eq 1 ] \
+    && ok "contender death mid-arbitration aborts it (#103)" \
+    || bad "contender death did not abort the arbitration"
+docker compose kill -s CONT client-a >/dev/null 2>&1
+docker compose exec -T client-a sh -c 'rm -f /tmp/abort.pid /tmp/abort.toml /tmp/abort.log' >/dev/null 2>&1
+keep_ok=0
+i=0
+while [ $i -lt 20 ]; do
+    if [ "$(body toolb.jumar.test)" = "hello from backend-a" ]; then keep_ok=1; break; fi
+    i=$((i+1)); sleep 1
+done
+[ $keep_ok -eq 1 ] \
+    && ok "incumbent kept its routes through the aborted arbitration (#103)" \
+    || bad "incumbent disturbed by the aborted arbitration"
 
 echo "== PROXY protocol phase =="
 
