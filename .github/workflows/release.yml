@@ -113,6 +113,11 @@ jobs:
     # execution — the Dockerfile) happen BEFORE the login, so even a
     # future malicious Dockerfile RUN step finds no credentials.
     needs: [build, gate]
+    # #85 follow-up: a skipped needed job (gate on branch pushes) would
+    # skip this job by default — state the condition explicitly so branch
+    # pushes still publish dev/main images, while a failed build or a
+    # red-CI gate still blocks publishing.
+    if: ${{ always() && needs.build.result == 'success' && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
     strategy:
       matrix:
         include:
