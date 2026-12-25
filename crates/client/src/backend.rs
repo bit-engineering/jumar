@@ -42,16 +42,29 @@ async fn read_open_frame(
 /// One inbound stream: read the StreamOpenV4 frame, resolve the route by
 /// its exact (port, optional hostname) key (#66), dial the local backend,
 /// optionally prepend a PROXY header, then pipe raw bytes.
+///
+/// #107: `open_frame_timeout` bounds the open-frame read (a malicious
+/// server must not pin a buffer + task by declaring a length and sending
+/// nothing); `_permit` is the inbound-stream semaphore permit, held for
+/// the whole stream lifetime.
 pub async fn handle_request(
     mut stream: tokio_util::compat::Compat<yamux::Stream>,
     routes: Arc<Vec<RouteConfig>>,
     edge_ip: Option<IpAddr>,
     connect_timeout: Duration,
+    open_frame_timeout: Duration,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
-    let open = match read_open_frame(&mut stream).await {
-        Ok(f) => f,
-        Err(e) => {
+    let open = match tokio::time::timeout(open_frame_timeout, read_open_frame(&mut stream)).await {
+        Ok(Ok(f)) => f,
+        Ok(Err(e)) => {
             warn!("cannot read stream-open frame: {e}");
+            return;
+        }
+        Err(_) => {
+            warn!(
+                "stream-open frame not received within {open_frame_timeout:?} — dropping stream (#107)"
+            );
             return;
         }
     };

@@ -16,7 +16,7 @@ use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use std::net::IpAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
 use crate::backend::handle_request;
@@ -27,6 +27,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// #77: bound the TCP connect so a blackholed host cannot hang until the
 /// kernel SYN timeout (~2 min) instead of following the backoff cadence.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// #107: cap on concurrently live inbound (visitor) streams per control
+/// connection — mirrors the server's max_streams_per_client default.
+/// Without it a malicious server pins ~1 MiB per stalled open frame
+/// (yamux allows ~512 streams) plus task overhead, indefinitely.
+const MAX_INBOUND_STREAMS: usize = 256;
 
 /// Commands from the main loop to a live connection.
 pub enum ConnCommand {
@@ -295,6 +300,9 @@ pub async fn run_connection(
 
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let mut unknown_types: u64 = 0;
+    // #107: bound concurrent inbound streams (see MAX_INBOUND_STREAMS).
+    let inbound_streams = Arc::new(Semaphore::new(MAX_INBOUND_STREAMS));
+    let mut stream_rejections: u32 = 0;
 
     let reason: String = 'drive: loop {
         while let Some(ev) = pending.pop_front() {
@@ -349,12 +357,35 @@ pub async fn run_connection(
                 match item {
                     Some(Ok(stream)) => {
                         // A visitor stream from the server (#61/#63).
-                        tokio::spawn(handle_request(
-                            stream.compat(),
-                            routes.clone(),
-                            edge_ip,
-                            config.backend_connect_timeout(),
-                        ));
+                        // #107: acquire the inbound-stream permit BEFORE
+                        // spawning — no task, no buffer, unless capacity
+                        // exists. The open-frame deadline (tied to the
+                        // liveness knob) bounds how long a permit can be
+                        // held by a stalled stream.
+                        match inbound_streams.clone().try_acquire_owned() {
+                            Ok(permit) => {
+                                tokio::spawn(handle_request(
+                                    stream.compat(),
+                                    routes.clone(),
+                                    edge_ip,
+                                    config.backend_connect_timeout(),
+                                    cfg.liveness_timeout,
+                                    permit,
+                                ));
+                            }
+                            Err(_) => {
+                                stream_rejections += 1;
+                                if stream_rejections <= 8 {
+                                    warn!(
+                                        "connection to {host}:{port}: inbound stream limit ({MAX_INBOUND_STREAMS}) reached — dropping stream (#107)"
+                                    );
+                                } else if stream_rejections == 9 {
+                                    warn!(
+                                        "connection to {host}:{port}: further inbound stream rejections not logged (#107)"
+                                    );
+                                }
+                            }
+                        }
                     }
                     Some(Err(e)) => break 'drive format!("connection error: {e}"),
                     None => break 'drive "connection closed by peer".to_string(),
