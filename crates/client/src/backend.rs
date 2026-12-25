@@ -2,22 +2,44 @@
 //! piped to the local backend — with the opt-in PROXY protocol header
 //! carrying the visitor address (#52/#63).
 //!
-//! Protocol v3 (#61/#63): every stream opens with a StreamOpenV3 frame
-//! carrying edge-side facts. The route identity is the (port, optional
-//! hostname) key (#66) — the client maps it to its configured backend
-//! locally; the backend address never leaves the client.
+//! Protocol v4 (#91): every stream opens with a protobuf StreamOpenV4
+//! frame (u32 LE length + payload) carrying edge-side facts. The route
+//! identity is the (port, optional hostname) key (#66) — the client maps
+//! it to its configured backend locally; the backend address never leaves
+//! the client.
 
 use jumar_common::logging::warn;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use prost::Message as _;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use jumar_common::{format_edge, read_frame, ProxyMode, RouteConfig, RouteKey, StreamOpenV3};
+use jumar_common::control::frame;
+use jumar_common::control::proto::StreamOpenV4;
+use jumar_common::{format_edge, ProxyMode, RouteConfig, RouteKey};
 
-/// One inbound stream: read the StreamOpenV3 frame, resolve the route by
+/// Read the StreamOpenV4 data frame: u32 LE length + protobuf payload
+/// (#91 amendment §6, minimal data framing).
+async fn read_open_frame(
+    stream: &mut tokio_util::compat::Compat<yamux::Stream>,
+) -> std::io::Result<StreamOpenV4> {
+    let len = stream.read_u32_le().await?;
+    if len > frame::MAX_FRAME_PAYLOAD {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "frame too large",
+        ));
+    }
+    let mut buf = vec![0u8; len as usize];
+    stream.read_exact(&mut buf).await?;
+    StreamOpenV4::decode(buf.as_slice())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// One inbound stream: read the StreamOpenV4 frame, resolve the route by
 /// its exact (port, optional hostname) key (#66), dial the local backend,
 /// optionally prepend a PROXY header, then pipe raw bytes.
 pub async fn handle_request(
@@ -26,13 +48,20 @@ pub async fn handle_request(
     edge_ip: Option<IpAddr>,
     connect_timeout: Duration,
 ) {
-    let frame: StreamOpenV3 = match read_frame(&mut stream).await {
+    let open = match read_open_frame(&mut stream).await {
         Ok(f) => f,
-        Err(_) => return,
+        Err(e) => {
+            warn!("cannot read stream-open frame: {e}");
+            return;
+        }
     };
+    if open.port == 0 || open.port > u16::MAX as u32 {
+        warn!("stream-open frame with invalid port {}", open.port);
+        return;
+    }
     let key = RouteKey {
-        port: frame.port,
-        hostname: frame.hostname.clone(),
+        port: open.port as u16,
+        hostname: open.hostname.clone(),
     }
     .normalized();
     let label = format_edge(&key);
@@ -46,7 +75,13 @@ pub async fn handle_request(
     // stream (and the visitor) indefinitely.
     match tokio::time::timeout(connect_timeout, TcpStream::connect(&backend)).await {
         Ok(Ok(mut backend_stream)) => {
-            match proxy_header_bytes(mode, &frame.peer, edge_ip, frame.port, frame.tls_terminated) {
+            match proxy_header_bytes(
+                mode,
+                &open.peer,
+                edge_ip,
+                open.port as u16,
+                open.tls_terminated,
+            ) {
                 Ok(Some(bytes)) => {
                     if let Err(e) = backend_stream.write_all(&bytes).await {
                         warn!("request for {label:?}: cannot write PROXY header: {e}");

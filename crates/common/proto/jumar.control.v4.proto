@@ -1,0 +1,64 @@
+syntax = "proto3";
+package jumar.control.v4;
+
+// Reference for the hand-written prost structs in
+// crates/common/src/control/proto.rs (#91/#100). No protoc at build time.
+// Field numbers are never reused; `reserved N` only when a field is
+// actually retired. Unknown fields are ignored by receivers (Tier 1
+// additive), except inside `Identity` — see the identity rule in
+// docs/PROTOCOL.md.
+
+message Hello {
+  uint64 capabilities = 1;
+  string client_id    = 2;  // owner-key label; principal comes from the
+                            // token, server-side (auth stays in the HTTP
+                            // Upgrade handshake, option A1)
+}
+message HelloAck {
+  uint64 capabilities   = 1;  // intersection the sender will honor
+  uint32 wait_hint_secs = 2;  // 0 = registered, send snapshot;
+                              // >0 = arbitration in progress, final answer follows
+}
+message Liveness { uint64 nonce = 1; }  // payload of both Ping and Pong
+
+message Route { Identity identity = 1; }  // wrapper: future payload (alpn = 2) attaches HERE
+message Identity {
+  string listen_match = 1;   // SNI name; empty = port-only route
+  uint32 listen_port  = 2;   // mandatory
+}
+message RouteSnapshot { repeated Route routes = 1; }  // full desired state, idempotent
+message Rejected {
+  Route     identity = 1;
+  ErrorCode code     = 2;
+  string    detail   = 3;   // precise reason, e.g. "not_authorized", "no_listener"
+}
+message SnapshotAck {
+  repeated Route    accepted = 1;
+  repeated Rejected rejected = 2;
+}
+enum ErrorCode {
+  OK                   = 0;
+  GRANT_MISSING        = 1;
+  IDENTITY_UNSUPPORTED = 2;
+  OWNER_CONFLICT       = 3;
+  SUPERSEDED           = 4;
+  SEQ_EXHAUSTED        = 5;
+  LABEL_INVALID        = 6;  // added with the A1 handshake split (#91 amendment)
+  OWNER_CAP_EXCEEDED   = 7;  // added with the A1 handshake split (#91 amendment)
+  ROUTE_LIMIT          = 8;  // per-snapshot route cap (#70)
+}
+message Result {
+  uint32    in_reply_to = 1;  // seq of the answered message; 0 = unsolicited (SEQ_EXHAUSTED farewell)
+  ErrorCode code        = 2;
+  string    detail      = 3;
+}
+
+// Data plane (not part of the control stream): the first frame on every
+// visitor stream, framed as u32 LE length + payload (minimal framing,
+// #91 amendment §6). Successor of the v3 JSON StreamOpenV3 (#61).
+message StreamOpenV4 {
+  uint32 port           = 1;  // edge port; route key part + PROXY destination port
+  string hostname       = 2;  // SNI name; absent/empty for port-only routes
+  string peer           = 3;  // visitor address as observed by the edge
+  bool   tls_terminated = 4;  // whether the edge terminated the visitor's TLS
+}

@@ -64,13 +64,14 @@ edge = "proxied2ssl.jumar.test:4465"
 backend = "backend-proxyv2:3006"
 proxy_protocol = "v2-ssl"
 
-# #6 live-reload test: drip-feed backend; the reload phase adds
-# newroute.jumar.test to this file at runtime (mounted rw).
+# #6/#91 live-reload test: drip-feed backend; the reload phase adds
+# newroute.jumar.test to this file at runtime (mounted rw) and expects a
+# snapshot push on the live connection (no reconnect).
 [[routes]]
 edge = "drip.jumar.test:8443"
 backend = "backend-drip:3007"
 
-# #63 raw-TCP routes (protocol v3): port-only edge keys (`:port`) map to
+# #63 raw-TCP routes (wire v4): port-only edge keys (`:port`) map to
 # local backends. The server grants token A the passthrough listener ports
 # 2525-2527 (server.toml).
 [[routes]]

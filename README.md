@@ -6,7 +6,7 @@ Release: [![CI](https://github.com/bit-engineering/jumar/actions/workflows/ci.ym
 
 jumar is a self-hosted reverse tunnel that exposes any web service, running anywhere, via your own trusted edge server — without broadcasting its existence.
 
-**State: early development (0.3.x).** Tunnel, TLS termination, routing and hardening are implemented and covered by an end-to-end test suite — expect breaking changes before 1.0. HTTP(S) and inbound raw TCP on dedicated configured ports (primary use case: mail).
+**State: early development (0.4.x).** Tunnel, TLS termination, routing and hardening are implemented and covered by an end-to-end test suite — expect breaking changes before 1.0. HTTP(S) and inbound raw TCP on dedicated configured ports (primary use case: mail).
 
 ## Features
 
@@ -14,9 +14,9 @@ jumar is a self-hosted reverse tunnel that exposes any web service, running anyw
 - **One wildcard certificate at the edge** — terminated there, selected by SNI; clients never handle certificates, and no per-service Certificate Transparency entries.
 - **Hostnames registered at runtime** — adding a service means starting its stack; no server config or DNS changes (one wildcard DNS record covers every subdomain).
 - **Raw TCP on dedicated ports** — passthrough listeners (TLS end-to-end) or SNI-routed implicit-TLS listeners, with per-port authorization and PROXY protocol for real visitor IPs (primary use case: mail servers).
-- **Per-client authorization** — each client authenticates with a bearer token that grants specific hostnames.
+- **Per-client authorization** — each client authenticates with a bearer token that grants specific hostnames; duplicate connections are resolved by probe-first arbitration, not last-one-wins (#91).
 - **Real visitor IPs at the backend** — optional PROXY protocol header (v1, v2, v2-ssl) per route.
-- **Live config reload** — route changes apply without dropping in-flight requests.
+- **Live config reload** — route changes are pushed as snapshots on the live control connection (wire v4, #91): no reconnect, no routing gap, in-flight requests undisturbed.
 - **Hardened edge** — per-IP connection and rate limits, auth-failure throttling, header/TLS deadlines, optional idle timeout.
 - **Any ACME client for certificates** (acme.sh, lego, certbot, …) — renewed PEM files are picked up automatically, no restart.
 - **Structured logs** (human or JSON) and self-updating bare-metal binaries.
@@ -128,7 +128,7 @@ curl https://app.example.com/    # "Welcome to nginx" from the demo web server
   into one shared budget and PROXY lines name the gateway (see
   [THREAT-MODEL.md](docs/THREAT-MODEL.md)).
 
-- **Updating a bare-metal server:** `sudo jumar-server --self-update && sudo systemctl restart jumar-server`. An update that crosses a breaking line (e.g. 0.2.x → 0.3.0) is refused with a pointer to the release notes unless you add `--force` (#57).
+- **Updating a bare-metal server:** `sudo jumar-server --self-update && sudo systemctl restart jumar-server`. An update that crosses a breaking line (e.g. 0.3.x → 0.4.0) is refused with a pointer to the release notes unless you add `--force` (#57).
 
 ## Documentation
 

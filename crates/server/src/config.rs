@@ -164,6 +164,7 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
         ("header_timeout_secs", l.header_timeout_secs),
         ("tls_handshake_timeout_secs", l.tls_handshake_timeout_secs),
         ("auth_fail_window_secs", l.auth_fail_window_secs),
+        ("liveness_timeout_secs", l.liveness_timeout_secs),
     ] {
         if v == 0 {
             return Err(format!("limits.{name} must be > 0"));
@@ -172,7 +173,7 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
     for (name, v) in [
         ("max_connections_per_ip", l.max_connections_per_ip),
         ("max_streams_per_client", l.max_streams_per_client),
-        ("max_routes_per_handshake", l.max_routes_per_handshake),
+        ("max_routes_per_snapshot", l.max_routes_per_snapshot),
         ("max_owners_per_principal", l.max_owners_per_principal),
         ("max_control_connections", l.max_control_connections),
     ] {

@@ -1,6 +1,9 @@
 # Registration & tunneling protocol
 
-Status: implemented; e2e-covered in `tests/e2e/run.sh`.
+Status: implemented (wire **v4**, 0.4.0, #91/#100); e2e-covered in
+`tests/e2e/run.sh`. Wire v4 replaced v1–v3 in 0.4.0 (flag day, #91
+amendment §7) — pre-v4 wire code is removed; a v4 server answers
+pre-v4 `Upgrade` offers with a clear 400.
 
 ## Transport
 
@@ -26,163 +29,278 @@ the client's route list. Lookup is **exact**: no fallback, no any-port
 wildcard, no cross-port transparency. The same hostname on two ports is
 two independent routes and may map to two different backends.
 
-The key's text form (config `edge` values and the `X-Jumar-Route`
-header) uses one shared grammar, parsed once in `common`:
+The key's text form (config `edge` values) uses one shared grammar,
+parsed once in `common`:
 
 | Form | Meaning |
 |---|---|
-| `host` | host route, port 443 (legacy v1/v2 form) |
+| `host` | host route, port 443 (default-port form) |
 | `host:port` | host route on an explicit port |
 | `:port` | port-only route (leading colon mandatory, so bare numeric strings stay hostnames) |
 
-The canonical form always carries the port (`host:port` / `:port`);
-accepted routes are echoed back in it. Malformed values (`host:`, `:`,
-`:abc`, port 0) are rejected with a clear error.
+The canonical form always carries the port (`host:port` / `:port`).
+Malformed values (`host:`, `:`, `:abc`, port 0) are rejected with a clear
+error. On the wire, a route key is an `Identity` protobuf message
+(`listen_match` = hostname, empty for port-only; `listen_port`).
 
-## Control channel (client → server)
+## Control channel (wire v4, #91/#100)
 
 The reserved `control` address (e.g. `jumar.example.com:443` — hostname
 mandatory, port default 443, same grammar as above) is pre-seeded in the
 server's routing table under its **(port, hostname)** key with owner
 `None` (internal), on its configured sni-mode listener; a connection
 whose SNI name matches it is dispatched to the control handshake (#83).
-External
-clients always own routes under `Some(owner)` — the (principal, label)
-pair, see below — so the control route can never match an external
-owner: registering that exact key always yields `conflict`. Lookups for
-the control hostname on other ports or modes simply miss it — no
-special-casing. Per-port semantics (#80): the control hostname is
-reserved only on its exact **(port, hostname)** key; on any other port
-it behaves like any other hostname — a principal whose grants cover it
-may register it there, which requires the client to configure that
-route explicitly (the same trust decision as registering any other
-hostname). A request to it performs the control handshake:
+External clients always own routes under `Some(owner)` — the
+(principal, label) pair, see below — so the control route can never
+match an external owner: registering that exact key always yields
+`conflict`. Per-port semantics (#80): the control hostname is reserved
+only on its exact **(port, hostname)** key.
+
+**Handshake (option A1, #91 amendment §2).** The HTTP/1.1 Upgrade
+carries **only transport auth and version negotiation**:
 
 ```
 client →  GET / HTTP/1.1
           Host: jumar.example.com
           Authorization: Bearer <token>
-          X-Jumar-Client: <client-chosen ownership label>
-          X-Jumar-Route: toolb.example.com:443     (repeatable, #66 grammar)
-          X-Jumar-Route: :2525                     (port-only route, v3 only)
           Connection: Upgrade
-          Upgrade: jumar-control-v3
+          Upgrade: jumar-control-v4
 
 server →  401 Unauthorized + WWW-Authenticate: Bearer   (bad/unknown token;
                                                        connection never upgrades;
                                                        repeated bad tokens per
                                                        source IP change to 429
                                                        after a threshold)
-   or     400 Bad Request                                 (missing/invalid X-Jumar-Client,
-                                                       no route headers, or
-                                                       unsupported Upgrade version)
-   or     403 Forbidden + X-Jumar-Rejected              (all routes rejected —
-                                                       no upgrade into a dead tunnel)
+   or     400 Bad Request + X-Jumar-Error              (unsupported Upgrade
+                                                       version — pre-v4 offers
+                                                       included, flag day)
    or     429 Too Many Requests + Retry-After            (handshake rate limit or
                                                        auth-failure threshold
                                                        exceeded for this source IP)
    or     101 Switching Protocols
-          Upgrade: jumar-control-v3                      (echoes the negotiated version)
-          X-Jumar-Accepted: toolb.example.com:443, :2525
-          X-Jumar-Rejected: evil.example.com:443:not_authorized
+          Upgrade: jumar-control-v4                      (echoes the negotiated version)
 ```
 
-**Protocol versions.** The `Upgrade` header negotiates the stream-frame
-format so servers and clients can be upgraded independently:
+All pre-upgrade hardening is unchanged: per-IP handshake rate limit,
+auth-failure throttling (401 → 429), header-read deadline (slowloris),
+and the global control-connection cap (#70) all apply before the 101.
+There are **no** `X-Jumar-Client` / `X-Jumar-Route` /
+`X-Jumar-Accepted` / `X-Jumar-Rejected` headers anymore — identity and
+routes moved into the control stream.
 
-- `jumar-control-v3` (0.3.0, #61/#63/#66): stream-open frames are `StreamOpenV3`
-  objects carrying edge-side facts — edge port, hostname (host-routed
-  listeners only), visitor address, TLS-terminated flag (see *Tunneling*).
-  Route registration uses the unified (port, optional hostname) key model
-  (#66): one `X-Jumar-Route` header per route in the grammar above.
-  Current servers and clients negotiate v3; a client refuses a server that
-  does not echo `jumar-control-v3` in the `101` (upgrade the server first).
-- `jumar-control-v2`: stream-open frames are `StreamHello`
-  objects carrying the visitor address (see *Tunneling*).
-- `jumar-control-v1` (0.1.x): legacy hostname-only frames. The server
-  still accepts v1 handshakes and serves v1 frames, so 0.1.x clients keep
-  working against a new server. A v2 client refuses a server that does not
-  echo `jumar-control-v2` in the `101` (upgrade the server first).
-- Any other `Upgrade` value gets `400`, no upgrade.
+**Control stream.** After the 101, the TLS connection becomes a yamux
+multiplexed connection. The **client opens exactly one stream — the
+control stream** (#91 amendment §3); the server relaxes the old
+"clients never open streams" invariant to exactly that: a second
+client-opened stream is a protocol error and closes the connection.
+The server opens one stream per incoming visitor connection. A client
+that never opens its control stream is closed after the header
+deadline. All control messages are **protobuf** (`prost`, hand-written
+structs in `crates/common/src/control/proto.rs`; the `.proto` reference
+is `crates/common/proto/jumar.control.v4.proto`) — JSON left the wire
+entirely with v4.
 
-After the `101`, the TLS connection becomes the **data plane**: a yamux
-multiplexed connection. The server opens one stream per incoming request;
-clients never open streams.
+**Framing (10-byte fixed header, #91 §2):**
+
+```
++--------------+------+---------+---------+-------------+
+| wire_version | type |   seq   | length  |   payload   |
+|    u8 = 4    |  u8  | u32 LE  | u32 LE  | (length B)  |
++--------------+------+---------+---------+-------------+
+```
+
+- `wire_version`: checked before parsing; mismatch → protocol-error
+  close. Framing changes require a version bump.
+- `type`: unknown → skip `length` bytes, continue; counted in a
+  rate-limited warn log.
+- `seq`: per-sender, per-connection, monotonic from 1. The receiver
+  enforces strict +1 per frame (known or unknown type): a gap, a
+  replay, or a wrap without prior notice → protocol-error close. Ack
+  correlation + log correlation ("applied snapshot seq 42").
+- `length`: always present so unknown types can be skipped. Max payload
+  **1 MiB** (protocol constant); oversize → protocol-error close.
+
+**Message types (#91 §3):**
+
+| ID | Message | Direction | Receiver behavior |
+|---|---|---|---|
+| 0x01 | `Hello` | C → S | negotiate, identify owner |
+| 0x02 | `HelloAck` | S → C | registration status: proceed or wait |
+| 0x10 | `Ping` | both | reply `Pong`, same nonce |
+| 0x11 | `Pong` | both | match outstanding ping; never reply |
+| 0x20 | `RouteSnapshot` | C → S | replace desired route state |
+| 0x21 | `SnapshotAck` | S → C | accepted/rejected |
+| 0x7F | `Result` | both | exception reply for a seq |
+
+ID gaps are deliberate, for future insertions. Server events
+(`Revocation`, `RotationNotice`) are out of v4 → future `SERVER_EVENTS`
+capability (#98, with #59). ALPN is its own feature (#99, deferred):
+`Route.alpn` field 2, Tier 1 additive.
+
+**Messages** (see the `.proto` reference for the authoritative field
+numbers; field numbers are never reused):
+
+```protobuf
+message Hello { uint64 capabilities = 1; string client_id = 2; }
+message HelloAck { uint64 capabilities = 1; uint32 wait_hint_secs = 2; }
+message Liveness { uint64 nonce = 1; }  // payload of Ping and Pong
+message Route { Identity identity = 1; }  // future payload (alpn = 2) attaches HERE
+message Identity { string listen_match = 1; uint32 listen_port = 2; }
+message RouteSnapshot { repeated Route routes = 1; }
+message Rejected { Route identity = 1; ErrorCode code = 2; string detail = 3; }
+message SnapshotAck { repeated Route accepted = 1; repeated Rejected rejected = 2; }
+message Result { uint32 in_reply_to = 1; ErrorCode code = 2; string detail = 3; }
+enum ErrorCode {
+  OK = 0; GRANT_MISSING = 1; IDENTITY_UNSUPPORTED = 2; OWNER_CONFLICT = 3;
+  SUPERSEDED = 4; SEQ_EXHAUSTED = 5;
+  LABEL_INVALID = 6; OWNER_CAP_EXCEEDED = 7; ROUTE_LIMIT = 8;  // #91 amendment
+}
+```
+
+`Rejected.detail` / `Result.detail` carry the precise reason
+(`not_authorized`, `no_listener`, `mode_passthrough`, `conflict`,
+`too_many_routes`, …) — the granularity the v3 header strings had.
+
+## Semantics (#91 §5 + amendment)
+
+- **Owner key** = `(principal, client_id)`: principal from the token's
+  auth rule (server-side), `client_id` from `Hello`. Identical to the
+  old `(principal, label)` ownership (#58).
+- **Normal registration**: `Hello` → `HelloAck{wait:0}` →
+  `RouteSnapshot` → `SnapshotAck`. The owner key is claimed at
+  Hello-accept; label validation (#70, 128 bytes) and the live-owner cap
+  (#70) are checked there, post-upgrade, answered with `Result`
+  (`LABEL_INVALID` / `OWNER_CAP_EXCEEDED`) correlated to the Hello's
+  seq, then the connection closes.
+- **Capabilities**: `Hello.capabilities` ∩ server capabilities is
+  echoed in `HelloAck`. No bits are defined yet (`SERVER_EVENTS` is
+  #98).
+- **Desired-state snapshots, WYSIWYG (#91 amendment §5).** The client
+  pushes its full desired route set; after each `RouteSnapshot` the
+  owner's server-side set is **exactly the accepted routes**. Rejected
+  routes are dropped even if previously live (a transient rejection
+  puts the route down until the next push); an all-rejected snapshot
+  leaves the owner serving **nothing**. Both sides log rejections
+  loudly. There is no client-side rollback (KISS): the client treats
+  its config as the truth and re-pushes on the next config change or
+  reconnect. This deliberately supersedes #14's handshake-era "an empty
+  handshake never evicts" — v4 has no handshake-time registration; the
+  snapshot is an explicit desired-state push on an authenticated
+  connection. Snapshots are idempotent.
+- **Arbitration (duplicate owner key, serialized per key).** A second
+  `Hello` for a key with a live connection gets an immediate
+  `HelloAck{wait_hint_secs}` and holds its snapshot (deferred =
+  unregistered). The server **probes the incumbent** with a `Ping`
+  (ping doubles as the probe — there is no dedicated probe message
+  type, #91 amendment §8), deadline = `liveness_timeout`:
+  - incumbent answers in time → incumbent keeps everything; contender
+    gets `Result{SUPERSEDED}` (correlated to its Hello's seq) and
+    closes. A live legitimate client survives takeover attempts —
+    strictly better than v3's same-key eviction, where a stolen token
+    reconnecting instantly hijacked the routes. Takeovers are logged
+    loudly on both sides.
+  - incumbent silent past the deadline (or demonstrably closed) →
+    incumbent purged (routes + registration), contender gets the final
+    `HelloAck{wait:0}` and snapshots. The routing gap between purge and
+    re-registration is accepted (the purged connection's routes were
+    non-functional anyway).
+  - a third connection mid-arbitration is rejected (`OWNER_CONFLICT`);
+    a contender that dies mid-arbitration aborts it (incumbent keeps
+    everything).
+- **Liveness**: one knob `limits.liveness_timeout_secs` (default 15 s).
+  Ping interval = timeout/3, both directions; no `Pong` within the
+  timeout → peer dead → the server purges, the client reconnects.
+  Arbitration deadline = the same timeout; `wait_hint_secs` = the same
+  value; the client caps its wait at `min(hint, 30 s)` and reconnects
+  on expiry. **Worst-case visitor outage on a silently-dead path
+  (blackhole) is ≈ 2× the timeout** (client detects at ~timeout,
+  arbitration adds another); a clean TCP death purges instantly.
+- **Errors**: `Result` is the exception channel — every message has
+  exactly one normal reply, *or* a `Result` with non-OK code, never
+  both. `Pong` and `Result` are never answered. `Result.in_reply_to`
+  correlates to the answered message's seq (0 = unsolicited, used by
+  the SEQ_EXHAUSTED farewell).
+- **Seq exhaustion**: when the next seq would exceed `2^32 − 8`, the
+  sender sends `Result{SEQ_EXHAUSTED}` (with that next seq) and closes
+  gracefully; the receiver logs and reconnects. Wrap without prior
+  notice → protocol-error close (caught by the strict +1 check).
+- **Stale updates**: applies are guarded by a globally unique
+  connection id plus a per-owner-key generation counter (#91 §5) — a
+  purged connection's late messages are inert.
+- **Identity rule (#91 §6)**: everything inside `Identity` is route
+  identity; equality is semantic over known fields. Unknown *content*
+  inside `Identity` (detected on the raw bytes via decode → re-encode →
+  length-compare, since prost discards unknown fields) → reject that
+  route with `IDENTITY_UNSUPPORTED`. Unknown fields elsewhere
+  (including the `Route` wrapper, where future payload like `alpn`
+  attaches) are ignored — Tier 1 additive growth needs no bump and no
+  capability.
+- **Evolution policy (#91 §6)**: Tier 1 additive (new optional fields,
+  new message types — skipped via `length`); Tier 2 new semantics
+  (gated by the negotiated `capabilities` intersection); Tier 3
+  breaking (changed meaning of known fields, framing changes →
+  wire-version bump).
 
 ## Authentication & authorization
 
 - Server config holds **auth rules only** — no per-client entries, so new
   stacks join with just a token (zero server reconfiguration):
   `[[auth]] token = "..." allowed_hostnames = ["*.example.com", ...]`
-- Auth = the Bearer token. The server SHA-256-hashes the candidate and
-  looks the digest up in the principal table (ordinary HashMap
-  equality, not a constant-time comparison — #71; safety rests on
-  preimage resistance and randomized bucket placement).
-  Each token appears in exactly ONE `[[auth]]` rule (#80) — two rules
-  sharing a token would have different principal ids and an ambiguous
-  identity, so the config is rejected at startup. Sharing one token
-  across several clients means one rule used by many clients.
+- Auth = the Bearer token in the HTTP Upgrade handshake. The server
+  SHA-256-hashes the candidate and looks the digest up in the principal
+  table (ordinary HashMap equality, not a constant-time comparison —
+  #71; safety rests on preimage resistance and randomized bucket
+  placement). Each token appears in exactly ONE `[[auth]]` rule (#80).
 - `allowed_hostnames` grants are exact hosts or single-level wildcards
   (`*.example.com` covers `toolb.example.com` but neither the apex nor
   deeper subdomains). They apply to host routes on any host-routed port.
-- Route registration checks, in order (#66): `requires_v3` (port-only
-  routes and non-443 ports need a v3 connection — pre-v3 frames cannot
-  represent them), `no_listener` (port not in `[[listeners]]`),
+- Route validation happens **per RouteSnapshot** (was: per handshake),
+  in order (#66): `no_listener` (port not in `[[listeners]]`),
   `mode_<mode>` (fail fast on keys that could never match: a hostname
-  route on a passthrough port, a port-only route on a host-routed port —
-  client-visible: the configured mode), `invalid_hostname`,
-  `not_authorized` (hostname outside `allowed_hostnames`, or port-only
-  route's port outside `allowed_tcp_ports`), `conflict` (key owned by a
-  different owner — different principal or label), `too_many_routes`
-  (beyond `limits.max_routes_per_handshake`, #70). Malformed header
-  values are rejected per route as `invalid_route` before registration.
-  A handshake that would create an owner beyond
-  `limits.max_owners_per_principal` (#70) fails with `429` before
-  anything is registered or evicted.
+  route on a passthrough port, a port-only route on a host-routed port),
+  `invalid_hostname`, `not_authorized` (hostname outside
+  `allowed_hostnames`, or port-only route's port outside
+  `allowed_tcp_ports`), `conflict` (key owned by a different owner —
+  different principal or label), `too_many_routes` (beyond
+  `limits.max_routes_per_snapshot`, #70). Identity-level problems
+  (unknown content, invalid port, missing identity) are rejected with
+  `IDENTITY_UNSUPPORTED` before policy checks. Rejections are per-route
+  in the `SnapshotAck`; the accepted subset applies.
 - Port-only routes are a strict allowlist: only configured passthrough
   listener ports granted to the principal via `allowed_tcp_ports`.
   Clients declare all routes — host and port-only — from one unified
   `[[routes]]` list (`edge` + `backend`); the backend mapping never
   leaves the client.
+- Authenticated growth bounds (#70): client labels capped at 128 bytes
+  (checked at Hello → `LABEL_INVALID`); routes per snapshot capped
+  (`limits.max_routes_per_snapshot`, default 64 → `ROUTE_LIMIT`); live
+  owners per principal capped (`limits.max_owners_per_principal`,
+  default 256 → `OWNER_CAP_EXCEEDED` at Hello); live control
+  connections globally capped (`limits.max_control_connections`,
+  default 1024 → 429 at the handshake).
 
 ## Tunneling
 
 Each stream the server opens for an incoming connection starts with one
-length-prefixed frame (u32 big-endian length + JSON), followed by the
-raw visitor bytes (unexamined by the edge); the client pipes the stream
-to the matching local backend and the response flows back on the same
+**`StreamOpenV4` protobuf frame** — `u32 LE length + payload` (minimal
+data framing, #91 amendment §6: one frame per stream, unambiguous by
+position, version fixed per control connection) — followed by the raw
+visitor bytes (unexamined by the edge); the client pipes the stream to
+the matching local backend and the response flows back on the same
 stream. The local backend address never leaves the client.
 
-- **v3 frame** — a `StreamOpenV3` object carrying only **edge-side facts**
-  (#61); backend addresses never leave the client — the client maps the
-  route identity to its configured backend locally:
-  `{"port": 443, "hostname": "toolb.example.com", "peer": "203.0.113.7:51234", "tls_terminated": true}`
-  - `port` — the edge port the visitor connected to. Part of the route
-    key and the PROXY destination port.
-  - `hostname` — the SNI name the visitor used (sni-mode listeners);
-    absent for pure port forwarding (passthrough). Client rule (#66):
-    the frame's (port, hostname) pair is looked up **exactly** in the
-    client's route list — the same key model as the server's table.
-  - `peer` — the visitor's address as observed by the server
-    (server-authoritative, the visitor cannot spoof it).
-  - `tls_terminated` — whether the edge terminated the visitor's TLS.
-    Decides whether the payload is plaintext and whether the client may
-    inject a PROXY line / set the PROXY v2 SSL flag.
-  The fields are independent, so listener modes compose orthogonally:
-  sni (port + SNI + tls_terminated), passthrough (port only). A
-  plaintext http mode (port + Host header) was considered and cut with
-  #83 — the edge never parses visitor HTTP on data routes (#64, closed
-  not planned). Since #66 every listener
-  looks up its own port's keys — a hostname route is valid on any
-  sni-mode port it is explicitly registered on; passthrough listeners
-  require v3 clients.
-- **v2 frame** — a `StreamHello` object:
-  `{"hostname": "toolb.example.com", "peer": "203.0.113.7:51234"}`.
-  `peer` is the visitor's address as observed by the server (the TLS peer
-  of the incoming connection) — server-authoritative, the visitor cannot
-  spoof it.
-- **v1 frame** — a plain JSON string with just the hostname (0.1.x
-  clients).
+`StreamOpenV4` carries only **edge-side facts** (#61):
+
+| field | meaning |
+|---|---|
+| `port` | the edge port the visitor connected to; part of the route key and the PROXY destination port |
+| `hostname` | the SNI name the visitor used (sni-mode listeners); absent for port-only routes |
+| `peer` | the visitor's address as observed by the server (server-authoritative, the visitor cannot spoof it) |
+| `tls_terminated` | whether the edge terminated the visitor's TLS; decides whether the payload is plaintext and whether the client may inject a PROXY line / set the PROXY v2 SSL flag |
+
+Client rule (#66): the frame's (port, hostname) pair is looked up
+**exactly** in the client's route list — the same key model as the
+server's table.
 
 If the client connection has reached its concurrent stream limit
 (`limits.max_streams_per_client`), the server answers `503 Service
@@ -190,12 +308,11 @@ Unavailable` + `Retry-After` instead of opening a stream.
 
 ### Visitor metadata (PROXY protocol, client-side opt-in)
 
-Backends often need the visitor's real IP (logs, fail2ban, rate limiting).
-Since the server pipes raw bytes and must stay simple, the visitor
-address is delivered in the stream-open frame (`peer` field; the v2
-`StreamHello` on legacy clients) and the **client**
-optionally prepends a PROXY protocol header to the backend connection
-(#52). Per route, `proxy_protocol` selects the mode:
+Backends often need the visitor's real IP (logs, fail2ban, rate
+limiting). Since the server pipes raw bytes and must stay simple, the
+visitor address is delivered in the stream-open frame (`peer` field)
+and the **client** optionally prepends a PROXY protocol header to the
+backend connection (#52). Per route, `proxy_protocol` selects the mode:
 
 | Mode | Header | Notes |
 |---|---|---|
@@ -205,16 +322,15 @@ optionally prepends a PROXY protocol header to the backend connection
 | `v2-ssl` | v2 + PP2_CLIENT_SSL TLV | marks "visitor→edge was TLS, edge→backend is plaintext" — accurate for all current sni-mode routes |
 
 (source = visitor from the frame, destination = the edge address as
-connected by the client; on address-family mismatch the destination is a
-same-family placeholder). This is **opt-in per route** in the client
-config because the header breaks HTTP servers that do not expect it. Put
-a reverse proxy that speaks PROXY protocol in front of the backend
+connected by the client; on address-family mismatch the destination is
+a same-family placeholder). This is **opt-in per route** in the client
+config because the header breaks HTTP servers that do not expect it.
+Put a reverse proxy that speaks PROXY protocol in front of the backend
 (Caddy `listener_wrappers` `proxy_protocol`, nginx `proxy_protocol` on
 `listen`, HAProxy `accept-proxy`) and it translates the header into
-`X-Forwarded-For` & co. The proxy must only trust PROXY headers from the
-jumar client (its docker network), and it must overwrite — not append
-to — any `X-Forwarded-For` the visitor sent (Caddy ignores incoming XFF
-by default; verified by an e2e spoof test).
+`X-Forwarded-For` & co. The proxy must only trust PROXY headers from
+the jumar client (its docker network), and it must overwrite — not
+append to — any `X-Forwarded-For` the visitor sent.
 
 ## Terms
 
@@ -222,59 +338,59 @@ by default; verified by an e2e spoof test).
 - **principal** — the stable identity a token authenticates (#58): the
   `[[auth]]` rule it matches, identified by its explicit `id` or, by
   default, its position in the array. Principals survive token rotation.
-- **client_id / label** — the client-chosen `X-Jumar-Client` name; a
-  route group *within* a principal. Capped at 128 bytes (#70); longer
-  labels get `400` at the handshake.
-- **connection** — one ephemeral control channel.
+- **client_id / label** — the client-chosen name sent in `Hello`; a
+  route group *within* a principal. Capped at 128 bytes (#70).
+- **connection** — one ephemeral control channel (TCP + TLS + HTTP
+  Upgrade + yamux + control stream).
+- **generation** — per-owner-key counter, incremented at each
+  Hello-accept; with the globally unique connection id it makes stale
+  updates from purged connections inert (#91 §5).
 
-## Conflict & reconnect rules
+## Conflict & reconnect rules (v4)
 
-- Ownership is the **(principal, label) pair** (#58): a new connection
-  with the same owner replaces that owner's connection and **all** of
-  its routes — **last one wins, by design**. This is what allows
-  reconnects and route changes with zero server reconfiguration.
-  A **different principal** using the same label is a different owner:
-  its registrations get `conflict` on the victim's hosts instead of
-  evicting them — cross-principal takeover is impossible by
-  construction. Within one principal, tokens shared across stacks can
-  still take over each other's labels (accepted; see
-  [THREAT-MODEL.md](THREAT-MODEL.md)). A handshake that accepts no
-  route never evicts (#14).
-- Server restart: routing table is empty except the control entry; clients
-  reconnect with backoff and re-register.
-- Graceful re-registration: the server soft-drains the evicted connection
-  (in-flight streams finish, 60s grace backstop, #6). Clients watch their
-  config file and re-dial on change (live reload, #6): the new connection
-  registers the new route set while the old one keeps serving in-flight
-  streams until the drain retires it. An invalid edit is logged and the
-  previous config keeps running.
+- **Ownership** is the **(principal, client_id)** pair (#58). A
+  **different principal** using the same label is a different owner:
+  its routes get `conflict` on the victim's keys — cross-principal
+  takeover is impossible by construction.
+- **Duplicate owner key → probe-first arbitration** (see Semantics):
+  the live incumbent wins; a stolen token reconnecting can no longer
+  instantly hijack the routes (v3's last-one-wins is gone). Within one
+  principal, tokens shared across stacks can still *attempt* takeovers
+  of each other's labels — they now lose while the legitimate client is
+  alive (accepted; use distinct labels or distinct rules).
+- **Legitimate reconnects tear down first** (#91 amendment): on an
+  identity change (token, label, server, CA) the client closes the old
+  connection before dialing — a clean TCP close purges instantly, so
+  no arbitration wait. Routes-only changes never reconnect: they push a
+  `RouteSnapshot` on the live stream. Changing the label *within* the
+  same connection is a follow-up feature (#101).
+- **Server restart**: routing table is empty except the control entry;
+  clients reconnect with backoff and re-register (Hello + first
+  snapshot).
+- **Liveness**: silently-dead paths (NAT timeout, blackhole) are
+  detected by ping/pong within `liveness_timeout`; worst-case visitor
+  outage ≈ 2× the timeout (see Semantics).
 
 ## Versioning & compatibility
 
 **Pre-1.0 versions are `0.a.b`: `a` is the breaking line, `b` is the
 release counter within that line.** Breaking changes increment `a` and
 reset `b` to 0; everything else increments `b`. From 1.0.0 on, standard
-semver applies (`a.b.c`: breaking / feature / bugfix). Example: v0.2.0
-opened breaking line 2 (protocol v2), v0.2.1 was a feature release
-within it.
+semver applies (`a.b.c`: breaking / feature / bugfix).
 
-What counts as breaking: wire-protocol changes (control-channel headers,
-stream frames, routing semantics) and removals of documented behavior.
-Everything else — features, bug fixes, additive optional configuration
-knobs (backward compatible, defaults unchanged), internal changes — is
-not breaking and increments `b`; the release notes state whether a
-release is a feature or a bugfix release. Visitor-facing edge behavior
-(the edge's responses to arbitrary HTTP clients) is not part of the
-wire protocol.
+What counts as breaking: wire-protocol changes (control-channel
+handshake, framing, messages, routing semantics) and removals of
+documented behavior. Everything else — features, bug fixes, additive
+optional configuration knobs (backward compatible, defaults unchanged),
+internal changes — is not breaking and increments `b`.
 
-Compatibility is enforced mechanically, not just by policy: the control
-handshake negotiates the protocol version via the `Upgrade` header
-(`jumar-control-v1`, `jumar-control-v2`, ...), so a newer server keeps
-serving older clients and rolling upgrades work across version bounds.
-New frame semantics must be introduced as a negotiated version, never as
-a silent change to an existing one.
+**v4 is a flag-day break** (#91 amendment §7): the server negotiates
+only `jumar-control-v4` via the `Upgrade` header and answers any other
+offer with a clear 400; the client refuses a server that does not echo
+`jumar-control-v4` in the 101 ("upgrade the server first"). Pre-v4 wire
+code (v1/v2/v3 handshakes, JSON stream frames) is removed. The
+deprecation path is the release line itself: 0.3.x stays available, and
+`--self-update` refuses crossing the breaking line unless `--force` is
+given (#57).
 
-`--self-update` enforces the line boundary on bare-metal installs: it
-refuses to cross a breaking line unless `--force` is given (#57).
-
-Open work is tracked in GitHub milestones (`0.3.0`, `0.3.1`, ...).
+Open work is tracked in GitHub issues.

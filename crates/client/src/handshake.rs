@@ -1,42 +1,28 @@
-//! The control handshake: request build and response parse. Both are pure
-//! functions (no I/O) so they are unit-testable; the connection module
-//! maps the outcomes to log lines and control flow.
+//! The control handshake (v4, #91 amendment §2, option A1): HTTP/1.1
+//! Upgrade with Bearer auth and version negotiation ONLY. Identity
+//! (client_id) moves into the Hello message on the control stream; routes
+//! into RouteSnapshot messages. Both are pure functions (no I/O) so they
+//! are unit-testable; the connection module maps outcomes to log lines
+//! and control flow.
 
 use std::time::Duration;
 
-use jumar_common::{format_edge, RouteConfig, CONTROL_PROTOCOL_V3};
+use jumar_common::CONTROL_PROTOCOL_V4;
 
-/// Build the control handshake request: HTTP/1.1 Upgrade with Bearer auth,
-/// the client label, and one X-Jumar-Route header per route in canonical
-/// `host:port` / `:port` form (#66, hostnames normalized). Pure;
-/// unit-tested.
-pub fn build_handshake_request(
-    host: &str,
-    token: &str,
-    client_id: &str,
-    routes: &[RouteConfig],
-) -> String {
-    let mut request = format!(
-        "GET / HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jumar-Client: {client_id}\r\nConnection: Upgrade\r\nUpgrade: {CONTROL_PROTOCOL_V3}\r\n"
-    );
-    for r in routes {
-        request.push_str(&format!(
-            "X-Jumar-Route: {}\r\n",
-            format_edge(&r.edge.normalized())
-        ));
-    }
-    request.push_str("\r\n");
-    request
+/// Build the control handshake request: HTTP/1.1 Upgrade with Bearer auth
+/// and the v4 version offer. No X-Jumar-Client / X-Jumar-Route headers
+/// anymore (#91 amendment §2).
+pub fn build_handshake_request(host: &str, token: &str) -> String {
+    format!(
+        "GET / HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nConnection: Upgrade\r\nUpgrade: {CONTROL_PROTOCOL_V4}\r\n\r\n"
+    )
 }
 
 /// Outcome of parsing the server's handshake response.
 #[derive(Debug)]
 pub enum HandshakeOutcome {
     /// 101 with our protocol version echoed back.
-    Upgraded {
-        accepted: Option<String>,
-        rejected: Option<String>,
-    },
+    Upgraded,
     /// 429/503: reconnect after `retry_after` (Retry-After honored, #21).
     /// `status` is kept as received so log output stays unchanged.
     Throttled {
@@ -64,21 +50,17 @@ pub fn parse_handshake_response(buf: &[u8]) -> Result<HandshakeOutcome, String> 
     match status {
         Some(101) => {
             // Verify the server echoed our protocol version — an older
-            // server would send frames we cannot parse.
+            // server would speak a wire format we cannot parse.
             match header("upgrade").as_deref() {
-                Some(CONTROL_PROTOCOL_V3) => Ok(HandshakeOutcome::Upgraded {
-                    accepted: header("x-jumar-accepted"),
-                    rejected: header("x-jumar-rejected"),
-                }),
+                Some(CONTROL_PROTOCOL_V4) => Ok(HandshakeOutcome::Upgraded),
                 other => Err(format!(
-                    "server did not negotiate {CONTROL_PROTOCOL_V3} (got {other:?}) — upgrade the server first"
+                    "server did not negotiate {CONTROL_PROTOCOL_V4} (got {other:?}) — upgrade the server first"
                 )),
             }
         }
         Some(401) => Err("server rejected the token (401)".to_string()),
-        Some(400) | Some(403) => Err(format!(
-            "server refused the control connection ({status:?}), rejected: {}{}",
-            header("x-jumar-rejected").unwrap_or_default(),
+        Some(400) => Err(format!(
+            "server refused the control handshake (400){}",
             header("x-jumar-error")
                 .map(|e| format!(" ({e})"))
                 .unwrap_or_default()
@@ -102,59 +84,35 @@ pub fn parse_handshake_response(buf: &[u8]) -> Result<HandshakeOutcome, String> 
 mod tests {
     use super::*;
 
-    fn route(edge: &str) -> RouteConfig {
-        RouteConfig {
-            edge: jumar_common::parse_edge(edge).unwrap(),
-            backend: "127.0.0.1:3000".to_string(),
-            proxy_protocol: jumar_common::ProxyMode::Off,
-        }
-    }
-
     #[test]
-    fn handshake_request_has_auth_label_routes_and_terminator() {
-        let req = build_handshake_request(
-            "edge.example.com",
-            "secret-token",
-            "stack-a",
-            &[
-                route("App.Example.COM"),
-                route("toolb.example.com:8443"),
-                route(":25"),
-            ],
-        );
+    fn handshake_request_has_auth_and_version_only() {
+        let req = build_handshake_request("edge.example.com", "secret-token");
         assert!(req.starts_with("GET / HTTP/1.1\r\nHost: edge.example.com\r\n"));
         assert!(req.contains("Authorization: Bearer secret-token\r\n"));
-        assert!(req.contains("X-Jumar-Client: stack-a\r\n"));
-        assert!(req.contains("Upgrade: jumar-control-v3\r\n"));
-        // #66: one header per route, canonical host:port / :port form,
-        // hostnames normalized.
-        assert!(req.contains("X-Jumar-Route: app.example.com:443\r\n"));
-        assert!(req.contains("X-Jumar-Route: toolb.example.com:8443\r\n"));
-        assert!(req.contains("X-Jumar-Route: :25\r\n"));
-        assert_eq!(req.matches("X-Jumar-Route:").count(), 3);
+        assert!(req.contains("Upgrade: jumar-control-v4\r\n"));
+        // v4: no identity or route headers anymore (#91 amendment §2).
+        assert!(!req.contains("X-Jumar-Client"));
+        assert!(!req.contains("X-Jumar-Route"));
         assert!(req.ends_with("\r\n\r\n"));
     }
 
     #[test]
-    fn handshake_response_101_v3_with_route_results() {
+    fn handshake_response_101_v4() {
         let buf = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: {CONTROL_PROTOCOL_V3}\r\nConnection: Upgrade\r\nX-Jumar-Accepted: a.example.com:443, :25\r\nX-Jumar-Rejected: b.example.com:443:conflict\r\n\r\n"
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: {CONTROL_PROTOCOL_V4}\r\nConnection: Upgrade\r\n\r\n"
         );
-        match parse_handshake_response(buf.as_bytes()).unwrap() {
-            HandshakeOutcome::Upgraded { accepted, rejected } => {
-                assert_eq!(accepted.as_deref(), Some("a.example.com:443, :25"));
-                assert_eq!(rejected.as_deref(), Some("b.example.com:443:conflict"));
-            }
-            _ => panic!("expected Upgraded"),
-        }
+        assert!(matches!(
+            parse_handshake_response(buf.as_bytes()).unwrap(),
+            HandshakeOutcome::Upgraded
+        ));
     }
 
     #[test]
-    fn handshake_response_101_without_v3_echo_fails() {
-        // An older (v2) server would send StreamHello frames we cannot
-        // parse — fail with a clear upgrade-the-server message.
+    fn handshake_response_101_without_v4_echo_fails() {
+        // An older (v3) server would speak a wire format we cannot parse —
+        // fail with a clear upgrade-the-server message.
         let buf =
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: jumar-control-v2\r\n\r\n".to_string();
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: jumar-control-v3\r\n\r\n".to_string();
         let err = parse_handshake_response(buf.as_bytes()).unwrap_err();
         assert!(err.contains("did not negotiate"), "{err}");
         assert!(err.contains("upgrade the server first"), "{err}");
@@ -169,11 +127,11 @@ mod tests {
             "server rejected the token (401)"
         );
         let err = parse_handshake_response(
-            b"HTTP/1.1 403 Forbidden\r\nX-Jumar-Rejected: a.example.com:conflict\r\n\r\n",
+            b"HTTP/1.1 400 Bad Request\r\nX-Jumar-Error: unsupported protocol version\r\n\r\n",
         )
         .unwrap_err();
-        assert!(err.contains("Some(403)"), "{err}");
-        assert!(err.contains("a.example.com:conflict"), "{err}");
+        assert!(err.contains("400"), "{err}");
+        assert!(err.contains("unsupported protocol version"), "{err}");
         let err =
             parse_handshake_response(b"HTTP/1.1 500 Internal Server Error\r\n\r\n").unwrap_err();
         assert!(err.contains("unexpected handshake status"), "{err}");

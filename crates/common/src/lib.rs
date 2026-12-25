@@ -3,11 +3,11 @@
 //! Kept in one crate so the server and client binaries can never disagree
 //! about message or config shapes.
 
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use serde::{Deserialize, Serialize};
 
 pub mod build_info;
 pub mod config;
+pub mod control;
 pub mod headers;
 pub mod logging;
 pub mod self_update;
@@ -90,7 +90,7 @@ pub enum ListenerMode {
     /// SNI names are refused at the handshake (strict, #73).
     Sni,
     /// Raw TCP piped end-to-end, routed by the port-only route key
-    /// (`(port, None)`, #66) — protocol v3 only (#61).
+    /// (`(port, None)`, #66).
     Passthrough,
 }
 
@@ -133,10 +133,15 @@ pub struct LimitsConfig {
     /// out. The default bounds how long a silent connection can hold a
     /// per-client stream permit (#72).
     pub stream_idle_timeout_secs: u64,
-    /// Max routes accepted per control handshake (#70). The 64-header
-    /// parse cap bounds this implicitly; this knob lets operators lower
-    /// it. Excess routes are rejected per-route as `too_many_routes`.
-    pub max_routes_per_handshake: usize,
+    /// Liveness timeout of the v4 control channel (#91): the ping interval
+    /// is timeout/3; no Pong within the timeout declares the peer dead.
+    /// Also the arbitration deadline and the HelloAck wait hint. Worst-case
+    /// visitor outage on a silently-dead path is ~2x this timeout (a clean
+    /// TCP death purges instantly).
+    pub liveness_timeout_secs: u64,
+    /// Max routes accepted per RouteSnapshot (#70). Excess routes are
+    /// rejected per-route as `too_many_routes` (ErrorCode::RouteLimit).
+    pub max_routes_per_snapshot: usize,
     /// Max live owners (distinct labels) per principal (#70). A handshake
     /// that would create an owner beyond the cap is refused with 429.
     pub max_owners_per_principal: usize,
@@ -157,7 +162,8 @@ impl Default for LimitsConfig {
             auth_fail_threshold: 5,
             auth_fail_window_secs: 60,
             stream_idle_timeout_secs: 300,
-            max_routes_per_handshake: 64,
+            liveness_timeout_secs: 15,
+            max_routes_per_snapshot: 64,
             max_owners_per_principal: 256,
             max_control_connections: 1024,
         }
@@ -176,6 +182,9 @@ impl LimitsConfig {
     }
     pub fn stream_idle_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.stream_idle_timeout_secs)
+    }
+    pub fn liveness_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.liveness_timeout_secs)
     }
 }
 
@@ -238,8 +247,8 @@ pub struct ClientConfig {
     /// "[::1]:443" (#80). The host part is used for DNS, TCP, TLS SNI
     /// and the Host header of the control handshake.
     pub server_addr: String,
-    /// This client's ownership label (sent as X-Jumar-Client). Chosen by the
-    /// client; only used for route ownership on reconnect.
+    /// This client's ownership label (sent in the v4 Hello message). Chosen
+    /// by the client; part of the (principal, client_id) owner key (#58).
     pub client_id: String,
     /// Bearer token authenticating against the server's [[auth]] rules.
     pub token: String,
@@ -372,9 +381,9 @@ pub fn parse_server_addr(addr: &str) -> Result<(String, u16), String> {
 #[serde(deny_unknown_fields)]
 pub struct RouteConfig {
     /// Edge-side address of this route: `host`, `host:port` or `:port`
-    /// (port-only). Same grammar as the `X-Jumar-Route` handshake header;
-    /// the port defaults to 443. Parsed into a [`RouteKey`] at
-    /// deserialization — malformed values fail the config load.
+    /// (port-only). Same grammar as the v4 RouteSnapshot identity; the port
+    /// defaults to 443. Parsed into a [`RouteKey`] at deserialization —
+    /// malformed values fail the config load.
     pub edge: RouteKey,
     /// Local backend, e.g. "127.0.0.1:3000".
     pub backend: String,
@@ -444,80 +453,14 @@ impl Serialize for ProxyMode {
 }
 
 // ---------------------------------------------------------------------------
-// Stream framing (see docs/PROTOCOL.md)
+// Wire protocol version (see docs/PROTOCOL.md)
 // ---------------------------------------------------------------------------
 
 /// Control protocol version negotiated via the HTTP Upgrade header.
-/// v1: stream-open frame is a plain hostname string (no visitor metadata).
-/// v2: stream-open frame is a [`StreamHello`] object with the visitor address.
-/// v3: stream-open frame is a [`StreamOpenV3`] object; adds raw-TCP
-///     passthrough routes (#61).
-pub const CONTROL_PROTOCOL_V1: &str = "jumar-control-v1";
-pub const CONTROL_PROTOCOL_V2: &str = "jumar-control-v2";
-pub const CONTROL_PROTOCOL_V3: &str = "jumar-control-v3";
-
-/// The negotiated control-channel version. It determines the stream-open
-/// frame type for ALL streams on a connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ControlVersion {
-    V1,
-    V2,
-    V3,
-}
-
-impl ControlVersion {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ControlVersion::V1 => CONTROL_PROTOCOL_V1,
-            ControlVersion::V2 => CONTROL_PROTOCOL_V2,
-            ControlVersion::V3 => CONTROL_PROTOCOL_V3,
-        }
-    }
-}
-
-/// Frame the server sends first on every request stream (protocol v2):
-/// the route hostname plus the visitor's address as seen by the edge.
-/// The visitor address is server-authoritative (TLS peer), never
-/// client-supplied — it feeds PROXY protocol / X-Forwarded-For at the client.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
-pub struct StreamHello {
-    pub hostname: String,
-    /// Visitor address as "ip:port" (IPv6 bracketed), e.g. "203.0.113.7:51234".
-    pub peer: String,
-}
-
-/// Frame the server sends first on every request stream (protocol v1):
-/// just the route hostname. Kept for rolling upgrades from 0.1.x clients.
-pub type StreamHelloV1 = String;
-
-/// Frame the server sends first on every request stream (protocol v3, #61).
-/// Carries only edge-side facts — what the visitor connected to at the
-/// edge. Backend addresses never leave the client: the client maps the
-/// route identity (hostname, or port when no hostname is present) to its
-/// configured backend locally. The fields are independent so all listener
-/// modes compose orthogonally (sni, passthrough, future http):
-///
-/// | mode         | port | hostname    | tls_terminated |
-/// |--------------|------|-------------|----------------|
-/// | sni          | 443  | SNI         | true           |
-/// | passthrough  | 2525 | —           | false          |
-/// | http (future)| 80   | Host header | false          |
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
-pub struct StreamOpenV3 {
-    /// Edge port the visitor connected to. Doubles as the route identifier
-    /// for port-based routes and as the PROXY destination port.
-    pub port: u16,
-    /// Hostname when the listener routes by host (Host header or SNI);
-    /// absent for pure port forwarding (passthrough).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hostname: Option<String>,
-    /// Visitor address as "ip:port" (IPv6 bracketed), server-authoritative.
-    pub peer: String,
-    /// Whether the edge terminated the visitor's TLS session — decides
-    /// whether the payload is plaintext and whether the client may inject
-    /// a PROXY line / set the PROXY v2 SSL flag.
-    pub tls_terminated: bool,
-}
+/// v4 (#91/#100): protobuf control channel on a dedicated client-opened
+/// yamux stream; protobuf StreamOpenV4 data frames (see `control` module).
+/// Pre-v4 versions were removed in 0.4.0 (flag day, #91 amendment).
+pub const CONTROL_PROTOCOL_V4: &str = "jumar-control-v4";
 
 /// Routing key (#66): the edge port plus the optional hostname. Every
 /// route — host-routed or port-only — is keyed by this pair, in the
@@ -544,8 +487,8 @@ impl RouteKey {
 /// server port when host-only routing existed.
 pub const DEFAULT_ROUTE_PORT: u16 = 443;
 
-/// Parse an `edge` config value / `X-Jumar-Route` header value (#66):
-/// - `host`       → host route, port 443 (legacy v1/v2 form)
+/// Parse an `edge` config value / route identity (#66):
+/// - `host`       → host route, port 443 (default-port form)
 /// - `host:port`  → host route on an explicit port
 /// - `:port`      → port-only route (leading colon mandatory, so bare
 ///   numeric strings stay hostnames)
@@ -596,47 +539,6 @@ impl<'de> Deserialize<'de> for RouteKey {
         let s = String::deserialize(d)?;
         parse_edge(&s).map_err(serde::de::Error::custom)
     }
-}
-
-/// Maximum accepted frame size (1 MiB) — the per-stream hostname header is tiny.
-pub const MAX_FRAME_LEN: u32 = 1 << 20;
-
-/// Write one length-prefixed JSON frame (u32 big-endian length + UTF-8 JSON).
-pub async fn write_frame<W, T>(writer: &mut W, msg: &T) -> std::io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-    T: Serialize,
-{
-    let bytes = serde_json::to_vec(msg)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    if bytes.len() as u64 > MAX_FRAME_LEN as u64 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "frame too large",
-        ));
-    }
-    writer.write_u32(bytes.len() as u32).await?;
-    writer.write_all(&bytes).await?;
-    writer.flush().await
-}
-
-/// Read one length-prefixed JSON frame.
-pub async fn read_frame<R, T>(reader: &mut R) -> std::io::Result<T>
-where
-    R: AsyncRead + Unpin,
-    T: DeserializeOwned,
-{
-    let len = reader.read_u32().await?;
-    if len > MAX_FRAME_LEN {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "frame too large",
-        ));
-    }
-    let mut buf = vec![0u8; len as usize];
-    reader.read_exact(&mut buf).await?;
-    serde_json::from_slice(&buf)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 // ---------------------------------------------------------------------------
@@ -725,45 +627,6 @@ pub fn principal_id(rule: &AuthRule, index: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn control_version_as_str_matches_constants() {
-        assert_eq!(ControlVersion::V1.as_str(), CONTROL_PROTOCOL_V1);
-        assert_eq!(ControlVersion::V2.as_str(), CONTROL_PROTOCOL_V2);
-        assert_eq!(ControlVersion::V3.as_str(), CONTROL_PROTOCOL_V3);
-    }
-
-    #[test]
-    fn stream_open_v3_hostname_frame_roundtrip() {
-        let frame = StreamOpenV3 {
-            port: 443,
-            hostname: Some("toolb.example.com".into()),
-            peer: "203.0.113.7:51234".into(),
-            tls_terminated: true,
-        };
-        let json = serde_json::to_string(&frame).unwrap();
-        assert_eq!(
-            json,
-            r#"{"port":443,"hostname":"toolb.example.com","peer":"203.0.113.7:51234","tls_terminated":true}"#
-        );
-        assert_eq!(serde_json::from_str::<StreamOpenV3>(&json).unwrap(), frame);
-    }
-
-    #[test]
-    fn stream_open_v3_passthrough_frame_omits_hostname() {
-        let frame = StreamOpenV3 {
-            port: 2525,
-            hostname: None,
-            peer: "203.0.113.7:51234".into(),
-            tls_terminated: false,
-        };
-        let json = serde_json::to_string(&frame).unwrap();
-        assert_eq!(
-            json,
-            r#"{"port":2525,"peer":"203.0.113.7:51234","tls_terminated":false}"#
-        );
-        assert_eq!(serde_json::from_str::<StreamOpenV3>(&json).unwrap(), frame);
-    }
 
     #[test]
     fn edge_grammar_parses_all_forms() {
@@ -965,24 +828,5 @@ mod tests {
         ] {
             assert!(parse_server_addr(bad).is_err(), "{bad:?} must be rejected");
         }
-    }
-
-    #[tokio::test]
-    async fn frame_roundtrip() {
-        let mut buf = Vec::new();
-        write_frame(&mut buf, &"toolb.example.com".to_string())
-            .await
-            .unwrap();
-        let back: String = read_frame(&mut &buf[..]).await.unwrap();
-        assert_eq!(back, "toolb.example.com");
-
-        let hello = StreamHello {
-            hostname: "toolb.example.com".to_string(),
-            peer: "203.0.113.7:51234".to_string(),
-        };
-        let mut buf = Vec::new();
-        write_frame(&mut buf, &hello).await.unwrap();
-        let back: StreamHello = read_frame(&mut &buf[..]).await.unwrap();
-        assert_eq!(back, hello);
     }
 }

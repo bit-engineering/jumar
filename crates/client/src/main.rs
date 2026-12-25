@@ -1,9 +1,12 @@
 //! jumar client — agent component.
 //!
-//! Connects to the edge's HTTPS port with TLS, performs the control
-//! handshake (HTTP Upgrade + Bearer token + X-Jumar-Route headers, see
+//! Connects to the edge's HTTPS port with TLS, performs the v4 control
+//! handshake (HTTP Upgrade + Bearer token + version negotiation only, see
 //! docs/PROTOCOL.md), then serves tunneled request streams by piping them
-//! to the local backends. Reconnects with backoff when the connection drops.
+//! to the local backends. Route changes are pushed as RouteSnapshots on
+//! the live control stream (#91); identity changes tear the connection
+//! down first and redial. Reconnects with backoff when the connection
+//! drops.
 
 mod backend;
 mod connection;
@@ -17,7 +20,7 @@ use std::time::Duration;
 
 use jumar_common::ClientConfig;
 
-use connection::run_connection;
+use connection::{run_connection, ConnCommand};
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -95,27 +98,42 @@ async fn main() {
         );
     }
 
-    // #6: live config reload. The watcher pushes validated new configs on
-    // the watch channel; this loop reconnects with them immediately while
-    // the previous connection task keeps running (detached) and serving
-    // its in-flight streams until the server's soft-drain retires it
-    // (60 s grace backstop server-side).
+    // #6/#91: live config reload. The watcher pushes validated new configs
+    // on the watch channel. Routes-only changes are pushed as a
+    // RouteSnapshot on the LIVE control stream (no reconnect, #91);
+    // identity changes (token/label/server/CA) tear the connection down
+    // first and redial — a live old connection would win probe-first
+    // arbitration or leak its routes under a new label (#91 amendment).
     let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(config.clone());
     reload::spawn_config_watcher(std::path::PathBuf::from(&path), reload_tx);
 
     let mut routes = Arc::new(config.routes.clone());
     let mut backoff = MIN_BACKOFF;
+    let mut cmd_tx: Option<tokio::sync::mpsc::Sender<ConnCommand>> = None;
+    let mut task: Option<tokio::task::JoinHandle<(bool, Option<Duration>)>> = None;
     loop {
-        // Pick up reloads that arrived while backing off.
-        if reload_rx.has_changed().unwrap_or(false) {
-            config = reload_rx.borrow_and_update().clone();
-            routes = Arc::new(config.routes.clone());
-            backoff = MIN_BACKOFF;
+        // No live connection: (re)dial with the current config.
+        if task.is_none() {
+            // Pick up reloads that arrived while backing off.
+            if reload_rx.has_changed().unwrap_or(false) {
+                config = reload_rx.borrow_and_update().clone();
+                routes = Arc::new(config.routes.clone());
+                backoff = MIN_BACKOFF;
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            cmd_tx = Some(tx);
+            task = Some(tokio::spawn(run_connection(
+                config.clone(),
+                routes.clone(),
+                rx,
+            )));
         }
-        let mut task = tokio::spawn(run_connection(config.clone(), routes.clone()));
+        let t = task.as_mut().expect("task set above");
         tokio::select! {
-            res = &mut task => {
+            res = t => {
                 let (was_connected, retry_after) = res.unwrap_or((false, None));
+                task = None;
+                cmd_tx = None;
                 if was_connected {
                     backoff = MIN_BACKOFF; // reset after a successful connection
                 }
@@ -135,14 +153,33 @@ async fn main() {
             }
             res = reload_rx.changed() => {
                 if res.is_ok() {
-                    // New valid config: adopt it and reconnect now. The old
-                    // connection task is detached (dropping the JoinHandle
-                    // does not cancel it) and keeps serving in-flight
-                    // streams until the server drain retires it (#6).
-                    config = reload_rx.borrow_and_update().clone();
+                    let new_config = reload_rx.borrow_and_update().clone();
+                    let identity_changed = new_config.server_addr != config.server_addr
+                        || new_config.token != config.token
+                        || new_config.client_id != config.client_id
+                        || new_config.ca_cert != config.ca_cert;
+                    config = new_config;
                     routes = Arc::new(config.routes.clone());
-                    backoff = MIN_BACKOFF;
-                    info!("config reloaded, reconnecting with new routes (#6)");
+                    if identity_changed {
+                        // Tear down first, then redial (#91 amendment): a
+                        // live old connection would win arbitration against
+                        // the new one, and a new label is a new owner key
+                        // whose old routes would leak (#88 class).
+                        info!("config reloaded with new identity — tearing down and redialing");
+                        if let Some(tx) = &cmd_tx {
+                            let _ = tx.send(ConnCommand::Shutdown).await;
+                        }
+                        backoff = MIN_BACKOFF;
+                    } else {
+                        // Routes-only change: push a snapshot on the live
+                        // control stream — no reconnect, no routing gap.
+                        // (If no connection is live, the redial above picks
+                        // the new routes up.)
+                        info!("config reloaded — pushing new route snapshot (#91)");
+                        if let Some(tx) = &cmd_tx {
+                            let _ = tx.send(ConnCommand::PushRoutes(routes.clone())).await;
+                        }
+                    }
                 }
             }
         }

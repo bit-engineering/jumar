@@ -17,10 +17,10 @@ use tokio::net::TcpStream;
 use tokio::sync::{oneshot, OwnedSemaphorePermit};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 
-use jumar_common::{
-    is_valid_hostname, normalize_hostname, write_frame, ControlVersion, RouteKey, StreamHello,
-    StreamOpenV3,
-};
+use jumar_common::control::frame;
+use jumar_common::control::proto::StreamOpenV4;
+use jumar_common::{is_valid_hostname, normalize_hostname, RouteKey};
+use prost::Message as _;
 
 use crate::http::{RESP_502, RESP_503};
 use crate::state::{ClientDest, Dest, Shared};
@@ -53,52 +53,26 @@ async fn open_stream(
     }
 }
 
-/// Stream-open frame, by negotiated version (#61/#62). `hostname` is None
-/// for port-based (passthrough) routes, which exist on v3 connections
-/// only — pre-v3 frames cannot represent them and fail here.
+/// Stream-open frame (v4, #91): one protobuf StreamOpenV4 message framed
+/// as u32 LE length + payload — the minimal data framing. Carries only
+/// edge-side facts; `hostname` is None for port-based (passthrough) routes.
 async fn send_open_frame(
     stream: &mut Compat<yamux::Stream>,
-    version: ControlVersion,
     port: u16,
     hostname: Option<&str>,
     peer: &str,
     tls_terminated: bool,
 ) -> std::io::Result<()> {
-    let no_hostname = || {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "port-based route on a pre-v3 connection",
-        )
+    let msg = StreamOpenV4 {
+        port: port as u32,
+        hostname: hostname.map(str::to_owned),
+        peer: peer.to_owned(),
+        tls_terminated,
     };
-    match version {
-        ControlVersion::V3 => {
-            write_frame(
-                stream,
-                &StreamOpenV3 {
-                    port,
-                    hostname: hostname.map(str::to_owned),
-                    peer: peer.to_owned(),
-                    tls_terminated,
-                },
-            )
-            .await
-        }
-        ControlVersion::V2 => {
-            let host = hostname.ok_or_else(no_hostname)?;
-            write_frame(
-                stream,
-                &StreamHello {
-                    hostname: host.to_owned(),
-                    peer: peer.to_owned(),
-                },
-            )
-            .await
-        }
-        ControlVersion::V1 => {
-            let host = hostname.ok_or_else(no_hostname)?;
-            write_frame(stream, &host.to_owned()).await
-        }
-    }
+    let payload = msg.encode_to_vec();
+    let mut buf = Vec::with_capacity(4 + payload.len());
+    frame::encode_data_frame(&payload, &mut buf);
+    stream.write_all(&buf).await
 }
 
 /// Look up a route destination under the routes lock (#66: exact key
@@ -189,7 +163,7 @@ pub async fn handle_sni(
                 }
             };
             // tls_terminated: the edge terminated the visitor's TLS.
-            if send_open_frame(&mut stream, dest.version, port, Some(&host), &peer, true)
+            if send_open_frame(&mut stream, port, Some(&host), &peer, true)
                 .await
                 .is_err()
             {
@@ -209,8 +183,7 @@ pub async fn handle_sni(
 
 /// passthrough-mode listener (#62): raw TCP, no TLS at the edge. Routed by
 /// the (port, no hostname) key (#66); the visitor's bytes (typically a TLS
-/// session terminated at the backend) pipe end-to-end. Protocol v3 only —
-/// port-only routes cannot exist on pre-v3 connections (#61).
+/// session terminated at the backend) pipe end-to-end.
 pub async fn handle_passthrough(
     mut visitor: TcpStream,
     shared: Arc<Shared>,
@@ -235,7 +208,7 @@ pub async fn handle_passthrough(
         }
     };
     // tls_terminated: false — the visitor's TLS (if any) is end-to-end.
-    if send_open_frame(&mut stream, dest.version, port, None, &peer, false)
+    if send_open_frame(&mut stream, port, None, &peer, false)
         .await
         .is_err()
     {

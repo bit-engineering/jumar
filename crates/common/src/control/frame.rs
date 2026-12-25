@@ -1,0 +1,418 @@
+//! Wire framing for v4 (#91 baseline spec §2, amended §6: minimal data
+//! framing). Pure functions — the adapters do the I/O.
+//!
+//! Control stream frame (10-byte fixed header):
+//! ```text
+//! +--------------+------+---------+---------+-------------+
+//! | wire_version | type |   seq   | length  |   payload   |
+//! |    u8 = 4    |  u8  | u32 LE  | u32 LE  | (length B)  |
+//! +--------------+------+---------+---------+-------------+
+//! ```
+//! - `wire_version` is checked before parsing; a mismatch is a
+//!   protocol-error close. Framing changes require a version bump.
+//! - `type` unknown → skip `length` bytes, continue (counted by the adapter).
+//! - `seq` is per-sender, per-connection, monotonic from 1; the machine
+//!   enforces strict +1 on receive.
+//! - `length` is always present so unknown types can be skipped.
+//!
+//! Data stream frame (StreamOpenV4): `u32 LE length + payload` — minimal on
+//! purpose: one frame per stream, unambiguous by position, version fixed per
+//! control connection.
+
+use prost::Message;
+
+pub const WIRE_VERSION: u8 = 4;
+pub const HEADER_LEN: usize = 10;
+/// Max frame payload (1 MiB) — protocol constant; oversize → protocol-error
+/// close + loud log (#91 §5).
+pub const MAX_FRAME_PAYLOAD: u32 = 1 << 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub msg_type: u8,
+    pub seq: u32,
+    pub payload_len: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrameError {
+    /// wire_version != 4 — checked before parsing (#91 §2).
+    VersionMismatch(u8),
+    /// Payload length beyond the injected cap.
+    TooLarge(u32),
+    /// Fewer bytes than the header/prefix needs.
+    TruncatedHeader,
+    /// Header complete but payload bytes missing.
+    TruncatedPayload,
+}
+
+impl std::fmt::Display for FrameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FrameError::VersionMismatch(v) => write!(f, "wire version {v} != {WIRE_VERSION}"),
+            FrameError::TooLarge(n) => write!(f, "frame payload {n} exceeds the cap"),
+            FrameError::TruncatedHeader => write!(f, "truncated frame header"),
+            FrameError::TruncatedPayload => write!(f, "truncated frame payload"),
+        }
+    }
+}
+
+pub fn encode_header(msg_type: u8, seq: u32, payload_len: u32, out: &mut Vec<u8>) {
+    out.push(WIRE_VERSION);
+    out.push(msg_type);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&payload_len.to_le_bytes());
+}
+
+/// Decode a control-frame header from the front of `buf`. `max_payload` is
+/// the injected cap (#100: tests shrink it).
+pub fn decode_header(buf: &[u8], max_payload: u32) -> Result<FrameHeader, FrameError> {
+    if buf.len() < HEADER_LEN {
+        return Err(FrameError::TruncatedHeader);
+    }
+    if buf[0] != WIRE_VERSION {
+        return Err(FrameError::VersionMismatch(buf[0]));
+    }
+    let msg_type = buf[1];
+    let seq = u32::from_le_bytes(buf[2..6].try_into().expect("slice len checked"));
+    let payload_len = u32::from_le_bytes(buf[6..10].try_into().expect("slice len checked"));
+    if payload_len > max_payload {
+        return Err(FrameError::TooLarge(payload_len));
+    }
+    Ok(FrameHeader {
+        msg_type,
+        seq,
+        payload_len,
+    })
+}
+
+/// Total bytes of one control frame once its header is known.
+pub fn frame_len(h: &FrameHeader) -> usize {
+    HEADER_LEN + h.payload_len as usize
+}
+
+/// Encode one complete control frame (header + payload).
+pub fn encode_frame(msg_type: u8, seq: u32, payload: &[u8], out: &mut Vec<u8>) {
+    encode_header(msg_type, seq, payload.len() as u32, out);
+    out.extend_from_slice(payload);
+}
+
+/// Data-plane framing: u32 LE length + payload.
+pub fn encode_data_frame(payload: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+}
+
+/// Decode a data frame from the front of `buf`; returns (consumed, payload).
+pub fn decode_data_frame(buf: &[u8], max_payload: u32) -> Result<(usize, &[u8]), FrameError> {
+    if buf.len() < 4 {
+        return Err(FrameError::TruncatedHeader);
+    }
+    let len = u32::from_le_bytes(buf[0..4].try_into().expect("slice len checked"));
+    if len > max_payload {
+        return Err(FrameError::TooLarge(len));
+    }
+    if buf.len() < 4 + len as usize {
+        return Err(FrameError::TruncatedPayload);
+    }
+    Ok((4 + len as usize, &buf[4..4 + len as usize]))
+}
+
+// ---------------------------------------------------------------------------
+// Raw protobuf wire walker
+// ---------------------------------------------------------------------------
+//
+// prost discards unknown fields on decode, so unknown-content detection must
+// happen on the RAW bytes before decoding (#91 §6/§7: decode → re-encode →
+// length-compare). These helpers walk the wire format directly.
+
+/// Read a varint at `pos`; returns (value, new_pos). None on truncation or
+/// overlong encodings.
+fn read_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
+    let mut value: u64 = 0;
+    let mut shift: u32 = 0;
+    loop {
+        let b = *buf.get(pos)?;
+        pos += 1;
+        value |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Some((value, pos));
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+}
+
+/// Walk all fields of a protobuf message; true when the entire buffer is
+/// consumed by well-formed fields (varint / fixed64 / length-delimited /
+/// fixed32). Groups and invalid wire types → false.
+pub fn wire_clean(mut buf: &[u8]) -> bool {
+    while !buf.is_empty() {
+        let Some((key, pos)) = read_varint(buf, 0) else {
+            return false;
+        };
+        let field = key >> 3;
+        if field == 0 {
+            return false;
+        }
+        match key & 7 {
+            0 => {
+                let Some((_, p)) = read_varint(buf, pos) else {
+                    return false;
+                };
+                buf = &buf[p..];
+            }
+            1 => {
+                if buf.len() < pos + 8 {
+                    return false;
+                }
+                buf = &buf[pos + 8..];
+            }
+            2 => {
+                let Some((len, p)) = read_varint(buf, pos) else {
+                    return false;
+                };
+                let len = len as usize;
+                if buf.len() < p + len {
+                    return false;
+                }
+                buf = &buf[p + len..];
+            }
+            5 => {
+                if buf.len() < pos + 4 {
+                    return false;
+                }
+                buf = &buf[pos + 4..];
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Raw bytes of every occurrence of a length-delimited field in `buf`.
+/// Assumes `wire_clean(buf)` (callers validate first); stops at the first
+/// malformed field otherwise.
+pub fn length_delimited_fields(buf: &[u8], field_number: u32) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < buf.len() {
+        let Some((key, p)) = read_varint(buf, pos) else {
+            break;
+        };
+        pos = p;
+        let field = (key >> 3) as u32;
+        match key & 7 {
+            0 => {
+                let Some((_, p)) = read_varint(buf, pos) else {
+                    break;
+                };
+                pos = p;
+            }
+            1 => pos += 8,
+            2 => {
+                let Some((len, p)) = read_varint(buf, pos) else {
+                    break;
+                };
+                pos = p;
+                let len = len as usize;
+                if pos + len > buf.len() {
+                    break;
+                }
+                if field == field_number {
+                    out.push(&buf[pos..pos + len]);
+                }
+                pos += len;
+            }
+            5 => pos += 4,
+            _ => break,
+        }
+    }
+    out
+}
+
+/// True when `raw` decodes as `M` but re-encodes to a different LENGTH —
+/// i.e. the peer sent content this binary does not know (prost discards
+/// unknown fields on decode) or used a non-canonical encoding. This is the
+/// identity-rule check (#91 §6): unknown content inside `Identity` → reject
+/// that route with IDENTITY_UNSUPPORTED. Spec-literal length-compare.
+pub fn has_unknown_content<M: Message + Default>(raw: &[u8]) -> Result<bool, prost::DecodeError> {
+    let decoded = M::decode(raw)?;
+    Ok(decoded.encode_to_vec().len() != raw.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::proto::{Hello, Identity};
+
+    #[test]
+    fn header_roundtrip() {
+        let mut buf = Vec::new();
+        encode_header(0x20, 42, 100, &mut buf);
+        assert_eq!(buf.len(), HEADER_LEN);
+        assert_eq!(buf[0], WIRE_VERSION);
+        let h = decode_header(&buf, MAX_FRAME_PAYLOAD).unwrap();
+        assert_eq!(
+            h,
+            FrameHeader {
+                msg_type: 0x20,
+                seq: 42,
+                payload_len: 100
+            }
+        );
+        assert_eq!(frame_len(&h), HEADER_LEN + 100);
+    }
+
+    #[test]
+    fn header_checks_version_before_parsing() {
+        let mut buf = vec![3u8, 0x01, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            decode_header(&buf, MAX_FRAME_PAYLOAD),
+            Err(FrameError::VersionMismatch(3))
+        );
+        buf[0] = WIRE_VERSION;
+        assert!(decode_header(&buf, MAX_FRAME_PAYLOAD).is_ok());
+    }
+
+    #[test]
+    fn header_enforces_payload_cap() {
+        let mut buf = Vec::new();
+        encode_header(0x01, 1, 2000, &mut buf);
+        assert_eq!(decode_header(&buf, 1000), Err(FrameError::TooLarge(2000)));
+        assert!(decode_header(&buf, 2000).is_ok());
+    }
+
+    #[test]
+    fn header_truncated() {
+        assert_eq!(
+            decode_header(&[1, 2, 3], MAX_FRAME_PAYLOAD),
+            Err(FrameError::TruncatedHeader)
+        );
+    }
+
+    #[test]
+    fn frame_roundtrip() {
+        let payload = b"hello";
+        let mut buf = Vec::new();
+        encode_frame(0x10, 7, payload, &mut buf);
+        let h = decode_header(&buf, MAX_FRAME_PAYLOAD).unwrap();
+        assert_eq!(h.seq, 7);
+        assert_eq!(&buf[HEADER_LEN..frame_len(&h)], payload);
+    }
+
+    #[test]
+    fn data_frame_roundtrip_and_cap() {
+        let mut buf = Vec::new();
+        encode_data_frame(b"abc", &mut buf);
+        let (consumed, payload) = decode_data_frame(&buf, MAX_FRAME_PAYLOAD).unwrap();
+        assert_eq!(consumed, 7);
+        assert_eq!(payload, b"abc");
+        assert_eq!(decode_data_frame(&buf, 2), Err(FrameError::TooLarge(3)));
+        assert_eq!(
+            decode_data_frame(&buf[..5], MAX_FRAME_PAYLOAD),
+            Err(FrameError::TruncatedPayload)
+        );
+        assert_eq!(
+            decode_data_frame(&buf[..2], MAX_FRAME_PAYLOAD),
+            Err(FrameError::TruncatedHeader)
+        );
+    }
+
+    #[test]
+    fn wire_clean_accepts_wellformed_and_rejects_garbage() {
+        let hello = Hello {
+            capabilities: 1,
+            client_id: "stack-a".into(),
+        }
+        .encode_to_vec();
+        assert!(wire_clean(&hello));
+        assert!(wire_clean(&[]));
+        assert!(!wire_clean(&[0xFF])); // truncated varint key
+        assert!(!wire_clean(&[0x0B])); // field 1, wire type 3 (group) — unsupported
+        assert!(!wire_clean(&[0x08])); // field 1 varint, missing value
+        let mut truncated = hello.clone();
+        truncated.truncate(hello.len() - 1);
+        assert!(!wire_clean(&truncated));
+    }
+
+    #[test]
+    fn length_delimited_fields_extracts_raw_submessages() {
+        // RouteSnapshot { routes: [Route{identity}, Route{identity}] }
+        let snap = crate::control::proto::RouteSnapshot {
+            routes: vec![
+                crate::control::proto::Route::from_key(&crate::RouteKey {
+                    port: 443,
+                    hostname: Some("a.example.com".into()),
+                }),
+                crate::control::proto::Route::from_key(&crate::RouteKey {
+                    port: 25,
+                    hostname: None,
+                }),
+            ],
+        }
+        .encode_to_vec();
+        assert!(wire_clean(&snap));
+        let routes = length_delimited_fields(&snap, 1);
+        assert_eq!(routes.len(), 2);
+        let identities: Vec<_> = routes
+            .iter()
+            .map(|r| length_delimited_fields(r, 1)[0])
+            .collect();
+        assert_eq!(identities.len(), 2);
+        // Each raw identity decodes as Identity.
+        let id0 = Identity::decode(identities[0]).unwrap();
+        assert_eq!(id0.listen_match, "a.example.com");
+        assert_eq!(id0.listen_port, 443);
+    }
+
+    #[test]
+    fn unknown_content_detection_via_reencode_length() {
+        let id = Identity {
+            listen_match: "a.example.com".into(),
+            listen_port: 443,
+        };
+        let mut raw = id.encode_to_vec();
+        assert!(!has_unknown_content::<Identity>(&raw).unwrap());
+        // Append an unknown field 15 (varint): key = (15<<3)|0 = 120 = 0x78.
+        raw.push(0x78);
+        raw.push(0x01);
+        assert!(has_unknown_content::<Identity>(&raw).unwrap());
+        // Non-canonical varint: listen_port 443 = 0xBB 0x03 canonically;
+        // overlong encoding 0xBB 0x83 0x00 re-encodes shorter.
+        // Identity with only field 2 (listen_port) as an overlong varint
+        // for 443 (canonical would be 0xBB 0x03).
+        let noncanonical = vec![0x10, 0xBB, 0x83, 0x00];
+        assert!(wire_clean(&noncanonical));
+        assert!(has_unknown_content::<Identity>(&noncanonical).unwrap());
+        // Malformed bytes → decode error, not a false "unknown".
+        assert!(has_unknown_content::<Identity>(&[0xFF]).is_err());
+    }
+
+    /// Fuzz entry point (#100): arbitrary bytes must never panic the
+    /// walker/decoder — only clean Err/Ok outcomes.
+    #[test]
+    fn fuzz_walker_never_panics() {
+        let mut state = 0x12345678u64;
+        let mut next = move || {
+            // xorshift64 — deterministic, no external rng dependency.
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for len in 0..64usize {
+            for _ in 0..200 {
+                let buf: Vec<u8> = (0..len).map(|_| (next() & 0xFF) as u8).collect();
+                let _ = wire_clean(&buf);
+                let _ = length_delimited_fields(&buf, 1);
+                let _ = has_unknown_content::<Identity>(&buf);
+                let _ = decode_header(&buf, MAX_FRAME_PAYLOAD);
+                let _ = decode_data_frame(&buf, MAX_FRAME_PAYLOAD);
+                let _ = crate::control::proto::decode_message(0x20, &buf);
+            }
+        }
+    }
+}

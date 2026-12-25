@@ -1,0 +1,859 @@
+//! Tests for the sans-I/O machine (#100 required tests: unknown types/fields,
+//! malformed frames, arbitration-adjacent flows, stale seq, snapshot
+//! identity rule, seq exhaustion). All times are manual — the machine never
+//! reads a clock.
+
+use super::*;
+use crate::control::proto::msg_type;
+use crate::control::proto::{Hello, HelloAck, Liveness, RouteSnapshot, SnapshotAck};
+
+fn t0() -> Instant {
+    Instant::now()
+}
+
+fn cfg() -> Config {
+    Config::default()
+}
+
+/// Build a Frame event from a message.
+fn frame(now: Instant, seq: u32, msg: &Message) -> Event {
+    Event::Frame {
+        now,
+        msg_type: msg.type_id(),
+        seq,
+        payload: msg.encode(),
+    }
+}
+
+fn hello(client_id: &str) -> Message {
+    Message::Hello(Hello {
+        capabilities: 0,
+        client_id: client_id.into(),
+    })
+}
+
+fn hello_ack(wait_hint_secs: u32) -> Message {
+    Message::HelloAck(HelloAck {
+        capabilities: 0,
+        wait_hint_secs,
+    })
+}
+
+fn key(host: &str, port: u16) -> RouteKey {
+    RouteKey {
+        port,
+        hostname: if host.is_empty() {
+            None
+        } else {
+            Some(host.into())
+        },
+    }
+}
+
+fn sends(actions: &[Action]) -> Vec<(u32, Message)> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Send { seq, msg } => Some((*seq, msg.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn closes(actions: &[Action]) -> Vec<CloseReason> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Close(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// handshake choreography
+// ---------------------------------------------------------------------------
+
+#[test]
+fn client_handshake_flow() {
+    let now = t0();
+    let (mut m, actions) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    // Construction emits Hello with seq 1.
+    assert_eq!(
+        sends(&actions),
+        vec![(1, hello("stack-a"))],
+        "client opens with Hello seq 1"
+    );
+
+    // HelloAck{wait:0} (server's seq 1) → registered.
+    let actions = m.handle(frame(now, 1, &hello_ack(0)));
+    assert!(actions.contains(&Action::ReadyForSnapshot));
+    assert!(closes(&actions).is_empty());
+
+    // The adapter pushes the desired state.
+    let actions = m.handle(Event::PushSnapshot {
+        routes: vec![key("a.example.com", 443)],
+    });
+    let sent = sends(&actions);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, 2, "snapshot is the client's seq 2");
+    assert!(matches!(sent[0].1, Message::RouteSnapshot(_)));
+
+    // SnapshotAck (server's seq 2) → applied, FIFO-correlated.
+    let ack = Message::SnapshotAck(SnapshotAck {
+        accepted: vec![Route::from_key(&key("a.example.com", 443))],
+        rejected: vec![],
+    });
+    let actions = m.handle(frame(now, 2, &ack));
+    match actions.as_slice() {
+        [Action::SnapshotApplied { accepted, rejected }] => {
+            assert_eq!(accepted, &vec![key("a.example.com", 443)]);
+            assert!(rejected.is_empty());
+        }
+        other => panic!("expected SnapshotApplied, got {other:?}"),
+    }
+}
+
+#[test]
+fn client_deferred_flow_and_wait_cap() {
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+
+    // HelloAck{wait:15} → deferred; snapshot pushes are held.
+    let actions = m.handle(frame(now, 1, &hello_ack(15)));
+    assert!(sends(&actions).is_empty());
+    let actions = m.handle(Event::PushSnapshot {
+        routes: vec![key("a.example.com", 443)],
+    });
+    assert!(sends(&actions).is_empty(), "held while deferred");
+
+    // Wait cap: hint 15 < max 30 → deadline at +15 s.
+    let actions = m.handle(Event::Tick {
+        now: now + Duration::from_secs(14),
+    });
+    assert!(!actions.contains(&Action::WaitExpired));
+    let actions = m.handle(Event::Tick {
+        now: now + Duration::from_secs(16),
+    });
+    assert!(actions.contains(&Action::WaitExpired));
+    assert!(closes(&actions).contains(&CloseReason::WaitExpired));
+
+    // Hint above the cap is clamped to max_wait_secs (30).
+    let (mut m2, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    m2.handle(frame(now, 1, &hello_ack(60)));
+    let actions = m2.handle(Event::Tick {
+        now: now + Duration::from_secs(29),
+    });
+    assert!(!actions.contains(&Action::WaitExpired));
+    let actions = m2.handle(Event::Tick {
+        now: now + Duration::from_secs(31),
+    });
+    assert!(actions.contains(&Action::WaitExpired));
+}
+
+#[test]
+fn client_deferred_then_final_accept() {
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    m.handle(frame(now, 1, &hello_ack(15)));
+    // Final HelloAck{wait:0} (server's seq 2) → registered.
+    let actions = m.handle(frame(now, 2, &hello_ack(0)));
+    assert!(actions.contains(&Action::ReadyForSnapshot));
+    // A repeated wait-HelloAck is a protocol error.
+    let (mut m2, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    m2.handle(frame(now, 1, &hello_ack(15)));
+    let actions = m2.handle(frame(now, 2, &hello_ack(15)));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(_)]
+    ));
+}
+
+#[test]
+fn client_result_rejects_the_hello() {
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    let result = Message::Result(ResultMsg {
+        in_reply_to: 1,
+        code: ErrorCode::OwnerCapExceeded as i32,
+        detail: "too many live owners".into(),
+    });
+    let actions = m.handle(frame(now, 1, &result));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::ResultReceived {
+            code,
+            in_reply_to: 1,
+            ..
+        } if *code == ErrorCode::OwnerCapExceeded as i32
+    )));
+    assert!(closes(&actions).contains(&CloseReason::Rejected {
+        code: ErrorCode::OwnerCapExceeded,
+        detail: "too many live owners".into()
+    }));
+    assert!(m.is_closed());
+}
+
+#[test]
+fn server_handshake_flow() {
+    let now = t0();
+    let mut m = Machine::new_server(cfg(), now);
+
+    // Client Hello (seq 1) → HelloReceived; state awaits the decision.
+    let actions = m.handle(frame(now, 1, &hello("stack-a")));
+    assert!(actions.contains(&Action::HelloReceived {
+        seq: 1,
+        client_id: "stack-a".into(),
+        capabilities: 0
+    }));
+
+    // A repeated Hello before the decision is a protocol error.
+    let mut m_dup = Machine::new_server(cfg(), now);
+    m_dup.handle(frame(now, 1, &hello("stack-a")));
+    let actions = m_dup.handle(frame(now, 2, &hello("stack-a")));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(_)]
+    ));
+
+    // Accept → HelloAck{wait:0} (server's seq 1).
+    let actions = m.handle(Event::HelloDecision {
+        seq: 1,
+        decision: HelloDecision::Accept,
+    });
+    assert_eq!(sends(&actions), vec![(1, hello_ack(0))]);
+
+    // First snapshot (client's seq 2) → SnapshotReceived.
+    let snap = Message::RouteSnapshot(RouteSnapshot {
+        routes: vec![Route::from_key(&key("a.example.com", 443))],
+    });
+    let actions = m.handle(frame(now, 2, &snap));
+    match actions.as_slice() {
+        [Action::SnapshotReceived {
+            seq: 2,
+            routes,
+            malformed,
+        }] => {
+            assert_eq!(routes, &vec![key("a.example.com", 443)]);
+            assert!(malformed.is_empty());
+        }
+        other => panic!("expected SnapshotReceived, got {other:?}"),
+    }
+
+    // Decision → SnapshotAck (server's seq 2), connection Established.
+    let actions = m.handle(Event::SnapshotDecision {
+        seq: 2,
+        accepted: vec![key("a.example.com", 443)],
+        rejected: vec![],
+    });
+    assert!(matches!(
+        sends(&actions).as_slice(),
+        [(2, Message::SnapshotAck(_))]
+    ));
+
+    // Further snapshots flow in Established (pipelining allowed).
+    let actions = m.handle(frame(now, 3, &snap));
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::SnapshotReceived { seq: 3, .. }]
+    ));
+}
+
+#[test]
+fn server_rejects_invalid_label() {
+    let now = t0();
+    let mut m = Machine::new_server(cfg(), now);
+    let actions = m.handle(frame(now, 1, &hello("")));
+    let sent = sends(&actions);
+    assert!(matches!(
+        sent.as_slice(),
+        [(1, Message::Result(ResultMsg {
+            in_reply_to: 1,
+            code,
+            ..
+        }))] if *code == ErrorCode::LabelInvalid as i32
+    ));
+    assert!(closes(&actions).contains(&CloseReason::Rejected {
+        code: ErrorCode::LabelInvalid,
+        detail: "invalid client_id".into()
+    }));
+}
+
+#[test]
+fn server_hello_decision_reject() {
+    let now = t0();
+    let mut m = Machine::new_server(cfg(), now);
+    m.handle(frame(now, 1, &hello("stack-a")));
+    let actions = m.handle(Event::HelloDecision {
+        seq: 1,
+        decision: HelloDecision::Reject {
+            code: ErrorCode::OwnerCapExceeded,
+            detail: "owner cap".into(),
+        },
+    });
+    assert!(matches!(
+        sends(&actions).as_slice(),
+        [(1, Message::Result(ResultMsg {
+            in_reply_to: 1,
+            code,
+            ..
+        }))] if *code == ErrorCode::OwnerCapExceeded as i32
+    ));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::Rejected {
+            code: ErrorCode::OwnerCapExceeded,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn server_deferred_flow() {
+    let now = t0();
+    let mut m = Machine::new_server(cfg(), now);
+    m.handle(frame(now, 1, &hello("stack-a")));
+    let actions = m.handle(Event::HelloDecision {
+        seq: 1,
+        decision: HelloDecision::Wait { hint_secs: 15 },
+    });
+    assert_eq!(
+        sends(&actions),
+        vec![(
+            1,
+            Message::HelloAck(HelloAck {
+                capabilities: 0,
+                wait_hint_secs: 15
+            })
+        )]
+    );
+
+    // A snapshot while deferred violates the hold → protocol error.
+    let mut m2 = Machine::new_server(cfg(), now);
+    m2.handle(frame(now, 1, &hello("stack-a")));
+    m2.handle(Event::HelloDecision {
+        seq: 1,
+        decision: HelloDecision::Wait { hint_secs: 15 },
+    });
+    let snap = Message::RouteSnapshot(RouteSnapshot {
+        routes: vec![Route::from_key(&key("a.example.com", 443))],
+    });
+    let actions = m2.handle(frame(now, 2, &snap));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(_)]
+    ));
+
+    // Incumbent lost → final HelloAck{wait:0} (server's seq 2).
+    let actions = m.handle(Event::ArbitrationResolved {
+        outcome: ArbitrationOutcome::Accept,
+    });
+    assert_eq!(sends(&actions), vec![(2, hello_ack(0))]);
+
+    // Incumbent won → Result{SUPERSEDED} correlated to the Hello's seq.
+    let mut m3 = Machine::new_server(cfg(), now);
+    m3.handle(frame(now, 1, &hello("stack-a")));
+    m3.handle(Event::HelloDecision {
+        seq: 1,
+        decision: HelloDecision::Wait { hint_secs: 15 },
+    });
+    let actions = m3.handle(Event::ArbitrationResolved {
+        outcome: ArbitrationOutcome::Superseded,
+    });
+    assert!(matches!(
+        sends(&actions).as_slice(),
+        [(2, Message::Result(ResultMsg {
+            in_reply_to: 1,
+            code,
+            ..
+        }))] if *code == ErrorCode::Superseded as i32
+    ));
+    assert!(closes(&actions).contains(&CloseReason::Superseded));
+}
+
+#[test]
+fn capabilities_intersection() {
+    let now = t0();
+    let cfg = Config {
+        local_capabilities: 0b101,
+        ..cfg()
+    };
+    let mut m = Machine::new_server(cfg, now);
+    let actions = m.handle(frame(
+        now,
+        1,
+        &Message::Hello(Hello {
+            capabilities: 0b111,
+            client_id: "stack-a".into(),
+        }),
+    ));
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::HelloReceived {
+            capabilities: 0b111,
+            ..
+        }]
+    ));
+    let actions = m.handle(Event::HelloDecision {
+        seq: 1,
+        decision: HelloDecision::Accept,
+    });
+    assert_eq!(
+        sends(&actions),
+        vec![(
+            1,
+            Message::HelloAck(HelloAck {
+                capabilities: 0b101,
+                wait_hint_secs: 0
+            })
+        )],
+        "HelloAck carries the intersection"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// seq enforcement (#100: stale/replayed/wrapped seq)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn seq_mismatch_replay_gap_and_wrap_are_protocol_errors() {
+    let now = t0();
+    // Gap: first frame with seq 2.
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    let actions = m.handle(frame(now, 2, &hello_ack(0)));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(_)]
+    ));
+
+    // Replay: seq 1 twice.
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    m.handle(frame(now, 1, &hello_ack(0)));
+    let actions = m.handle(frame(now, 1, &hello_ack(0)));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(_)]
+    ));
+
+    // Wrap without prior SEQ_EXHAUSTED notice: after seq 2, a frame with
+    // seq 1 again (a wrapped sender) → mismatch → close.
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    m.handle(frame(now, 1, &hello_ack(0)));
+    m.handle(Event::PushSnapshot {
+        routes: vec![key("a.example.com", 443)],
+    });
+    let actions = m.handle(frame(now, 1, &hello_ack(0)));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(_)]
+    ));
+}
+
+#[test]
+fn unknown_type_is_skipped_and_consumes_seq() {
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    // Unknown type 0x99 with seq 1: skipped, counted, seq consumed.
+    let actions = m.handle(Event::Frame {
+        now,
+        msg_type: 0x99,
+        seq: 1,
+        payload: vec![1, 2, 3],
+    });
+    assert_eq!(
+        actions,
+        vec![Action::UnknownTypeSkipped {
+            msg_type: 0x99,
+            seq: 1,
+            len: 3
+        }]
+    );
+    // The next frame must be seq 2 — the skip consumed seq 1.
+    let actions = m.handle(frame(now, 2, &hello_ack(0)));
+    assert!(actions.contains(&Action::ReadyForSnapshot));
+}
+
+#[test]
+fn malformed_known_type_is_a_protocol_error() {
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    let actions = m.handle(Event::Frame {
+        now,
+        msg_type: msg_type::HELLO_ACK,
+        seq: 1,
+        payload: vec![0xFF], // invalid protobuf
+    });
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(_)]
+    ));
+}
+
+#[test]
+fn unexpected_message_in_state_is_a_protocol_error() {
+    let now = t0();
+    // Server receives HelloAck (a client-only message).
+    let mut m = Machine::new_server(cfg(), now);
+    let actions = m.handle(frame(now, 1, &hello_ack(0)));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(_)]
+    ));
+    // Client receives a RouteSnapshot (a server-only... client→server msg).
+    let (mut c, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    let snap = Message::RouteSnapshot(RouteSnapshot { routes: vec![] });
+    let actions = c.handle(frame(now, 1, &snap));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(_)]
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// ping/pong liveness (#100: arbitration timing variants use the same path)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ping_schedule_and_pong_matching() {
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    // Ping interval = 15/3 = 5 s.
+    let actions = m.handle(Event::Tick {
+        now: now + Duration::from_secs(4),
+    });
+    assert!(sends(&actions).is_empty(), "no ping before the interval");
+    let actions = m.handle(Event::Tick {
+        now: now + Duration::from_secs(5),
+    });
+    let sent = sends(&actions);
+    assert_eq!(sent.len(), 1);
+    let nonce = match &sent[0].1 {
+        Message::Ping(Liveness { nonce }) => *nonce,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+
+    // A Ping from the peer is answered with a Pong carrying the same nonce.
+    let actions = m.handle(frame(
+        now + Duration::from_secs(5),
+        1,
+        &Message::Ping(Liveness { nonce: 77 }),
+    ));
+    assert_eq!(
+        sends(&actions),
+        vec![(3, Message::Pong(Liveness { nonce: 77 }))]
+    );
+
+    // A Pong matching the outstanding ping → PongMatched, and NOT answered.
+    let actions = m.handle(frame(
+        now + Duration::from_secs(6),
+        2,
+        &Message::Pong(Liveness { nonce }),
+    ));
+    assert_eq!(actions, vec![Action::PongMatched { nonce }]);
+
+    // An unmatched Pong is ignored entirely.
+    let actions = m.handle(frame(
+        now + Duration::from_secs(7),
+        3,
+        &Message::Pong(Liveness { nonce: 999 }),
+    ));
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn liveness_deadline_declares_the_peer_dead() {
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    // Pings at +5, +10, +15 … none answered. The oldest unanswered ping
+    // (sent at +5) exceeds the 15 s timeout at +21.
+    for secs in [5, 10, 15, 20] {
+        m.handle(Event::Tick {
+            now: now + Duration::from_secs(secs),
+        });
+    }
+    let actions = m.handle(Event::Tick {
+        now: now + Duration::from_secs(21),
+    });
+    assert!(actions.contains(&Action::PeerDead));
+    assert!(closes(&actions).contains(&CloseReason::PeerDead));
+    assert!(m.is_closed());
+}
+
+#[test]
+fn pongs_keep_the_connection_alive() {
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    // Ping at +5 (nonce 1); answer it at +6.
+    let actions = m.handle(Event::Tick {
+        now: now + Duration::from_secs(5),
+    });
+    let nonce = match sends(&actions)[0].1 {
+        Message::Ping(Liveness { nonce }) => nonce,
+        _ => panic!(),
+    };
+    m.handle(frame(
+        now + Duration::from_secs(6),
+        1,
+        &Message::Pong(Liveness { nonce }),
+    ));
+    // Ping at +10 (nonce 2); answer at +11.
+    let actions = m.handle(Event::Tick {
+        now: now + Duration::from_secs(10),
+    });
+    let nonce2 = match sends(&actions)[0].1 {
+        Message::Ping(Liveness { nonce }) => nonce,
+        _ => panic!(),
+    };
+    m.handle(frame(
+        now + Duration::from_secs(11),
+        2,
+        &Message::Pong(Liveness { nonce: nonce2 }),
+    ));
+    // At +21 the oldest outstanding ping is from +10 → age 11 < 15: alive.
+    let actions = m.handle(Event::Tick {
+        now: now + Duration::from_secs(21),
+    });
+    assert!(!actions.contains(&Action::PeerDead));
+}
+
+#[test]
+fn probe_event_sends_ping_with_the_given_nonce() {
+    let now = t0();
+    let mut m = Machine::new_server(cfg(), now);
+    let probe_nonce = (1u64 << 63) | 7;
+    let actions = m.handle(Event::Probe {
+        nonce: probe_nonce,
+        now,
+    });
+    assert_eq!(
+        sends(&actions),
+        vec![(1, Message::Ping(Liveness { nonce: probe_nonce }))]
+    );
+    // The Pong for it is surfaced as PongMatched (adapter → arbitrator).
+    let actions = m.handle(frame(
+        now,
+        1,
+        &Message::Pong(Liveness { nonce: probe_nonce }),
+    ));
+    assert_eq!(actions, vec![Action::PongMatched { nonce: probe_nonce }]);
+}
+
+// ---------------------------------------------------------------------------
+// seq exhaustion (#100: graceful disconnect with lowered threshold)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn seq_exhaustion_sends_farewell_and_closes() {
+    let now = t0();
+    let cfg = Config {
+        seq_close_threshold: 3,
+        ..cfg()
+    };
+    let (mut m, actions) = Machine::new_client(cfg, now, "stack-a".into(), 0);
+    assert_eq!(sends(&actions)[0].0, 1, "Hello seq 1");
+    m.handle(frame(now, 1, &hello_ack(0)));
+    // Snapshots take seqs 2 and 3 (threshold inclusive).
+    let actions = m.handle(Event::PushSnapshot { routes: vec![] });
+    assert_eq!(sends(&actions)[0].0, 2);
+    let actions = m.handle(Event::PushSnapshot { routes: vec![] });
+    assert_eq!(sends(&actions)[0].0, 3);
+    // The next send would exceed the threshold → farewell + graceful close.
+    let actions = m.handle(Event::PushSnapshot { routes: vec![] });
+    let sent = sends(&actions);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, 4, "the farewell uses the next seq");
+    assert!(matches!(
+        &sent[0].1,
+        Message::Result(ResultMsg { code, in_reply_to: 0, .. })
+            if *code == ErrorCode::SeqExhausted as i32
+    ));
+    assert!(closes(&actions).contains(&CloseReason::SeqExhausted));
+    assert!(m.is_closed());
+    // Nothing further is sent.
+    let actions = m.handle(Event::PushSnapshot { routes: vec![] });
+    assert!(sends(&actions).is_empty());
+}
+
+#[test]
+fn seq_exhausted_farewell_from_the_peer_closes_us() {
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    let farewell = Message::Result(ResultMsg {
+        in_reply_to: 0,
+        code: ErrorCode::SeqExhausted as i32,
+        detail: "sequence space exhausted — reconnect".into(),
+    });
+    let actions = m.handle(frame(now, 1, &farewell));
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, Action::ResultReceived { .. })));
+    assert!(closes(&actions).contains(&CloseReason::SeqExhausted));
+    assert!(m.is_closed());
+}
+
+// ---------------------------------------------------------------------------
+// snapshot identity rule (#100: unknown fields / identity content)
+// ---------------------------------------------------------------------------
+
+fn varint(mut v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+    out
+}
+
+fn ld_field(field: u32, bytes: &[u8]) -> Vec<u8> {
+    let mut out = varint(((field as u64) << 3) | 2);
+    out.extend_from_slice(&varint(bytes.len() as u64));
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn snapshot_payload(routes: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for r in routes {
+        out.extend_from_slice(&ld_field(1, &r));
+    }
+    out
+}
+
+fn server_ready() -> (Machine, Instant) {
+    let now = t0();
+    let mut m = Machine::new_server(cfg(), now);
+    m.handle(frame(now, 1, &hello("stack-a")));
+    m.handle(Event::HelloDecision {
+        seq: 1,
+        decision: HelloDecision::Accept,
+    });
+    (m, now)
+}
+
+#[test]
+fn snapshot_identity_rule() {
+    let (mut m, now) = server_ready();
+
+    let good_identity = proto::Identity {
+        listen_match: "a.example.com".into(),
+        listen_port: 443,
+    }
+    .encode_to_vec();
+    // Unknown field 15 (varint) appended inside the identity.
+    let mut unknown_identity = good_identity.clone();
+    unknown_identity.extend_from_slice(&varint(15 << 3));
+    unknown_identity.push(1);
+    let bad_port_identity = proto::Identity {
+        listen_match: "b.example.com".into(),
+        listen_port: 0,
+    }
+    .encode_to_vec();
+
+    let payload = snapshot_payload(vec![
+        ld_field(1, &good_identity),     // valid route
+        ld_field(1, &unknown_identity),  // unknown identity content
+        ld_field(1, &bad_port_identity), // invalid port
+        Vec::new(),                      // route without identity
+    ]);
+    let actions = m.handle(Event::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    match actions.as_slice() {
+        [Action::SnapshotReceived {
+            routes, malformed, ..
+        }] => {
+            assert_eq!(routes, &vec![key("a.example.com", 443)]);
+            assert_eq!(malformed.len(), 3);
+            assert_eq!(malformed[0].detail, "unknown_identity_content");
+            assert_eq!(malformed[0].code, ErrorCode::IdentityUnsupported);
+            assert_eq!(malformed[0].key, key("a.example.com", 443));
+            assert_eq!(malformed[1].detail, "invalid_port");
+            assert_eq!(malformed[2].detail, "missing_identity");
+        }
+        other => panic!("expected SnapshotReceived, got {other:?}"),
+    }
+}
+
+#[test]
+fn snapshot_malformed_wire_is_a_protocol_error() {
+    let (mut m, now) = server_ready();
+    let actions = m.handle(Event::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload: vec![0xFF],
+    });
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(_)]
+    ));
+}
+
+#[test]
+fn snapshot_ack_without_outstanding_is_a_protocol_error() {
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    m.handle(frame(now, 1, &hello_ack(0)));
+    // No snapshot was sent, but an ack arrives.
+    let ack = Message::SnapshotAck(SnapshotAck {
+        accepted: vec![],
+        rejected: vec![],
+    });
+    let actions = m.handle(frame(now, 2, &ack));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(_)]
+    ));
+}
+
+#[test]
+fn push_snapshot_is_held_until_established() {
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    // Before the HelloAck: held.
+    let actions = m.handle(Event::PushSnapshot {
+        routes: vec![key("a.example.com", 443)],
+    });
+    assert!(sends(&actions).is_empty());
+    // After: sent.
+    m.handle(frame(now, 1, &hello_ack(0)));
+    let actions = m.handle(Event::PushSnapshot {
+        routes: vec![key("a.example.com", 443)],
+    });
+    assert_eq!(sends(&actions).len(), 1);
+}
+
+#[test]
+fn unknown_fields_in_hello_are_ignored() {
+    // Tier-1 additive: a newer client's Hello with an extra field still
+    // works against this binary.
+    let now = t0();
+    let mut m = Machine::new_server(cfg(), now);
+    let mut payload = Hello {
+        capabilities: 0,
+        client_id: "stack-a".into(),
+    }
+    .encode_to_vec();
+    payload.extend_from_slice(&varint(99 << 3)); // unknown field 99, varint
+    payload.push(1);
+    let actions = m.handle(Event::Frame {
+        now,
+        msg_type: msg_type::HELLO,
+        seq: 1,
+        payload,
+    });
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::HelloReceived { client_id, .. } if client_id == "stack-a"
+    )));
+}

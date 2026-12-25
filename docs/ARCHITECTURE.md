@@ -12,13 +12,14 @@
 
 **jumar client (agent)** — runs once per Docker stack (or per host):
 - Dials out to the server's sni-mode listener (no inbound ports required)
-- Authenticates with its bearer token and declares the routes it serves from one unified `[[routes]]` list (#66) — `edge` (the route key: `host:port` or `:port`) + `backend`; the route → local backend mapping stays in the client's own config
+- Authenticates with its bearer token (HTTP Upgrade) and declares the routes it serves from one unified `[[routes]]` list (#66) — `edge` (the route key: `host:port` or `:port`) + `backend` — via `Hello` + `RouteSnapshot` messages on the v4 control stream; the route → local backend mapping stays in the client's own config
+- Pushes route changes as desired-state snapshots on the live connection (no reconnect); identity changes tear the connection down first and redial (#91)
 - Forwards tunneled streams to local containers, optionally prepending a PROXY protocol header with the real visitor IP (#52/#63)
 
 ## Request flow
 
-1. Client connects to the server's sni-mode listener with TLS (SNI = the control hostname) and performs the control handshake (Upgrade + Bearer + `X-Jumar-Route` headers)
-2. Client registers the route keys it serves (e.g. `toolb.example.com:443`); the mapping to its local backend (`127.0.0.1:3000`) stays on the client
+1. Client connects to the server's sni-mode listener with TLS (SNI = the control hostname) and performs the control handshake (Upgrade + Bearer + version offer only, #91 amendment §2)
+2. Client opens the control stream (its one client-opened yamux stream), sends `Hello` (client_id), then pushes its desired route set as a `RouteSnapshot` (e.g. `toolb.example.com:443`); the mapping to its local backend (`127.0.0.1:3000`) stays on the client
 3. Incoming connection to an sni listener → server terminates TLS and routes by the SNI name only (passthrough listeners route by port); the edge reads no visitor HTTP (#83)
 4. Server looks up the (port, hostname) key in the routing table and forwards the connection over the client's yamux connection
 5. Client resolves the same key in its own route list and forwards to the local backend
@@ -58,12 +59,18 @@ optional `[limits]` section of the server config (defaults in
   The client similarly bounds its backend
   connect (`backend_connect_timeout_secs`, default 10 s).
 - **Authenticated growth bounds** (#70): client labels are capped at 128
-  bytes, each connection's owner is stored once and shared by its routes
-  via `Arc`, and three config knobs cap routes per handshake
-  (`max_routes_per_handshake`, default 64), live owners per principal
-  (`max_owners_per_principal`, default 256) and live control connections
-  globally (`max_control_connections`, default 1024) — beyond a cap the
-  handshake gets `429` (or per-route `too_many_routes`).
+  bytes (checked at `Hello` → `LABEL_INVALID`), each connection's owner
+  is stored once and shared by its routes via `Arc`, and three config
+  knobs cap routes per snapshot (`max_routes_per_snapshot`, default 64 →
+  per-route `ROUTE_LIMIT`), live owners per principal
+  (`max_owners_per_principal`, default 256 → `OWNER_CAP_EXCEEDED` at
+  Hello) and live control connections globally
+  (`max_control_connections`, default 1024 → 429 at the handshake).
+- **Control-channel liveness** (#91): `liveness_timeout_secs` (default
+  15 s) — ping interval is timeout/3, no Pong within the timeout
+  declares the peer dead; it is also the arbitration deadline and the
+  HelloAck wait hint. Worst-case visitor outage on a silently-dead path
+  is ≈ 2× the timeout (a clean TCP death purges instantly).
 
 Deliberate limitation: **request-level** rate limiting is not possible at
 the edge — the server pipes raw bytes and routes per connection, never per

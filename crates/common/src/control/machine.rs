@@ -1,0 +1,800 @@
+//! The sans-I/O wire v4 control-channel state machine (#91/#100).
+//!
+//! `handle(Event) -> Vec<Action>` — pure and deterministic: the machine
+//! never reads a clock (all times arrive with events) and never does I/O.
+//! The tokio/yamux adapters in the server and client crates are thin:
+//! read frames → events, drain actions → write/close/apply.
+//!
+//! One machine per control connection, role-parameterized ([`Role`]).
+//! Domain decisions that need server state (grants, caps, arbitration) are
+//! emitted as actions ([`Action::HelloReceived`], [`Action::SnapshotReceived`])
+//! and fed back as events ([`Event::HelloDecision`],
+//! [`Event::SnapshotDecision`]) — the machine owns protocol mechanics only:
+//! framing-level seq enforcement, message ordering, ping/pong liveness,
+//! seq exhaustion, and the hello/snapshot choreography.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use prost::Message as _;
+
+use crate::{is_valid_client_label, RouteKey};
+
+use super::frame;
+use super::proto::{
+    self, ErrorCode, Hello, HelloAck, Liveness, Message, Rejected, ResultMsg, Route, RouteSnapshot,
+    SnapshotAck,
+};
+
+/// Injected constants (#100): tests lower these and drive a manual clock
+/// (all times arrive with events — the machine never calls `Instant::now`).
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// No Pong within this timeout → peer dead. Ping interval = timeout/3.
+    /// Also the arbitration deadline and the HelloAck wait hint.
+    pub liveness_timeout: Duration,
+    /// Max frame payload accepted (oversize → protocol-error close).
+    pub max_frame_payload: u32,
+    /// When the next seq would exceed this, the sender says farewell with
+    /// Result{SEQ_EXHAUSTED} (using that next seq) and closes gracefully.
+    /// Default 2^32 − 8; tests lower it to ~100.
+    pub seq_close_threshold: u32,
+    /// Client cap on the arbitration wait: min(hint, max_wait_secs).
+    pub max_wait_secs: u32,
+    /// Capability bits this side honors (Hello/HelloAck intersection).
+    /// No bits are defined yet (SERVER_EVENTS is #98).
+    pub local_capabilities: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            liveness_timeout: Duration::from_secs(15),
+            max_frame_payload: frame::MAX_FRAME_PAYLOAD,
+            seq_close_threshold: u32::MAX - 7, // 2^32 − 8
+            max_wait_secs: 30,
+            local_capabilities: 0,
+        }
+    }
+}
+
+impl Config {
+    pub fn ping_interval(&self) -> Duration {
+        self.liveness_timeout / 3
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Client,
+    Server,
+}
+
+/// The server adapter's decision for a received Hello.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HelloDecision {
+    /// Registered: answer HelloAck{wait_hint_secs: 0}.
+    Accept,
+    /// Duplicate owner key, arbitration running: answer HelloAck with the
+    /// hint; the connection is deferred (unregistered) until resolved.
+    Wait { hint_secs: u32 },
+    /// Answer Result{code} correlated to the Hello's seq, then close.
+    Reject { code: ErrorCode, detail: String },
+}
+
+/// How an arbitration resolved for this (deferred) connection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ArbitrationOutcome {
+    /// Incumbent lost: final HelloAck{wait_hint_secs: 0}, snapshot may flow.
+    Accept,
+    /// Incumbent proved live: Result{SUPERSEDED}, then close.
+    Superseded,
+}
+
+/// One rejected route inside a SnapshotAck.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RejectedRoute {
+    pub key: RouteKey,
+    pub code: ErrorCode,
+    /// Precise reason ("not_authorized", "no_listener", …).
+    pub detail: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// One complete frame arrived (header already validated by the adapter
+    /// against `Config::max_frame_payload`). `now` is the adapter's clock.
+    Frame {
+        now: Instant,
+        msg_type: u8,
+        seq: u32,
+        payload: Vec<u8>,
+    },
+    /// Adapter timer tick — drives the ping schedule, the liveness deadline
+    /// and the client's arbitration wait cap.
+    Tick { now: Instant },
+    /// Client adapter: local desired state changed → push a snapshot.
+    /// Ignored until the connection is Established (held while deferred).
+    PushSnapshot { routes: Vec<RouteKey> },
+    /// Server adapter: decision for a received Hello.
+    HelloDecision { seq: u32, decision: HelloDecision },
+    /// Server adapter: validated + applied snapshot result.
+    SnapshotDecision {
+        seq: u32,
+        accepted: Vec<RouteKey>,
+        rejected: Vec<RejectedRoute>,
+    },
+    /// Server adapter: arbitration resolved for this deferred connection.
+    ArbitrationResolved { outcome: ArbitrationOutcome },
+    /// Server adapter: arbitration asks this connection to prove liveness
+    /// with this exact nonce (top bit set by the arbitrator).
+    Probe { nonce: u64, now: Instant },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    /// Write this message as one frame with the given seq.
+    Send { seq: u32, msg: Message },
+    /// Tear the connection down; the adapter logs the reason.
+    Close(CloseReason),
+    /// Server: Hello arrived — the adapter must decide (feeds
+    /// Event::HelloDecision).
+    HelloReceived {
+        seq: u32,
+        client_id: String,
+        capabilities: u64,
+    },
+    /// Server: RouteSnapshot arrived — the adapter must validate + apply
+    /// (feeds Event::SnapshotDecision). `malformed` carries identity-level
+    /// rejections already determined here (unknown content, bad port).
+    SnapshotReceived {
+        seq: u32,
+        routes: Vec<RouteKey>,
+        malformed: Vec<RejectedRoute>,
+    },
+    /// Client: registered — the first snapshot may be sent now.
+    ReadyForSnapshot,
+    /// Client: SnapshotAck arrived for the oldest outstanding snapshot
+    /// (FIFO correlation — the channel is ordered).
+    SnapshotApplied {
+        accepted: Vec<RouteKey>,
+        rejected: Vec<RejectedRoute>,
+    },
+    /// A Result arrived (either role). `code` is the raw wire value.
+    ResultReceived {
+        code: i32,
+        detail: String,
+        in_reply_to: u32,
+    },
+    /// A Pong matched an outstanding ping — liveness proof (the server
+    /// adapter routes it to the arbitrator).
+    PongMatched { nonce: u64 },
+    /// Liveness deadline missed — the adapter tears down (server: purge;
+    /// client: reconnect).
+    PeerDead,
+    /// Client: arbitration wait cap expired without a final answer.
+    WaitExpired,
+    /// Unknown message type skipped via its length prefix (counted/logged
+    /// by the adapter).
+    UnknownTypeSkipped { msg_type: u8, seq: u32, len: usize },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CloseReason {
+    ProtocolError(String),
+    /// Our own seq exhaustion farewell was sent.
+    SeqExhausted,
+    /// A Result with this code was sent; close after it.
+    Rejected {
+        code: ErrorCode,
+        detail: String,
+    },
+    PeerDead,
+    WaitExpired,
+    Superseded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    // client role
+    AwaitHelloAck,
+    AwaitFinalAck,
+    // server role
+    AwaitHello,
+    /// Hello received, HelloReceived emitted — waiting for the adapter's
+    /// HelloDecision. A repeated Hello here is a protocol error.
+    AwaitHelloDecision,
+    AwaitSnapshot,
+    Deferred,
+    // both roles
+    Established,
+    Closed,
+}
+
+pub struct Machine {
+    role: Role,
+    cfg: Config,
+    state: State,
+    /// Next seq to assign (senders start at 1).
+    seq_send: u32,
+    /// Next seq expected from the peer (strict +1 per frame).
+    seq_recv: u32,
+    outstanding_pings: VecDeque<(u64, Instant)>,
+    next_ping_at: Instant,
+    nonce_counter: u64,
+    wait_deadline: Option<Instant>,
+    /// Client: seqs of snapshots awaiting their SnapshotAck (FIFO).
+    outstanding_snapshots: VecDeque<u32>,
+    /// Server: the deferred connection's Hello seq (for the final Result).
+    deferred_hello_seq: u32,
+    /// Server: the client's capabilities from Hello (for the intersection).
+    peer_capabilities: u64,
+}
+
+impl Machine {
+    /// Client machine. Construction emits the Hello send action (seq 1).
+    pub fn new_client(
+        cfg: Config,
+        now: Instant,
+        client_id: String,
+        capabilities: u64,
+    ) -> (Self, Vec<Action>) {
+        let mut m = Self::new(Role::Client, cfg, now);
+        let mut actions = Vec::new();
+        m.send(
+            Message::Hello(Hello {
+                capabilities,
+                client_id,
+            }),
+            &mut actions,
+        );
+        (m, actions)
+    }
+
+    /// Server machine: waits for the client's Hello.
+    pub fn new_server(cfg: Config, now: Instant) -> Self {
+        Self::new(Role::Server, cfg, now)
+    }
+
+    fn new(role: Role, cfg: Config, now: Instant) -> Self {
+        let ping_interval = cfg.ping_interval();
+        Self {
+            state: match role {
+                Role::Client => State::AwaitHelloAck,
+                Role::Server => State::AwaitHello,
+            },
+            role,
+            cfg,
+            seq_send: 1,
+            seq_recv: 1,
+            outstanding_pings: VecDeque::new(),
+            next_ping_at: now + ping_interval,
+            nonce_counter: 0,
+            wait_deadline: None,
+            outstanding_snapshots: VecDeque::new(),
+            deferred_hello_seq: 0,
+            peer_capabilities: 0,
+        }
+    }
+
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.state == State::Closed
+    }
+
+    pub fn handle(&mut self, event: Event) -> Vec<Action> {
+        let mut actions = Vec::new();
+        match event {
+            Event::Frame {
+                now,
+                msg_type,
+                seq,
+                payload,
+            } => self.on_frame(now, msg_type, seq, &payload, &mut actions),
+            Event::Tick { now } => self.on_tick(now, &mut actions),
+            Event::PushSnapshot { routes } => self.on_push_snapshot(routes, &mut actions),
+            Event::HelloDecision { seq, decision } => {
+                self.on_hello_decision(seq, decision, &mut actions)
+            }
+            Event::SnapshotDecision {
+                seq,
+                accepted,
+                rejected,
+            } => self.on_snapshot_decision(seq, accepted, rejected, &mut actions),
+            Event::ArbitrationResolved { outcome } => {
+                self.on_arbitration_resolved(outcome, &mut actions)
+            }
+            Event::Probe { nonce, now } => self.on_probe(nonce, now, &mut actions),
+        }
+        actions
+    }
+
+    // ------------------------------------------------------------------
+    // sending
+    // ------------------------------------------------------------------
+
+    /// Enqueue a message send, assigning the next seq. When the next seq
+    /// would exceed the threshold, send the SEQ_EXHAUSTED farewell instead
+    /// (with that next seq) and close gracefully (#91 §5).
+    fn send(&mut self, msg: Message, actions: &mut Vec<Action>) {
+        if self.state == State::Closed {
+            return;
+        }
+        if self.seq_send > self.cfg.seq_close_threshold {
+            let seq = self.seq_send;
+            self.seq_send = self.seq_send.wrapping_add(1);
+            actions.push(Action::Send {
+                seq,
+                msg: Message::Result(ResultMsg {
+                    in_reply_to: 0,
+                    code: ErrorCode::SeqExhausted as i32,
+                    detail: "sequence space exhausted — reconnect".into(),
+                }),
+            });
+            actions.push(Action::Close(CloseReason::SeqExhausted));
+            self.state = State::Closed;
+            return;
+        }
+        let seq = self.seq_send;
+        self.seq_send += 1;
+        actions.push(Action::Send { seq, msg });
+    }
+
+    fn send_result(
+        &mut self,
+        code: ErrorCode,
+        detail: String,
+        in_reply_to: u32,
+        actions: &mut Vec<Action>,
+    ) {
+        self.send(
+            Message::Result(ResultMsg {
+                in_reply_to,
+                code: code as i32,
+                detail,
+            }),
+            actions,
+        );
+    }
+
+    fn protocol_error(&mut self, actions: &mut Vec<Action>, msg: String) {
+        actions.push(Action::Close(CloseReason::ProtocolError(msg)));
+        self.state = State::Closed;
+    }
+
+    fn fresh_nonce(&mut self) -> u64 {
+        self.nonce_counter += 1;
+        self.nonce_counter
+    }
+
+    fn capabilities_intersection(&self) -> u64 {
+        self.peer_capabilities & self.cfg.local_capabilities
+    }
+
+    // ------------------------------------------------------------------
+    // receiving
+    // ------------------------------------------------------------------
+
+    fn on_frame(
+        &mut self,
+        now: Instant,
+        msg_type: u8,
+        seq: u32,
+        payload: &[u8],
+        actions: &mut Vec<Action>,
+    ) {
+        if self.state == State::Closed {
+            return;
+        }
+        // Strict +1 per frame (known or unknown type). A gap, a replay, or
+        // a wrap without prior SEQ_EXHAUSTED notice → protocol-error close.
+        if seq != self.seq_recv {
+            self.protocol_error(
+                actions,
+                format!("seq mismatch: expected {}, got {seq}", self.seq_recv),
+            );
+            return;
+        }
+        self.seq_recv = self.seq_recv.wrapping_add(1);
+
+        let msg = match proto::decode_message(msg_type, payload) {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                actions.push(Action::UnknownTypeSkipped {
+                    msg_type,
+                    seq,
+                    len: payload.len(),
+                });
+                return;
+            }
+            Err(_) => {
+                self.protocol_error(actions, format!("malformed message type {msg_type:#04x}"));
+                return;
+            }
+        };
+
+        // Ping/Pong/Result are handled in every state, both roles.
+        match &msg {
+            Message::Ping(l) => {
+                // Pong carries the same nonce; Pong is never answered.
+                self.send(Message::Pong(l.clone()), actions);
+                return;
+            }
+            Message::Pong(l) => {
+                if let Some(pos) = self
+                    .outstanding_pings
+                    .iter()
+                    .position(|(n, _)| *n == l.nonce)
+                {
+                    self.outstanding_pings.remove(pos);
+                    actions.push(Action::PongMatched { nonce: l.nonce });
+                }
+                // Unmatched/late Pong: ignored, never answered.
+                return;
+            }
+            Message::Result(r) => {
+                self.on_result(r, actions);
+                return;
+            }
+            _ => {}
+        }
+
+        match (self.role, self.state, &msg) {
+            // ── client role ────────────────────────────────────────────
+            (Role::Client, State::AwaitHelloAck, Message::HelloAck(ack)) => {
+                if ack.wait_hint_secs == 0 {
+                    self.state = State::Established;
+                    actions.push(Action::ReadyForSnapshot);
+                } else {
+                    self.state = State::AwaitFinalAck;
+                    let cap_secs = self.cfg.max_wait_secs.min(ack.wait_hint_secs);
+                    self.wait_deadline = Some(now + Duration::from_secs(cap_secs as u64));
+                }
+            }
+            (Role::Client, State::AwaitFinalAck, Message::HelloAck(ack)) => {
+                if ack.wait_hint_secs == 0 {
+                    self.state = State::Established;
+                    self.wait_deadline = None;
+                    actions.push(Action::ReadyForSnapshot);
+                } else {
+                    self.protocol_error(actions, "repeated wait-HelloAck".into());
+                }
+            }
+            (Role::Client, State::Established, Message::SnapshotAck(ack)) => {
+                if self.outstanding_snapshots.pop_front().is_none() {
+                    self.protocol_error(actions, "SnapshotAck without outstanding snapshot".into());
+                    return;
+                }
+                actions.push(Action::SnapshotApplied {
+                    accepted: ack.accepted.iter().filter_map(route_key).collect(),
+                    rejected: ack.rejected.iter().map(rejected_route).collect(),
+                });
+            }
+            // ── server role ────────────────────────────────────────────
+            (Role::Server, State::AwaitHello, Message::Hello(h)) => {
+                if !is_valid_client_label(&h.client_id) {
+                    let detail = "invalid client_id".to_string();
+                    self.send_result(ErrorCode::LabelInvalid, detail.clone(), seq, actions);
+                    actions.push(Action::Close(CloseReason::Rejected {
+                        code: ErrorCode::LabelInvalid,
+                        detail,
+                    }));
+                    self.state = State::Closed;
+                    return;
+                }
+                self.peer_capabilities = h.capabilities;
+                self.state = State::AwaitHelloDecision;
+                actions.push(Action::HelloReceived {
+                    seq,
+                    client_id: h.client_id.clone(),
+                    capabilities: h.capabilities,
+                });
+            }
+            (Role::Server, State::AwaitSnapshot, Message::RouteSnapshot(_))
+            | (Role::Server, State::Established, Message::RouteSnapshot(_)) => {
+                match self.parse_snapshot(payload) {
+                    Ok((routes, malformed)) => actions.push(Action::SnapshotReceived {
+                        seq,
+                        routes,
+                        malformed,
+                    }),
+                    Err(detail) => self.protocol_error(actions, detail),
+                }
+            }
+            // Everything else violates the choreography → protocol error.
+            _ => self.protocol_error(
+                actions,
+                format!(
+                    "unexpected message type {msg_type:#04x} in state {:?}",
+                    self.state
+                ),
+            ),
+        }
+    }
+
+    fn on_result(&mut self, r: &ResultMsg, actions: &mut Vec<Action>) {
+        let code = ErrorCode::from_raw(r.code);
+        actions.push(Action::ResultReceived {
+            code: r.code,
+            detail: r.detail.clone(),
+            in_reply_to: r.in_reply_to,
+        });
+        let terminal = match (self.role, self.state, code) {
+            // The peer's seq-exhaustion farewell: log and reconnect.
+            (_, _, Some(ErrorCode::SeqExhausted)) => Some(CloseReason::SeqExhausted),
+            // A rejected Hello is terminal for the client.
+            (Role::Client, State::AwaitHelloAck | State::AwaitFinalAck, Some(c)) => {
+                Some(CloseReason::Rejected {
+                    code: c,
+                    detail: r.detail.clone(),
+                })
+            }
+            (Role::Client, State::Established, Some(ErrorCode::Superseded)) => {
+                Some(CloseReason::Superseded)
+            }
+            _ => None,
+        };
+        if let Some(reason) = terminal {
+            actions.push(Action::Close(reason));
+            self.state = State::Closed;
+        }
+    }
+
+    /// Parse a RouteSnapshot payload into route keys + identity-level
+    /// rejections. Unknown content inside an Identity is detected on the RAW
+    /// bytes (prost discards unknown fields) and rejects just that route
+    /// with IDENTITY_UNSUPPORTED (#91 §6 identity rule). Err = malformed
+    /// wire format → protocol-error close.
+    fn parse_snapshot(
+        &self,
+        payload: &[u8],
+    ) -> Result<(Vec<RouteKey>, Vec<RejectedRoute>), String> {
+        if !frame::wire_clean(payload) {
+            return Err("malformed RouteSnapshot wire format".into());
+        }
+        let mut routes = Vec::new();
+        let mut malformed = Vec::new();
+        // RouteSnapshot.routes is field 1 (repeated Route); Route.identity
+        // is field 1.
+        for raw_route in frame::length_delimited_fields(payload, 1) {
+            let echo_key = |identity: Option<&proto::Identity>| RouteKey {
+                port: identity.map(|i| i.listen_port as u16).unwrap_or(0),
+                hostname: identity.and_then(|i| {
+                    if i.listen_match.is_empty() {
+                        None
+                    } else {
+                        Some(i.listen_match.clone())
+                    }
+                }),
+            };
+            let identity_raw = frame::length_delimited_fields(raw_route, 1);
+            let decoded = proto::Route::decode(raw_route);
+            let identity = decoded.as_ref().ok().and_then(|r| r.identity.as_ref());
+            let key = echo_key(identity);
+            let reject = |detail: &str, malformed: &mut Vec<RejectedRoute>| {
+                malformed.push(RejectedRoute {
+                    key,
+                    code: ErrorCode::IdentityUnsupported,
+                    detail: detail.to_string(),
+                });
+            };
+            let Ok(route) = decoded else {
+                reject("malformed_route", &mut malformed);
+                continue;
+            };
+            let Some(identity) = route.identity else {
+                reject("missing_identity", &mut malformed);
+                continue;
+            };
+            // Unknown-content check on the raw identity bytes.
+            if let Some(raw) = identity_raw.first() {
+                match frame::has_unknown_content::<proto::Identity>(raw) {
+                    Ok(true) => {
+                        reject("unknown_identity_content", &mut malformed);
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        reject("malformed_identity", &mut malformed);
+                        continue;
+                    }
+                }
+            }
+            match identity.to_key() {
+                Ok(k) => routes.push(k),
+                Err(detail) => reject(detail, &mut malformed),
+            }
+        }
+        Ok((routes, malformed))
+    }
+
+    // ------------------------------------------------------------------
+    // timers
+    // ------------------------------------------------------------------
+
+    fn on_tick(&mut self, now: Instant, actions: &mut Vec<Action>) {
+        if self.state == State::Closed {
+            return;
+        }
+        // Ping schedule: interval = liveness_timeout/3, both directions.
+        if now >= self.next_ping_at {
+            self.next_ping_at = now + self.cfg.ping_interval();
+            let nonce = self.fresh_nonce();
+            self.outstanding_pings.push_back((nonce, now));
+            self.send(Message::Ping(Liveness { nonce }), actions);
+            if self.state == State::Closed {
+                return; // the seq-exhaustion farewell closed us
+            }
+        }
+        // Liveness: the oldest unanswered ping older than the timeout → dead.
+        if let Some((_, sent)) = self.outstanding_pings.front() {
+            if now.saturating_duration_since(*sent) > self.cfg.liveness_timeout {
+                actions.push(Action::PeerDead);
+                actions.push(Action::Close(CloseReason::PeerDead));
+                self.state = State::Closed;
+                return;
+            }
+        }
+        // Client arbitration wait cap: min(hint, max_wait_secs).
+        if self.state == State::AwaitFinalAck {
+            if let Some(d) = self.wait_deadline {
+                if now >= d {
+                    actions.push(Action::WaitExpired);
+                    actions.push(Action::Close(CloseReason::WaitExpired));
+                    self.state = State::Closed;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // adapter-driven events
+    // ------------------------------------------------------------------
+
+    fn on_push_snapshot(&mut self, routes: Vec<RouteKey>, actions: &mut Vec<Action>) {
+        // Held until registered (deferred contenders keep their snapshot).
+        if self.role != Role::Client || self.state != State::Established {
+            return;
+        }
+        let seq = self.seq_send;
+        let snapshot = RouteSnapshot {
+            routes: routes.iter().map(Route::from_key).collect(),
+        };
+        self.send(Message::RouteSnapshot(snapshot), actions);
+        if self.state != State::Closed {
+            self.outstanding_snapshots.push_back(seq);
+        }
+    }
+
+    fn on_hello_decision(&mut self, seq: u32, decision: HelloDecision, actions: &mut Vec<Action>) {
+        if self.role != Role::Server || self.state != State::AwaitHelloDecision {
+            return;
+        }
+        match decision {
+            HelloDecision::Accept => {
+                self.send(
+                    Message::HelloAck(HelloAck {
+                        capabilities: self.capabilities_intersection(),
+                        wait_hint_secs: 0,
+                    }),
+                    actions,
+                );
+                if self.state != State::Closed {
+                    self.state = State::AwaitSnapshot;
+                }
+            }
+            HelloDecision::Wait { hint_secs } => {
+                self.send(
+                    Message::HelloAck(HelloAck {
+                        capabilities: self.capabilities_intersection(),
+                        wait_hint_secs: hint_secs,
+                    }),
+                    actions,
+                );
+                if self.state != State::Closed {
+                    self.state = State::Deferred;
+                    self.deferred_hello_seq = seq;
+                }
+            }
+            HelloDecision::Reject { code, detail } => {
+                self.send_result(code, detail.clone(), seq, actions);
+                actions.push(Action::Close(CloseReason::Rejected { code, detail }));
+                self.state = State::Closed;
+            }
+        }
+    }
+
+    fn on_snapshot_decision(
+        &mut self,
+        _seq: u32,
+        accepted: Vec<RouteKey>,
+        rejected: Vec<RejectedRoute>,
+        actions: &mut Vec<Action>,
+    ) {
+        if self.role != Role::Server {
+            return;
+        }
+        if self.state != State::AwaitSnapshot && self.state != State::Established {
+            return;
+        }
+        let first = self.state == State::AwaitSnapshot;
+        let ack = SnapshotAck {
+            accepted: accepted.iter().map(Route::from_key).collect(),
+            rejected: rejected
+                .iter()
+                .map(|r| Rejected {
+                    identity: Some(Route::from_key(&r.key)),
+                    code: r.code as i32,
+                    detail: r.detail.clone(),
+                })
+                .collect(),
+        };
+        self.send(Message::SnapshotAck(ack), actions);
+        if first && self.state != State::Closed {
+            self.state = State::Established;
+        }
+    }
+
+    fn on_arbitration_resolved(&mut self, outcome: ArbitrationOutcome, actions: &mut Vec<Action>) {
+        if self.role != Role::Server || self.state != State::Deferred {
+            return;
+        }
+        match outcome {
+            ArbitrationOutcome::Accept => {
+                self.send(
+                    Message::HelloAck(HelloAck {
+                        capabilities: self.capabilities_intersection(),
+                        wait_hint_secs: 0,
+                    }),
+                    actions,
+                );
+                if self.state != State::Closed {
+                    self.state = State::AwaitSnapshot;
+                }
+            }
+            ArbitrationOutcome::Superseded => {
+                let detail = "a live connection holds this owner key".to_string();
+                self.send_result(
+                    ErrorCode::Superseded,
+                    detail.clone(),
+                    self.deferred_hello_seq,
+                    actions,
+                );
+                actions.push(Action::Close(CloseReason::Superseded));
+                self.state = State::Closed;
+            }
+        }
+    }
+
+    fn on_probe(&mut self, nonce: u64, now: Instant, actions: &mut Vec<Action>) {
+        if self.state == State::Closed {
+            return;
+        }
+        self.outstanding_pings.push_back((nonce, now));
+        self.send(Message::Ping(Liveness { nonce }), actions);
+    }
+}
+
+/// Extract a RouteKey from a received Route (client-side ack processing).
+/// Routes that cannot name a key are dropped here — the server echoes back
+/// only what it accepted, so this is defensive.
+fn route_key(route: &Route) -> Option<RouteKey> {
+    route.identity.as_ref()?.to_key().ok()
+}
+
+fn rejected_route(r: &Rejected) -> RejectedRoute {
+    RejectedRoute {
+        key: r.identity.as_ref().and_then(route_key).unwrap_or(RouteKey {
+            port: 0,
+            hostname: None,
+        }),
+        code: ErrorCode::from_raw(r.code).unwrap_or(ErrorCode::Ok),
+        detail: r.detail.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests;

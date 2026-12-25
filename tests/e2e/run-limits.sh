@@ -14,13 +14,36 @@ FAIL=0
 ok()   { PASS=$((PASS+1)); echo "PASS: $1"; }
 bad()  { FAIL=$((FAIL+1)); echo "FAIL: $1"; }
 
-# handshake <port> <servername> <token> <client-label> [extra-headers]
+# handshake <port> <servername> <token> [extra-headers]
 # Prints the first HTTP status line of the control handshake response.
+# v4 (#91): the handshake carries auth + version negotiation only — no
+# client label or route headers anymore. A VALID handshake answers 101 and
+# the server then holds the connection open waiting for a Hello on the
+# control stream; `openssl -quiet` implies -ign_eof, so a piped probe would
+# linger until the timeout — and the wait let the token bucket refill
+# between probes, masking the rate limit in section F. The probe therefore
+# closes the connection itself as soon as the status line arrived (poll +
+# kill, bounded at 5s like the old timeout).
 handshake() {
-    printf 'GET / HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nX-Jumar-Client: %s\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n%b\r\n' \
-        "$2" "$3" "$4" "${5:-}" \
-    | timeout 5 openssl s_client -connect "127.0.0.1:$1" -servername "$2" -CAfile "$CA" -quiet 2>/dev/null \
-    | grep -a -E '^HTTP' | head -1 | tr -d '\r'
+    req=$(mktemp /tmp/jumar-req.XXXXXX)
+    out=$(mktemp /tmp/jumar-hs.XXXXXX)
+    printf 'GET / HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v4\r\n%b\r\n' \
+        "$2" "$3" "${4:-}" > "$req"
+    openssl s_client -connect "127.0.0.1:$1" -servername "$2" -CAfile "$CA" -quiet \
+        < "$req" > "$out" 2>/dev/null &
+    pid=$!
+    i=0; line=
+    while [ $i -lt 50 ]; do
+        line=$(grep -a -E '^HTTP' "$out" 2>/dev/null | head -1 | tr -d '\r')
+        [ -n "$line" ] && break
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+        i=$((i+1))
+    done
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    rm -f "$req" "$out"
+    printf '%s\n' "$line"
 }
 
 sh gen-certs.sh
@@ -94,7 +117,7 @@ for s in socks:
 EOF
 holder=$!
 sleep 2
-sixth=$(handshake $LIM edge-limits.jumar.test wrong-token curl-6th)
+sixth=$(handshake $LIM edge-limits.jumar.test wrong-token)
 wait $holder 2>/dev/null
 case "$sixth" in
     "") ok "6th concurrent connection from one IP dropped";;
@@ -119,33 +142,35 @@ rm -f /tmp/jumar-lim-*.out /tmp/jumar-lim-*.code
 
 # E. Auth-failure throttling (threshold 2 / 300s): bad tokens get 401, 401,
 # then 429; a valid token is still processed normally (101).
-e1=$(handshake $LIM edge-limits.jumar.test wrong-token curl-lim1)
-e2=$(handshake $LIM edge-limits.jumar.test wrong-token curl-lim2)
-e3=$(handshake $LIM edge-limits.jumar.test wrong-token curl-lim3)
+e1=$(handshake $LIM edge-limits.jumar.test wrong-token)
+e2=$(handshake $LIM edge-limits.jumar.test wrong-token)
+e3=$(handshake $LIM edge-limits.jumar.test wrong-token)
 case "$e1" in *401*) ok "bad token 1 -> 401";; *) bad "bad token 1: $e1";; esac
 case "$e2" in *401*) ok "bad token 2 -> 401";; *) bad "bad token 2: $e2";; esac
 case "$e3" in *429*) ok "bad token 3 over threshold -> 429";; *) bad "bad token 3: $e3";; esac
-e4=$(handshake $LIM edge-limits.jumar.test e2e-secret-a-0123456789abcdef0123456789 curl-lim-good 'X-Jumar-Route: limittest.apps.jumar.test:8443\r\n')
+e4=$(handshake $LIM edge-limits.jumar.test e2e-secret-a-0123456789abcdef0123456789)
 case "$e4" in *101*) ok "valid token unaffected by failure throttle (101)";; *) bad "valid token after failures: $e4";; esac
 
 echo "== assertions: server-ratelimit =="
 
 # F. Control handshake rate limit (6/min, burst 5): 8 rapid valid-token
-# handshakes without routes -> some 400 (allowed), some 429 (throttled).
-f400=0; f429=0; fother=0
+# handshakes -> some 101 (allowed), some 429 (throttled). (v4: a handshake
+# without routes is a valid 101 — registration happens on the control
+# stream, #91.)
+f101=0; f429=0; fother=0
 i=0
 while [ $i -lt 8 ]; do
-    code=$(handshake $RAT edge-ratelimit.jumar.test e2e-secret-a-0123456789abcdef0123456789 "curl-rate-$i")
+    code=$(handshake $RAT edge-ratelimit.jumar.test e2e-secret-a-0123456789abcdef0123456789)
     case "$code" in
-        *400*) f400=$((f400+1));;
+        *101*) f101=$((f101+1));;
         *429*) f429=$((f429+1));;
         *) fother=$((fother+1));;
     esac
     i=$((i+1))
 done
-[ "$f429" -ge 1 ] && [ "$f400" -ge 1 ] && [ "$fother" -eq 0 ] \
-    && ok "control handshake rate limit: $f400 allowed (400), $f429 throttled (429)" \
-    || bad "control rate limit: 400=$f400 429=$f429 other=$fother"
+[ "$f429" -ge 1 ] && [ "$f101" -ge 1 ] && [ "$fother" -eq 0 ] \
+    && ok "control handshake rate limit: $f101 allowed (101), $f429 throttled (429)" \
+    || bad "control rate limit: 101=$f101 429=$f429 other=$fother"
 
 # G. Connection rate limit (2/s, burst 20): 60 rapid sequential requests.
 # #83: unknown hosts no longer get a 404 body (SNI routing, strict refusal)
@@ -163,21 +188,26 @@ gserved=$((60 - gdrop))
     && ok "connection rate limit: $gserved served, $gdrop dropped at accept" \
     || bad "connection rate limit: served=$gserved dropped=$gdrop"
 
-# H. Soft-drain on re-registration (#6): an in-flight request on the old
-# connection must finish undisturbed when the same label re-registers.
-# Without the drain the evicted connection is killed instantly and the
-# in-flight request dies mid-response.
+# H. v4 invariant (#91): a bare upgrade WITHOUT a Hello on the control
+# stream registers nothing — no eviction, no arbitration. An in-flight
+# request on the live client connection must finish undisturbed and the
+# route must keep working afterwards. (Soft-drain was deleted with v4:
+# there is no handshake-time registration to evict anymore.)
 rm -f /tmp/jumar-drain.out
 curl -s --max-time 20 --cacert "$CA" --resolve "slow.apps.jumar.test:$LIM:127.0.0.1" \
     -o /tmp/jumar-drain.out "https://slow.apps.jumar.test:$LIM/" &
 drain_pid=$!
-sleep 2 # let the request open its stream on the old connection
-h1=$(handshake $LIM edge-limits.jumar.test e2e-secret-a-0123456789abcdef0123456789 stack-limits 'X-Jumar-Route: slow.apps.jumar.test:8443\r\n')
-case "$h1" in *101*) ok "same-label re-registration accepted (101)";; *) bad "re-registration: $h1";; esac
+sleep 2 # let the request open its stream on the live connection
+h1=$(handshake $LIM edge-limits.jumar.test e2e-secret-a-0123456789abcdef0123456789)
+case "$h1" in *101*) ok "bare upgrade without Hello accepted at handshake layer (101)";; *) bad "bare upgrade: $h1";; esac
 wait $drain_pid
 [ "$(cat /tmp/jumar-drain.out 2>/dev/null)" = "slow ok" ] \
-    && ok "soft-drain: in-flight request on the evicted connection finished undisturbed" \
-    || bad "soft-drain: in-flight request disturbed: '$(cat /tmp/jumar-drain.out 2>/dev/null)'"
+    && ok "in-flight request undisturbed by a Hello-less upgrade (#91)" \
+    || bad "in-flight request disturbed: '$(cat /tmp/jumar-drain.out 2>/dev/null)'"
+sleep 4 # past the server's control-stream deadline for the bare upgrade
+[ "$(curl -s --max-time 10 --cacert "$CA" --resolve "slow.apps.jumar.test:$LIM:127.0.0.1" "https://slow.apps.jumar.test:$LIM/")" = "slow ok" ] \
+    && ok "route still served after the Hello-less upgrade (#91)" \
+    || bad "route broken after Hello-less upgrade"
 rm -f /tmp/jumar-drain.out
 
 echo

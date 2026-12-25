@@ -1,16 +1,22 @@
-//! One control connection: TCP + TLS setup, the control handshake, then
-//! the yamux data plane until the connection drops.
+//! One control connection (v4, #91/#100): TCP + TLS setup, the slim
+//! control handshake (auth + version only), then the yamux data plane
+//! with a dedicated client-opened control stream driven by the sans-I/O
+//! machine. Route changes are pushed as RouteSnapshots on the live
+//! stream; identity changes tear the connection down first.
 
 use jumar_common::logging::{info, warn};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
+use jumar_common::control::{frame, machine};
 use jumar_common::headers::{read_headers, HeaderReadError};
-use jumar_common::{parse_server_addr, ClientConfig, RouteConfig, CONTROL_PROTOCOL_V3};
+use jumar_common::{parse_server_addr, ClientConfig, RouteConfig, CONTROL_PROTOCOL_V4};
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use std::net::IpAddr;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
 use crate::backend::handle_request;
@@ -21,6 +27,24 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// #77: bound the TCP connect so a blackholed host cannot hang until the
 /// kernel SYN timeout (~2 min) instead of following the backoff cadence.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Commands from the main loop to a live connection.
+pub enum ConnCommand {
+    /// Config reload changed only the routes → push a new desired-state
+    /// snapshot on the existing control stream (#91).
+    PushRoutes(Arc<Vec<RouteConfig>>),
+    /// Config reload changed the identity (token/label/server/CA) → tear
+    /// down first; the main loop redials (#91 amendment: a live old
+    /// connection would win arbitration or leak its routes).
+    Shutdown,
+}
+
+/// Messages from the control-stream reader task.
+enum CtrlMsg {
+    Event(machine::Event),
+    Eof,
+    ProtocolError(String),
+}
 
 fn tls_connector(ca_cert: &Option<String>) -> Result<tokio_rustls::TlsConnector, String> {
     let mut roots =
@@ -47,12 +71,54 @@ fn tls_connector(ca_cert: &Option<String>) -> Result<tokio_rustls::TlsConnector,
     Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
 }
 
+/// Read control-stream frames and turn them into machine events. Same
+/// shape as the server's reader (#100: thin adapter).
+fn spawn_control_reader(
+    mut rd: tokio::io::ReadHalf<tokio_util::compat::Compat<yamux::Stream>>,
+    tx: mpsc::UnboundedSender<CtrlMsg>,
+    max_frame_payload: u32,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let mut hdr = [0u8; frame::HEADER_LEN];
+            if rd.read_exact(&mut hdr).await.is_err() {
+                let _ = tx.send(CtrlMsg::Eof);
+                return;
+            }
+            let h = match frame::decode_header(&hdr, max_frame_payload) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = tx.send(CtrlMsg::ProtocolError(e.to_string()));
+                    return;
+                }
+            };
+            let mut payload = vec![0u8; h.payload_len as usize];
+            if rd.read_exact(&mut payload).await.is_err() {
+                let _ = tx.send(CtrlMsg::Eof);
+                return;
+            }
+            if tx
+                .send(CtrlMsg::Event(machine::Event::Frame {
+                    now: std::time::Instant::now(),
+                    msg_type: h.msg_type,
+                    seq: h.seq,
+                    payload,
+                }))
+                .is_err()
+            {
+                return;
+            }
+        }
+    })
+}
+
 /// One connection attempt. Returns (was_connected, server_retry_after):
 /// the second element is the server-directed reconnect delay from a
 /// Retry-After header on 429/503 (#21), if any.
 pub async fn run_connection(
     config: ClientConfig,
     routes: Arc<Vec<RouteConfig>>,
+    mut cmd_rx: mpsc::Receiver<ConnCommand>,
 ) -> (bool, Option<Duration>) {
     let (host, port) = match parse_server_addr(&config.server_addr) {
         Ok(hp) => hp,
@@ -79,8 +145,8 @@ pub async fn run_connection(
         }
     };
     // TCP keepalive (issue #8): detect silently dead peers (NAT idle
-    // timeouts, router reconnects) instead of waiting on poll_next_inbound
-    // forever. Best effort — ignore platforms that refuse the settings.
+    // timeouts, router reconnects). Best effort — the v4 ping/pong
+    // liveness is the primary mechanism (#91).
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(60))
         .with_interval(Duration::from_secs(15));
@@ -115,11 +181,9 @@ pub async fn run_connection(
             }
         };
 
-    // Control handshake: HTTP/1.1 Upgrade with Bearer auth and route headers.
-    // Protocol v3 (#61/#63): stream frames carry edge-side facts
-    // (StreamOpenV3) — port, optional hostname, visitor address, and
-    // whether the edge terminated TLS.
-    let request = build_handshake_request(&host, &config.token, &config.client_id, &routes);
+    // Control handshake (v4): HTTP/1.1 Upgrade with Bearer auth and the
+    // version offer only (#91 amendment §2).
+    let request = build_handshake_request(&host, &config.token);
     // #95: a failed write was previously silent — log it.
     if let Err(e) = tls.write_all(request.as_bytes()).await {
         warn!("cannot send handshake request to {host}:{port}: {e}");
@@ -130,8 +194,6 @@ pub async fn run_connection(
     // — they may already be the server's first yamux frame (issue #10).
     // #33: total byte cap, mirroring the server's header cap — a
     // malicious/buggy server must not grow this buffer without bound.
-    // One total deadline for the whole response (like the server edge since
-    // #13); previously each read got a fresh HANDSHAKE_TIMEOUT.
     let (buf, header_end) = match read_headers(&mut tls, HANDSHAKE_TIMEOUT, 64 * 1024).await {
         Ok(r) => r,
         Err(HeaderReadError::TooLarge) => {
@@ -147,14 +209,8 @@ pub async fn run_connection(
     };
     let leftover = buf[header_end..].to_vec();
     match parse_handshake_response(&buf) {
-        Ok(HandshakeOutcome::Upgraded { accepted, rejected }) => {
-            info!("upgraded to {CONTROL_PROTOCOL_V3}");
-            if let Some(a) = accepted {
-                info!("registered: {a}");
-            }
-            if let Some(r) = rejected {
-                info!("rejected: {r}");
-            }
+        Ok(HandshakeOutcome::Upgraded) => {
+            info!("upgraded to {CONTROL_PROTOCOL_V4}");
         }
         Ok(HandshakeOutcome::Throttled {
             status,
@@ -170,40 +226,284 @@ pub async fn run_connection(
     }
 
     // Data plane: yamux over the TLS stream (with any leftover handshake
-    // bytes prepended); the server opens one stream per incoming request.
-    // The inbound poll drives the connection (yamux 0.14 has no background
-    // driver task).
+    // bytes prepended). The client opens exactly one stream — the control
+    // stream; the server opens one stream per incoming visitor (#91
+    // amendment §3).
     let io = PrefixedStream {
         prefix: std::io::Cursor::new(leftover),
         inner: tls,
     };
     // The edge IP as connected (for the PROXY line destination; the
-    // destination PORT comes from each stream frame, #61).
+    // destination PORT comes from each stream frame).
     let edge_ip: Option<IpAddr> = io.inner.get_ref().0.peer_addr().ok().map(|a| a.ip());
     let mut conn =
         yamux::Connection::new(io.compat(), yamux::Config::default(), yamux::Mode::Client);
-    // #96: an explicit loop instead of `while let Some(Ok(..))` — the
-    // terminal error (reset, TLS failure, yamux protocol error) is the
-    // reason the tunnel dropped and must reach the log; a clean close
-    // (None) is logged distinctly. Reconnect behavior is unchanged.
-    loop {
-        match futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await {
-            Some(Ok(stream)) => {
-                tokio::spawn(handle_request(
-                    stream.compat(),
-                    routes.clone(),
-                    edge_ip,
-                    config.backend_connect_timeout(),
-                ));
+
+    // Open the control stream (the one client-opened stream, #91 §3).
+    let control = match tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        futures::future::poll_fn(|cx| conn.poll_new_outbound(cx)),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            warn!("cannot open control stream to {host}:{port}: {e}");
+            return (true, None);
+        }
+        Err(_) => {
+            warn!("opening control stream to {host}:{port} timed out");
+            return (true, None);
+        }
+    };
+    let (ctrl_rd, mut ctrl_w) = tokio::io::split(control.compat());
+
+    // The sans-I/O machine (#100): construction emits the Hello.
+    let cfg = machine::Config::default();
+    let (mut machine, initial) = machine::Machine::new_client(
+        cfg.clone(),
+        std::time::Instant::now(),
+        config.client_id.clone(),
+        0,
+    );
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<CtrlMsg>();
+    let reader = spawn_control_reader(ctrl_rd, ctrl_tx, cfg.max_frame_payload);
+
+    let mut routes = routes;
+    let mut pending: VecDeque<machine::Event> = VecDeque::new();
+    // Write the initial actions (the Hello) directly, then run the loop.
+    if !write_actions(&mut ctrl_w, initial, &host, port).await {
+        reader.abort();
+        return (true, None);
+    }
+
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut unknown_types: u64 = 0;
+
+    let reason: String = 'drive: loop {
+        while let Some(ev) = pending.pop_front() {
+            if !process(
+                &mut machine,
+                ev,
+                &mut ctrl_w,
+                &mut pending,
+                &routes,
+                &host,
+                port,
+                &mut unknown_types,
+            )
+            .await
+            {
+                break 'drive "machine closed the connection".to_string();
             }
-            Some(Err(e)) => {
-                warn!("connection to {host}:{port} lost: {e}");
-                return (true, None);
+        }
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(ConnCommand::PushRoutes(new_routes)) => {
+                        info!("config reloaded — pushing route snapshot ({} routes)", new_routes.len());
+                        routes = new_routes;
+                        pending.push_back(machine::Event::PushSnapshot {
+                            routes: routes.iter().map(|r| r.edge.normalized()).collect(),
+                        });
+                    }
+                    Some(ConnCommand::Shutdown) => {
+                        break 'drive "shutdown for identity change".to_string();
+                    }
+                    None => break 'drive "command channel closed".to_string(),
+                }
             }
-            None => {
-                warn!("connection to {host}:{port} closed cleanly by peer");
-                return (true, None);
+            msg = ctrl_rx.recv() => {
+                match msg {
+                    Some(CtrlMsg::Event(ev)) => pending.push_back(ev),
+                    Some(CtrlMsg::Eof) => break 'drive "control stream closed".to_string(),
+                    Some(CtrlMsg::ProtocolError(e)) => {
+                        warn!("control stream to {host}:{port}: frame error: {e}");
+                        break 'drive format!("frame error: {e}");
+                    }
+                    None => break 'drive "control channel closed".to_string(),
+                }
+            }
+            _ = tick.tick() => {
+                pending.push_back(machine::Event::Tick { now: std::time::Instant::now() });
+            }
+            item = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)) => {
+                match item {
+                    Some(Ok(stream)) => {
+                        // A visitor stream from the server (#61/#63).
+                        tokio::spawn(handle_request(
+                            stream.compat(),
+                            routes.clone(),
+                            edge_ip,
+                            config.backend_connect_timeout(),
+                        ));
+                    }
+                    Some(Err(e)) => break 'drive format!("connection error: {e}"),
+                    None => break 'drive "connection closed by peer".to_string(),
+                }
+            }
+        }
+    };
+
+    // Flush + graceful close, same rationale as the server: a final
+    // frame (e.g. the SEQ_EXHAUSTED farewell) must reach the socket
+    // before the connection is dropped.
+    let flush = async {
+        while let Some(Ok(_)) = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await {}
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(300), flush).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        futures::future::poll_fn(|cx| conn.poll_close(cx)),
+    )
+    .await;
+
+    reader.abort();
+    warn!("connection to {host}:{port} ended: {reason}");
+    (true, None)
+}
+
+/// Write Send actions to the control stream. Returns false on write
+/// failure.
+async fn write_actions(
+    w: &mut tokio::io::WriteHalf<tokio_util::compat::Compat<yamux::Stream>>,
+    actions: Vec<machine::Action>,
+    host: &str,
+    port: u16,
+) -> bool {
+    for a in actions {
+        if let machine::Action::Send { seq, msg } = a {
+            let payload = msg.encode();
+            let mut buf = Vec::with_capacity(frame::HEADER_LEN + payload.len());
+            frame::encode_frame(msg.type_id(), seq, &payload, &mut buf);
+            if let Err(e) = w.write_all(&buf).await {
+                warn!("control stream to {host}:{port}: write failed: {e}");
+                return false;
             }
         }
     }
+    true
+}
+
+/// Feed one event to the machine and drain the actions. Returns false
+/// when the connection must be torn down. Self-targeted feedback
+/// (ReadyForSnapshot) goes back into `pending`.
+#[allow(clippy::too_many_arguments)]
+async fn process(
+    machine: &mut machine::Machine,
+    event: machine::Event,
+    ctrl_w: &mut tokio::io::WriteHalf<tokio_util::compat::Compat<yamux::Stream>>,
+    pending: &mut VecDeque<machine::Event>,
+    routes: &Arc<Vec<RouteConfig>>,
+    host: &str,
+    port: u16,
+    unknown_types: &mut u64,
+) -> bool {
+    let actions = machine.handle(event);
+    for action in actions {
+        match action {
+            send @ machine::Action::Send { .. } => {
+                if !write_actions(ctrl_w, vec![send], host, port).await {
+                    return false;
+                }
+            }
+            machine::Action::Close(reason) => {
+                match &reason {
+                    machine::CloseReason::ProtocolError(e) => {
+                        warn!("connection to {host}:{port}: protocol error: {e}")
+                    }
+                    machine::CloseReason::SeqExhausted => {
+                        warn!("connection to {host}:{port}: seq exhausted — reconnecting")
+                    }
+                    machine::CloseReason::Rejected { code, detail } => {
+                        warn!("connection to {host}:{port}: rejected ({code:?}): {detail}")
+                    }
+                    machine::CloseReason::PeerDead => {
+                        warn!("connection to {host}:{port}: server dead (liveness timeout)")
+                    }
+                    machine::CloseReason::WaitExpired => {
+                        warn!(
+                            "connection to {host}:{port}: arbitration wait expired — reconnecting"
+                        )
+                    }
+                    machine::CloseReason::Superseded => {
+                        warn!(
+                            "connection to {host}:{port}: superseded — a live connection holds this owner key"
+                        )
+                    }
+                }
+                return false;
+            }
+            machine::Action::ReadyForSnapshot => {
+                pending.push_back(machine::Event::PushSnapshot {
+                    routes: routes.iter().map(|r| r.edge.normalized()).collect(),
+                });
+            }
+            machine::Action::SnapshotApplied { accepted, rejected } => {
+                if !accepted.is_empty() {
+                    info!(
+                        "registered: {}",
+                        accepted
+                            .iter()
+                            .map(jumar_common::format_edge)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+                if !rejected.is_empty() {
+                    // Loud and precise: the client keeps its config as the
+                    // truth and re-pushes on the next change (#91
+                    // amendment §5 — no rollback, KISS).
+                    warn!(
+                        "rejected routes: {}",
+                        rejected
+                            .iter()
+                            .map(|r| format!("{}:{}", jumar_common::format_edge(&r.key), r.detail))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+            }
+            machine::Action::ResultReceived {
+                code,
+                detail,
+                in_reply_to,
+            } => {
+                warn!(
+                    "connection to {host}:{port}: Result from server (code {code}, in_reply_to {in_reply_to}): {detail}"
+                );
+            }
+            machine::Action::PongMatched { .. } => {
+                // Liveness proof — nothing to do client-side.
+            }
+            machine::Action::PeerDead => {
+                warn!("connection to {host}:{port}: server dead (no Pong within timeout)");
+                return false;
+            }
+            machine::Action::WaitExpired => {
+                warn!("connection to {host}:{port}: arbitration wait expired");
+                return false;
+            }
+            machine::Action::UnknownTypeSkipped { msg_type, seq, len } => {
+                *unknown_types += 1;
+                if *unknown_types == 1 || (*unknown_types).is_multiple_of(64) {
+                    warn!(
+                        "connection to {host}:{port}: skipped unknown message type {msg_type:#04x} (seq {seq}, {len} B){}",
+                        if *unknown_types > 1 {
+                            format!(" — {} total", *unknown_types)
+                        } else {
+                            String::new()
+                        }
+                    );
+                }
+            }
+            // Server-only actions — unreachable on a client machine.
+            machine::Action::HelloReceived { .. } | machine::Action::SnapshotReceived { .. } => {
+                warn!("connection to {host}:{port}: unexpected server-side action");
+                return false;
+            }
+        }
+    }
+    true
 }

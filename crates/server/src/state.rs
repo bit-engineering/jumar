@@ -1,13 +1,30 @@
 //! Shared server state and routing-table types.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot, Mutex, Notify, Semaphore};
 
-use jumar_common::{ControlVersion, LimitsConfig, ListenerMode, RouteKey};
+use jumar_common::control::arbitration::{Arbitrator, ConnId, OwnerKey};
+use jumar_common::control::machine::Event as MachineEvent;
+use jumar_common::{LimitsConfig, ListenerMode, RouteKey};
 
 use crate::limits::{ConnLimiter, FailureTracker, RateLimiter};
+
+/// Messages a control-connection driver accepts from other tasks: machine
+/// events (frames from its reader task, probes/arbitration from other
+/// drivers, ticks) and control-stream lifecycle notices.
+pub enum DriverMsg {
+    Event(MachineEvent),
+    /// The control stream reached EOF or a read error.
+    ControlStreamEof,
+    /// A frame-level protocol error detected by the reader (bad version,
+    /// oversized frame, truncated header) — protocol-error close.
+    ProtocolError(String),
+}
+
+pub type DriverTx = mpsc::UnboundedSender<DriverMsg>;
 
 /// Route owner (#58): the authenticated principal plus the client-chosen
 /// label. Ownership is the PAIR — a different principal using the same
@@ -23,6 +40,15 @@ use crate::limits::{ConnLimiter, FailureTracker, RateLimiter};
 pub struct Owner {
     pub principal: String,
     pub label: String,
+}
+
+impl Owner {
+    pub fn key(&self) -> OwnerKey {
+        OwnerKey {
+            principal: self.principal.clone(),
+            client_id: self.label.clone(),
+        }
+    }
 }
 
 /// One registered route. `owner: None` marks the internal control route —
@@ -43,32 +69,41 @@ pub enum Dest {
     Client(ClientDest),
 }
 
-/// A client connection as a routing destination. `version` records which
-/// stream-open frame version the connection negotiated; `streams` bounds
-/// the number of concurrent request streams (issue #13).
+/// A client connection as a routing destination. `streams` bounds the
+/// number of concurrent request streams (issue #13).
 #[derive(Clone)]
 pub struct ClientDest {
     pub open: mpsc::Sender<OpenRequest>,
     pub streams: Arc<Semaphore>,
-    pub version: ControlVersion,
 }
 
 /// Request to open a new stream on a client's connection; the driver task
 /// answers through the oneshot once the stream is established.
 pub type OpenRequest = oneshot::Sender<std::io::Result<yamux::Stream>>;
 
-/// A live control connection (one per owner; last wins within the owner).
+/// A live control connection's handle: the shutdown signal used to tear
+/// the connection down remotely (arbitration purge, #91 §5).
 pub struct ConnHandle {
     pub shutdown: Arc<Notify>,
-    /// Request-stream budget of this connection — the same semaphore its
-    /// ClientDest clones hand to edge tasks. Used to detect when the
-    /// connection's in-flight streams have drained after eviction (#6).
-    pub streams: Arc<Semaphore>,
+}
+
+/// A control connection registered for an owner key (v4: registration
+/// happens at Hello-accept, routes arrive via RouteSnapshot).
+pub struct ConnEntry {
+    pub handle: ConnHandle,
+    /// Globally unique, never reused — the stale-message guard: applies
+    /// check the current entry's conn id, so a purged connection's late
+    /// messages are inert (#91 §5 generation counter).
+    pub conn_id: ConnId,
+    /// Per-owner-key generation, incremented on each registration
+    /// (#91 §5); kept for log correlation ("applied seq 42 on gen 7").
+    pub generation: u64,
 }
 
 /// One authenticated principal (#58): a stable id plus the hostnames and
 /// TCP ports its tokens may register. Built from the [[auth]] rules at
 /// startup.
+#[derive(Clone)]
 pub struct Principal {
     pub id: String,
     pub allowed_hostnames: Vec<String>,
@@ -88,9 +123,21 @@ pub struct Shared {
     /// port → configured listener mode, from [[listeners]] (#62). Used at
     /// registration time to enforce the strict TCP-port allowlist.
     pub listener_modes: HashMap<u16, ListenerMode>,
-    /// owner → live control connection (last connection wins per owner).
-    /// Keyed by the same Arc<Owner> the route entries share (#70).
-    pub conns: Mutex<HashMap<Arc<Owner>, ConnHandle>>,
+    /// owner → live control connection (one per owner key; duplicates go
+    /// through probe-first arbitration, #91 §5).
+    pub conns: Mutex<HashMap<Arc<Owner>, ConnEntry>>,
+    /// Per-owner-key generation counter (#91 §5). Intentionally retained
+    /// across unregisters so generations never repeat for an owner key.
+    pub generations: Mutex<HashMap<Arc<Owner>, u64>>,
+    /// conn_id → driver channel, for cross-connection machine events
+    /// (arbitration probes and resolutions). Registered at driver start,
+    /// removed at driver exit.
+    pub drivers: Mutex<HashMap<ConnId, DriverTx>>,
+    /// Duplicate-owner arbitration coordinator (#91 §5), shared across
+    /// all control connections.
+    pub arbitrator: Mutex<Arbitrator>,
+    /// Globally unique connection ids (never reused).
+    pub next_conn_id: AtomicU64,
     /// Global backstop on live control connections (#70): one permit per
     /// in-flight control handshake/connection, across all principals.
     pub control_semaphore: Arc<Semaphore>,
@@ -100,4 +147,11 @@ pub struct Shared {
     pub conn_rate: RateLimiter,
     pub control_rate: RateLimiter,
     pub auth_failures: FailureTracker,
+}
+
+impl Shared {
+    pub fn next_conn_id(&self) -> ConnId {
+        self.next_conn_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
 }

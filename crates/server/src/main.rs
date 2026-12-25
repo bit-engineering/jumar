@@ -5,9 +5,9 @@
 //! at the handshake, #73/#83). Listeners route exclusively by the SNI name
 //! under the (port, optional hostname) key (#66) — the edge never parses
 //! visitor HTTP (#83). The reserved `control` address dispatches to the
-//! control channel (HTTP Upgrade + Bearer auth + route headers, see
-//! docs/PROTOCOL.md) on its configured port; passthrough listeners pipe
-//! raw TCP end-to-end.
+//! v4 control channel (HTTP Upgrade with Bearer auth + version negotiation
+//! only; identity and routes move into the protobuf control stream, #91)
+//! on its configured port; passthrough listeners pipe raw TCP end-to-end.
 
 mod config;
 mod edge;
@@ -21,48 +21,60 @@ mod tls;
 use jumar_common::logging::{error, info, warn};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 
 use config::validate_config;
-use http::{header, header_all, send_401, send_simple, RESP_400, RESP_431};
+use http::{header, send_401, send_simple, RESP_400, RESP_431};
+use jumar_common::control::arbitration::{ArbAction, ArbEvent, Arbitrator, ConnId};
+use jumar_common::control::proto::ErrorCode;
+use jumar_common::control::{frame, machine};
 use jumar_common::headers::{read_headers, HeaderReadError};
 use jumar_common::{
-    format_edge, is_valid_client_label, normalize_hostname, parse_edge, ControlVersion,
-    ListenerMode, RouteKey, ServerConfig, CONTROL_PROTOCOL_V1, CONTROL_PROTOCOL_V2,
-    CONTROL_PROTOCOL_V3,
+    format_edge, normalize_hostname, ListenerMode, RouteKey, ServerConfig, CONTROL_PROTOCOL_V4,
 };
 use limits::{ConnLimiter, FailureTracker, RateLimiter};
-use state::{ClientDest, ConnHandle, Dest, OpenRequest, Owner, Principal, RouteEntry, Shared};
+use state::{
+    ClientDest, ConnHandle, Dest, DriverMsg, DriverTx, OpenRequest, Owner, Principal, RouteEntry,
+    Shared,
+};
 use tls::{build_tls_config, spawn_pem_watcher, PendingReload, SniRecorder};
-use tokio_util::compat::TokioAsyncReadCompatExt;
+use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
 // ---------------------------------------------------------------------------
-// Control channel (on :443, via HTTP Upgrade)
+// Control channel (v4, #91/#100)
+//
+// The HTTP Upgrade handshake carries ONLY transport auth (Bearer token)
+// and version negotiation (option A1, #91 amendment §2) — all pre-upgrade
+// hardening (rate limits, 401/429, auth-failure throttling, header
+// deadlines, the global connection cap) is unchanged. Identity moves into
+// the Hello message on the control stream; routes arrive as desired-state
+// RouteSnapshots. Registration happens at Hello-accept; duplicate owner
+// keys go through probe-first arbitration (#91 §5), replacing v3's
+// last-one-wins eviction and soft-drain.
 // ---------------------------------------------------------------------------
 
 /// Handle a request to the reserved control address: authenticate via
-/// Bearer token, register the X-Jumar-Route headers, answer 101, then run
-/// the yamux data plane on the TLS stream. Dispatched by SNI (#83), so the
-/// handshake header block is read here.
+/// Bearer token, negotiate jumar-control-v4, answer 101, then run the v4
+/// control channel. Dispatched by SNI (#83), so the handshake header
+/// block is read here.
 async fn handle_control(
     mut tls: tokio_rustls::server::TlsStream<TcpStream>,
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
 ) {
     // #16: canonicalize (::ffff:a.b.c.d → a.b.c.d) so IPv4 visitors on a
-    // dual-stack listener appear as plain IPv4 — in logs and in the
-    // StreamHello frame's visitor address.
+    // dual-stack listener appear as plain IPv4 — in logs.
     let peer = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port()).to_string();
     let ip = peer_addr.ip();
 
-    // #83: read the handshake header block here (previously read by
-    // handle_https for Host-based dispatch). Same caps as before: one total
-    // deadline, 64 KiB, 64 headers.
+    // #83: read the handshake header block here. Same caps as before: one
+    // total deadline, 64 KiB, 64 headers.
     let (buf, _) = match read_headers(&mut tls, shared.limits.header_timeout(), 64 * 1024).await {
         Ok(r) => r,
         Err(HeaderReadError::Deadline) => {
@@ -96,34 +108,28 @@ async fn handle_control(
         return;
     }
 
-    let token = header(headers, "authorization")
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim);
-    let client_id = header(headers, "x-jumar-client")
-        .map(str::trim)
-        .unwrap_or("");
-    let raw_routes: Vec<&str> = header_all(headers, "x-jumar-route");
-
-    // Protocol version negotiation (rolling upgrades from 0.1.x clients):
-    // the version determines the stream-open frame type for ALL streams on
-    // the connection — v1 hostname string, v2 StreamHello, v3 StreamOpenV3
-    // (adds raw-TCP routes, #61).
-    let version = match header(headers, "upgrade") {
-        Some(CONTROL_PROTOCOL_V3) => ControlVersion::V3,
-        Some(CONTROL_PROTOCOL_V2) => ControlVersion::V2,
-        Some(CONTROL_PROTOCOL_V1) => ControlVersion::V1,
+    // Protocol version negotiation: v4 only since 0.4.0 (flag day, #91
+    // amendment §7) — pre-v4 clients get a clear 400 naming the version
+    // the server speaks, not a cryptic handshake failure.
+    match header(headers, "upgrade") {
+        Some(CONTROL_PROTOCOL_V4) => {}
         other => {
             let _ = tls
                 .write_all(http::unsupported_version_response(other).as_bytes())
                 .await;
-            warn!("control {peer}: unsupported protocol version {other:?}");
+            warn!(
+                "control {peer}: unsupported protocol version {other:?} (this server speaks {CONTROL_PROTOCOL_V4})"
+            );
             return;
         }
-    };
+    }
 
     // Authenticate: SHA-256(token) lookup into the principal table (#58).
     // The principal — not the client label — is what ownership binds to.
-    let principal = token.and_then(|t| shared.principals.get(&jumar_common::token_key(t)));
+    let principal = header(headers, "authorization")
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .and_then(|t| shared.principals.get(&jumar_common::token_key(t)).cloned());
     let Some(principal) = principal else {
         // #5: count bad-token failures per source IP; over the threshold
         // the response changes from 401 to 429. Valid tokens are unaffected.
@@ -138,198 +144,607 @@ async fn handle_control(
     };
     // Auth succeeded: reset the failure counter for this source IP.
     shared.auth_failures.reset(ip);
-    if !is_valid_client_label(client_id) {
-        // 400, not 401: the token was fine, the label is malformed/missing.
-        let _ = tls
-            .write_all(
-                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await;
-        warn!("control {peer}: missing or invalid x-jumar-client");
-        return;
-    }
-    let client_id = client_id.to_string();
-    // #58: ownership is the (principal, label) pair. #70: one Owner per
-    // connection, shared by all its route entries via Arc.
-    let owner = Arc::new(Owner {
-        principal: principal.id.clone(),
-        label: client_id.clone(),
-    });
 
     // #70: global backstop on live control connections, across all
-    // principals. Fail fast rather than queue behind the cap.
+    // principals. Fail fast rather than queue behind the cap. The permit
+    // is held for the whole connection (binding lives across the driver
+    // await below).
     let Ok(_conn_permit) = shared.control_semaphore.clone().try_acquire_owned() else {
         warn!("control {peer}: global connection cap reached -> 429");
         send_simple(&mut tls, "429 Too Many Requests", "Retry-After: 60\r\n").await;
         return;
     };
 
-    // #66: parse every X-Jumar-Route header with the shared grammar.
-    // Malformed values are rejected per-route (echoed in X-Jumar-Rejected)
-    // instead of failing the whole handshake; the parsed keys go to
-    // registration, which validates them against grants and listeners.
-    let route_count = raw_routes.len();
-    let mut requested: Vec<RouteKey> = Vec::new();
-    let mut rejected: Vec<String> = Vec::new();
-    for raw in raw_routes {
-        match parse_edge(raw) {
-            Ok(key) => requested.push(key),
-            Err(e) => {
-                warn!("control {peer}: invalid route header {raw:?}: {e}");
-                rejected.push(format!("{}:invalid_route", raw.trim()));
-            }
-        }
-    }
-    // #62/#66: registration policy = the principal's grants + the listener
-    // table + the negotiated version.
-    let policy = register::RoutePolicy {
-        allowed_hostnames: principal.allowed_hostnames.clone(),
-        allowed_tcp_ports: principal.allowed_tcp_ports.clone(),
-        listener_modes: shared.listener_modes.clone(),
-        version,
-        max_routes: shared.limits.max_routes_per_handshake,
-        max_owners_per_principal: shared.limits.max_owners_per_principal,
-    };
-    let shutdown = Arc::new(Notify::new());
-    let (out_tx, out_rx) = mpsc::channel::<OpenRequest>(64);
-    // #13: bounds concurrent request streams on this connection.
-    let streams = Arc::new(Semaphore::new(shared.limits.max_streams_per_client));
-    let registration = {
-        let mut conns = shared.conns.lock().await;
-        let mut routes_map = shared.routes.lock().await;
-        register::register(
-            &mut conns,
-            &mut routes_map,
-            &policy,
-            &owner,
-            &requested,
-            ConnHandle {
-                shutdown: shutdown.clone(),
-                streams: streams.clone(),
-            },
-            ClientDest {
-                open: out_tx.clone(),
-                streams: streams.clone(),
-                version,
-            },
-        )
-    };
-    if let Some(old) = registration.evicted {
-        // #6: soft-drain — new requests already route to the new
-        // connection; let the old one's in-flight streams finish first.
-        spawn_drain(old, shared.limits.max_streams_per_client);
-    }
-    let accepted = registration.accepted;
-    // Grammar rejections from header parsing first, then registration's.
-    rejected.extend(registration.rejected);
-
-    // #70: live-owner cap for this principal reached — refuse before
-    // anything was registered or evicted.
-    if registration.owner_cap_exceeded {
-        warn!(
-            "control {peer}: principal {} label {client_id:?}: live-owner cap reached -> 429",
-            owner.principal
-        );
-        send_simple(
-            &mut tls,
-            "429 Too Many Requests",
-            "Retry-After: 60\r\nX-Jumar-Error: too many live owners for this principal\r\n",
-        )
-        .await;
-        return;
-    }
-
-    // No acceptable routes → fail the handshake instead of upgrading into a
-    // dead tunnel: 400 if no routes were requested, 403 if all were rejected.
-    if accepted.is_empty() {
-        let (code, _reason) = if route_count == 0 {
-            ("400 Bad Request", "no route headers")
-        } else {
-            ("403 Forbidden", "all routes rejected")
-        };
-        let resp = http::rejected_response(code, &rejected);
-        let _ = tls.write_all(resp.as_bytes()).await;
-        warn!("control {peer}: {client_id:?} rejected all routes ({code}): {rejected:?}");
-        return;
-    }
-
-    // Answer 101 with the per-route result headers, echoing the negotiated
-    // protocol version so the client can verify it.
-    let protocol = version.as_str();
-    let resp = http::switching_protocols_response(protocol, &accepted, &rejected);
+    // 101: echo the negotiated version so the client can verify it. No
+    // route results here anymore — registration moved into the control
+    // stream (#91 amendment §2).
+    let resp = http::switching_protocols_response(CONTROL_PROTOCOL_V4);
     if tls.write_all(resp.as_bytes()).await.is_err() {
-        // Roll back the registration we just made (guarded inside:
-        // a newer connection may already have taken over in the meantime).
-        let mut conns = shared.conns.lock().await;
-        let mut routes_map = shared.routes.lock().await;
-        register::unregister_if_current(&mut conns, &mut routes_map, &owner, &shutdown);
         return;
     }
     info!(
-        "control {peer}: principal {} label {client_id:?} accepted {accepted:?} rejected {rejected:?}",
-        owner.principal
+        "control {peer}: principal {} upgraded to {CONTROL_PROTOCOL_V4}",
+        principal.id
     );
 
-    // Data plane: yamux over the TLS stream. The server only opens outbound
-    // streams (one per incoming request); the client never opens any.
+    // Data plane: yamux over the TLS stream. The client opens exactly one
+    // stream — the control stream; the server opens one stream per
+    // incoming visitor connection.
     let conn = yamux::Connection::new(tls.compat(), yamux::Config::default(), yamux::Mode::Server);
-    drive_control(
-        conn,
-        out_rx,
-        shutdown.clone(),
-        client_id.clone(),
-        peer.clone(),
-    )
-    .await;
-
-    // Only clean up if this connection is still the registered one — a
-    // newer connection with the same client label may have replaced it, and
-    // its routes must survive (guarded inside unregister_if_current; #17:
-    // the purge happens while still holding the conns lock).
-    let still_current = {
-        let mut conns = shared.conns.lock().await;
-        let mut routes_map = shared.routes.lock().await;
-        register::unregister_if_current(&mut conns, &mut routes_map, &owner, &shutdown)
-    };
-    warn!(
-        "control {peer}: principal {} label {client_id:?} disconnected, routes removed: {still_current}",
-        owner.principal
-    );
+    drive_control_v4(conn, shared, principal, peer).await;
 }
 
-/// Drive the yamux data plane of one control connection. yamux 0.14 is
-/// poll-based: a single poll_fn interleaves poll_new_outbound (pending stream
-/// opens) with poll_next_inbound (drives the socket), so only one closure
-/// borrows the connection.
-async fn drive_control(
+/// The v4 control-connection driver: thin adapter around the sans-I/O
+/// machine (#100). Owns the machine, the control-stream write half and
+/// the domain state; the reader task turns control-stream bytes into
+/// machine events.
+struct ControlDriver {
+    shared: Arc<Shared>,
+    principal: Principal,
+    peer: String,
+    conn_id: ConnId,
+    cfg: machine::Config,
+    machine: machine::Machine,
+    /// Control-stream write half; None until the client opens the stream.
+    control_w: Option<tokio::io::WriteHalf<tokio_util::compat::Compat<yamux::Stream>>>,
+    /// Self-targeted feedback events (domain decisions, arbitration
+    /// resolutions) — processed at the top of the driver loop.
+    pending: VecDeque<machine::Event>,
+    owner: Option<Arc<Owner>>,
+    generation: u64,
+    hello_seq: u32,
+    dest: ClientDest,
+    shutdown: Arc<Notify>,
+    unknown_types: u64,
+}
+
+impl ControlDriver {
+    /// Feed one event to the machine and drain the resulting actions.
+    /// Returns false when the connection must be torn down.
+    async fn process(&mut self, event: machine::Event) -> bool {
+        let actions = self.machine.handle(event);
+        self.drain(actions).await
+    }
+
+    /// Drain machine actions: write sends, apply domain actions, push
+    /// self-targeted feedback into `pending`, report closes.
+    async fn drain(&mut self, actions: Vec<machine::Action>) -> bool {
+        for action in actions {
+            match action {
+                machine::Action::Send { seq, msg } => {
+                    let payload = msg.encode();
+                    let mut buf = Vec::with_capacity(frame::HEADER_LEN + payload.len());
+                    frame::encode_frame(msg.type_id(), seq, &payload, &mut buf);
+                    let Some(w) = &mut self.control_w else {
+                        warn!("control {}: send before control stream open", self.peer);
+                        return false;
+                    };
+                    if let Err(e) = w.write_all(&buf).await {
+                        warn!("control {}: control stream write failed: {e}", self.peer);
+                        return false;
+                    }
+                }
+                machine::Action::Close(reason) => {
+                    match &reason {
+                        machine::CloseReason::ProtocolError(e) => {
+                            warn!("control {}: protocol error: {e}", self.peer)
+                        }
+                        machine::CloseReason::SeqExhausted => {
+                            warn!(
+                                "control {}: seq exhausted — farewell sent, closing",
+                                self.peer
+                            )
+                        }
+                        machine::CloseReason::Rejected { code, detail } => {
+                            warn!("control {}: rejected ({code:?}): {detail}", self.peer)
+                        }
+                        machine::CloseReason::PeerDead => {
+                            warn!("control {}: peer dead (liveness timeout)", self.peer)
+                        }
+                        machine::CloseReason::WaitExpired => {
+                            warn!("control {}: arbitration wait expired", self.peer)
+                        }
+                        machine::CloseReason::Superseded => {
+                            warn!("control {}: superseded by a live connection", self.peer)
+                        }
+                    }
+                    return false;
+                }
+                machine::Action::HelloReceived {
+                    seq,
+                    client_id,
+                    capabilities: _,
+                } => {
+                    self.hello_seq = seq;
+                    self.on_hello(seq, client_id).await;
+                    if self.machine.is_closed() {
+                        return false;
+                    }
+                }
+                machine::Action::SnapshotReceived {
+                    seq,
+                    routes,
+                    malformed,
+                } => {
+                    self.on_snapshot(seq, routes, malformed).await;
+                    if self.machine.is_closed() {
+                        return false;
+                    }
+                }
+                machine::Action::PongMatched { nonce } => {
+                    if let Some(owner) = &self.owner {
+                        let now = Instant::now();
+                        let actions = self.shared.arbitrator.lock().await.handle(ArbEvent::Pong {
+                            key: owner.key(),
+                            conn: self.conn_id,
+                            nonce,
+                            now,
+                        });
+                        self.route_arb_actions(actions).await;
+                    }
+                }
+                machine::Action::PeerDead => {
+                    warn!(
+                        "control {}: peer dead (no Pong within {:?})",
+                        self.peer, self.cfg.liveness_timeout
+                    );
+                    return false;
+                }
+                machine::Action::ResultReceived {
+                    code,
+                    detail,
+                    in_reply_to,
+                } => {
+                    warn!(
+                        "control {}: Result from client (code {code}, in_reply_to {in_reply_to}): {detail}",
+                        self.peer
+                    );
+                }
+                machine::Action::UnknownTypeSkipped { msg_type, seq, len } => {
+                    // Rate-limited warn log (#91 amendment §12: metrics
+                    // remain a non-goal).
+                    self.unknown_types += 1;
+                    if self.unknown_types == 1 || self.unknown_types.is_multiple_of(64) {
+                        warn!(
+                            "control {}: skipped unknown message type {msg_type:#04x} (seq {seq}, {len} B){}",
+                            self.peer,
+                            if self.unknown_types > 1 {
+                                format!(" — {} total", self.unknown_types)
+                            } else {
+                                String::new()
+                            }
+                        );
+                    }
+                }
+                // Client-only actions — unreachable on a server machine.
+                machine::Action::ReadyForSnapshot
+                | machine::Action::SnapshotApplied { .. }
+                | machine::Action::WaitExpired => {
+                    warn!("control {}: unexpected client-side action", self.peer);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Domain decision for a received Hello: claim the owner key, or start
+    /// probe-first arbitration against the live incumbent (#91 §5).
+    async fn on_hello(&mut self, seq: u32, client_id: String) {
+        let owner = Arc::new(Owner {
+            principal: self.principal.id.clone(),
+            label: client_id,
+        });
+        // Lock order everywhere: conns → routes, then generations.
+        let mut conns = self.shared.conns.lock().await;
+        if let Some(existing) = conns.get(&owner) {
+            let incumbent = existing.conn_id;
+            drop(conns);
+            info!(
+                "control {}: duplicate Hello for owner {}/{} — arbitration vs conn {incumbent}",
+                self.peer, owner.principal, owner.label
+            );
+            let now = Instant::now();
+            let actions = self
+                .shared
+                .arbitrator
+                .lock()
+                .await
+                .handle(ArbEvent::DuplicateHello {
+                    key: owner.key(),
+                    incumbent,
+                    contender: self.conn_id,
+                    hello_seq: seq,
+                    now,
+                });
+            self.route_arb_actions(actions).await;
+            return;
+        }
+        let mut generations = self.shared.generations.lock().await;
+        let handle = ConnHandle {
+            shutdown: self.shutdown.clone(),
+        };
+        match register::register_conn(
+            &mut conns,
+            &mut generations,
+            &owner,
+            self.conn_id,
+            handle,
+            self.shared.limits.max_owners_per_principal,
+        ) {
+            Ok(g) => {
+                self.owner = Some(owner.clone());
+                self.generation = g;
+                info!(
+                    "control {}: principal {} label {:?} registered (conn {}, gen {})",
+                    self.peer, owner.principal, owner.label, self.conn_id, g
+                );
+                self.pending.push_back(machine::Event::HelloDecision {
+                    seq,
+                    decision: machine::HelloDecision::Accept,
+                });
+            }
+            Err(register::RegisterError::OwnerCapExceeded) => {
+                warn!(
+                    "control {}: principal {} label {:?}: live-owner cap reached -> rejected",
+                    self.peer, owner.principal, owner.label
+                );
+                self.pending.push_back(machine::Event::HelloDecision {
+                    seq,
+                    decision: machine::HelloDecision::Reject {
+                        code: ErrorCode::OwnerCapExceeded,
+                        detail: "too many live owners for this principal".into(),
+                    },
+                });
+            }
+        }
+    }
+
+    /// Validate + apply a received snapshot (WYSIWYG desired-state
+    /// replace, #91 amendment §5), guarded against stale updates from
+    /// purged connections (#91 §5).
+    async fn on_snapshot(
+        &mut self,
+        seq: u32,
+        routes: Vec<RouteKey>,
+        malformed: Vec<machine::RejectedRoute>,
+    ) {
+        let Some(owner) = self.owner.clone() else {
+            // The machine only emits SnapshotReceived after HelloAccept —
+            // defensive.
+            warn!("control {}: snapshot before registration", self.peer);
+            return;
+        };
+        let policy = register::RoutePolicy {
+            allowed_hostnames: self.principal.allowed_hostnames.clone(),
+            allowed_tcp_ports: self.principal.allowed_tcp_ports.clone(),
+            listener_modes: self.shared.listener_modes.clone(),
+            max_routes: self.shared.limits.max_routes_per_snapshot,
+        };
+        // Lock order: conns → routes (register.rs contract).
+        let conns = self.shared.conns.lock().await;
+        let mut routes_map = self.shared.routes.lock().await;
+        let (accepted, mut rejected) =
+            register::validate_snapshot(&policy, &owner, &routes, &routes_map);
+        rejected.extend(malformed);
+        let applied = register::apply_snapshot(
+            &conns,
+            &mut routes_map,
+            &owner,
+            self.conn_id,
+            self.generation,
+            &accepted,
+            self.dest.clone(),
+        );
+        drop(routes_map);
+        drop(conns);
+        if !applied {
+            // Stale update from a purged connection — inert (#91 §5). The
+            // purge path tears this connection down; drop the update.
+            warn!(
+                "control {}: stale snapshot seq {seq} from conn {} — inert",
+                self.peer, self.conn_id
+            );
+            return;
+        }
+        info!(
+            "control {}: principal {} label {:?}: applied snapshot seq {seq} (gen {}): {} accepted, {} rejected{:?}",
+            self.peer,
+            owner.principal,
+            owner.label,
+            self.generation,
+            accepted.len(),
+            rejected.len(),
+            rejected
+                .iter()
+                .map(|r| format!("{}:{}", format_edge(&r.key), r.detail))
+                .collect::<Vec<_>>()
+        );
+        self.pending.push_back(machine::Event::SnapshotDecision {
+            seq,
+            accepted,
+            rejected,
+        });
+    }
+
+    /// Route arbitrator actions: self-targeted ones become pending machine
+    /// events, remote ones go through the drivers map, purges apply
+    /// domain state directly.
+    async fn route_arb_actions(&mut self, actions: Vec<ArbAction>) {
+        for action in actions {
+            match action {
+                ArbAction::Probe { incumbent, nonce } => {
+                    self.feed_conn(
+                        incumbent,
+                        machine::Event::Probe {
+                            nonce,
+                            now: Instant::now(),
+                        },
+                    )
+                    .await;
+                }
+                ArbAction::WaitHint {
+                    contender,
+                    hint_secs,
+                    seq,
+                } => {
+                    self.feed_conn(
+                        contender,
+                        machine::Event::HelloDecision {
+                            seq,
+                            decision: machine::HelloDecision::Wait { hint_secs },
+                        },
+                    )
+                    .await;
+                }
+                ArbAction::SupersedeContender { contender } => {
+                    info!(
+                        "control {}: arbitration won by incumbent — conn {contender} superseded",
+                        self.peer
+                    );
+                    self.feed_conn(
+                        contender,
+                        machine::Event::ArbitrationResolved {
+                            outcome: machine::ArbitrationOutcome::Superseded,
+                        },
+                    )
+                    .await;
+                }
+                ArbAction::AcceptContender { contender } => {
+                    info!(
+                        "control {}: arbitration lost by incumbent — conn {contender} accepted",
+                        self.peer
+                    );
+                    self.feed_conn(
+                        contender,
+                        machine::Event::ArbitrationResolved {
+                            outcome: machine::ArbitrationOutcome::Accept,
+                        },
+                    )
+                    .await;
+                }
+                ArbAction::RejectThird {
+                    contender,
+                    seq,
+                    code,
+                    detail,
+                } => {
+                    warn!(
+                        "control {}: third connection mid-arbitration — conn {contender} rejected",
+                        self.peer
+                    );
+                    self.feed_conn(
+                        contender,
+                        machine::Event::HelloDecision {
+                            seq,
+                            decision: machine::HelloDecision::Reject { code, detail },
+                        },
+                    )
+                    .await;
+                }
+                ArbAction::PurgeIncumbent { key: _, incumbent } => {
+                    // Find the owner Arc for this conn id, then purge
+                    // routes + registration (conn_id-guarded).
+                    let mut conns = self.shared.conns.lock().await;
+                    let owner = conns
+                        .iter()
+                        .find(|(_, e)| e.conn_id == incumbent)
+                        .map(|(o, _)| o.clone());
+                    let Some(owner) = owner else {
+                        warn!(
+                            "control {}: arbitration purge for conn {incumbent} — already gone",
+                            self.peer
+                        );
+                        continue;
+                    };
+                    let mut routes_map = self.shared.routes.lock().await;
+                    let removed =
+                        register::purge_conn(&mut conns, &mut routes_map, &owner, incumbent);
+                    drop(routes_map);
+                    drop(conns);
+                    if let Some(entry) = removed {
+                        warn!(
+                            "control {}: purged conn {incumbent} (owner {}/{}, gen {}) — arbitration loss or liveness death",
+                            self.peer, owner.principal, owner.label, entry.generation
+                        );
+                        // #23: notify_one stores a permit when no one is
+                        // waiting, so the signal cannot be lost.
+                        entry.handle.shutdown.notify_one();
+                    }
+                }
+                ArbAction::Aborted { key } => {
+                    info!(
+                        "control {}: arbitration for {}/{} aborted — contender gone, incumbent keeps everything",
+                        self.peer, key.principal, key.client_id
+                    );
+                }
+            }
+        }
+    }
+
+    /// Feed a machine event to a connection: locally (pending) when it is
+    /// this driver, remotely through the drivers map otherwise.
+    async fn feed_conn(&mut self, target: ConnId, event: machine::Event) {
+        if target == self.conn_id {
+            self.pending.push_back(event);
+            return;
+        }
+        let tx = self.shared.drivers.lock().await.get(&target).cloned();
+        match tx {
+            Some(tx) => {
+                let _ = tx.send(DriverMsg::Event(event));
+            }
+            None => {
+                // Target already gone — its close path fed the arbitrator.
+            }
+        }
+    }
+}
+
+/// Read control-stream frames and turn them into machine events. Frame-
+/// level errors (bad version, oversized frame) become protocol-error
+/// closes; EOF/error ends the connection.
+fn spawn_control_reader(
+    mut rd: tokio::io::ReadHalf<tokio_util::compat::Compat<yamux::Stream>>,
+    tx: DriverTx,
+    max_frame_payload: u32,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let mut hdr = [0u8; frame::HEADER_LEN];
+            if rd.read_exact(&mut hdr).await.is_err() {
+                let _ = tx.send(DriverMsg::ControlStreamEof);
+                return;
+            }
+            let h = match frame::decode_header(&hdr, max_frame_payload) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = tx.send(DriverMsg::ProtocolError(e.to_string()));
+                    return;
+                }
+            };
+            let mut payload = vec![0u8; h.payload_len as usize];
+            if rd.read_exact(&mut payload).await.is_err() {
+                let _ = tx.send(DriverMsg::ControlStreamEof);
+                return;
+            }
+            if tx
+                .send(DriverMsg::Event(machine::Event::Frame {
+                    now: Instant::now(),
+                    msg_type: h.msg_type,
+                    seq: h.seq,
+                    payload,
+                }))
+                .is_err()
+            {
+                return;
+            }
+        }
+    })
+}
+
+/// Drive one v4 control connection until it ends, then clean up
+/// registration, routes and arbitration state.
+async fn drive_control_v4(
     mut conn: yamux::Connection<
         tokio_util::compat::Compat<tokio_rustls::server::TlsStream<TcpStream>>,
     >,
-    mut out_rx: mpsc::Receiver<OpenRequest>,
-    shutdown: Arc<Notify>,
-    client_id: String,
+    shared: Arc<Shared>,
+    principal: Principal,
     peer: String,
 ) {
+    let conn_id = shared.next_conn_id();
+    let cfg = machine::Config {
+        liveness_timeout: shared.limits.liveness_timeout(),
+        ..machine::Config::default()
+    };
+    let (out_tx, mut out_rx) = mpsc::channel::<OpenRequest>(64);
+    // #13: bounds concurrent request streams on this connection.
+    let streams = Arc::new(Semaphore::new(shared.limits.max_streams_per_client));
+    let (driver_tx, mut driver_rx) = mpsc::unbounded_channel::<DriverMsg>();
+    shared
+        .drivers
+        .lock()
+        .await
+        .insert(conn_id, driver_tx.clone());
+
+    let mut driver = ControlDriver {
+        shared: shared.clone(),
+        principal,
+        peer: peer.clone(),
+        conn_id,
+        cfg: cfg.clone(),
+        machine: machine::Machine::new_server(cfg.clone(), Instant::now()),
+        control_w: None,
+        pending: VecDeque::new(),
+        owner: None,
+        generation: 0,
+        hello_seq: 0,
+        dest: ClientDest {
+            open: out_tx,
+            streams: streams.clone(),
+        },
+        shutdown: Arc::new(Notify::new()),
+        unknown_types: 0,
+    };
+
     let mut pending_out: VecDeque<OpenRequest> = VecDeque::new();
-    loop {
+    let mut reader: Option<tokio::task::JoinHandle<()>> = None;
+    // A connected client that never opens its control stream must not
+    // hold the connection (and its semaphore permit) forever.
+    let control_deadline = tokio::time::sleep(shared.limits.header_timeout());
+    tokio::pin!(control_deadline);
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+
+    let reason: String = 'drive: loop {
+        // Process self-targeted feedback first.
+        while let Some(ev) = driver.pending.pop_front() {
+            if !driver.process(ev).await {
+                break 'drive "machine closed the connection".to_string();
+            }
+        }
         tokio::select! {
             biased;
-            _ = shutdown.notified() => break,
+            _ = driver.shutdown.notified() => {
+                break 'drive "purged by arbitration or liveness".to_string();
+            }
+            _ = &mut control_deadline, if driver.control_w.is_none() => {
+                break 'drive "client never opened the control stream".to_string();
+            }
+            _ = tick.tick(), if driver.control_w.is_some() => {
+                let now = Instant::now();
+                driver.pending.push_back(machine::Event::Tick { now });
+                let actions = shared.arbitrator.lock().await.handle(ArbEvent::Tick { now });
+                driver.route_arb_actions(actions).await;
+            }
+            msg = driver_rx.recv() => {
+                match msg {
+                    Some(DriverMsg::Event(ev)) => driver.pending.push_back(ev),
+                    Some(DriverMsg::ControlStreamEof) => {
+                        break 'drive "control stream closed".to_string();
+                    }
+                    Some(DriverMsg::ProtocolError(e)) => {
+                        warn!("control {peer}: frame error: {e}");
+                        break 'drive format!("frame error: {e}");
+                    }
+                    None => break 'drive "driver channel closed".to_string(),
+                }
+            }
             req = out_rx.recv() => {
                 match req {
                     Some(r) => pending_out.push_back(r),
-                    None => break,
+                    None => break 'drive "edge channel closed".to_string(),
                 }
             }
             item = futures::future::poll_fn(|cx| {
                 if !pending_out.is_empty() {
                     match conn.poll_new_outbound(cx) {
                         Poll::Ready(Ok(s)) => {
-                            let r = pending_out.pop_front().unwrap();
+                            let r = pending_out.pop_front().expect("non-empty");
                             let _ = r.send(Ok(s));
                         }
                         Poll::Ready(Err(e)) => {
-                            let r = pending_out.pop_front().unwrap();
+                            let r = pending_out.pop_front().expect("non-empty");
                             let _ = r.send(Err(std::io::Error::other(e)));
                         }
                         Poll::Pending => {}
@@ -338,44 +753,65 @@ async fn drive_control(
                 conn.poll_next_inbound(cx)
             }) => {
                 match item {
-                    Some(Ok(_)) => {
-                        // Clients never open streams on the control connection.
-                        warn!("control {peer}: {client_id:?} opened unexpected stream, closing");
-                        break;
+                    Some(Ok(stream)) => {
+                        if driver.control_w.is_some() {
+                            // v4 invariant: exactly ONE client-opened
+                            // stream (the control stream), #91 amendment §3.
+                            warn!("control {peer}: client opened a second stream — protocol error");
+                            break 'drive "second client-opened stream".to_string();
+                        }
+                        let (rd, wr) = tokio::io::split(stream.compat());
+                        driver.control_w = Some(wr);
+                        reader = Some(spawn_control_reader(rd, driver_tx.clone(), cfg.max_frame_payload));
+                        info!("control {peer}: control stream open (conn {conn_id})");
                     }
-                    Some(Err(e)) => {
-                        warn!("control {peer}: connection error: {e}");
-                        break;
-                    }
-                    None => break,
+                    Some(Err(e)) => break 'drive format!("connection error: {e}"),
+                    None => break 'drive "connection closed by peer".to_string(),
                 }
             }
         }
+    };
+
+    // Flush + graceful close: frames written just before the close
+    // (e.g. a SUPERSEDED Result) must reach the socket before the
+    // connection is dropped — otherwise the peer sees only an abrupt
+    // TCP/TLS close and never learns why. poll_close then performs the
+    // yamux closing handshake and the TLS close_notify.
+    let flush = async {
+        while let Some(Ok(_)) = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await {}
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(300), flush).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        futures::future::poll_fn(|cx| conn.poll_close(cx)),
+    )
+    .await;
+
+    // ── cleanup ────────────────────────────────────────────────────────
+    shared.drivers.lock().await.remove(&conn_id);
+    if let Some(r) = reader {
+        r.abort();
     }
-}
-
-/// Grace backstop for soft-drain (#6): a stuck in-flight stream must not
-/// hold an evicted connection forever.
-const DRAIN_GRACE: Duration = Duration::from_secs(60);
-
-/// Shut down an evicted connection once its in-flight request streams have
-/// finished (#6): waits until all stream permits are returned (zero
-/// in-flight) or the grace backstop hits, then signals shutdown. Runs in
-/// its own task so the new connection's handshake is never delayed.
-fn spawn_drain(old: ConnHandle, max_streams: usize) {
-    tokio::spawn(async move {
-        let deadline = Instant::now() + DRAIN_GRACE;
-        loop {
-            if old.streams.available_permits() >= max_streams || Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        // #23: notify_one stores a permit when no one is waiting, so the
-        // shutdown signal cannot be lost between the driver's select
-        // iterations (notify_waiters could be).
-        old.shutdown.notify_one();
-    });
+    let owner = driver.owner.clone();
+    if let Some(owner) = owner {
+        // Lock order: conns → routes (register.rs contract).
+        let mut conns = shared.conns.lock().await;
+        let mut routes_map = shared.routes.lock().await;
+        let removed = register::unregister_if_current(&mut conns, &mut routes_map, &owner, conn_id);
+        drop(routes_map);
+        drop(conns);
+        let actions = shared.arbitrator.lock().await.handle(ArbEvent::Closed {
+            key: owner.key(),
+            conn: conn_id,
+        });
+        driver.route_arb_actions(actions).await;
+        warn!(
+            "control {peer}: principal {} label {:?} disconnected ({reason}), routes removed: {removed}",
+            owner.principal, owner.label
+        );
+    } else {
+        warn!("control {peer}: connection ended before registration ({reason})");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -518,11 +954,19 @@ async fn main() {
     // #62: port → listener mode, for registration-time allowlist checks.
     let listener_modes: HashMap<u16, ListenerMode> =
         config.listeners.iter().map(|l| (l.port, l.mode)).collect();
+    let control_cfg = machine::Config {
+        liveness_timeout: limits.liveness_timeout(),
+        ..machine::Config::default()
+    };
     let shared = Arc::new(Shared {
         routes: Mutex::new(routes),
         principals,
         listener_modes,
         conns: Mutex::new(HashMap::new()),
+        generations: Mutex::new(HashMap::new()),
+        drivers: Mutex::new(HashMap::new()),
+        arbitrator: Mutex::new(Arbitrator::new(&control_cfg)),
+        next_conn_id: AtomicU64::new(1),
         control_semaphore: Arc::new(Semaphore::new(limits.max_control_connections)),
         conn_limiter: Arc::new(ConnLimiter::new(limits.max_connections_per_ip)),
         conn_rate: RateLimiter::new(limits.conn_rate_per_sec as f64),
@@ -648,7 +1092,10 @@ async fn accept_loop(
                     {
                         Ok(Ok(tls)) => tls,
                         Ok(Err(e)) => {
-                            warn!("edge {ip}: tls handshake failed: {e}; sni: {}", sni_log.get());
+                            warn!(
+                                "edge {ip}: tls handshake failed: {e}; sni: {}",
+                                sni_log.get()
+                            );
                             return;
                         }
                         Err(_) => {

@@ -36,10 +36,18 @@ are accepted design decisions (so they are not re-reported as findings).
 - The control route is owned internally (`None`) under its (port,
   hostname) key (#66) and can never be claimed, conflict-matched or
   cleaned up by an external label.
-- Visitor addresses in the v2 `StreamHello` frame are observed by the
+- Visitor addresses in the `StreamOpenV4` frame are observed by the
   server — visitors cannot spoof them; the PROXY line carries them to
   the stack, where the reverse proxy must overwrite (not append) any
   visitor-supplied `X-Forwarded-For`.
+- The v4 control stream (#91) inherits the connection's authentication
+  (Bearer token at the HTTP Upgrade); strict message validation
+  (framing, seq, state machine, size caps) is the only new attack
+  surface, and malformed input is a protocol-error close. Duplicate
+  owner keys go through probe-first arbitration: a stolen token
+  reconnecting can no longer instantly hijack a live client's routes —
+  the incumbent answers the probe and the contender is superseded,
+  loudly logged on both sides.
 - Edge limits: header/TLS-handshake deadlines (slowloris), per-IP
   connection and rate limits (IPv6 sources keyed by /64 network, #20;
   addresses canonicalized first so IPv4 visitors on dual-stack listeners
@@ -47,15 +55,16 @@ are accepted design decisions (so they are not re-reported as findings).
   throttling (401 → 429; a successful auth resets the counter so
   legitimate clients behind the same IP are never locked out).
 - Authenticated memory growth is bounded (#70): client labels are capped
-  at 128 bytes; each connection's owner is stored ONCE and shared by its
-  route entries via `Arc` (no per-route string copies); routes per
-  handshake are capped (`limits.max_routes_per_handshake`, default 64 —
-  excess rejected as `too_many_routes`); live owners per principal are
-  capped (`limits.max_owners_per_principal`, default 256 — beyond it a
-  handshake gets 429); and a global semaphore caps live control
+  at 128 bytes (checked at `Hello`); each connection's owner is stored
+  ONCE and shared by its route entries via `Arc` (no per-route string
+  copies); routes per snapshot are capped
+  (`limits.max_routes_per_snapshot`, default 64 — excess rejected as
+  `too_many_routes`); live owners per principal are capped
+  (`limits.max_owners_per_principal`, default 256 — beyond it a Hello
+  gets `OWNER_CAP_EXCEEDED`); and a global semaphore caps live control
   connections (`limits.max_control_connections`, default 1024 — beyond
-  it a handshake gets 429). All three caps are config knobs; the
-  defaults sit far above legitimate self-hosting use.
+  it a handshake gets 429). All caps are config knobs; the defaults sit
+  far above legitimate self-hosting use.
 - PEM certificate reloads verify the key matches the certificate before
   swapping; a failed reload keeps the previous certificate serving (#55).
 
@@ -82,15 +91,31 @@ are accepted design decisions (so they are not re-reported as findings).
   or use passthrough mode so the backend terminates TLS and sees the
   SNI itself. A future PROXY v2 authority TLV (PP2_TYPE_AUTHORITY)
   could carry the SNI name to the backend (#91).
-- **Route ownership is (principal, label), last-wins within that pair
-  (#58).** A token authenticates a *principal* (the `[[auth]]` rule it
-  matches); `X-Jumar-Client` is a label *within* that principal.
-  A different principal using the same label is a different owner and
-  gets `conflict` — cross-principal eviction is impossible by
-  construction. Within one principal, last-one-wins still applies:
-  tokens shared across stacks can take over each other's labels
-  (accepted; use distinct labels or distinct rules). A handshake that
-  accepts no route never evicts (#14).
+- **Route ownership is (principal, client_id), probe-first within that
+  pair (#58/#91).** A token authenticates a *principal* (the `[[auth]]`
+  rule it matches); the `Hello` `client_id` is a label *within* that
+  principal. A different principal using the same label is a different
+  owner and gets `conflict` — cross-principal takeover is impossible by
+  construction. Within one principal, a duplicate connection triggers
+  arbitration, not eviction: the live incumbent answers the probe and
+  the contender is superseded, so tokens shared across stacks can no
+  longer silently take over each other's labels while the legitimate
+  client is alive (accepted residual: a dead incumbent's labels can be
+  claimed after the liveness timeout; use distinct labels or distinct
+  rules). Route sets are WYSIWYG desired-state snapshots (#91
+  amendment §5): rejected routes are dropped, an all-rejected snapshot
+  leaves the owner serving nothing — this deliberately supersedes #14's
+  handshake-era "an empty handshake never evicts".
+- **Silently-dead paths cost up to ≈ 2× `liveness_timeout_secs` of
+  visitor outage (#91).** A blackholed connection is detected by the
+  client at ~timeout, and the reconnect's arbitration probe adds
+  another timeout before the new registration applies. Clean TCP
+  deaths purge instantly. Operators can lower the knob; the default
+  (15 s) bounds the worst case at ~30 s.
+- **Changing the client label requires a reconnect** (#101 open): the
+  label is fixed per connection (it is part of the owner key claimed at
+  Hello), so a label change tears the old connection down first and
+  redials. Re-keying within the same connection is a planned follow-up.
 - **Per-IP tracker maps are bounded at 10k entries** — a deliberate
   bounded-memory tradeoff; with /64 keying (#20) reaching it needs 10k
   distinct /64 networks, not 10k addresses. On overflow the OLDEST
@@ -127,4 +152,4 @@ are accepted design decisions (so they are not re-reported as findings).
   config file permissions are the operator's responsibility. Minimum
   length 32 characters is enforced at config validation (#31).
 - **No clustering, persistence or UI** — server restart means clients
-  reconnect and re-register.
+  reconnect and re-register (Hello + first snapshot).
