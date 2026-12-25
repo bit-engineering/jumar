@@ -75,28 +75,30 @@ fn tls_connector(ca_cert: &Option<String>) -> Result<tokio_rustls::TlsConnector,
 /// shape as the server's reader (#100: thin adapter).
 fn spawn_control_reader(
     mut rd: tokio::io::ReadHalf<tokio_util::compat::Compat<yamux::Stream>>,
-    tx: mpsc::UnboundedSender<CtrlMsg>,
+    tx: mpsc::Sender<CtrlMsg>,
     max_frame_payload: u32,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             let mut hdr = [0u8; frame::HEADER_LEN];
             if rd.read_exact(&mut hdr).await.is_err() {
-                let _ = tx.send(CtrlMsg::Eof);
+                let _ = tx.send(CtrlMsg::Eof).await;
                 return;
             }
             let h = match frame::decode_header(&hdr, max_frame_payload) {
                 Ok(h) => h,
                 Err(e) => {
-                    let _ = tx.send(CtrlMsg::ProtocolError(e.to_string()));
+                    let _ = tx.send(CtrlMsg::ProtocolError(e.to_string())).await;
                     return;
                 }
             };
             let mut payload = vec![0u8; h.payload_len as usize];
             if rd.read_exact(&mut payload).await.is_err() {
-                let _ = tx.send(CtrlMsg::Eof);
+                let _ = tx.send(CtrlMsg::Eof).await;
                 return;
             }
+            // #105: bounded channel — a flooding server backs up here
+            // (TCP backpressure) instead of growing the queue without bound.
             if tx
                 .send(CtrlMsg::Event(machine::Event::Frame {
                     now: std::time::Instant::now(),
@@ -104,6 +106,7 @@ fn spawn_control_reader(
                     seq: h.seq,
                     payload,
                 }))
+                .await
                 .is_err()
             {
                 return;
@@ -266,13 +269,15 @@ pub async fn run_connection(
         config.client_id.clone(),
         0,
     );
-    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<CtrlMsg>();
+    // #105: bounded — a flooding server backs up against TCP instead of
+    // growing this queue without bound.
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<CtrlMsg>(32);
     let reader = spawn_control_reader(ctrl_rd, ctrl_tx, cfg.max_frame_payload);
 
     let mut routes = routes;
     let mut pending: VecDeque<machine::Event> = VecDeque::new();
     // Write the initial actions (the Hello) directly, then run the loop.
-    if !write_actions(&mut ctrl_w, initial, &host, port).await {
+    if !write_actions(&mut ctrl_w, initial, &cfg, &host, port).await {
         reader.abort();
         return (true, None);
     }
@@ -288,6 +293,7 @@ pub async fn run_connection(
                 &mut ctrl_w,
                 &mut pending,
                 &routes,
+                &cfg,
                 &host,
                 port,
                 &mut unknown_types,
@@ -369,17 +375,40 @@ pub async fn run_connection(
 async fn write_actions(
     w: &mut tokio::io::WriteHalf<tokio_util::compat::Compat<yamux::Stream>>,
     actions: Vec<machine::Action>,
+    cfg: &machine::Config,
     host: &str,
     port: u16,
 ) -> bool {
     for a in actions {
         if let machine::Action::Send { seq, msg } = a {
             let payload = msg.encode();
+            // #104: never emit a frame beyond the protocol cap.
+            if payload.len() > cfg.max_frame_payload as usize {
+                warn!(
+                    "control stream to {host}:{port}: outbound {} B frame exceeds the cap — closing (internal error)",
+                    payload.len()
+                );
+                return false;
+            }
             let mut buf = Vec::with_capacity(frame::HEADER_LEN + payload.len());
             frame::encode_frame(msg.type_id(), seq, &payload, &mut buf);
-            if let Err(e) = w.write_all(&buf).await {
-                warn!("control stream to {host}:{port}: write failed: {e}");
-                return false;
+            // #106: same backpressure-deadlock guard as the server — a
+            // peer that stops reading must not stall this task forever
+            // (yamux poll_write pends on a waker only the connection poll
+            // can fire). Bound the stall by a full liveness timeout.
+            match tokio::time::timeout(cfg.liveness_timeout, w.write_all(&buf)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    warn!("control stream to {host}:{port}: write failed: {e}");
+                    return false;
+                }
+                Err(_) => {
+                    warn!(
+                        "control stream to {host}:{port}: write stalled for {:?} (peer not reading) — reconnecting (#106)",
+                        cfg.liveness_timeout
+                    );
+                    return false;
+                }
             }
         }
     }
@@ -396,6 +425,7 @@ async fn process(
     ctrl_w: &mut tokio::io::WriteHalf<tokio_util::compat::Compat<yamux::Stream>>,
     pending: &mut VecDeque<machine::Event>,
     routes: &Arc<Vec<RouteConfig>>,
+    cfg: &machine::Config,
     host: &str,
     port: u16,
     unknown_types: &mut u64,
@@ -404,7 +434,7 @@ async fn process(
     for action in actions {
         match action {
             send @ machine::Action::Send { .. } => {
-                if !write_actions(ctrl_w, vec![send], host, port).await {
+                if !write_actions(ctrl_w, vec![send], cfg, host, port).await {
                     return false;
                 }
             }

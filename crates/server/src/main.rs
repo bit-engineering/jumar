@@ -40,8 +40,7 @@ use jumar_common::{
 };
 use limits::{ConnLimiter, FailureTracker, RateLimiter};
 use state::{
-    ClientDest, ConnHandle, Dest, DriverMsg, DriverTx, OpenRequest, Owner, Principal, RouteEntry,
-    Shared,
+    ClientDest, ConnHandle, Dest, DriverMsg, OpenRequest, Owner, Principal, RouteEntry, Shared,
 };
 use tls::{build_tls_config, spawn_pem_watcher, PendingReload, SniRecorder};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
@@ -220,15 +219,44 @@ impl ControlDriver {
             match action {
                 machine::Action::Send { seq, msg } => {
                     let payload = msg.encode();
+                    // #104: never emit a frame beyond the protocol cap —
+                    // the peer would protocol-error us anyway. This is an
+                    // internal-bug guard; acks are bounded by the snapshot
+                    // hard cap.
+                    if payload.len() > self.cfg.max_frame_payload as usize {
+                        warn!(
+                            "control {}: outbound {} B frame exceeds the cap — closing (internal error)",
+                            self.peer,
+                            payload.len()
+                        );
+                        return false;
+                    }
                     let mut buf = Vec::with_capacity(frame::HEADER_LEN + payload.len());
                     frame::encode_frame(msg.type_id(), seq, &payload, &mut buf);
                     let Some(w) = &mut self.control_w else {
                         warn!("control {}: send before control stream open", self.peer);
                         return false;
                     };
-                    if let Err(e) = w.write_all(&buf).await {
-                        warn!("control {}: control stream write failed: {e}", self.peer);
-                        return false;
+                    // #106: a peer that stops reading exhausts the yamux
+                    // send window; poll_write then pends on a waker that
+                    // only the connection poll — this same task — can
+                    // fire: a permanent deadlock that also stops liveness
+                    // ticks and strands the semaphore permit. Bound the
+                    // stall by a full liveness timeout, then tear down.
+                    match tokio::time::timeout(self.cfg.liveness_timeout, w.write_all(&buf)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            warn!("control {}: control stream write failed: {e}", self.peer);
+                            return false;
+                        }
+                        Err(_) => {
+                            warn!(
+                                "control {}: control stream write stalled for {:?} (peer not reading) — closing (#106)",
+                                self.peer,
+                                self.cfg.liveness_timeout
+                            );
+                            return false;
+                        }
                     }
                 }
                 machine::Action::Close(reason) => {
@@ -674,28 +702,30 @@ impl ControlDriver {
 /// closes; EOF/error ends the connection.
 fn spawn_control_reader(
     mut rd: tokio::io::ReadHalf<tokio_util::compat::Compat<yamux::Stream>>,
-    tx: DriverTx,
+    tx: mpsc::Sender<DriverMsg>,
     max_frame_payload: u32,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             let mut hdr = [0u8; frame::HEADER_LEN];
             if rd.read_exact(&mut hdr).await.is_err() {
-                let _ = tx.send(DriverMsg::ControlStreamEof);
+                let _ = tx.send(DriverMsg::ControlStreamEof).await;
                 return;
             }
             let h = match frame::decode_header(&hdr, max_frame_payload) {
                 Ok(h) => h,
                 Err(e) => {
-                    let _ = tx.send(DriverMsg::ProtocolError(e.to_string()));
+                    let _ = tx.send(DriverMsg::ProtocolError(e.to_string())).await;
                     return;
                 }
             };
             let mut payload = vec![0u8; h.payload_len as usize];
             if rd.read_exact(&mut payload).await.is_err() {
-                let _ = tx.send(DriverMsg::ControlStreamEof);
+                let _ = tx.send(DriverMsg::ControlStreamEof).await;
                 return;
             }
+            // #105: bounded channel — a flooding peer backs up here (TCP
+            // backpressure) instead of growing the queue without bound.
             if tx
                 .send(DriverMsg::Event(machine::Event::Frame {
                     now: Instant::now(),
@@ -703,6 +733,7 @@ fn spawn_control_reader(
                     seq: h.seq,
                     payload,
                 }))
+                .await
                 .is_err()
             {
                 return;
@@ -724,17 +755,23 @@ async fn drive_control_v4(
     let conn_id = shared.next_conn_id();
     let cfg = machine::Config {
         liveness_timeout: shared.limits.liveness_timeout(),
+        max_snapshot_routes: shared.limits.max_routes_per_snapshot as u32,
         ..machine::Config::default()
     };
     let (out_tx, mut out_rx) = mpsc::channel::<OpenRequest>(64);
     // #13: bounds concurrent request streams on this connection.
     let streams = Arc::new(Semaphore::new(shared.limits.max_streams_per_client));
-    let (driver_tx, mut driver_rx) = mpsc::unbounded_channel::<DriverMsg>();
-    shared
-        .drivers
-        .lock()
-        .await
-        .insert(conn_id, driver_tx.clone());
+    // #105: reader events (floodable, payload-bearing) go through a BOUNDED
+    // channel — a flooding peer backs up against TCP instead of growing
+    // memory without bound. Arbitration feedback (tiny and
+    // protocol-rate-limited: ≤1 message per owner key per liveness timeout)
+    // goes through the unbounded drivers-map channel, so it is never
+    // dropped or blocked behind a flood — dropping a probe could unfairly
+    // purge a live incumbent, and a blocked cross-driver send could
+    // deadlock two flooded drivers.
+    let (driver_tx, mut driver_rx) = mpsc::channel::<DriverMsg>(32);
+    let (arb_tx, mut arb_rx) = mpsc::unbounded_channel::<DriverMsg>();
+    shared.drivers.lock().await.insert(conn_id, arb_tx);
 
     let mut driver = ControlDriver {
         shared: shared.clone(),
@@ -797,6 +834,17 @@ async fn drive_control_v4(
                 driver.pending.push_back(machine::Event::Tick { now });
                 let actions = shared.arbitrator.lock().await.handle(ArbEvent::Tick { now });
                 driver.route_arb_actions(actions).await;
+            }
+            msg = arb_rx.recv() => {
+                // #105: arbitration feedback channel — tiny, rate-limited
+                // messages that must not queue behind a reader flood.
+                match msg {
+                    Some(DriverMsg::Event(ev)) => driver.pending.push_back(ev),
+                    Some(_) => {
+                        warn!("control {peer}: unexpected message on the arbitration channel")
+                    }
+                    None => break 'drive "arbitration channel closed".to_string(),
+                }
             }
             msg = driver_rx.recv() => {
                 match msg {

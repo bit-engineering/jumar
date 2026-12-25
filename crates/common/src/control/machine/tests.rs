@@ -857,3 +857,42 @@ fn unknown_fields_in_hello_are_ignored() {
         Action::HelloReceived { client_id, .. } if client_id == "stack-a"
     )));
 }
+
+#[test]
+fn snapshot_hard_cap_closes_on_abuse_before_decoding() {
+    // #104: beyond the hard cap (4× the soft cap, min 256) the connection
+    // closes on the raw byte count — bounded work for an adversarial
+    // snapshot, no 300-route decode.
+    let (mut m, now) = server_ready();
+    let payload = snapshot_payload(vec![ld_field(1, &[]); 300]);
+    let actions = m.handle(Event::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    assert!(m.is_closed());
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Close(CloseReason::ProtocolError(e)) if e.contains("hard route cap")
+    )));
+}
+
+#[test]
+fn snapshot_between_soft_and_hard_cap_is_processed_normally() {
+    // #104: between the soft cap (64) and the hard cap (256) the normal
+    // per-route rejection path applies — no connection close.
+    let (mut m, now) = server_ready();
+    let payload = snapshot_payload(vec![ld_field(1, &[]); 100]);
+    let actions = m.handle(Event::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    assert!(!m.is_closed());
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::SnapshotReceived { malformed, .. } if malformed.len() == 100
+    )));
+}

@@ -233,6 +233,67 @@ pub fn length_delimited_fields(buf: &[u8], field_number: u32) -> Vec<&[u8]> {
     out
 }
 
+/// Count length-delimited occurrences of `field_number` in `buf`, bailing
+/// early with `None` once the count exceeds `cap` (#104: bounds the work an
+/// adversarial snapshot can force *before* decoding — this runs on raw,
+/// not yet prost-validated bytes, so all arithmetic is checked). Malformed
+/// trailing bytes stop the walk; the decoder reports them later.
+pub fn count_fields_capped(buf: &[u8], field_number: u32, cap: usize) -> Option<usize> {
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let Some((key, p)) = read_varint(buf, pos) else {
+            break;
+        };
+        pos = p;
+        let field = (key >> 3) as u32;
+        match key & 7 {
+            0 => {
+                let Some((_, p)) = read_varint(buf, pos) else {
+                    break;
+                };
+                pos = p;
+            }
+            1 => {
+                let Some(end) = pos.checked_add(8) else { break };
+                if end > buf.len() {
+                    break;
+                }
+                pos = end;
+            }
+            2 => {
+                let Some((len, p)) = read_varint(buf, pos) else {
+                    break;
+                };
+                pos = p;
+                let Ok(len) = usize::try_from(len) else { break };
+                let Some(end) = pos.checked_add(len) else {
+                    break;
+                };
+                if end > buf.len() {
+                    break;
+                }
+                if field == field_number {
+                    count += 1;
+                    if count > cap {
+                        return None;
+                    }
+                }
+                pos = end;
+            }
+            5 => {
+                let Some(end) = pos.checked_add(4) else { break };
+                if end > buf.len() {
+                    break;
+                }
+                pos = end;
+            }
+            _ => break,
+        }
+    }
+    Some(count)
+}
+
 /// True when `raw` decodes as `M` but re-encodes to a different LENGTH —
 /// i.e. the peer sent content this binary does not know (prost discards
 /// unknown fields on decode) or used a non-canonical encoding. This is the
@@ -414,5 +475,23 @@ mod tests {
                 let _ = crate::control::proto::decode_message(0x20, &buf);
             }
         }
+    }
+
+    #[test]
+    fn count_fields_capped_counts_and_bails_early() {
+        // RouteSnapshot with 3 empty routes: 0a 00 repeated.
+        let snap = vec![0x0a, 0x00, 0x0a, 0x00, 0x0a, 0x00];
+        assert_eq!(count_fields_capped(&snap, 1, 10), Some(3));
+        assert_eq!(count_fields_capped(&snap, 1, 3), Some(3));
+        assert_eq!(count_fields_capped(&snap, 1, 2), None, "bails over cap");
+        assert_eq!(count_fields_capped(&snap, 2, 10), Some(0), "other field");
+        assert_eq!(count_fields_capped(&[], 1, 10), Some(0));
+        // Malformed trailing bytes stop the walk without panicking.
+        assert_eq!(count_fields_capped(&[0x0a, 0x00, 0xff], 1, 10), Some(1));
+        // Overflow-safe: a huge length varint must not wrap the arithmetic.
+        let huge = vec![
+            0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+        ];
+        assert_eq!(count_fields_capped(&huge, 1, 10), Some(0));
     }
 }

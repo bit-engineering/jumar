@@ -35,6 +35,12 @@ pub struct Config {
     pub liveness_timeout: Duration,
     /// Max frame payload accepted (oversize → protocol-error close).
     pub max_frame_payload: u32,
+    /// Soft cap on routes per RouteSnapshot (#104): the server adapter
+    /// injects `limits.max_routes_per_snapshot`; beyond it routes are
+    /// rejected per-route as `too_many_routes` (register.rs). The machine
+    /// additionally enforces a hard cap of 4× this (min 256) on the RAW
+    /// bytes before decoding, closing the connection on abuse.
+    pub max_snapshot_routes: u32,
     /// When the next seq would exceed this, the sender says farewell with
     /// Result{SEQ_EXHAUSTED} (using that next seq) and closes gracefully.
     /// Default 2^32 − 8; tests lower it to ~100.
@@ -51,6 +57,7 @@ impl Default for Config {
         Self {
             liveness_timeout: Duration::from_secs(15),
             max_frame_payload: frame::MAX_FRAME_PAYLOAD,
+            max_snapshot_routes: 64,
             seq_close_threshold: u32::MAX - 7, // 2^32 − 8
             max_wait_secs: 30,
             local_capabilities: 0,
@@ -399,6 +406,24 @@ impl Machine {
             return;
         }
         self.seq_recv = self.seq_recv.wrapping_add(1);
+
+        // #104: bound the work an adversarial RouteSnapshot can force
+        // before decoding — count routes on the raw bytes with an early
+        // bail, and close on abuse beyond the hard cap (4× the soft cap,
+        // min 256). Between soft and hard cap the normal per-route
+        // `too_many_routes` rejections apply (register.rs).
+        if self.role == Role::Server && msg_type == proto::msg_type::ROUTE_SNAPSHOT {
+            let hard = (self.cfg.max_snapshot_routes as usize)
+                .saturating_mul(4)
+                .max(256);
+            if frame::count_fields_capped(payload, 1, hard).is_none() {
+                self.protocol_error(
+                    actions,
+                    format!("snapshot exceeds the hard route cap ({hard})"),
+                );
+                return;
+            }
+        }
 
         let msg = match proto::decode_message(msg_type, payload) {
             Ok(Some(m)) => m,

@@ -400,6 +400,37 @@ done
     && ok "incumbent kept its routes through the aborted arbitration (#103)" \
     || bad "incumbent disturbed by the aborted arbitration"
 
+# ── Control-plane resource bounds (#104/#106): a raw yamux probe drives
+# adversarial snapshots and a non-reading flood against the real server.
+echo "== control-plane resource bounds phase (#104/#106) =="
+PROBE="python3 yamux_probe.py"
+snap100=$($PROBE snapshot 127.0.0.1 $PORT edge.jumar.test "$TK_A" "$CA" 100 empty 2>&1)
+case "$snap100" in
+    ACK*OPEN*) ok "100-route snapshot: bounded ack, connection stays up (#104): $snap100" ;;
+    *) bad "100-route snapshot: $snap100" ;;
+esac
+snap300=$($PROBE snapshot 127.0.0.1 $PORT edge.jumar.test "$TK_A" "$CA" 300 empty 2>&1)
+case "$snap300" in
+    CLOSED*) ok "300-route snapshot beyond the hard cap closes the connection (#104)" ;;
+    *) bad "300-route snapshot not closed: $snap300" ;;
+esac
+echo "$(docker compose logs server 2>/dev/null)" | grep -q "hard route cap" \
+    && ok "server logged the hard-cap protocol error (#104)" \
+    || bad "hard-cap log line missing"
+snapvalid=$($PROBE snapshot 127.0.0.1 $PORT edge.jumar.test "$TK_A" "$CA" 100 valid 2>&1)
+case "$snapvalid" in
+    ACK*OPEN*) ok "100 valid routes: soft cap rejects per-route, connection stays up (#104): $snapvalid" ;;
+    *) bad "100 valid routes: $snapvalid" ;;
+esac
+flood=$($PROBE flood 127.0.0.1 $PORT edge.jumar.test "$TK_A" "$CA" 25 2>&1)
+case "$flood" in
+    CLOSED*) ok "write-stall guard closes a non-reading peer (#106): $flood" ;;
+    *) bad "flood probe: $flood" ;;
+esac
+echo "$(docker compose logs server 2>/dev/null)" | grep -q "write stalled" \
+    && ok "server logged the write stall (#106)" \
+    || bad "write-stall log line missing"
+
 echo "== PROXY protocol phase =="
 
 # Fetch through the proxied route from the visitor container (fixed IP
