@@ -111,9 +111,11 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
             return Err("auth rule with empty token".into());
         }
         // #31: short tokens are brute-forceable within the rate limits.
+        // #124: the minimum is 32 BYTES (UTF-8), not characters — the
+        // message must say bytes (THREAT-MODEL aligned in the docs pass).
         if rule.token.len() < 32 {
             return Err(format!(
-                "auth rule token too short ({} chars, minimum 32)",
+                "auth rule token too short ({} bytes, minimum 32 bytes)",
                 rule.token.len()
             ));
         }
