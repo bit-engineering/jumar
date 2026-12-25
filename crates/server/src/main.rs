@@ -947,6 +947,29 @@ async fn drive_control_v4(
         });
         driver.route_arb_actions(actions).await;
     }
+
+    // #109: bound the generations map — prune the entry when no live
+    // connection and no in-progress arbitration can reference the owner
+    // key (label-cycling growth). Runs after the Closed event above so a
+    // dying contender's arbitration has already been aborted. The
+    // arbitrator lock is dropped before conns → generations is taken
+    // (the arbitrator is never held together with conns elsewhere).
+    if let Some(owner) = driver.owner.clone() {
+        let arbitration_in_progress = shared.arbitrator.lock().await.in_progress(&owner.key());
+        let conns = shared.conns.lock().await;
+        let mut generations = shared.generations.lock().await;
+        if register::prune_generation_if_idle(
+            &conns,
+            &mut generations,
+            &owner,
+            arbitration_in_progress,
+        ) {
+            info!(
+                "control {peer}: pruned idle generation entry for {}/{} (#109)",
+                owner.principal, owner.label
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

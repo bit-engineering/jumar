@@ -126,8 +126,12 @@ pub struct Shared {
     /// owner → live control connection (one per owner key; duplicates go
     /// through probe-first arbitration, #91 §5).
     pub conns: Mutex<HashMap<Arc<Owner>, ConnEntry>>,
-    /// Per-owner-key generation counter (#91 §5). Intentionally retained
-    /// across unregisters so generations never repeat for an owner key.
+    /// Per-owner-key generation counter (#91 §5). Retained across
+    /// unregisters so generations never repeat while a connection or
+    /// arbitration can still reference the key; pruned once the owner
+    /// key is fully idle (#109 — bounds label-cycling growth; repeats
+    /// after a prune are safe because all staleness guards are
+    /// conn_id-based and conn ids are never reused).
     pub generations: Mutex<HashMap<Arc<Owner>, u64>>,
     /// conn_id → driver channel, for cross-connection machine events
     /// (arbitration probes and resolutions). Registered at driver start,

@@ -198,12 +198,73 @@ fn register_conn_assigns_incrementing_generations() {
     let g1 = register_conn(&mut conns, &mut generations, &o, 1, handle(), 2).unwrap();
     assert_eq!(g1, 1);
     // After unregister, the next registration gets the next generation —
-    // the counter persists (#91 §5).
+    // the counter persists until the idle prune at driver exit (#109).
     unregister_if_current(&mut conns, &mut HashMap::new(), &o, 1);
     let g2 = register_conn(&mut conns, &mut generations, &o, 2, handle(), 2).unwrap();
     assert_eq!(g2, 2);
     assert_eq!(conns.get(&o).unwrap().conn_id, 2);
     assert_eq!(conns.get(&o).unwrap().generation, 2);
+}
+
+#[test]
+fn prune_generation_only_when_fully_idle() {
+    // #109: the generations entry is pruned only when no live connection
+    // and no in-progress arbitration can reference the owner key.
+    let mut conns = HashMap::new();
+    let mut generations = HashMap::new();
+    let o = owner("p", "label-a");
+    generations.insert(o.clone(), 7);
+
+    // Live connection → keep.
+    conns.insert(
+        o.clone(),
+        ConnEntry {
+            handle: handle(),
+            conn_id: 1,
+            generation: 7,
+        },
+    );
+    assert!(!prune_generation_if_idle(
+        &conns,
+        &mut generations,
+        &o,
+        false
+    ));
+    assert_eq!(generations.get(&o), Some(&7));
+
+    // No live conn but arbitration in progress → keep.
+    conns.remove(&o);
+    assert!(!prune_generation_if_idle(
+        &conns,
+        &mut generations,
+        &o,
+        true
+    ));
+    assert_eq!(generations.get(&o), Some(&7));
+
+    // Fully idle → pruned.
+    assert!(prune_generation_if_idle(
+        &conns,
+        &mut generations,
+        &o,
+        false
+    ));
+    assert!(!generations.contains_key(&o));
+
+    // Already absent → false, no panic.
+    assert!(!prune_generation_if_idle(
+        &conns,
+        &mut generations,
+        &o,
+        false
+    ));
+
+    // Re-registering after a prune starts a fresh generation — safe
+    // because every staleness guard is conn_id-based and conn ids are
+    // globally unique, never reused.
+    let g = register_conn(&mut conns, &mut generations, &o, 99, handle(), 2).unwrap();
+    assert_eq!(g, 1);
+    assert_eq!(conns.get(&o).unwrap().conn_id, 99);
 }
 
 #[test]

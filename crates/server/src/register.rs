@@ -274,7 +274,8 @@ pub fn unregister_if_current(
 /// Purge an owner key's connection and routes while the connection may
 /// still be open (arbitration loss, liveness death of a silently-dead
 /// peer). Guarded by conn_id. Returns the removed entry so the caller can
-/// signal its shutdown. The generation counter deliberately persists.
+/// signal its shutdown. The generation counter persists until the idle
+/// prune at driver exit (#109).
 ///
 /// Locking: caller holds `conns` and `routes`.
 pub fn purge_conn(
@@ -289,6 +290,32 @@ pub fn purge_conn(
     }
     routes.retain(|_, e| e.owner.as_ref() != Some(owner));
     conns.remove(owner)
+}
+
+/// #109: prune the generations entry for an owner key that has no live
+/// connection and no in-progress arbitration — bounds the map against
+/// label-cycling growth (connect with a fresh valid label, disconnect,
+/// repeat), which previously grew it without bound until process exit.
+///
+/// Safe because every staleness guard is conn_id-based and conn ids are
+/// globally unique, never reused: a repeated generation number cannot
+/// resurrect a stale update (`apply_snapshot` checks conn_id +
+/// generation against the live entry; the arbitrator works purely on
+/// conn ids and probe nonces and never reads the counter).
+///
+/// Locking: caller holds `conns` (liveness check) and `generations`
+/// (conns → generations order). The arbitration check is passed in as a
+/// bool — the arbitrator lock is never held together with conns.
+pub fn prune_generation_if_idle(
+    conns: &HashMap<Arc<Owner>, ConnEntry>,
+    generations: &mut HashMap<Arc<Owner>, u64>,
+    owner: &Arc<Owner>,
+    arbitration_in_progress: bool,
+) -> bool {
+    if arbitration_in_progress || conns.contains_key(owner) {
+        return false;
+    }
+    generations.remove(owner).is_some()
 }
 
 #[cfg(test)]

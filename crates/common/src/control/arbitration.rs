@@ -123,6 +123,13 @@ impl Arbitrator {
         n
     }
 
+    /// #109: is an arbitration in progress for this owner key? Used by
+    /// the server's generation-entry pruning to avoid pruning mid-
+    /// arbitration.
+    pub fn in_progress(&self, key: &OwnerKey) -> bool {
+        self.in_progress.contains_key(key)
+    }
+
     pub fn handle(&mut self, event: ArbEvent) -> Vec<ArbAction> {
         match event {
             ArbEvent::DuplicateHello {
