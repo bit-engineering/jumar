@@ -104,8 +104,11 @@ async fn main() {
     // identity changes (token/label/server/CA) tear the connection down
     // first and redial — a live old connection would win probe-first
     // arbitration or leak its routes under a new label (#91 amendment).
-    let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(config.clone());
-    reload::spawn_config_watcher(std::path::PathBuf::from(&path), reload_tx);
+    let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(reload::ReloadNotice {
+        config: config.clone(),
+        ca_content_changed: false,
+    });
+    reload::spawn_config_watcher(std::path::PathBuf::from(&path), config.clone(), reload_tx);
 
     let mut routes = Arc::new(config.routes.clone());
     let mut backoff = MIN_BACKOFF;
@@ -116,7 +119,7 @@ async fn main() {
         if task.is_none() {
             // Pick up reloads that arrived while backing off.
             if reload_rx.has_changed().unwrap_or(false) {
-                config = reload_rx.borrow_and_update().clone();
+                config = reload_rx.borrow_and_update().clone().config;
                 routes = Arc::new(config.routes.clone());
                 backoff = MIN_BACKOFF;
             }
@@ -153,11 +156,14 @@ async fn main() {
             }
             res = reload_rx.changed() => {
                 if res.is_ok() {
-                    let new_config = reload_rx.borrow_and_update().clone();
+                    let notice = reload_rx.borrow_and_update().clone();
+                    let new_config = notice.config;
                     let identity_changed = new_config.server_addr != config.server_addr
                         || new_config.token != config.token
                         || new_config.client_id != config.client_id
-                        || new_config.ca_cert != config.ca_cert;
+                        || new_config.ca_cert != config.ca_cert
+                        // #111: CA content changed at the same path.
+                        || notice.ca_content_changed;
                     config = new_config;
                     routes = Arc::new(config.routes.clone());
                     if identity_changed {
