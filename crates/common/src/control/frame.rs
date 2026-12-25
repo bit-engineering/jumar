@@ -126,14 +126,19 @@ pub fn decode_data_frame(buf: &[u8], max_payload: u32) -> Result<(usize, &[u8]),
 // happen on the RAW bytes before decoding (#91 §6/§7: decode → re-encode →
 // length-compare). These helpers walk the wire format directly.
 
-/// Read a varint at `pos`; returns (value, new_pos). None on truncation or
-/// overlong encodings.
+/// Read a varint at `pos`; returns (value, new_pos). None on truncation,
+/// overlong encodings, or u64 overflow (#122: the 10th byte may carry only
+/// the low bit — prost rejects larger payloads; we must too, rather than
+/// silently wrapping).
 fn read_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
     let mut value: u64 = 0;
     let mut shift: u32 = 0;
     loop {
         let b = *buf.get(pos)?;
         pos += 1;
+        if shift == 63 && (b & 0x7f) > 1 {
+            return None;
+        }
         value |= ((b & 0x7f) as u64) << shift;
         if b & 0x80 == 0 {
             return Some((value, pos));
@@ -147,7 +152,8 @@ fn read_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
 
 /// Walk all fields of a protobuf message; true when the entire buffer is
 /// consumed by well-formed fields (varint / fixed64 / length-delimited /
-/// fixed32). Groups and invalid wire types → false.
+/// fixed32). Groups and invalid wire types → false. All arithmetic is
+/// checked (#122): safe on arbitrary input by construction.
 pub fn wire_clean(mut buf: &[u8]) -> bool {
     while !buf.is_empty() {
         let Some((key, pos)) = read_varint(buf, 0) else {
@@ -165,26 +171,37 @@ pub fn wire_clean(mut buf: &[u8]) -> bool {
                 buf = &buf[p..];
             }
             1 => {
-                if buf.len() < pos + 8 {
+                let Some(end) = pos.checked_add(8) else {
+                    return false;
+                };
+                if end > buf.len() {
                     return false;
                 }
-                buf = &buf[pos + 8..];
+                buf = &buf[end..];
             }
             2 => {
                 let Some((len, p)) = read_varint(buf, pos) else {
                     return false;
                 };
-                let len = len as usize;
-                if buf.len() < p + len {
+                let Ok(len) = usize::try_from(len) else {
+                    return false;
+                };
+                let Some(end) = p.checked_add(len) else {
+                    return false;
+                };
+                if end > buf.len() {
                     return false;
                 }
-                buf = &buf[p + len..];
+                buf = &buf[end..];
             }
             5 => {
-                if buf.len() < pos + 4 {
+                let Some(end) = pos.checked_add(4) else {
+                    return false;
+                };
+                if end > buf.len() {
                     return false;
                 }
-                buf = &buf[pos + 4..];
+                buf = &buf[end..];
             }
             _ => return false,
         }
@@ -193,11 +210,12 @@ pub fn wire_clean(mut buf: &[u8]) -> bool {
 }
 
 /// Raw bytes of every occurrence of a length-delimited field in `buf`.
-/// Assumes `wire_clean(buf)` (callers validate first); stops at the first
-/// malformed field otherwise.
+/// Stops at the first malformed field. All arithmetic is checked (#122):
+/// safe on arbitrary input by construction, not only behind a
+/// `wire_clean` gate.
 pub fn length_delimited_fields(buf: &[u8], field_number: u32) -> Vec<&[u8]> {
     let mut out = Vec::new();
-    let mut pos = 0;
+    let mut pos = 0usize;
     while pos < buf.len() {
         let Some((key, p)) = read_varint(buf, pos) else {
             break;
@@ -211,22 +229,43 @@ pub fn length_delimited_fields(buf: &[u8], field_number: u32) -> Vec<&[u8]> {
                 };
                 pos = p;
             }
-            1 => pos += 8,
+            1 => {
+                let Some(end) = pos.checked_add(8) else {
+                    break;
+                };
+                if end > buf.len() {
+                    break;
+                }
+                pos = end;
+            }
             2 => {
                 let Some((len, p)) = read_varint(buf, pos) else {
                     break;
                 };
                 pos = p;
-                let len = len as usize;
-                if pos + len > buf.len() {
+                let Ok(len) = usize::try_from(len) else {
+                    break;
+                };
+                let Some(end) = pos.checked_add(len) else {
+                    break;
+                };
+                if end > buf.len() {
                     break;
                 }
                 if field == field_number {
-                    out.push(&buf[pos..pos + len]);
+                    out.push(&buf[pos..end]);
                 }
-                pos += len;
+                pos = end;
             }
-            5 => pos += 4,
+            5 => {
+                let Some(end) = pos.checked_add(4) else {
+                    break;
+                };
+                if end > buf.len() {
+                    break;
+                }
+                pos = end;
+            }
             _ => break,
         }
     }
@@ -469,12 +508,46 @@ mod tests {
                 let buf: Vec<u8> = (0..len).map(|_| (next() & 0xFF) as u8).collect();
                 let _ = wire_clean(&buf);
                 let _ = length_delimited_fields(&buf, 1);
+                let _ = count_fields_capped(&buf, 1, 64);
                 let _ = has_unknown_content::<Identity>(&buf);
                 let _ = decode_header(&buf, MAX_FRAME_PAYLOAD);
                 let _ = decode_data_frame(&buf, MAX_FRAME_PAYLOAD);
                 let _ = crate::control::proto::decode_message(0x20, &buf);
             }
         }
+    }
+
+    /// #122: overflowing varints and lengths must be rejected cleanly —
+    /// no silent wrap, no debug-build panic, no non-progress loop.
+    #[test]
+    fn walker_rejects_overflow_cleanly() {
+        // 10-byte varint whose 10th byte payload exceeds 1 overflows u64
+        // (prost rejects these; the walker must too).
+        let overflow_value = vec![
+            0x08, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02,
+        ];
+        assert!(!wire_clean(&overflow_value));
+        assert!(length_delimited_fields(&overflow_value, 1).is_empty());
+
+        // A full-range varint (u64::MAX: 9× 0xff + 0x01) IS valid.
+        let max_varint = vec![
+            0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+        ];
+        assert!(wire_clean(&max_varint));
+
+        // Length-delimited field with length = u64::MAX: the old
+        // unchecked `p + len` panicked in debug / wrapped in release.
+        let huge_len = vec![
+            0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+        ];
+        assert!(!wire_clean(&huge_len));
+        assert!(length_delimited_fields(&huge_len, 1).is_empty());
+        assert_eq!(count_fields_capped(&huge_len, 1, 10), Some(0));
+
+        // Fixed64/fixed32 running past the end must not wrap either.
+        let short_fixed64 = vec![0x09, 0x00, 0x00];
+        assert!(!wire_clean(&short_fixed64));
+        assert!(length_delimited_fields(&short_fixed64, 1).is_empty());
     }
 
     #[test]
