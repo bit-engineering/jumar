@@ -44,7 +44,7 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
     }
     if config.token.len() < 32 {
         return Err(format!(
-            "auth token too short ({} chars, minimum 32)",
+            "auth token too short ({} bytes, minimum 32 bytes)",
             config.token.len()
         ));
     }
