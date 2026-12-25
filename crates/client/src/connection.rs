@@ -42,6 +42,14 @@ pub enum ConnCommand {
     /// down first; the main loop redials (#91 amendment: a live old
     /// connection would win arbitration or leak its routes).
     Shutdown,
+    /// #121: non-route timing config changed on reload → apply to the
+    /// live task without dropping visitor streams (new streams get the
+    /// new backend connect timeout immediately; the machine's liveness
+    /// timeout updates in place).
+    UpdateTiming {
+        backend_connect_timeout_secs: u64,
+        liveness_timeout_secs: u64,
+    },
 }
 
 /// Messages from the control-stream reader task.
@@ -124,7 +132,7 @@ fn spawn_control_reader(
 /// the second element is the server-directed reconnect delay from a
 /// Retry-After header on 429/503 (#21), if any.
 pub async fn run_connection(
-    config: ClientConfig,
+    mut config: ClientConfig,
     routes: Arc<Vec<RouteConfig>>,
     mut cmd_rx: mpsc::Receiver<ConnCommand>,
 ) -> (bool, Option<Duration>) {
@@ -275,7 +283,7 @@ pub async fn run_connection(
     // #114: the liveness timeout is configurable (was hardcoded 15 s via
     // Config::default()); the operator aligns it with the server's
     // limits.liveness_timeout_secs — the value is not negotiated.
-    let cfg = machine::Config {
+    let mut cfg = machine::Config {
         liveness_timeout: config.liveness_timeout(),
         ..machine::Config::default()
     };
@@ -335,6 +343,24 @@ pub async fn run_connection(
                     }
                     Some(ConnCommand::Shutdown) => {
                         break 'drive "shutdown for identity change".to_string();
+                    }
+                    Some(ConnCommand::UpdateTiming {
+                        backend_connect_timeout_secs,
+                        liveness_timeout_secs,
+                    }) => {
+                        // #121: apply non-route timing changes to the live
+                        // task — new inbound streams get the new backend
+                        // connect timeout and open-frame deadline
+                        // immediately; the machine's liveness timeout
+                        // updates in place (outstanding pings keep their
+                        // send timestamps). No visitor stream is dropped.
+                        config.backend_connect_timeout_secs = backend_connect_timeout_secs;
+                        config.liveness_timeout_secs = liveness_timeout_secs;
+                        cfg.liveness_timeout = config.liveness_timeout();
+                        machine.set_liveness_timeout(cfg.liveness_timeout);
+                        info!(
+                            "timing config applied on the live connection (#121): backend_connect_timeout_secs={backend_connect_timeout_secs}, liveness_timeout_secs={liveness_timeout_secs}"
+                        );
                     }
                     None => break 'drive "command channel closed".to_string(),
                 }

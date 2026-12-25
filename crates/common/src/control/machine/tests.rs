@@ -1157,3 +1157,29 @@ fn invalid_port_echo_does_not_truncate() {
         other => panic!("expected SnapshotReceived, got {other:?}"),
     }
 }
+
+#[test]
+fn liveness_timeout_retunes_on_a_live_machine() {
+    // #121: the adapter can retune liveness via the command channel
+    // without reconnecting. Outstanding pings keep their send
+    // timestamps; the new timeout applies to deadline checks.
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    m.handle(frame(now, 1, &hello_ack(0)));
+    // Ping sent at +5 (interval = 15/3), left unanswered.
+    m.handle(Event::Tick {
+        now: now + Duration::from_secs(5),
+    });
+    // Still alive at +12 under the default 15 s timeout (ping age 7 s).
+    let actions = m.handle(Event::Tick {
+        now: now + Duration::from_secs(12),
+    });
+    assert!(!actions.contains(&Action::PeerDead));
+    // Lower the timeout to 6 s on the live machine: the same ping
+    // (age 7 s at +12) now exceeds it → dead on the next tick.
+    m.set_liveness_timeout(Duration::from_secs(6));
+    let actions = m.handle(Event::Tick {
+        now: now + Duration::from_secs(13),
+    });
+    assert!(actions.contains(&Action::PeerDead));
+}

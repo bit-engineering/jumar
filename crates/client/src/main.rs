@@ -207,6 +207,13 @@ async fn main() {
                 if res.is_ok() {
                     let notice = reload_rx.borrow_and_update().clone();
                     let identity_changed = is_identity_change(&notice, &config);
+                    // #121: non-route timing knobs go through the command
+                    // channel so the live task applies them without
+                    // dropping visitor streams (compared before the
+                    // config assignment below).
+                    let timing_changed = notice.config.backend_connect_timeout_secs
+                        != config.backend_connect_timeout_secs
+                        || notice.config.liveness_timeout_secs != config.liveness_timeout_secs;
                     config = notice.config;
                     routes = Arc::new(config.routes.clone());
                     if identity_changed {
@@ -220,6 +227,17 @@ async fn main() {
                         }
                         backoff = MIN_BACKOFF;
                     } else {
+                        if timing_changed {
+                            if let Some(tx) = &cmd_tx {
+                                let _ = tx
+                                    .send(ConnCommand::UpdateTiming {
+                                        backend_connect_timeout_secs: config
+                                            .backend_connect_timeout_secs,
+                                        liveness_timeout_secs: config.liveness_timeout_secs,
+                                    })
+                                    .await;
+                            }
+                        }
                         // Routes-only change: push a snapshot on the live
                         // control stream — no reconnect, no routing gap.
                         // (If no connection is live, the redial above picks

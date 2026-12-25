@@ -309,6 +309,14 @@ impl Machine {
         self.state == State::Closed
     }
 
+    /// #121: update the liveness timeout on a LIVE machine (adapter
+    /// command channel on config reload). Outstanding pings keep their
+    /// send timestamps; the new value applies to subsequent deadline
+    /// checks and the ping schedule (recomputed after each ping).
+    pub fn set_liveness_timeout(&mut self, timeout: Duration) {
+        self.cfg.liveness_timeout = timeout;
+    }
+
     pub fn handle(&mut self, event: Event) -> Vec<Action> {
         let mut actions = Vec::new();
         match event {
