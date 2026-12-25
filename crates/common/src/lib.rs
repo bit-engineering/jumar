@@ -265,6 +265,12 @@ pub struct ClientConfig {
     /// Timeout for connecting to a local backend (#22). Must be > 0.
     #[serde(default = "default_backend_connect_timeout_secs")]
     pub backend_connect_timeout_secs: u64,
+    /// Liveness timeout of the v4 control channel (#114): ping interval
+    /// is timeout/3; no Pong within the timeout declares the server
+    /// dead. Must be > 0. NOT negotiated with the server — the operator
+    /// aligns it with the server's limits.liveness_timeout_secs.
+    #[serde(default = "default_liveness_timeout_secs")]
+    pub liveness_timeout_secs: u64,
     /// Logging format and level (#4). Optional — human/info by default.
     #[serde(default)]
     pub log: crate::logging::LogConfig,
@@ -284,6 +290,7 @@ impl std::fmt::Debug for ClientConfig {
                 "backend_connect_timeout_secs",
                 &self.backend_connect_timeout_secs,
             )
+            .field("liveness_timeout_secs", &self.liveness_timeout_secs)
             .field("log", &self.log)
             .field("routes", &self.routes)
             .finish()
@@ -294,9 +301,19 @@ fn default_backend_connect_timeout_secs() -> u64 {
     10
 }
 
+fn default_liveness_timeout_secs() -> u64 {
+    // Matches machine::Config::default() and the server's
+    // limits.liveness_timeout_secs default (#114).
+    15
+}
+
 impl ClientConfig {
     pub fn backend_connect_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.backend_connect_timeout_secs)
+    }
+
+    pub fn liveness_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.liveness_timeout_secs)
     }
 }
 

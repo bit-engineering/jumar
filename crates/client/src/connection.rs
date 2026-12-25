@@ -267,7 +267,13 @@ pub async fn run_connection(
     let (ctrl_rd, mut ctrl_w) = tokio::io::split(control.compat());
 
     // The sans-I/O machine (#100): construction emits the Hello.
-    let cfg = machine::Config::default();
+    // #114: the liveness timeout is configurable (was hardcoded 15 s via
+    // Config::default()); the operator aligns it with the server's
+    // limits.liveness_timeout_secs — the value is not negotiated.
+    let cfg = machine::Config {
+        liveness_timeout: config.liveness_timeout(),
+        ..machine::Config::default()
+    };
     let (mut machine, initial) = machine::Machine::new_client(
         cfg.clone(),
         std::time::Instant::now(),

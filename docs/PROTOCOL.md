@@ -207,7 +207,9 @@ enum ErrorCode {
   - a third connection mid-arbitration is rejected (`OWNER_CONFLICT`);
     a contender that dies mid-arbitration aborts it (incumbent keeps
     everything).
-- **Liveness**: one knob `limits.liveness_timeout_secs` (default 15 s).
+- **Liveness**: one knob per side — server `limits.liveness_timeout_secs`,
+  client `liveness_timeout_secs` (both default 15 s; the value is NOT
+  negotiated — the operator aligns the two, #114).
   Ping interval = timeout/3, both directions; no `Pong` within the
   timeout → peer dead → the server purges, the client reconnects.
   Arbitration deadline = the same timeout; `wait_hint_secs` = the same

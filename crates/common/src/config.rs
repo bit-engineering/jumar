@@ -54,6 +54,10 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
     if config.backend_connect_timeout_secs == 0 {
         return Err("backend_connect_timeout_secs must be > 0".to_string());
     }
+    // #114: the client's liveness timeout is configurable now.
+    if config.liveness_timeout_secs == 0 {
+        return Err("liveness_timeout_secs must be > 0".to_string());
+    }
     // #66: unified routes — hostname (if present) must be valid, route
     // keys must be unique, backends must parse. (Server-side listener and
     // grant checks happen at registration.)
@@ -87,6 +91,7 @@ mod tests {
             token: "0123456789abcdef0123456789abcdef".to_string(),
             ca_cert: None,
             backend_connect_timeout_secs: 10,
+            liveness_timeout_secs: 15,
             log: crate::logging::LogConfig::default(),
             routes: vec![RouteConfig {
                 edge: crate::parse_edge("app.example.com").unwrap(),
@@ -158,6 +163,16 @@ mod tests {
         assert!(validate_client_config(&c)
             .unwrap_err()
             .contains("too short"));
+    }
+
+    #[test]
+    fn rejects_zero_liveness_timeout() {
+        // #114: the client liveness knob must be > 0.
+        let mut c = valid();
+        c.liveness_timeout_secs = 0;
+        assert!(validate_client_config(&c)
+            .unwrap_err()
+            .contains("liveness_timeout_secs"));
     }
 
     #[test]
