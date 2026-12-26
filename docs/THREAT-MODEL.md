@@ -77,6 +77,11 @@ are accepted design decisions (so they are not re-reported as findings).
   TLS-handshake holders, #125), per-client stream limit, auth-failure
   throttling (401 → 429; a successful auth resets the counter so
   legitimate clients behind the same IP are never locked out).
+  Accepted residual (#90, decision A): a holder of any valid token can
+  periodically reset their own IP's counter and thereby mask brute-force
+  attempts against other tokens — accepted because tokens are ≥256-bit
+  (guessing is infeasible) and the throttle's real job is deterring
+  scanners, which hold no valid token to reset with.
 - Edge permit lifecycle (#147/#149/#169): each listener has an `admission`
   policy, decided once at accept — `data_capped` (default) acquires the
   global data permit, which bounds every connection including pre-auth
