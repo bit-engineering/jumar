@@ -167,6 +167,10 @@ ordered control stream** (exactly one ack per snapshot, in send order).
 `Result.in_reply_to`, by contrast, is validated against the outstanding
 request where one exists (e.g. a Hello rejection must answer the Hello's
 seq; the unsolicited `SEQ_EXHAUSTED` farewell uses `in_reply_to = 0`).
+Client-side ack CONTENT validation is defensive rather than strict
+(#144): unparseable accepted routes are dropped, invalid rejected routes
+default to port 0 / code Ok, and an established-state `Superseded`
+closes without correlation.
 
 ## Semantics (#91 §5 + amendment)
 
@@ -305,7 +309,7 @@ stream. The local backend address never leaves the client.
 | `port` | the edge port the visitor connected to; part of the route key and the PROXY destination port |
 | `hostname` | the SNI name the visitor used (sni-mode listeners); absent for port-only routes |
 | `peer` | the visitor's address as observed by the server (server-authoritative, the visitor cannot spoof it) |
-| `tls_terminated` | whether the edge terminated the visitor's TLS; decides whether the payload is plaintext and whether the client may inject a PROXY line / set the PROXY v2 SSL flag |
+| `tls_terminated` | whether the edge terminated the visitor's TLS; informational — it sets the PROXY v2 SSL TLV (PP2_CLIENT_SSL) in `v2-ssl` mode only, and is NOT a gate for v1/v2 PROXY injection (#136) |
 
 Client rule (#66): the frame's (port, hostname) pair is looked up
 **exactly** in the client's route list — the same key model as the

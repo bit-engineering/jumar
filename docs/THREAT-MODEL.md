@@ -16,14 +16,20 @@ are accepted design decisions (so they are not re-reported as findings).
 - **Token holders** — operate client stacks; a token is a credential for
   a principal (its `[[auth]]` rule, #58); one principal may serve
   several stacks.
-- **Network attackers** — passive observation is prevented by TLS;
+- **Network attackers** — passive observation of the server↔client leg
+  is prevented by TLS; the visitor↔edge leg is protected only in sni
+  mode or when the application itself uses end-to-end TLS (passthrough
+  listeners pipe raw TCP — see "TLS everywhere" below, #145);
   active probing is met by the edge limits (with one caveat: see
   "Docker port-publishing" under Accepted limitations).
 
 ## Protections
 
-- TLS everywhere (edge terminates wildcard certs; clients verify the
-  server against webpki roots plus an optional private CA).
+- TLS on the server↔client leg everywhere (clients verify the server
+  against webpki roots plus an optional private CA). On the
+  visitor↔edge leg, TLS only in sni mode (the edge terminates wildcard
+  certs) or when the application itself does end-to-end TLS —
+  passthrough listeners pipe raw TCP with no edge termination (#145).
 - Tokens are never logged from CONFIG handling: parse errors are
   sanitized to message + line number without the source line, so a
   typo on a `token = "..."` line cannot echo the token (#75).
@@ -44,11 +50,20 @@ are accepted design decisions (so they are not re-reported as findings).
 - Visitor addresses in the `StreamOpenV4` frame are observed by the
   server — visitors cannot spoof them; the PROXY line carries them to
   the stack, where the reverse proxy must overwrite (not append) any
-  visitor-supplied `X-Forwarded-For`.
+  visitor-supplied `X-Forwarded-For`. This holds against visitors and
+  network attackers on an HONEST server: a compromised server can
+  forge `peer`/`tls_terminated` toward backends that trust PROXY
+  headers (source-IP log forging, allowlist/rate-limit bypass,
+  fail2ban evasion, false PP2_CLIENT_SSL) — backends must treat PROXY
+  metadata as trustworthy only insofar as the server is (#136).
 - The v4 control stream (#91) inherits the connection's authentication
   (Bearer token at the HTTP Upgrade); strict message validation
   (framing, seq, state machine, size caps) is the only new attack
-  surface, and malformed input is a protocol-error close. Duplicate
+  surface, and malformed input is a protocol-error close. Client-side
+  ack processing is deliberately DEFENSIVE rather than strict (#144):
+  unparseable accepted routes in a SnapshotAck are dropped, invalid
+  rejected routes default to port 0 / code Ok, and an established-state
+  Superseded closes without in_reply_to correlation. Duplicate
   owner keys go through probe-first arbitration: a stolen token
   reconnecting can no longer instantly hijack a live client's routes —
   the incumbent answers the probe and the contender is superseded,
