@@ -98,10 +98,13 @@ are accepted design decisions (so they are not re-reported as findings).
   (`limits.max_routes_per_snapshot`, default 64 — excess rejected as
   `too_many_routes`); live owners per principal are capped
   (`limits.max_owners_per_principal`, default 256 — beyond it a Hello
-  gets `OWNER_CAP_EXCEEDED`); and a global semaphore caps live control
-  connections (`limits.max_control_connections`, default 1024 — beyond
-  it a handshake gets 429). All caps are config knobs; the defaults sit
-  far above legitimate self-hosting use.
+  gets `OWNER_CAP_EXCEEDED`); live control connections per principal
+  are capped separately (`limits.max_control_connections_per_principal`,
+  default 32 since #154 — beyond it a handshake gets 429, and the log
+  names the knob so operators self-serve); and a global semaphore caps
+  live control connections (`limits.max_control_connections`, default
+  1024 — beyond it a handshake gets 429). All caps are config knobs;
+  the defaults sit far above legitimate self-hosting use.
 - PEM certificate reloads verify the key matches the certificate before
   swapping; a failed reload keeps the previous certificate serving (#55).
 

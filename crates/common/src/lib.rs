@@ -184,12 +184,21 @@ pub struct LimitsConfig {
     /// that would create an owner beyond the cap is refused with a
     /// post-upgrade `Result{OwnerCapExceeded}` + close (v4 moved the
     /// check out of the HTTP handshake; pre-v4 it was an HTTP 429).
-    /// Since #129 the same value also caps live control connections per
-    /// principal, counting pre-registration connections.
+    /// Since #154 this knob NO LONGER caps live control connections —
+    /// that is max_control_connections_per_principal, a semantically
+    /// unrelated limit decoupled in #154.
     pub max_owners_per_principal: usize,
     /// Global cap on live control connections across all principals
     /// (#70 backstop): a handshake beyond the cap is refused with 429.
     pub max_control_connections: usize,
+    /// Per-principal cap on live control connections (#129/#154):
+    /// counts pre-Hello connections too, so one token cannot park the
+    /// global slots with connections that never send a Hello. Default
+    /// 32 (decoupled from max_owners_per_principal in #154 — route
+    /// owners and connections are unrelated limits). Self-hosters
+    /// sharing one token across many client labels (one connection
+    /// each) raise it as needed; the 429 log names the knob.
+    pub max_control_connections_per_principal: usize,
     /// Global cap on concurrently live edge connections (#125): bounds
     /// task/socket accumulation from visitors across many source IPs —
     /// per-IP limits alone do not bound the global total. Acquired at
@@ -214,6 +223,7 @@ impl Default for LimitsConfig {
             max_routes_per_snapshot: 64,
             max_owners_per_principal: 256,
             max_control_connections: 1024,
+            max_control_connections_per_principal: 32,
             max_data_connections: 4096,
         }
     }

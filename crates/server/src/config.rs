@@ -218,6 +218,10 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
         ("max_routes_per_snapshot", l.max_routes_per_snapshot),
         ("max_owners_per_principal", l.max_owners_per_principal),
         ("max_control_connections", l.max_control_connections),
+        (
+            "max_control_connections_per_principal",
+            l.max_control_connections_per_principal,
+        ),
         ("max_data_connections", l.max_data_connections),
     ] {
         if v == 0 {
@@ -423,6 +427,24 @@ allowed_hostnames = ["*.example.com"]
         let cfg: ServerConfig =
             toml::from_str(&format!("{VALID}\n[limits]\nmax_data_connections = 100\n")).unwrap();
         assert_eq!(cfg.limits.max_data_connections, 100);
+    }
+
+    #[test]
+    fn per_principal_control_cap_defaults_and_parses() {
+        // #154: absent → 32 (decoupled from max_owners_per_principal);
+        // explicit value parses; zero is rejected like the other caps.
+        let cfg: ServerConfig = toml::from_str(VALID).unwrap();
+        assert_eq!(cfg.limits.max_control_connections_per_principal, 32);
+        assert_eq!(cfg.limits.max_owners_per_principal, 256);
+        let cfg: ServerConfig = toml::from_str(&format!(
+            "{VALID}\n[limits]\nmax_control_connections_per_principal = 100\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.limits.max_control_connections_per_principal, 100);
+        let toml = format!("{VALID}\n[limits]\nmax_control_connections_per_principal = 0\n");
+        assert!(check(&toml)
+            .unwrap_err()
+            .contains("max_control_connections_per_principal must be > 0"));
     }
 
     #[test]

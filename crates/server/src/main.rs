@@ -151,14 +151,23 @@ async fn handle_control(
     // Auth succeeded: reset the failure counter for this source IP.
     shared.auth_failures.reset(ip);
 
-    // #129: per-principal cap on live control connections — pre-Hello
+    // #129/#154: per-principal cap on live control connections — pre-Hello
     // connections count too, so one token cannot park the global slots
     // with connections that never send a Hello (the Hello deadline
-    // bounds each one's lifetime; this cap bounds their number).
-    let Some(_principal_guard) =
-        shared.try_acquire_principal_conn(&principal.id, shared.limits.max_owners_per_principal)
-    else {
-        warn!("control {peer}: per-principal connection cap reached -> 429");
+    // bounds each one's lifetime; this cap bounds their number). Since
+    // #154 this is its own knob, decoupled from max_owners_per_principal.
+    let Some(_principal_guard) = shared.try_acquire_principal_conn(
+        &principal.id,
+        shared.limits.max_control_connections_per_principal,
+    ) else {
+        // #154: name the knob and the current value so affected
+        // operators (e.g. self-hosters sharing one token across many
+        // client labels) self-serve instead of hitting a silent
+        // capacity cut.
+        warn!(
+            "control {peer}: per-principal control connection cap ({}) reached -> 429 (raise limits.max_control_connections_per_principal)",
+            shared.limits.max_control_connections_per_principal
+        );
         send_simple(&mut tls, "429 Too Many Requests", "Retry-After: 60\r\n").await;
         return;
     };
