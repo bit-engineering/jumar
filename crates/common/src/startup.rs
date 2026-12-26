@@ -112,14 +112,23 @@ pub fn warn_if_config_exposed(path: &str) {
 pub fn load_config<T: DeserializeOwned>(path: &str) -> Result<T, String> {
     let raw =
         std::fs::read_to_string(path).map_err(|e| format!("cannot read config {path}: {e}"))?;
-    toml::from_str(&raw).map_err(|e| {
+    load_config_str(&raw, path)
+}
+
+/// Parse a config from a string already read by the caller (#140: the
+/// reload watcher compares file CONTENT and must parse the very bytes it
+/// compared — re-reading the path could see different bytes than the
+/// comparison saw, latching an unapplied config after a write race).
+/// `source` names the origin in error messages (usually the path).
+pub fn load_config_str<T: DeserializeOwned>(raw: &str, source: &str) -> Result<T, String> {
+    toml::from_str(raw).map_err(|e| {
         let line = e
             .span()
             .and_then(|s| raw.get(..s.start))
             .map(|prefix| prefix.matches('\n').count() + 1);
         match line {
-            Some(l) => format!("invalid config {path}: line {l}: {}", e.message()),
-            None => format!("invalid config {path}: {}", e.message()),
+            Some(l) => format!("invalid config {source}: line {l}: {}", e.message()),
+            None => format!("invalid config {source}: {}", e.message()),
         }
     })
 }

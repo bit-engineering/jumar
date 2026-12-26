@@ -51,12 +51,25 @@ fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
     if content == state.last_ok || content == state.last_failed {
         return WatchOutcome::Unchanged;
     }
-    let loaded =
-        jumar_common::startup::load_config::<ClientConfig>(path.to_str().unwrap_or_default())
-            .and_then(|cfg| {
-                jumar_common::config::validate_client_config(&cfg)?;
-                Ok(cfg)
-            });
+    // #140: parse the very bytes that were compared — re-reading the path
+    // here could see different bytes than the comparison saw (write race),
+    // latching content as last_ok/last_failed that was never actually
+    // parsed, so the settled file could stay unapplied indefinitely.
+    let loaded = match &content {
+        Some(bytes) => String::from_utf8(bytes.clone())
+            .map_err(|e| format!("config is not UTF-8: {e}"))
+            .and_then(|raw| {
+                jumar_common::startup::load_config_str::<ClientConfig>(
+                    &raw,
+                    &path.to_string_lossy(),
+                )
+            }),
+        None => Err(format!("cannot read config {}", path.display())),
+    }
+    .and_then(|cfg| {
+        jumar_common::config::validate_client_config(&cfg)?;
+        Ok(cfg)
+    });
     match loaded {
         Ok(cfg) => {
             state.last_ok = content;
