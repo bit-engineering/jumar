@@ -264,11 +264,15 @@ pub async fn handle_passthrough(
     };
     let (_permit, mut stream) = match open_stream(&dest, shared.limits.liveness_timeout()).await {
         Ok(s) => s,
-        // #137: answer 503 + Retry-After on the stream limit, mirroring
-        // the sni path (previously a bare close on every error).
+        // #157: bare close on the stream limit — passthrough never
+        // interprets the visitor's protocol, so HTTP bytes must never be
+        // written into a raw-TCP connection (an SMTP server would see
+        // "HTTP/1.1 503…" instead of a 4xx, an SSH client protocol
+        // garbage). This reverts the #137 choice (round-2 decision,
+        // overridden in the round-3 review); the HTTP 503 remains on
+        // the sni path where visitors actually speak HTTP.
         Err(OpenError::Limit) => {
-            warn!("passthrough {peer}: stream limit reached on port {port} — 503 (#137)");
-            let _ = visitor.write_all(RESP_503).await;
+            warn!("passthrough {peer}: stream limit reached on port {port} — closing (#157)");
             return;
         }
         Err(e) => {

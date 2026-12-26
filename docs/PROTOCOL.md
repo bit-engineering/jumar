@@ -336,14 +336,16 @@ server's table.
 
 If the client connection has reached its concurrent stream limit, the
 server answers `503 Service Unavailable` + `Retry-After` instead of
-opening a stream (on passthrough listeners the 503 bytes are written to
-the raw TCP stream before closing, #137). The limit is enforced on both
-sides: the server's `limits.max_streams_per_client` caps streams it
-opens, and the client's `max_inbound_streams` config knob (default 256,
-#107/#137) caps streams it accepts — the effective end-to-end limit is
-**min** of the two. When the client-side cap is hit the client drops
-the excess stream silently (log-counter limited); the server cannot
-answer 503 for a stream it already opened.
+opening a stream — on **sni** listeners, where visitors speak HTTP. On
+**passthrough** listeners the connection is simply closed: passthrough
+never interprets the visitor's protocol, so HTTP bytes must never be
+written into a raw-TCP stream (#157, reverting #137). The limit is
+enforced on both sides: the server's `limits.max_streams_per_client`
+caps streams it opens, and the client's `max_inbound_streams` config
+knob (default 256, #107/#137) caps streams it accepts — the effective
+end-to-end limit is **min** of the two. When the client-side cap is hit
+the client drops the excess stream silently (log-counter limited); the
+server cannot answer 503 for a stream it already opened.
 
 ### Visitor metadata (PROXY protocol, client-side opt-in)
 
