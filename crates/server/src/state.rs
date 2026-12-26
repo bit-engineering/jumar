@@ -155,6 +155,11 @@ pub struct Shared {
     /// accepted TCP connection, held for the connection task's lifetime —
     /// bounds task/socket accumulation across many source IPs.
     pub data_semaphore: Arc<Semaphore>,
+    /// #169: global backstop on PRE-AUTH handshakes on control_only
+    /// listeners — acquired at accept, released at the post-auth swap in
+    /// handle_control. Unauthenticated peers hold only handshake-phase
+    /// slots, never authenticated control slots (control_semaphore).
+    pub handshake_semaphore: Arc<Semaphore>,
     /// #129: principal id → live control connections (pre-registration
     /// connections count too), capped per principal so one token cannot
     /// park the global control slots with pre-Hello connections. std

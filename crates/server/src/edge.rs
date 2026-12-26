@@ -25,20 +25,28 @@ use prost::Message as _;
 use crate::http::{RESP_502, RESP_503};
 use crate::state::{ClientDest, Dest, Shared};
 
-/// The global edge permit a connection holds from accept (#147/#149).
+/// The global edge permit a connection holds from accept (#147/#149/#169).
 /// Decided once, at accept, from the listener's admission policy — each
-/// connection holds exactly one permit for its whole life, with a single
-/// handover point (post-auth) on data-capped listeners.
+/// connection holds exactly one permit, with a single post-auth handover
+/// point in the control handler where the pre-auth permit is released
+/// and the real control permit is secured.
 pub enum EdgePermit {
     /// Acquired at accept on `data_capped` listeners; bounds every
     /// connection including pre-auth control handshakes (#147). Released
     /// only after the control permit is secured post-auth, or held for
     /// the whole stream lifetime on visitor routes.
     Data(OwnedSemaphorePermit),
-    /// Acquired at accept on `control_only` listeners (dedicated control
-    /// port, #149); passed through to the control handler, which skips
-    /// its own acquisition.
-    Control(OwnedSemaphorePermit),
+    /// #169: pre-auth handshake-phase guards on `control_only` listeners
+    /// — the per-IP handshake guard (listener knob
+    /// `max_handshakes_per_ip`) plus the global handshake backstop permit
+    /// (`limits.max_control_handshakes`). Both are released at the
+    /// post-auth swap in the control handler, where the real control
+    /// permit is acquired: unauthenticated peers hold only their own
+    /// IP's handshake slots, never authenticated control slots.
+    ControlHandshake {
+        per_ip: crate::limits::ConnGuard,
+        global: OwnedSemaphorePermit,
+    },
 }
 
 /// Why a client stream could not be opened (#13).
@@ -190,13 +198,13 @@ pub async fn handle_sni(
         }
         Some(Dest::Client(dest)) => {
             // Visitor data connection: a Data permit stays held for the
-            // whole stream lifetime. A Control permit here means a client
-            // route was registered on a control_only listener — an
-            // operator misconfiguration; refuse it loudly rather than
+            // whole stream lifetime. A ControlHandshake permit here means
+            // a client route was registered on a control_only listener —
+            // an operator misconfiguration; refuse it loudly rather than
             // letting visitors consume control slots.
             let _data_permit = match permit {
                 EdgePermit::Data(p) => p,
-                EdgePermit::Control(_) => {
+                EdgePermit::ControlHandshake { .. } => {
                     warn!(
                         "sni {peer}: client route for {host:?} on control_only port {port} — closing (misconfiguration, #149)"
                     );

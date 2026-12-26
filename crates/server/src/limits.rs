@@ -82,6 +82,11 @@ impl ConnLimiter {
         }
     }
 
+    /// The configured per-IP cap (for log messages that name the knob).
+    pub fn max(&self) -> usize {
+        self.max
+    }
+
     pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
         let ip = limit_key(ip);
         let mut counts = self.counts.lock();
@@ -420,5 +425,68 @@ mod tests {
             limiter.try_acquire(ip(1)).is_none(),
             "::ffff:10.0.0.1 and 10.0.0.1 are the same visitor"
         );
+    }
+
+    #[test]
+    fn handshake_cap_boot_burst_converges_in_batches() {
+        // #169: 25 same-IP clients (a docker-host boot burst) against a
+        // handshake cap of 8, fail-fast + retry rounds (mirrors the
+        // client's reconnect backoff): every client connects within
+        // ceil(25/8) = 4 rounds, never more than 8 handshakes at once.
+        let limiter = Arc::new(ConnLimiter::new(8));
+        let mut connected = 0usize;
+        let mut rounds = 0usize;
+        while connected < 25 && rounds < 8 {
+            rounds += 1;
+            // Only 25 clients exist — a batch never exceeds the remaining
+            // supply (the cap bounds concurrency, not the total).
+            let remaining = 25 - connected;
+            let mut batch = Vec::new();
+            while batch.len() < remaining {
+                let Some(g) = limiter.try_acquire(ip(1)) else {
+                    break;
+                };
+                batch.push(g);
+            }
+            assert!(batch.len() <= 8, "cap never exceeded");
+            // Each batch handshakes (sub-second) and releases at auth.
+            connected += batch.len();
+            drop(batch);
+        }
+        assert_eq!(connected, 25, "all boot clients eventually connect");
+        assert!(rounds <= 4, "converges within ceil(25/8) rounds");
+    }
+
+    #[test]
+    fn handshake_cap_flood_isolation_per_ip_and_per_64() {
+        // #169: one source's flood holds only its OWN handshake slots —
+        // it cannot block clients connecting from other IPs (/64s).
+        let limiter = Arc::new(ConnLimiter::new(8));
+        // Attacker fills all 8 slots of its IPv4 address.
+        let held: Vec<_> = (0..8)
+            .map(|_| limiter.try_acquire(ip(1)).unwrap())
+            .collect();
+        assert!(limiter.try_acquire(ip(1)).is_none(), "attacker capped");
+        // A victim on a different IPv4 address connects fine.
+        assert!(
+            limiter.try_acquire(ip(2)).is_some(),
+            "victim on another IP unaffected"
+        );
+        // IPv6: the attacker's whole /64 is one bucket...
+        let v6_held: Vec<_> = (0..8)
+            .map(|_| limiter.try_acquire(v6(1)).unwrap())
+            .collect();
+        assert!(
+            limiter.try_acquire(v6(200)).is_none(),
+            "same /64 shares the bucket"
+        );
+        // ...but a different /64 is unaffected.
+        let other64: IpAddr = "2001:db9::1".parse().unwrap();
+        assert!(
+            limiter.try_acquire(other64).is_some(),
+            "other /64 unaffected"
+        );
+        drop(held);
+        drop(v6_held);
     }
 }

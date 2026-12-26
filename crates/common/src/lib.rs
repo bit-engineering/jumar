@@ -71,6 +71,25 @@ pub struct ListenerConfig {
     /// connections accepted on this listener. Defaults to `data_capped`.
     #[serde(default)]
     pub admission: AdmissionPolicy,
+    /// Per-IP concurrent cap on the pre-auth HANDSHAKE phase of
+    /// `control_only` listeners (#169). Unauthenticated peers hold only
+    /// their own IP's handshake slots — never authenticated control
+    /// slots (the real control permit is taken post-auth, at the swap in
+    /// the control handler). Handshake-phase only: the guard is released
+    /// at auth, and authenticated connections keep the lifetime per-IP
+    /// cap (limits.max_connections_per_ip). Default 8: a same-IP boot
+    /// burst (e.g. ~25 containers starting together) drains in a few
+    /// batches of sub-second handshakes via the client's reconnect
+    /// backoff, while a flood needs ~8x more source IPs than with the
+    /// lifetime cap. Raise it for larger boot bursts, lower it to raise
+    /// the attack cost. Ignored on `data_capped` listeners (pre-auth
+    /// work there is bounded by the data cap, #147).
+    #[serde(default = "default_max_handshakes_per_ip")]
+    pub max_handshakes_per_ip: usize,
+}
+
+fn default_max_handshakes_per_ip() -> usize {
+    8
 }
 
 fn default_listener_address() -> String {
@@ -125,10 +144,13 @@ pub enum AdmissionPolicy {
     /// control listener for full protection (#149).
     #[default]
     DataCapped,
-    /// Dedicated control listener: never touches the data cap; the global
-    /// CONTROL permit is acquired at accept (bounding pre-auth handshakes
-    /// by max_control_connections) and passed through to the control
-    /// handler. Only valid on sni-mode listeners.
+    /// Dedicated control listener: never touches the data cap. Pre-auth
+    /// handshakes hold only handshake-phase slots — a per-IP cap
+    /// (listeners[].max_handshakes_per_ip) plus a global backstop
+    /// (limits.max_control_handshakes) — and the real control permit is
+    /// acquired only after auth, at the post-auth swap in the control
+    /// handler (#169): unauthenticated peers can never spend
+    /// authenticated control slots. Only valid on sni-mode listeners.
     ControlOnly,
 }
 
@@ -205,6 +227,14 @@ pub struct LimitsConfig {
     /// accept, so it also bounds TLS-handshake holders; control
     /// connections are additionally capped by max_control_connections.
     pub max_data_connections: usize,
+    /// Global backstop on PRE-AUTH handshakes across all control_only
+    /// listeners (#169): acquired at accept, released at the post-auth
+    /// swap. Bounds task/socket accumulation from unauthenticated peers
+    /// before they can spend authenticated control slots. Sized
+    /// generously — legit handshakes are sub-second; the pool only
+    /// bounds slowloris-style holders. Default 1024: with the per-IP
+    /// handshake cap of 8, filling it takes ~128 source IPs (/64s).
+    pub max_control_handshakes: usize,
 }
 
 impl Default for LimitsConfig {
@@ -225,6 +255,7 @@ impl Default for LimitsConfig {
             max_control_connections: 1024,
             max_control_connections_per_principal: 32,
             max_data_connections: 4096,
+            max_control_handshakes: 1024,
         }
     }
 }

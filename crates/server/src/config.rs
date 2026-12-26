@@ -46,6 +46,15 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
                 l.mode.as_str()
             ));
         }
+        // #169: a zero handshake cap would drop every connection on a
+        // control_only listener — reject it as a config error instead of
+        // silently bricking the control port.
+        if l.admission == AdmissionPolicy::ControlOnly && l.max_handshakes_per_ip == 0 {
+            return Err(format!(
+                "listener port {} has admission = \"control_only\" but max_handshakes_per_ip = 0 (must be > 0)",
+                l.port
+            ));
+        }
     }
     if !config.listeners.iter().any(|l| l.mode == ListenerMode::Sni) {
         return Err(
@@ -223,6 +232,7 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
             l.max_control_connections_per_principal,
         ),
         ("max_data_connections", l.max_data_connections),
+        ("max_control_handshakes", l.max_control_handshakes),
     ] {
         if v == 0 {
             return Err(format!("limits.{name} must be > 0"));
@@ -531,5 +541,37 @@ allowed_hostnames = ["*.example.com"]
         assert!(check(&toml)
             .unwrap_err()
             .contains("control_only requires an sni-mode listener"));
+    }
+
+    #[test]
+    fn handshake_knobs_default_and_validate() {
+        // #169: defaults — per-listener handshake cap 8, global
+        // backstop 1024; explicit values parse; zero is rejected.
+        let cfg: ServerConfig = toml::from_str(VALID).unwrap();
+        assert_eq!(cfg.listeners[0].max_handshakes_per_ip, 8);
+        assert_eq!(cfg.limits.max_control_handshakes, 1024);
+
+        let toml = VALID.replace(
+            "mode = \"sni\"",
+            "mode = \"sni\"\nadmission = \"control_only\"\nmax_handshakes_per_ip = 32",
+        );
+        let cfg: ServerConfig = toml::from_str(&toml).unwrap();
+        assert_eq!(cfg.listeners[0].max_handshakes_per_ip, 32);
+        assert!(check(&toml).is_ok());
+
+        // Zero handshake cap on a control_only listener would drop every
+        // connection — rejected as a config error.
+        let toml = VALID.replace(
+            "mode = \"sni\"",
+            "mode = \"sni\"\nadmission = \"control_only\"\nmax_handshakes_per_ip = 0",
+        );
+        assert!(check(&toml)
+            .unwrap_err()
+            .contains("max_handshakes_per_ip = 0"));
+
+        let toml = format!("{VALID}\n[limits]\nmax_control_handshakes = 0\n");
+        assert!(check(&toml)
+            .unwrap_err()
+            .contains("limits.max_control_handshakes must be > 0"));
     }
 }

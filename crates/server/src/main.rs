@@ -68,11 +68,14 @@ async fn handle_control(
     mut tls: tokio_rustls::server::TlsStream<TcpStream>,
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
-    // #147/#149: the global edge permit acquired at accept per the
-    // listener's admission policy. A Data permit is released only after
-    // auth succeeded and the control permit is secured (below), so
-    // pre-auth handshakes stay globally bounded; a Control permit was
-    // acquired at accept on a control_only listener and passes through.
+    // #147/#149/#169: the edge permit acquired at accept per the
+    // listener's admission policy. Every variant is released only after
+    // auth succeeded and the real control permit is secured (the
+    // post-auth swap below), so pre-auth handshakes stay globally bounded
+    // and unauthenticated peers can never spend authenticated control
+    // slots: a Data permit bounds pre-auth work by the data cap; a
+    // ControlHandshake permit holds the handshake-phase guards (per-IP
+    // cap + global backstop) of a control_only listener.
     permit: edge::EdgePermit,
 ) {
     // #16: canonicalize (::ffff:a.b.c.d → a.b.c.d) so IPv4 visitors on a
@@ -206,28 +209,32 @@ async fn handle_control(
     // principals. Fail fast rather than queue behind the cap. The permit
     // is held for the whole connection (binding lives across the driver
     // await below).
-    // #147/#149: on data_capped listeners the edge permit moved in here
-    // and is released only NOW — after auth and after the control permit
-    // is secured — so pre-auth handshakes stayed globally bounded by the
-    // data cap until this point. On control_only listeners the control
-    // permit was acquired at accept and simply passes through.
-    let _conn_permit = match permit {
-        edge::EdgePermit::Control(p) => p,
-        edge::EdgePermit::Data(data) => {
-            let Ok(p) = shared.control_semaphore.clone().try_acquire_owned() else {
-                warn!("control {peer}: global connection cap reached -> 429");
-                send_simple(
-                    &mut tls,
-                    "429 Too Many Requests",
-                    "Retry-After: 60\r\n",
-                    write_timeout,
-                )
-                .await;
-                return;
-            };
-            drop(data);
-            p
+    // #147/#149/#169: POST-AUTH SWAP — the control permit is secured
+    // FIRST, then the pre-auth permit is released, so the connection
+    // never holds neither. On data_capped listeners the data permit moves
+    // in here and is released only NOW (pre-auth handshakes stayed
+    // bounded by the data cap until this point); on control_only
+    // listeners the handshake-phase guards (per-IP cap + global
+    // backstop, #169) are released here — unauthenticated peers could
+    // never spend authenticated control slots.
+    let control_permit = shared.control_semaphore.clone().try_acquire_owned();
+    match permit {
+        edge::EdgePermit::Data(p) => drop(p),
+        edge::EdgePermit::ControlHandshake { per_ip, global } => {
+            drop(per_ip);
+            drop(global);
         }
+    }
+    let Ok(_conn_permit) = control_permit else {
+        warn!("control {peer}: global control-connection cap reached -> 429");
+        send_simple(
+            &mut tls,
+            "429 Too Many Requests",
+            "Retry-After: 60\r\n",
+            write_timeout,
+        )
+        .await;
+        return;
     };
 
     // 101: echo the negotiated version so the client can verify it. No
@@ -1348,6 +1355,7 @@ async fn main() {
         next_conn_id: AtomicU64::new(1),
         control_semaphore: Arc::new(Semaphore::new(limits.max_control_connections)),
         data_semaphore: Arc::new(Semaphore::new(limits.max_data_connections)),
+        handshake_semaphore: Arc::new(Semaphore::new(limits.max_control_handshakes)),
         principal_conns: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
         conn_limiter: Arc::new(ConnLimiter::new(limits.max_connections_per_ip)),
         conn_rate: RateLimiter::new(limits.conn_rate_per_sec as f64),
@@ -1396,8 +1404,21 @@ async fn main() {
         let mode = l.mode;
         let port = l.port;
         let admission = l.admission;
+        // #169: per-listener handshake-phase per-IP limiter — used only
+        // by control_only admission (data_capped listeners bound pre-auth
+        // work by the data cap instead, #147).
+        let handshake_limiter = Arc::new(ConnLimiter::new(l.max_handshakes_per_ip));
         tokio::spawn(async move {
-            accept_loop(tcp, mode, port, admission, shared, tls_config).await;
+            accept_loop(
+                tcp,
+                mode,
+                port,
+                admission,
+                handshake_limiter,
+                shared,
+                tls_config,
+            )
+            .await;
         });
     }
 
@@ -1420,12 +1441,13 @@ fn accept_retry_delay(consecutive_failures: u32) -> Duration {
 /// Accept loop for one configured listener (#62). Applies the per-IP
 /// connection limits before any protocol work, then dispatches by mode.
 /// The global permit is acquired once at accept per the listener's
-/// admission policy (#147/#149).
+/// admission policy (#147/#149/#169).
 async fn accept_loop(
     listener: TcpListener,
     mode: ListenerMode,
     port: u16,
     admission: AdmissionPolicy,
+    handshake_limiter: Arc<ConnLimiter>,
     shared: Arc<Shared>,
     tls_config: Arc<rustls::ServerConfig>,
 ) {
@@ -1453,14 +1475,18 @@ async fn accept_loop(
                     warn!("edge {ip}: concurrent connection limit exceeded");
                     continue;
                 };
-                // #125/#147/#149: global cap on live edge connections,
+                // #125/#147/#149/#169: global cap on live edge connections,
                 // decided once at accept from the listener's admission
                 // policy — visitors from many source IPs (or IPv6 /64s)
                 // must not accumulate tasks/sockets without bound.
                 // Data-capped listeners acquire the data permit, which
-                // also bounds pre-auth control handshakes (#147);
-                // control_only listeners acquire the control permit
-                // instead and never touch the data cap (#149).
+                // also bounds pre-auth control handshakes (#147).
+                // Control_only listeners acquire handshake-phase guards
+                // instead — a per-IP handshake cap plus the global
+                // handshake backstop (#169) — and the real control permit
+                // is taken only post-auth in handle_control, so
+                // unauthenticated peers can never spend authenticated
+                // control slots.
                 let permit = match admission {
                     AdmissionPolicy::DataCapped => {
                         let Ok(p) = shared.data_semaphore.clone().try_acquire_owned() else {
@@ -1470,11 +1496,21 @@ async fn accept_loop(
                         edge::EdgePermit::Data(p)
                     }
                     AdmissionPolicy::ControlOnly => {
-                        let Ok(p) = shared.control_semaphore.clone().try_acquire_owned() else {
-                            warn!("edge {ip}: global control-connection limit exceeded");
+                        let Some(per_ip) = handshake_limiter.try_acquire(ip) else {
+                            warn!(
+                                "edge {ip}: per-IP handshake limit ({}) exceeded on control port {port} — dropping (#169)",
+                                handshake_limiter.max()
+                            );
                             continue;
                         };
-                        edge::EdgePermit::Control(p)
+                        let Ok(global) = shared.handshake_semaphore.clone().try_acquire_owned()
+                        else {
+                            warn!(
+                                "edge {ip}: global handshake limit exceeded on control port {port} — dropping (#169)"
+                            );
+                            continue;
+                        };
+                        edge::EdgePermit::ControlHandshake { per_ip, global }
                     }
                 };
                 // TCP keepalive so silently dead control/data connections
@@ -1499,7 +1535,7 @@ async fn accept_loop(
                                 let _data_permit = p;
                                 edge::handle_passthrough(stream, shared, peer_addr, port).await;
                             }
-                            edge::EdgePermit::Control(_) => {
+                            edge::EdgePermit::ControlHandshake { .. } => {
                                 warn!(
                                     "edge {ip}: control_only admission on passthrough port {port} — closing (misconfiguration)"
                                 );

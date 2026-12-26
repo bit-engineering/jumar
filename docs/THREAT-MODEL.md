@@ -77,20 +77,29 @@ are accepted design decisions (so they are not re-reported as findings).
   TLS-handshake holders, #125), per-client stream limit, auth-failure
   throttling (401 → 429; a successful auth resets the counter so
   legitimate clients behind the same IP are never locked out).
-- Edge permit lifecycle (#147/#149): each listener has an `admission`
+- Edge permit lifecycle (#147/#149/#169): each listener has an `admission`
   policy, decided once at accept — `data_capped` (default) acquires the
   global data permit, which bounds every connection including pre-auth
   control handshakes; on the control dispatch the permit moves into the
   control handler and is released only after auth succeeded and the
   global control permit is secured, so pre-auth handshakes cannot park
   outside any global cap. `control_only` (dedicated control port) never
-  touches the data cap: the global control permit is acquired at accept
-  and passed through to the control handler. Accepted limitation: on a
-  SHARED port a visitor flood can still drop reconnecting clients at
-  accept — before TLS/SNI nothing distinguishes visitors from clients —
-  so operators needing reconnect guarantees should put the control
-  hostname on a dedicated `control_only` listener (and restrict that
-  port to client IPs by firewall where possible).
+  touches the data cap: pre-auth handshakes hold only handshake-phase
+  slots — a per-IP cap (`listeners[].max_handshakes_per_ip`, default 8)
+  plus a global backstop (`limits.max_control_handshakes`, default 1024) —
+  and the real control permit is acquired only after auth, at the
+  post-auth swap (#169). Unauthenticated peers therefore hold only their
+  own IP's handshake slots, never authenticated control slots, and one
+  source's flood cannot block clients connecting from other IPs. Accepted
+  limitations: on a SHARED port a visitor flood can still drop
+  reconnecting clients at accept — before TLS/SNI nothing distinguishes
+  visitors from clients. A dedicated `control_only` port removes that
+  data-cap coupling but is not by itself a reconnect guarantee against a
+  flood targeted at the control port: filling the global handshake
+  backstop takes ~128 source IPs (/64s) at the default per-IP cap of 8
+  (vs ~16 /64s when the control permit was acquired at accept, #149) —
+  restrict the port to client IPs by firewall where possible for full
+  protection.
 - Authenticated memory growth is bounded (#70): client labels are capped
   at 128 bytes (checked at `Hello`); each connection's owner is stored
   ONCE and shared by its route entries via `Arc` (no per-route string
