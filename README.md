@@ -143,6 +143,13 @@ curl https://app.example.com/    # "Welcome to nginx" from the demo web server
 
 Developing jumar itself: `cargo build && cargo test`, then `sh tests/e2e/run.sh` for the full Docker end-to-end suite.
 
+### Issue tracker conventions
+
+- **`audit`** — filed by a security review/audit round (the pre-release hardening rounds). Each issue documents one finding: evidence, attack scenario, and — where a design decision was needed — the decision posted as a comment. The [CHANGELOG](CHANGELOG.md) aggregates each round's outcome per release.
+- **`decision`** — a design decision was made on the issue and is documented in its comments.
+- **Priority / Effort fields** — urgency and estimated work (High/Medium/Low). For audit findings, Priority mirrors the finding's severity; Effort is set at filing when the fix approach is clear, otherwise after the decision.
+- Severity itself is documented as a structured `Severity: X` line in the issue body. Ordinary features and bugs keep their usual labels (`enhancement`, `bug`, `documentation`, `security` for non-audit security work).
+
 ## License
 
 [MIT](LICENSE) © BIT Engineering GmbH
