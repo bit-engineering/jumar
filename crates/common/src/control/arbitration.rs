@@ -59,6 +59,17 @@ pub enum ArbEvent {
     /// A connection of this owner key closed (any reason: TCP close,
     /// liveness deadline, protocol error).
     Closed { key: OwnerKey, conn: ConnId },
+    /// #163: a Pong frame ARRIVED on a connection — recorded by the
+    /// reader at read time so a timely Pong cannot lose to another
+    /// driver's post-deadline tick while still queued in the incumbent's
+    /// driver channel (the #110 race-2 arrival-time fix only protected
+    /// the incumbent's own tick). Resolution still happens via the
+    /// driver-processed Pong or the Tick arm, which checks this record.
+    PongArrived {
+        conn: ConnId,
+        nonce: u64,
+        at: Instant,
+    },
     /// Adapter timer tick — deadline enforcement.
     Tick { now: Instant },
 }
@@ -114,6 +125,12 @@ pub struct Arbitrator {
     liveness_timeout: Duration,
     next_nonce: u64,
     in_progress: HashMap<OwnerKey, Arbitration>,
+    /// #163: last probe emission per owner key — the cooldown bound.
+    last_probe: HashMap<OwnerKey, Instant>,
+    /// #163: Pong arrivals recorded by the reader at read time, keyed
+    /// by (conn, nonce) — checked by Tick before declaring an incumbent
+    /// dead.
+    pong_arrivals: HashMap<(ConnId, u64), Instant>,
 }
 
 impl Arbitrator {
@@ -122,6 +139,8 @@ impl Arbitrator {
             liveness_timeout: cfg.liveness_timeout,
             next_nonce: 1,
             in_progress: HashMap::new(),
+            last_probe: HashMap::new(),
+            pong_arrivals: HashMap::new(),
         }
     }
 
@@ -159,7 +178,29 @@ impl Arbitrator {
                         detail: "arbitration already in progress for this owner".into(),
                     }];
                 }
+                // #163: per-owner-key probe cooldown. Without it,
+                // contender churn (close → immediate re-Hello) emits
+                // unbounded probes at the incumbent: frame-bucket drain
+                // killing the live incumbent (→ ContenderWon, route
+                // takeover with a stolen token), unbounded arb-channel
+                // growth and biased-select starvation of the incumbent's
+                // queued Pong. One probe per liveness_timeout per key
+                // bounds the rate to ~0.07/s — far below the frame
+                // bucket's 10/s refill. A contender that lost a probe
+                // waits out the cooldown before retrying (the incumbent
+                // is alive anyway).
+                if let Some(ts) = self.last_probe.get(&key) {
+                    if now < *ts + self.liveness_timeout {
+                        return vec![ArbAction::RejectThird {
+                            contender,
+                            seq: hello_seq,
+                            code: ErrorCode::OwnerConflict,
+                            detail: "probe cooldown — retry later".into(),
+                        }];
+                    }
+                }
                 let nonce = self.fresh_probe_nonce();
+                self.last_probe.insert(key.clone(), now);
                 self.in_progress.insert(
                     key.clone(),
                     Arbitration {
@@ -208,6 +249,12 @@ impl Arbitrator {
                     }]
                 }
             }
+            // #163: reader-recorded Pong arrival — pure record; resolution
+            // happens via the driver-processed Pong or the Tick arm.
+            ArbEvent::PongArrived { conn, nonce, at } => {
+                self.pong_arrivals.insert((conn, nonce), at);
+                vec![]
+            }
             ArbEvent::Closed { key, conn } => {
                 let Some(arb) = self.in_progress.get(&key) else {
                     return vec![];
@@ -228,6 +275,14 @@ impl Arbitrator {
                 }
             }
             ArbEvent::Tick { now } => {
+                // #163: purge stale records (bounded memory): arrival
+                // records older than two liveness timeouts can never
+                // satisfy a deadline check; cooldown records past their
+                // window no longer bind.
+                self.pong_arrivals
+                    .retain(|_, at| now.saturating_duration_since(*at) < self.liveness_timeout * 2);
+                self.last_probe
+                    .retain(|_, ts| now.saturating_duration_since(*ts) < self.liveness_timeout);
                 let expired: Vec<OwnerKey> = self
                     .in_progress
                     .iter()
@@ -237,11 +292,26 @@ impl Arbitrator {
                 let mut actions = Vec::new();
                 for key in expired {
                     let arb = self.in_progress.remove(&key).expect("collected above");
-                    actions.push(ArbAction::ContenderWon {
-                        key,
-                        incumbent: arb.incumbent,
-                        contender: arb.contender,
-                    });
+                    // #163: a Pong that ARRIVED before the deadline wins
+                    // even when its driver processing lags past it —
+                    // check the reader-recorded arrival before declaring
+                    // the incumbent dead (cross-driver tick race).
+                    let timely_pong = self
+                        .pong_arrivals
+                        .get(&(arb.incumbent, arb.probe_nonce))
+                        .map(|at| *at <= arb.deadline)
+                        .unwrap_or(false);
+                    if timely_pong {
+                        actions.push(ArbAction::SupersedeContender {
+                            contender: arb.contender,
+                        });
+                    } else {
+                        actions.push(ArbAction::ContenderWon {
+                            key,
+                            incumbent: arb.incumbent,
+                            contender: arb.contender,
+                        });
+                    }
                 }
                 actions
             }
@@ -561,6 +631,10 @@ mod tests {
 
     #[test]
     fn flapping_contender_restarts_arbitration() {
+        // #163: semantics changed — instant restart on churn was the
+        // probe-flood vector (frame-bucket drain killing the incumbent).
+        // A flapping contender is now throttled by the per-key cooldown;
+        // the restart happens once the cooldown window has passed.
         let mut a = Arbitrator::new(&cfg());
         let now = t0();
         a.handle(ArbEvent::DuplicateHello {
@@ -574,7 +648,8 @@ mod tests {
             key: key(),
             conn: 2,
         });
-        // The client reconnects (new conn id): a fresh arbitration starts.
+        // Immediate reconnect (new conn id) within the cooldown window:
+        // rejected, no new probe.
         let actions = a.handle(ArbEvent::DuplicateHello {
             key: key(),
             incumbent: 1,
@@ -582,12 +657,26 @@ mod tests {
             hello_seq: 1,
             now: now + Duration::from_secs(2),
         });
+        assert_eq!(actions.len(), 1, "cooldown rejects the flap");
+        assert!(matches!(
+            actions[0],
+            ArbAction::RejectThird { contender: 3, .. }
+        ));
+        // After the cooldown window the reconnect starts a fresh
+        // arbitration (the incumbent may genuinely have died).
+        let actions = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 4,
+            hello_seq: 1,
+            now: now + Duration::from_secs(16),
+        });
         assert_eq!(actions.len(), 2);
         assert!(matches!(actions[0], ArbAction::Probe { incumbent: 1, .. }));
         assert_eq!(
             actions[1],
             ArbAction::WaitHint {
-                contender: 3,
+                contender: 4,
                 hint_secs: 15,
                 seq: 1
             }
@@ -630,5 +719,147 @@ mod tests {
             2,
             "both arbitrations expire (one ContenderWon each)"
         );
+    }
+
+    fn probe_nonce(actions: &[ArbAction]) -> u64 {
+        match actions[0] {
+            ArbAction::Probe { nonce, .. } => nonce,
+            ref other => panic!("expected Probe, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn probe_cooldown_rejects_contender_churn_within_window() {
+        // #163: contender close aborts the arbitration, but an immediate
+        // re-Hello must NOT start a new probe — the cooldown bounds the
+        // probe rate that could drain the incumbent's frame bucket.
+        let mut a = Arbitrator::new(&cfg());
+        let now = t0();
+        let actions = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        });
+        assert_eq!(actions.len(), 2, "first Hello starts a probe");
+        // Contender dies mid-arbitration → aborted.
+        let actions = a.handle(ArbEvent::Closed {
+            key: key(),
+            conn: 2,
+        });
+        assert_eq!(actions, vec![ArbAction::Aborted { key: key() }]);
+        // Immediate re-Hello from a new contender → cooldown rejection.
+        let actions = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 3,
+            hello_seq: 1,
+            now: now + Duration::from_secs(1),
+        });
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            actions[0],
+            ArbAction::RejectThird {
+                contender: 3,
+                code: ErrorCode::OwnerConflict,
+                ..
+            }
+        ));
+        match &actions[0] {
+            ArbAction::RejectThird { detail, .. } => {
+                assert!(detail.contains("cooldown"), "got {detail}")
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn probe_cooldown_expires_after_one_liveness_timeout() {
+        // #163: after the cooldown window a new contender may probe again.
+        let mut a = Arbitrator::new(&cfg());
+        let now = t0();
+        a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        });
+        a.handle(ArbEvent::Closed {
+            key: key(),
+            conn: 2,
+        });
+        let actions = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 3,
+            hello_seq: 1,
+            now: now + Duration::from_secs(16),
+        });
+        assert_eq!(actions.len(), 2, "cooldown expired — probe allowed");
+        assert!(matches!(actions[0], ArbAction::Probe { .. }));
+    }
+
+    #[test]
+    fn timely_recorded_pong_arrival_beats_a_cross_driver_tick() {
+        // #163: the Pong ARRIVED before the deadline (recorded by the
+        // reader at read time) but the incumbent's driver has not
+        // processed it yet; another driver's post-deadline tick must not
+        // award the contender — the arrival record decides.
+        let mut a = Arbitrator::new(&cfg());
+        let now = t0();
+        let actions = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        });
+        let nonce = probe_nonce(&actions);
+        // Pong arrives at t+5 (deadline is t+15), recorded at read time.
+        a.handle(ArbEvent::PongArrived {
+            conn: 1,
+            nonce,
+            at: now + Duration::from_secs(5),
+        });
+        // Another driver's tick at t+20 (past the deadline) — the
+        // incumbent's driver still has not processed the Pong.
+        let actions = a.handle(ArbEvent::Tick {
+            now: now + Duration::from_secs(20),
+        });
+        assert_eq!(
+            actions,
+            vec![ArbAction::SupersedeContender { contender: 2 }],
+            "timely arrival must beat the cross-driver tick"
+        );
+    }
+
+    #[test]
+    fn late_recorded_pong_arrival_still_loses() {
+        // #163: a Pong arriving AFTER the deadline does not save the
+        // incumbent — semantics unchanged from before the arrival record.
+        let mut a = Arbitrator::new(&cfg());
+        let now = t0();
+        let actions = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        });
+        let nonce = probe_nonce(&actions);
+        a.handle(ArbEvent::PongArrived {
+            conn: 1,
+            nonce,
+            at: now + Duration::from_secs(20), // past the t+15 deadline
+        });
+        let actions = a.handle(ArbEvent::Tick {
+            now: now + Duration::from_secs(25),
+        });
+        assert!(matches!(
+            actions.as_slice(),
+            [ArbAction::ContenderWon { contender: 2, .. }]
+        ));
     }
 }

@@ -32,7 +32,7 @@ use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 use config::validate_config;
 use http::{header, send_401, send_simple, RESP_400, RESP_431};
 use jumar_common::control::arbitration::{ArbAction, ArbEvent, Arbitrator, ConnId};
-use jumar_common::control::proto::ErrorCode;
+use jumar_common::control::proto::{msg_type, ErrorCode, Liveness};
 use jumar_common::control::{frame, machine};
 use jumar_common::headers::{read_headers, HeaderReadError};
 use jumar_common::{
@@ -40,6 +40,7 @@ use jumar_common::{
     CONTROL_PROTOCOL_V4,
 };
 use limits::{ConnLimiter, FailureTracker, RateLimiter};
+use prost::Message as _;
 use state::{
     ClientDest, ConnHandle, Dest, DriverMsg, OpenRequest, Owner, Principal, RouteEntry, Shared,
 };
@@ -805,6 +806,11 @@ fn spawn_control_reader(
     mut rd: tokio::io::ReadHalf<tokio_util::compat::Compat<yamux::Stream>>,
     tx: mpsc::Sender<DriverMsg>,
     max_frame_payload: u32,
+    // #163: the reader records Pong arrivals at the arbitrator at READ
+    // time, so a timely Pong cannot lose to a cross-driver tick while
+    // still queued in the incumbent's driver channel.
+    shared: Arc<Shared>,
+    conn_id: ConnId,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // #148/#153: one token bucket over ALL incoming control-channel
@@ -837,6 +843,24 @@ fn spawn_control_reader(
             if rd.read_exact(&mut payload).await.is_err() {
                 let _ = tx.send(DriverMsg::ControlStreamEof).await;
                 return;
+            }
+            // #163: record Pong arrivals at the arbitrator at read time
+            // (before the frame queues in the driver channel). Decode
+            // failure → skip the record; the machine still validates the
+            // frame and protocol-errors on malformed payloads.
+            if h.msg_type == msg_type::PONG {
+                if let Ok(l) = Liveness::decode(payload.as_slice()) {
+                    let at = Instant::now();
+                    let _ = shared
+                        .arbitrator
+                        .lock()
+                        .await
+                        .handle(ArbEvent::PongArrived {
+                            conn: conn_id,
+                            nonce: l.nonce,
+                            at,
+                        });
+                }
             }
             // #105: bounded channel — a flooding peer backs up here (TCP
             // backpressure) instead of growing the queue without bound.
@@ -881,12 +905,14 @@ async fn drive_control_v4(
     let streams = Arc::new(Semaphore::new(shared.limits.max_streams_per_client));
     // #105: reader events (floodable, payload-bearing) go through a BOUNDED
     // channel — a flooding peer backs up against TCP instead of growing
-    // memory without bound. Arbitration feedback (tiny and
-    // protocol-rate-limited: ≤1 message per owner key per liveness timeout)
-    // goes through the unbounded drivers-map channel, so it is never
-    // dropped or blocked behind a flood — dropping a probe could unfairly
-    // purge a live incumbent, and a blocked cross-driver send could
-    // deadlock two flooded drivers.
+    // memory without bound. Arbitration feedback (tiny, and since #163
+    // rate-limited by the arbitrator's per-owner-key probe cooldown:
+    // ≤1 probe per owner key per liveness timeout) goes through the
+    // unbounded drivers-map channel, so it is never dropped or blocked
+    // behind a flood — dropping a probe could unfairly purge a live
+    // incumbent, and a blocked cross-driver send could deadlock two
+    // flooded drivers. (Before #163 the cooldown did not exist and this
+    // channel WAS floodable via contender churn — see #163.)
     let (driver_tx, mut driver_rx) = mpsc::channel::<DriverMsg>(32);
     let (arb_tx, mut arb_rx) = mpsc::unbounded_channel::<DriverMsg>();
     shared.drivers.lock().await.insert(conn_id, arb_tx);
@@ -1045,7 +1071,13 @@ async fn drive_control_v4(
                         // be setting up, and the accept-time deadline
                         // covered that phase.
                         driver.machine.arm_hello_deadline(Instant::now());
-                        reader = Some(spawn_control_reader(rd, driver_tx.clone(), cfg.max_frame_payload));
+                        reader = Some(spawn_control_reader(
+                            rd,
+                            driver_tx.clone(),
+                            cfg.max_frame_payload,
+                            shared.clone(),
+                            conn_id,
+                        ));
                         info!("control {peer}: control stream open (conn {conn_id})");
                     }
                     Some(Err(e)) => break 'drive format!("connection error: {e}"),

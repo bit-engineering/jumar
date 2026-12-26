@@ -991,6 +991,16 @@ impl Machine {
         if self.state == State::Closed {
             return;
         }
+        // #163: bound probe-driven growth of outstanding_pings. Legit
+        // outstanding count is ~1 own ping + a few probes (the #163
+        // arbitrator cooldown bounds the probe rate); under a flood,
+        // evict the oldest entry so memory stays bounded. An evicted
+        // entry's late Pong becomes unmatched (ignored) — acceptable
+        // only on the flood path the cap exists for.
+        const MAX_OUTSTANDING_PINGS: usize = 64;
+        if self.outstanding_pings.len() >= MAX_OUTSTANDING_PINGS {
+            self.outstanding_pings.pop_front();
+        }
         self.outstanding_pings.push_back((nonce, now));
         self.send(Message::Ping(Liveness { nonce }), actions);
     }

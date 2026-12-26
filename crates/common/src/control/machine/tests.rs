@@ -1033,6 +1033,28 @@ fn legit_large_snapshot_ack_within_self_tuned_cap_is_applied() {
     )));
 }
 
+#[test]
+fn outstanding_pings_cap_holds_under_probe_flood() {
+    // #163: each arbitration probe pushed an outstanding_pings entry
+    // unboundedly; the cap evicts the oldest so memory stays bounded
+    // under a probe flood (legit count is ~1 own ping + few probes).
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    m.handle(frame(now, 1, &hello_ack(0))); // → Established
+    for i in 0..70u64 {
+        m.handle(Event::Probe {
+            nonce: (1 << 63) | i, // probe nonces carry the top bit
+            now,
+        });
+    }
+    assert!(
+        m.outstanding_pings.len() <= 64,
+        "cap must hold, got {}",
+        m.outstanding_pings.len()
+    );
+    assert!(!m.is_closed(), "probe flood must not close the machine");
+}
+
 // ---------------------------------------------------------------------------
 // #112: receiver-side seq-exhaustion enforcement
 // ---------------------------------------------------------------------------
