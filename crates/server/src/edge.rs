@@ -32,13 +32,19 @@ enum OpenError {
     Limit,
     /// The owning connection is gone.
     Gone,
+    /// #131: the stream open did not complete within the timeout — the
+    /// client's yamux window is exhausted (e.g. a malicious client that
+    /// stopped reading); visitor tasks must not park indefinitely.
+    Timeout,
 }
 
 /// Open a request stream on a client connection. The returned permit must
 /// be held for as long as the stream is in use (#13: bounds concurrent
-/// streams per client connection).
+/// streams per client connection). #131: `timeout` bounds the wait for
+/// the driver to open the yamux stream.
 async fn open_stream(
     dest: &ClientDest,
+    timeout: Duration,
 ) -> Result<(OwnedSemaphorePermit, Compat<yamux::Stream>), OpenError> {
     let permit = dest
         .streams
@@ -47,9 +53,10 @@ async fn open_stream(
         .map_err(|_| OpenError::Limit)?;
     let (resp_tx, resp_rx) = oneshot::channel();
     dest.open.send(resp_tx).await.map_err(|_| OpenError::Gone)?;
-    match resp_rx.await {
-        Ok(Ok(s)) => Ok((permit, s.compat())),
-        _ => Err(OpenError::Gone),
+    match tokio::time::timeout(timeout, resp_rx).await {
+        Ok(Ok(Ok(s))) => Ok((permit, s.compat())),
+        Ok(Ok(Err(_))) | Ok(Err(_)) => Err(OpenError::Gone),
+        Err(_) => Err(OpenError::Timeout),
     }
 }
 
@@ -123,6 +130,10 @@ pub async fn handle_sni(
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
     port: u16,
+    // #130: the global edge permit, passed in so the control dispatch can
+    // release it (control connections count against max_control_connections
+    // only — a visitor flood must not starve client reconnects).
+    data_permit: OwnedSemaphorePermit,
 ) {
     let peer = peer_string(peer_addr);
 
@@ -146,22 +157,36 @@ pub async fn handle_sni(
         Some(Dest::Control) => {
             // Reachable only on the control route's configured port (#83:
             // dispatch by SNI, not by Host header).
+            // #130: release the global edge permit — from here on this is
+            // a control connection, capped by max_control_connections.
+            drop(data_permit);
             crate::handle_control(tls, shared, peer_addr).await;
         }
         Some(Dest::Client(dest)) => {
-            let (_permit, mut stream) = match open_stream(&dest).await {
-                Ok(s) => s,
-                Err(OpenError::Limit) => {
-                    warn!("sni {peer}: stream limit reached for {host:?}");
-                    respond_and_close(&mut tls, RESP_503).await;
-                    return;
-                }
-                Err(OpenError::Gone) => {
-                    warn!("sni {peer}: owner of {host:?} is gone");
-                    respond_and_close(&mut tls, RESP_502).await;
-                    return;
-                }
-            };
+            // Visitor data connection: the edge permit stays held for the
+            // whole stream lifetime.
+            let _data_permit = data_permit;
+            let (_permit, mut stream) =
+                match open_stream(&dest, shared.limits.liveness_timeout()).await {
+                    Ok(s) => s,
+                    Err(OpenError::Limit) => {
+                        warn!("sni {peer}: stream limit reached for {host:?}");
+                        respond_and_close(&mut tls, RESP_503).await;
+                        return;
+                    }
+                    Err(OpenError::Gone) => {
+                        warn!("sni {peer}: owner of {host:?} is gone");
+                        respond_and_close(&mut tls, RESP_502).await;
+                        return;
+                    }
+                    Err(OpenError::Timeout) => {
+                        // #131: the client's yamux window is exhausted — the
+                        // open did not complete within the liveness timeout.
+                        warn!("sni {peer}: stream open timed out for {host:?} (#131)");
+                        respond_and_close(&mut tls, RESP_503).await;
+                        return;
+                    }
+                };
             // tls_terminated: the edge terminated the visitor's TLS.
             if send_open_frame(&mut stream, port, Some(&host), &peer, true)
                 .await
@@ -200,8 +225,15 @@ pub async fn handle_passthrough(
         warn!("passthrough {peer}: no client route on port {port} — closing");
         return;
     };
-    let (_permit, mut stream) = match open_stream(&dest).await {
+    let (_permit, mut stream) = match open_stream(&dest, shared.limits.liveness_timeout()).await {
         Ok(s) => s,
+        // #137: answer 503 + Retry-After on the stream limit, mirroring
+        // the sni path (previously a bare close on every error).
+        Err(OpenError::Limit) => {
+            warn!("passthrough {peer}: stream limit reached on port {port} — 503 (#137)");
+            let _ = visitor.write_all(RESP_503).await;
+            return;
+        }
         Err(e) => {
             warn!("passthrough {peer}: cannot open stream on port {port}: {e:?}");
             return;

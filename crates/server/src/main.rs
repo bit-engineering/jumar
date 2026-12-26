@@ -1335,8 +1335,11 @@ async fn accept_loop(
                 let handshake_timeout = shared.limits.tls_handshake_timeout();
                 tokio::spawn(async move {
                     let _guard = guard;
-                    let _data_permit = data_permit;
                     if mode == ListenerMode::Passthrough {
+                        // Passthrough never dispatches to the control route
+                        // (the control key carries a hostname), so the data
+                        // permit is held for the whole connection here.
+                        let _data_permit = data_permit;
                         edge::handle_passthrough(stream, shared, peer_addr, port).await;
                         return;
                     }
@@ -1367,7 +1370,9 @@ async fn accept_loop(
                     };
                     // #83: single TLS-terminating mode — SNI routing, no
                     // visitor HTTP parsing on data routes.
-                    edge::handle_sni(tls, shared, peer_addr, port).await;
+                    // #130: the data permit moves into handle_sni, which
+                    // releases it when the SNI dispatch is the control route.
+                    edge::handle_sni(tls, shared, peer_addr, port, data_permit).await;
                 });
             }
             Err(e) => {
