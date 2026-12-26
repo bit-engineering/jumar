@@ -37,12 +37,15 @@ jobs:
     strategy:
       matrix:
         include:
-          # Runners pinned to 24.04 to match the ubuntu:24.04 base image
-          # (glibc compatibility of the prebuilt binaries).
-          - runner: ubuntu-24.04 # native amd64
+          # #90 decision A: build on 22.04 (glibc 2.35) so bare-metal
+          # binaries also run on Debian 12 / Ubuntu 22.04 and newer.
+          # The ubuntu:24.04 runtime image (glibc 2.39) runs them fine
+          # (forward compatible); the publish job keeps 24.04 runners
+          # (it only downloads prebuilt binaries and builds in Docker).
+          - runner: ubuntu-22.04 # native amd64
             arch: amd64
             triple: x86_64-unknown-linux-gnu
-          - runner: ubuntu-24.04-arm # native arm64 (free for public repos)
+          - runner: ubuntu-22.04-arm # native arm64 (free for public repos)
             arch: arm64
             triple: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
