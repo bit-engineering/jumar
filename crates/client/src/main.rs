@@ -14,7 +14,7 @@ mod handshake;
 mod reload;
 mod stream;
 
-use jumar_common::logging::info;
+use jumar_common::logging::{info, warn};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,6 +57,11 @@ struct ReloadImpact {
     identity_changed: bool,
     inbound_limit_changed: bool,
     timing_changed: bool,
+    /// #172: logging (level/format) is installed ONCE at startup — a
+    /// live reload cannot apply it, so it is classified separately and
+    /// warned about instead of being misreported as a routes-only
+    /// reload.
+    logging_changed: bool,
 }
 
 impl ReloadImpact {
@@ -74,6 +79,7 @@ fn reload_impact(notice: &reload::ReloadNotice, config: &ClientConfig) -> Reload
         timing_changed: new.backend_connect_timeout_secs != config.backend_connect_timeout_secs
             || new.liveness_timeout_secs != config.liveness_timeout_secs
             || new.stream_idle_timeout_secs != config.stream_idle_timeout_secs,
+        logging_changed: new.log != config.log,
     }
 }
 
@@ -293,6 +299,15 @@ async fn main() {
                     // #121/#151: classify the reload before the config
                     // assignment below.
                     let impact = reload_impact(&notice, &config);
+                    // #172: level/format are installed once at startup —
+                    // say explicitly that a restart is required instead
+                    // of reporting a successful reload that never
+                    // applies the change.
+                    if impact.logging_changed {
+                        warn!(
+                            "logging config changed — restart required to apply (level/format are installed once at startup, #172)"
+                        );
+                    }
                     config = notice.config;
                     routes = Arc::new(config.routes.clone());
                     if impact.reconnect() {
@@ -375,6 +390,21 @@ mod tests {
         let impact = reload_impact(&notice(new), &cfg);
         assert!(!impact.reconnect());
         assert!(!impact.timing_changed);
+        assert!(!impact.logging_changed);
+    }
+
+    #[test]
+    fn reload_impact_logging_change_is_classified_not_ignored() {
+        // #172: a log-level/format edit must be classified as
+        // logging_changed (warned: restart required) — not silently
+        // misreported as a routes-only reload.
+        let cfg = base_config();
+        let mut new = base_config();
+        new.log.level = jumar_common::logging::LogLevel::Debug;
+        let impact = reload_impact(&notice(new), &cfg);
+        assert!(!impact.reconnect());
+        assert!(!impact.timing_changed);
+        assert!(impact.logging_changed);
     }
 
     #[test]

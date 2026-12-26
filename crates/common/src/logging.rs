@@ -43,7 +43,7 @@ impl From<LogLevel> for tracing::Level {
 }
 
 /// Logging settings, shared by server and client config (#4).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LogConfig {
     pub format: LogFormat,
