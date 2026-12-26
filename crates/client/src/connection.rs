@@ -323,6 +323,19 @@ pub async fn run_connection(
     // pins ~1 MiB per stalled open frame plus task overhead).
     let max_inbound = config.max_inbound_streams;
     let inbound_streams = Arc::new(Semaphore::new(max_inbound));
+    // #167: data-plane stream-open RATE limit (token bucket; knob
+    // max_inbound_streams_per_sec, burst = max_inbound_streams, 0 = off).
+    // The semaphore bounds concurrency only — a malicious server could
+    // otherwise churn tasks/backend dials/logs at an unbounded rate.
+    let mut inbound_rate = (config.max_inbound_streams_per_sec > 0).then(|| {
+        frame::FrameRateLimit::with_limits(
+            u32::try_from(max_inbound).unwrap_or(u32::MAX),
+            config.max_inbound_streams_per_sec as f64,
+        )
+    });
+    // #167: separate counter for rate-limit rejections (distinct from the
+    // concurrency-limit counter below).
+    let mut rate_rejections: u64 = 0;
     // #143: u64 + saturating — a malicious server cannot overflow the
     // counter into a debug panic or a release wrap that restarts logging.
     let mut stream_rejections: u64 = 0;
@@ -412,6 +425,33 @@ pub async fn run_connection(
                 match item {
                     Some(Ok(stream)) => {
                         // A visitor stream from the server (#61/#63).
+                        // #167: charge the data-plane rate bucket first —
+                        // exceeding drops the stream with a rate-limited
+                        // warn (NOT a connection kill: a malicious server
+                        // must not be able to kill the tunnel, only be
+                        // throttled).
+                        let mut rate_ok = true;
+                        if let Some(bucket) = inbound_rate.as_mut() {
+                            if !bucket.charge() {
+                                rate_ok = false;
+                                rate_rejections = rate_rejections.saturating_add(1);
+                                if rate_rejections <= 8 {
+                                    warn!(
+                                        "connection to {host}:{port}: inbound stream rate limit ({} /s) exceeded — dropping stream (#167)",
+                                        config.max_inbound_streams_per_sec
+                                    );
+                                } else if rate_rejections == 9 {
+                                    warn!(
+                                        "connection to {host}:{port}: further inbound stream rate rejections not logged (#167)"
+                                    );
+                                }
+                            }
+                        }
+                        if !rate_ok {
+                            // Stream dropped by the rate limit — no task,
+                            // no permit, no backend dial.
+                            continue;
+                        }
                         // #107: acquire the inbound-stream permit BEFORE
                         // spawning — no task, no buffer, unless capacity
                         // exists. The open-frame deadline (tied to the

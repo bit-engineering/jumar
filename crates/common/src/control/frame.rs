@@ -72,6 +72,8 @@ impl std::fmt::Display for FrameError {
 pub struct FrameRateLimit {
     tokens: f64,
     last: std::time::Instant,
+    burst: f64,
+    refill_per_sec: f64,
 }
 
 impl FrameRateLimit {
@@ -81,9 +83,18 @@ impl FrameRateLimit {
     pub const REFILL_PER_SEC: f64 = 10.0;
 
     pub fn new() -> Self {
+        Self::with_limits(Self::BURST, Self::REFILL_PER_SEC)
+    }
+
+    /// #167: configurable bucket — used for the client data-plane
+    /// stream-open rate limit (knob-driven burst/refill) in addition to
+    /// the fixed control-channel defaults above.
+    pub fn with_limits(burst: u32, refill_per_sec: f64) -> Self {
         Self {
-            tokens: Self::BURST as f64,
+            tokens: burst as f64,
             last: std::time::Instant::now(),
+            burst: burst as f64,
+            refill_per_sec,
         }
     }
 
@@ -97,7 +108,7 @@ impl FrameRateLimit {
     fn charge_at(&mut self, now: std::time::Instant) -> bool {
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         self.last = now;
-        self.tokens = (self.tokens + elapsed * Self::REFILL_PER_SEC).min(Self::BURST as f64);
+        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.burst);
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
             true
@@ -436,6 +447,20 @@ mod tests {
             assert!(l.charge(), "1 s refills ten tokens at 10/s");
         }
         assert!(!l.charge(), "eleven frames in one second is a flood");
+    }
+
+    #[test]
+    fn rate_limit_with_custom_limits() {
+        // #167: the client data-plane bucket uses knob-driven limits.
+        let mut l = FrameRateLimit::with_limits(4, 2.0);
+        for _ in 0..4 {
+            assert!(l.charge(), "custom burst allowed");
+        }
+        assert!(!l.charge(), "custom burst exhausted");
+        // 500 ms at 2/s refills exactly one token.
+        l.last = std::time::Instant::now() - std::time::Duration::from_millis(500);
+        assert!(l.charge(), "custom refill rate applies");
+        assert!(!l.charge());
     }
 
     #[test]

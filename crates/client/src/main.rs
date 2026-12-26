@@ -69,7 +69,8 @@ fn reload_impact(notice: &reload::ReloadNotice, config: &ClientConfig) -> Reload
     let new = &notice.config;
     ReloadImpact {
         identity_changed: is_identity_change(notice, config),
-        inbound_limit_changed: new.max_inbound_streams != config.max_inbound_streams,
+        inbound_limit_changed: new.max_inbound_streams != config.max_inbound_streams
+            || new.max_inbound_streams_per_sec != config.max_inbound_streams_per_sec,
         timing_changed: new.backend_connect_timeout_secs != config.backend_connect_timeout_secs
             || new.liveness_timeout_secs != config.liveness_timeout_secs
             || new.stream_idle_timeout_secs != config.stream_idle_timeout_secs,
@@ -351,6 +352,7 @@ mod tests {
             liveness_timeout_secs: 30,
             stream_idle_timeout_secs: 300,
             max_inbound_streams: 256,
+            max_inbound_streams_per_sec: 50,
             log: Default::default(),
             routes: vec![],
         }
@@ -399,8 +401,9 @@ mod tests {
 
     #[test]
     fn reload_impact_max_inbound_streams_reconnects() {
-        // #151: the inbound limit backs a once-created semaphore — a
-        // change reconnects (without being an identity change).
+        // #151/#167: the inbound limits back once-created state (the
+        // semaphore / the rate bucket) — a change reconnects (without
+        // being an identity change).
         let cfg = base_config();
         let mut new = base_config();
         new.max_inbound_streams = 128;
@@ -408,6 +411,26 @@ mod tests {
         assert!(impact.reconnect());
         assert!(!impact.identity_changed);
         assert!(impact.inbound_limit_changed);
+
+        let mut new = base_config();
+        new.max_inbound_streams_per_sec = 100;
+        let impact = reload_impact(&notice(new), &cfg);
+        assert!(impact.reconnect());
+        assert!(impact.inbound_limit_changed);
+    }
+
+    #[test]
+    fn max_inbound_streams_per_sec_defaults_and_parses() {
+        // #167: absent → 50; explicit values (incl. 0 = off) parse.
+        let minimal = "server_addr = \"jumar.example.com\"\nclient_id = \"c\"\ntoken = \"0123456789abcdef0123456789abcdef\"\nroutes = []";
+        let cfg: ClientConfig = jumar_common::startup::load_config_str(minimal, "test").unwrap();
+        assert_eq!(cfg.max_inbound_streams_per_sec, 50);
+        let cfg: ClientConfig = jumar_common::startup::load_config_str(
+            &format!("{minimal}\nmax_inbound_streams_per_sec = 0"),
+            "test",
+        )
+        .unwrap();
+        assert_eq!(cfg.max_inbound_streams_per_sec, 0);
     }
 
     #[test]

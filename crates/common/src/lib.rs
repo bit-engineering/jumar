@@ -338,6 +338,15 @@ pub struct ClientConfig {
     /// this knob) — documented in PROTOCOL.md.
     #[serde(default = "default_max_inbound_streams")]
     pub max_inbound_streams: usize,
+    /// #167: sustained rate limit for inbound (data-plane) stream opens
+    /// — token bucket refill in streams/second; the burst allowance
+    /// equals max_inbound_streams. Bounds what a malicious server can
+    /// churn (tasks, backend dials, logs) — the concurrency cap alone
+    /// does not bound the RATE. Exceeding drops the stream with a
+    /// rate-limited warn (not a connection kill). 0 disables.
+    /// Default 50/s.
+    #[serde(default = "default_max_inbound_streams_per_sec")]
+    pub max_inbound_streams_per_sec: u64,
     /// Logging format and level (#4). Optional — human/info by default.
     #[serde(default)]
     pub log: crate::logging::LogConfig,
@@ -360,6 +369,10 @@ impl std::fmt::Debug for ClientConfig {
             .field("liveness_timeout_secs", &self.liveness_timeout_secs)
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
             .field("max_inbound_streams", &self.max_inbound_streams)
+            .field(
+                "max_inbound_streams_per_sec",
+                &self.max_inbound_streams_per_sec,
+            )
             .field("log", &self.log)
             .field("routes", &self.routes)
             .finish()
@@ -387,6 +400,11 @@ pub const DEFAULT_MAX_INBOUND_STREAMS: usize = 256;
 
 fn default_max_inbound_streams() -> usize {
     DEFAULT_MAX_INBOUND_STREAMS
+}
+
+/// #167: default sustained inbound stream-open rate (see the knob doc).
+fn default_max_inbound_streams_per_sec() -> u64 {
+    50
 }
 
 impl ClientConfig {
