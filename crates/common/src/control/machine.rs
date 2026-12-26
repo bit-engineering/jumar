@@ -35,11 +35,15 @@ pub struct Config {
     pub liveness_timeout: Duration,
     /// Max frame payload accepted (oversize → protocol-error close).
     pub max_frame_payload: u32,
-    /// Soft cap on routes per RouteSnapshot (#104): the server adapter
-    /// injects `limits.max_routes_per_snapshot`; beyond it routes are
-    /// rejected per-route as `too_many_routes` (register.rs). The machine
-    /// additionally enforces a hard cap of 4× this (min 256) on the RAW
-    /// bytes before decoding, closing the connection on abuse.
+    /// Soft cap on routes per RouteSnapshot (#104/#70): the server
+    /// adapter injects `limits.max_routes_per_snapshot`; beyond it
+    /// routes are rejected per-route as `too_many_routes` (register.rs).
+    /// The receiver additionally enforces a hard cap of 4× this
+    /// (min 256) on the RAW bytes before decoding, closing the
+    /// connection on abuse. Since #164 this hard cap also covers
+    /// SnapshotAck (accepted+rejected counted collectively, both
+    /// roles); the client self-tunes this value from the snapshots it
+    /// sends (on_push_snapshot) so legit acks always fit.
     pub max_snapshot_routes: u32,
     /// When the next seq would exceed this, the sender says farewell with
     /// Result{SEQ_EXHAUSTED} (using that next seq) and closes gracefully.
@@ -475,22 +479,75 @@ impl Machine {
             }
         }
 
-        // #104: bound the work an adversarial RouteSnapshot can force
-        // before decoding — count routes on the raw bytes with an early
-        // bail, and close on abuse beyond the hard cap (4× the soft cap,
-        // min 256). Between soft and hard cap the normal per-route
-        // `too_many_routes` rejections apply (register.rs).
-        if self.role == Role::Server && msg_type == proto::msg_type::ROUTE_SNAPSHOT {
-            let hard = (self.cfg.max_snapshot_routes as usize)
-                .saturating_mul(4)
-                .max(256);
-            if frame::count_fields_capped(payload, 1, hard).is_none() {
-                self.protocol_error(
-                    actions,
-                    format!("snapshot exceeds the hard route cap ({hard})"),
-                );
-                return;
+        // #104/#164: bound the work an adversarial snapshot message can
+        // force BEFORE decoding — count repeated elements on the raw
+        // bytes with an early bail, for BOTH snapshot types and BOTH
+        // roles. The original #104 cap covered only server-role
+        // RouteSnapshot; SnapshotAck (both roles) and client-role
+        // RouteSnapshot decoded unbounded Vecs before the role/state
+        // match rejected them — ~33-70x allocation amplification per
+        // 1 MiB frame (#164). Hard cap: 4× the soft cap, min 256;
+        // SnapshotAck counts accepted (tag 1) + rejected (tag 2)
+        // COLLECTIVELY (a legit ack's total equals its snapshot's route
+        // count; the client self-tunes cfg.max_snapshot_routes from its
+        // sent snapshots in on_push_snapshot).
+        let hard = (self.cfg.max_snapshot_routes as usize)
+            .saturating_mul(4)
+            .max(256);
+        match msg_type {
+            proto::msg_type::ROUTE_SNAPSHOT => {
+                if frame::count_fields_capped(payload, 1, hard).is_none() {
+                    self.protocol_error(
+                        actions,
+                        format!("snapshot exceeds the hard route cap ({hard})"),
+                    );
+                    return;
+                }
             }
+            proto::msg_type::SNAPSHOT_ACK => {
+                let Some(accepted) = frame::count_fields_capped(payload, 1, hard) else {
+                    self.protocol_error(
+                        actions,
+                        format!("snapshot ack exceeds the hard route cap ({hard})"),
+                    );
+                    return;
+                };
+                if frame::count_fields_capped(payload, 2, hard.saturating_sub(accepted)).is_none() {
+                    self.protocol_error(
+                        actions,
+                        format!("snapshot ack exceeds the hard route cap ({hard})"),
+                    );
+                    return;
+                }
+            }
+            _ => {}
+        }
+
+        // #164: reject known wrong-direction message types by header
+        // BEFORE payload decode — same external behavior as the
+        // role/state match (protocol-error close) without the
+        // allocation. Ping/Pong/Result are bidirectional; unknown types
+        // still take the skip path below.
+        let wrong_direction = match self.role {
+            Role::Server => {
+                matches!(
+                    msg_type,
+                    proto::msg_type::HELLO_ACK | proto::msg_type::SNAPSHOT_ACK
+                )
+            }
+            Role::Client => {
+                matches!(
+                    msg_type,
+                    proto::msg_type::HELLO | proto::msg_type::ROUTE_SNAPSHOT
+                )
+            }
+        };
+        if wrong_direction {
+            self.protocol_error(
+                actions,
+                format!("wrong-direction message type {msg_type:#04x}"),
+            );
+            return;
         }
 
         let msg = match proto::decode_message(msg_type, payload) {
@@ -803,6 +860,12 @@ impl Machine {
         if self.role != Role::Client || self.state != State::Established {
             return;
         }
+        // #164: self-tune the inbound SnapshotAck hard cap from the
+        // snapshots we actually send — a legit ack's element total equals
+        // its snapshot's route count, so the cap (4× this, min 256)
+        // always accommodates legit acks with 4x margin while bounding
+        // adversarial allocation.
+        self.cfg.max_snapshot_routes = self.cfg.max_snapshot_routes.max(routes.len() as u32);
         let seq = self.seq_send;
         let snapshot = RouteSnapshot {
             routes: routes.iter().map(Route::from_key).collect(),

@@ -911,6 +911,128 @@ fn snapshot_between_soft_and_hard_cap_is_processed_normally() {
     )));
 }
 
+#[test]
+fn snapshot_ack_over_hard_cap_is_rejected_before_decoding() {
+    // #164: SnapshotAck's repeated fields are unbounded in prost — the
+    // raw element cap must fire BEFORE decode on both roles. Server
+    // receives a wrong-direction SnapshotAck with 300 empty Rejected
+    // elements (each `0x12 0x00`): closed on the raw count, no
+    // 300-struct allocation.
+    let (mut m, now) = server_ready();
+    let payload = vec![0x12, 0x00].repeat(300);
+    let actions = m.handle(Event::Frame {
+        now,
+        msg_type: msg_type::SNAPSHOT_ACK,
+        seq: 2,
+        payload,
+    });
+    assert!(m.is_closed());
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Close(CloseReason::ProtocolError(e)) if e.contains("hard route cap")
+    )));
+}
+
+#[test]
+fn snapshot_ack_cap_counts_accepted_and_rejected_collectively() {
+    // #164: 200 accepted + 100 rejected are each under the 256 hard cap
+    // but 300 together — the collective count must close the connection.
+    let (mut m, now) = server_ready();
+    let mut payload = vec![0x0a, 0x00].repeat(200); // tag 1 (accepted)
+    payload.extend(vec![0x12, 0x00].repeat(100)); // tag 2 (rejected)
+    let actions = m.handle(Event::Frame {
+        now,
+        msg_type: msg_type::SNAPSHOT_ACK,
+        seq: 2,
+        payload,
+    });
+    assert!(m.is_closed());
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Close(CloseReason::ProtocolError(e)) if e.contains("hard route cap")
+    )));
+}
+
+#[test]
+fn wrong_direction_types_are_rejected_by_header_before_decode() {
+    // #164: known wrong-direction types close on the header alone —
+    // same external behavior as the role/state match, no allocation.
+    let (mut m, now) = server_ready();
+    let actions = m.handle(frame(now, 2, &hello_ack(0)));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(e)] if e.contains("wrong-direction")
+    ));
+
+    let now = t0();
+    let (mut c, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    let actions = c.handle(frame(now, 1, &hello("evil")));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(e)] if e.contains("wrong-direction")
+    ));
+}
+
+#[test]
+fn client_route_snapshot_over_cap_is_rejected() {
+    // #164: the client role previously decoded RouteSnapshot unbounded
+    // (the #104 cap was server-role-only). Now capped on both roles.
+    let now = t0();
+    let (mut c, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    let payload = snapshot_payload(vec![ld_field(1, &[]); 300]);
+    let actions = c.handle(Event::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 1,
+        payload,
+    });
+    assert!(c.is_closed());
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, Action::Close(CloseReason::ProtocolError(_)))));
+}
+
+#[test]
+fn push_snapshot_self_tunes_the_ack_cap() {
+    // #164: the client raises cfg.max_snapshot_routes from the snapshots
+    // it sends, so legit acks for large route lists always fit the 4x
+    // hard cap.
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    m.handle(frame(now, 1, &hello_ack(0))); // → Established
+    let routes: Vec<RouteKey> = (0..100)
+        .map(|i| key(&format!("h{i}.example.com"), 443))
+        .collect();
+    m.handle(Event::PushSnapshot { routes });
+    assert_eq!(m.cfg.max_snapshot_routes, 100);
+}
+
+#[test]
+fn legit_large_snapshot_ack_within_self_tuned_cap_is_applied() {
+    // #164: end-to-end — client sends a 100-route snapshot, receives the
+    // matching 100-element ack: applied, not closed (the self-tuned cap
+    // accommodates it with 4x margin).
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    m.handle(frame(now, 1, &hello_ack(0))); // → Established
+    let routes: Vec<RouteKey> = (0..100)
+        .map(|i| key(&format!("h{i}.example.com"), 443))
+        .collect();
+    m.handle(Event::PushSnapshot {
+        routes: routes.clone(),
+    }); // client sends snapshot as its seq 2
+    let ack = Message::SnapshotAck(SnapshotAck {
+        accepted: routes.iter().map(Route::from_key).collect(),
+        rejected: vec![],
+    });
+    let actions = m.handle(frame(now, 2, &ack)); // server's seq 2
+    assert!(!m.is_closed());
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::SnapshotApplied { accepted, .. } if accepted.len() == 100
+    )));
+}
+
 // ---------------------------------------------------------------------------
 // #112: receiver-side seq-exhaustion enforcement
 // ---------------------------------------------------------------------------
