@@ -108,6 +108,11 @@ pub enum ErrorCode {
     OwnerCapExceeded = 7,
     /// Per-snapshot route cap (#70, renamed from the handshake-era knob).
     RouteLimit = 8,
+    /// #174: the route's port is a control_only listener — such routes
+    /// can never serve visitors (dispatch closes them as
+    /// misconfiguration), so they are rejected at snapshot validation
+    /// instead of being acked as accepted.
+    PortNotRoutable = 9,
 }
 
 impl ErrorCode {
@@ -124,6 +129,7 @@ impl ErrorCode {
             6 => ErrorCode::LabelInvalid,
             7 => ErrorCode::OwnerCapExceeded,
             8 => ErrorCode::RouteLimit,
+            9 => ErrorCode::PortNotRoutable,
             _ => return None,
         })
     }

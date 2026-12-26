@@ -168,13 +168,15 @@ message Result { uint32 in_reply_to = 1; ErrorCode code = 2; string detail = 3; 
 enum ErrorCode {
   OK = 0; GRANT_MISSING = 1; IDENTITY_UNSUPPORTED = 2; OWNER_CONFLICT = 3;
   SUPERSEDED = 4; SEQ_EXHAUSTED = 5;
-  LABEL_INVALID = 6; OWNER_CAP_EXCEEDED = 7; ROUTE_LIMIT = 8;  // #91 amendment
+  LABEL_INVALID = 6; OWNER_CAP_EXCEEDED = 7; ROUTE_LIMIT = 8;
+  PORT_NOT_ROUTABLE = 9;  // #174
 }
 ```
 
 `Rejected.detail` / `Result.detail` carry the precise reason
 (`not_authorized`, `no_listener`, `mode_passthrough`, `conflict`,
-`too_many_routes`, …) — the granularity the v3 header strings had.
+`too_many_routes`, `port_not_routable`, …) — the granularity the v3
+header strings had.
 
 **SnapshotAck correlation (#113)**: `SnapshotAck` carries no
 `in_reply_to` — the client correlates acks to snapshots **FIFO over the
@@ -292,7 +294,9 @@ closes without correlation.
   `allowed_hostnames`, or port-only route's port outside
   `allowed_tcp_ports`), `conflict` (key owned by a different owner —
   different principal or label), `too_many_routes` (beyond
-  `limits.max_routes_per_snapshot`, #70). Identity-level problems
+  `limits.max_routes_per_snapshot`, #70), `port_not_routable` (the
+  port's admission is `control_only` — such routes can never serve
+  visitors, #174). Identity-level problems
   (unknown content, invalid port, missing identity) are rejected with
   `IDENTITY_UNSUPPORTED` before policy checks. Rejections are per-route
   in the `SnapshotAck`; the accepted subset applies. Additionally, a

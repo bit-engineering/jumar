@@ -32,6 +32,9 @@ pub struct RoutePolicy {
     pub allowed_tcp_ports: Vec<u16>,
     /// port → configured listener mode, from [[listeners]].
     pub listener_modes: HashMap<u16, ListenerMode>,
+    /// #174: ports whose admission is control_only — routes on them can
+    /// never serve visitors and are rejected as `port_not_routable`.
+    pub control_only_ports: std::collections::HashSet<u16>,
     /// Max routes accepted per snapshot (#70); excess are rejected
     /// per-route as `too_many_routes` (ErrorCode::RouteLimit).
     pub max_routes: usize,
@@ -43,7 +46,8 @@ pub struct RoutePolicy {
 ///
 /// Fail-fast on keys that could never match a visitor (#66): a hostname
 /// route on a passthrough port, a port-only route on a host-routed port,
-/// any route on an unconfigured port. Conflicts are checked against the
+/// any route on an unconfigured port, #174: any route on a control_only
+/// port. Conflicts are checked against the
 /// CURRENT routing table — routes owned by a different owner conflict;
 /// the owner's own previous routes are replaced, not conflicted.
 pub fn validate_snapshot(
@@ -79,6 +83,19 @@ pub fn validate_snapshot(
                     continue;
                 }
             }
+        }
+        // #174: a route on a control_only port can never serve visitors
+        // (dispatch closes them as misconfiguration, #149) — reject it
+        // here so the client learns the route is not live instead of
+        // believing the SnapshotAck accepted it. The dispatch-time
+        // warn+close stays as defense in depth.
+        if policy.control_only_ports.contains(&key.port) {
+            reject(
+                ErrorCode::PortNotRoutable,
+                "port_not_routable",
+                &mut rejected,
+            );
+            continue;
         }
         // One canonical form per key: hostnames are normalized (case,
         // trailing dot) before validity, grants and conflict checks.

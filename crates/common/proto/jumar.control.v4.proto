@@ -46,6 +46,7 @@ enum ErrorCode {
   LABEL_INVALID        = 6;  // added with the A1 handshake split (#91 amendment)
   OWNER_CAP_EXCEEDED   = 7;  // added with the A1 handshake split (#91 amendment)
   ROUTE_LIMIT          = 8;  // per-snapshot route cap (#70)
+  PORT_NOT_ROUTABLE    = 9;  // route on a control_only listener port (#174)
 }
 message Result {
   uint32    in_reply_to = 1;  // seq of the answered message; 0 = unsolicited (SEQ_EXHAUSTED farewell)

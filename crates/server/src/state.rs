@@ -148,6 +148,10 @@ pub struct Shared {
     pub arbitrator: Mutex<Arbitrator>,
     /// Globally unique connection ids (never reused).
     pub next_conn_id: AtomicU64,
+    /// #174: ports whose admission is control_only — routes on them can
+    /// never serve visitors (dispatch closes them as misconfiguration,
+    /// #149), so snapshot validation rejects them as port_not_routable.
+    pub control_only_ports: std::collections::HashSet<u16>,
     /// Global backstop on live control connections (#70): one permit per
     /// in-flight control handshake/connection, across all principals.
     pub control_semaphore: Arc<Semaphore>,

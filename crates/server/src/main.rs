@@ -638,6 +638,7 @@ impl ControlDriver {
             allowed_hostnames: self.principal.allowed_hostnames.clone(),
             allowed_tcp_ports: self.principal.allowed_tcp_ports.clone(),
             listener_modes: self.shared.listener_modes.clone(),
+            control_only_ports: self.shared.control_only_ports.clone(),
             max_routes: self.shared.limits.max_routes_per_snapshot,
         };
         // Lock order: conns → routes (register.rs contract).
@@ -1340,6 +1341,14 @@ async fn main() {
     // #62: port → listener mode, for registration-time allowlist checks.
     let listener_modes: HashMap<u16, ListenerMode> =
         config.listeners.iter().map(|l| (l.port, l.mode)).collect();
+    // #174: ports whose admission is control_only — routes on them are
+    // rejected at snapshot validation (port_not_routable).
+    let control_only_ports: std::collections::HashSet<u16> = config
+        .listeners
+        .iter()
+        .filter(|l| l.admission == AdmissionPolicy::ControlOnly)
+        .map(|l| l.port)
+        .collect();
     let control_cfg = machine::Config {
         liveness_timeout: limits.liveness_timeout(),
         ..machine::Config::default()
@@ -1348,6 +1357,7 @@ async fn main() {
         routes: Mutex::new(routes),
         principals,
         listener_modes,
+        control_only_ports,
         conns: Mutex::new(HashMap::new()),
         generations: Mutex::new(HashMap::new()),
         drivers: Mutex::new(HashMap::new()),

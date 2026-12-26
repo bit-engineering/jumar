@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::state::{ConnHandle, Dest};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Notify, Semaphore};
 
@@ -37,6 +38,7 @@ fn policy() -> RoutePolicy {
             // port-only route on it must fail the grants check.
             (2525, ListenerMode::Passthrough),
         ]),
+        control_only_ports: HashSet::new(),
         max_routes: 2,
     }
 }
@@ -72,6 +74,27 @@ fn route_entry(owner: &Arc<Owner>) -> RouteEntry {
 // ---------------------------------------------------------------------------
 // validate_snapshot
 // ---------------------------------------------------------------------------
+
+#[test]
+fn validate_rejects_routes_on_control_only_ports() {
+    // #174: a route on a control_only port is rejected at snapshot
+    // validation (port_not_routable) instead of being acked as accepted
+    // while dispatch closes every visitor as misconfiguration.
+    let mut p = policy();
+    p.control_only_ports = HashSet::from([443]);
+    let routes = HashMap::new();
+    let (accepted, rejected) = validate_snapshot(
+        &p,
+        &owner("p", "a"),
+        &[key("app.example.com", 443), key("app.example.com", 8443)],
+        &routes,
+    );
+    assert_eq!(accepted, vec![key("app.example.com", 8443)]);
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0].key, key("app.example.com", 443));
+    assert_eq!(rejected[0].code, ErrorCode::PortNotRoutable);
+    assert_eq!(rejected[0].detail, "port_not_routable");
+}
 
 #[test]
 fn validate_accepts_granted_routes_and_normalizes() {
