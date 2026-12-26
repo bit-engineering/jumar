@@ -88,13 +88,16 @@ jobs:
       checks: read # check-runs query
     steps:
       - name: Require CI green for this SHA
+        # #135: only check runs from GitHub Actions itself count — any
+        # third-party App with checks:write must not be able to fake a
+        # green "test"/"audit"/"e2e" run for a tag SHA.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           for i in $(seq 1 120); do
             read total pending <<<$(gh api \
               "repos/${{ github.repository }}/commits/${{ github.sha }}/check-runs?per_page=100" \
-              --jq '[.check_runs[] | select(.name == "test" or .name == "audit" or .name == "e2e")]
+              --jq '[.check_runs[] | select((.name == "test" or .name == "audit" or .name == "e2e") and .app.slug == "github-actions")]
                     | "\(length) \(map(select(.status != "completed" or .conclusion != "success")) | length)"')
             if [ "$total" -ge 3 ] && [ "$pending" -eq 0 ]; then
               echo "CI green for ${{ github.sha }} — release may proceed"
