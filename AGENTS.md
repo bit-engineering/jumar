@@ -15,7 +15,7 @@
 - Workflows: `ci.yml` (test/audit/e2e/build), `release.yml` (build/gate/publish).
 - Judge CI by JOB-LEVEL conclusions, not workflow status: `gh api repos/bit-engineering/jumar/commits/<sha>/check-runs?per_page=100` (jq is NOT installed — use python3).
 - GitHub skips dependents of SKIPPED jobs unless `if: always() && needs.X.result == ...` — a green-looking workflow can hide a non-publishing job.
-- `ci.yml` e2e runs only `tests/e2e/run.sh`; `tests/e2e/run-limits.sh` (edge-limits security suite) is NOT in CI — run it locally when touching limits/permits/deadlines.
+- `ci.yml` e2e runs BOTH `tests/e2e/run.sh` and `tests/e2e/run-limits.sh` sequentially (since #160) — still run both locally after behavior-changing fix batches, especially when touching limits/permits/deadlines.
 
 ## gh CLI gotchas (verified the hard way)
 - Post issue bodies/comments with `gh api ... -F body=@file` — `-f body=@file` posts the LITERAL string "@file". Always re-read the stored body/comment afterwards to verify.
@@ -26,9 +26,8 @@
 - Merging: repo history is linear — squash-merge PRs (`gh pr merge <N> --squash`).
 
 ## E2E (local)
-- `tests/e2e/run.sh` and `tests/e2e/run-limits.sh` — NEVER concurrently; `docker compose down` between runs.
+- `tests/e2e/run.sh` and `tests/e2e/run-limits.sh` — NEVER concurrently; `docker compose down` between runs. CI runs both (since #160); still run both locally after behavior-changing fix batches.
 - Start detached from `tests/e2e`: `setsid nohup sh run.sh > log 2>&1 < /dev/null & disown`. Logs: `/tmp/e2e-run.log`, `/tmp/e2e-limits.log`.
-- Run both locally after behavior-changing fix batches (CI only covers run.sh).
 
 ## Commits
 - Small commit per fix; message references the issue (#N).
@@ -39,7 +38,7 @@
   ```
 
 ## Issues & security workflow
-- One issue per finding; assign milestone + labels (security / bug / documentation / enhancement).
+- One issue per finding; assign milestone. Audit-round findings follow the labeling scheme in the global `audit-and-fix` skill: category label exactly `audit` (replacing security/bug/documentation/… on those tickets), native Priority field from severity, Effort set at filing or after the decision, `decision` label once a decision is posted. Non-audit issues keep the usual labels (security / bug / documentation / enhancement).
 - Design decisions: discuss one at a time in plain chat, then post the decision as an issue comment immediately.
 - Close only after push + CI green on the head; comment naming the commit; verify closed via API.
 - Full security audit cycle: use the global `audit-and-fix` skill (`/audit-and-fix`).
