@@ -323,12 +323,22 @@ impl Machine {
         self.state == State::Closed
     }
 
-    /// #121: update the liveness timeout on a LIVE machine (adapter
+    /// #121/#166: update the liveness timeout on a LIVE machine (adapter
     /// command channel on config reload). Outstanding pings keep their
     /// send timestamps; the new value applies to subsequent deadline
-    /// checks and the ping schedule (recomputed after each ping).
-    pub fn set_liveness_timeout(&mut self, timeout: Duration) {
+    /// checks immediately. #166: the ping SCHEDULE is rescheduled too —
+    /// previously next_ping_at stayed on the old interval, so a lowered
+    /// timeout was silently inactive until the old schedule fired
+    /// (dead-peer detection delayed by up to the old interval). When no
+    /// ping is outstanding, a probe is armed at once so the new timeout
+    /// is enforced from now.
+    pub fn set_liveness_timeout(&mut self, timeout: Duration, now: Instant) {
         self.cfg.liveness_timeout = timeout;
+        let interval = self.cfg.ping_interval();
+        self.next_ping_at = self.next_ping_at.min(now + interval);
+        if self.outstanding_pings.is_empty() {
+            self.next_ping_at = now;
+        }
     }
 
     /// #129: arm the Hello deadline (server role, AwaitHello state) —

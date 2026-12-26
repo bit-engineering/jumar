@@ -7,7 +7,7 @@
 use jumar_common::logging::{info, sanitize_log_field, warn};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jumar_common::control::{frame, machine};
 use jumar_common::headers::{read_headers, HeaderReadError};
@@ -383,7 +383,7 @@ pub async fn run_connection(
                         config.liveness_timeout_secs = liveness_timeout_secs;
                         config.stream_idle_timeout_secs = stream_idle_timeout_secs;
                         cfg.liveness_timeout = config.liveness_timeout();
-                        machine.set_liveness_timeout(cfg.liveness_timeout);
+                        machine.set_liveness_timeout(cfg.liveness_timeout, Instant::now());
                         info!(
                             "timing config applied on the live connection (#121/#151): backend_connect_timeout_secs={backend_connect_timeout_secs}, liveness_timeout_secs={liveness_timeout_secs}, stream_idle_timeout_secs={stream_idle_timeout_secs}"
                         );

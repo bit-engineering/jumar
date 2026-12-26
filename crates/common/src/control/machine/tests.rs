@@ -1055,6 +1055,61 @@ fn outstanding_pings_cap_holds_under_probe_flood() {
     assert!(!m.is_closed(), "probe flood must not close the machine");
 }
 
+#[test]
+fn liveness_timeout_update_reschedules_the_ping_schedule() {
+    // #166: lowering the timeout on reload must take effect immediately —
+    // previously next_ping_at stayed on the old schedule, delaying
+    // dead-peer detection by up to the old interval.
+    let now = t0();
+    let cfg = Config {
+        liveness_timeout: Duration::from_secs(3600),
+        ..cfg()
+    };
+    let (mut m, _) = Machine::new_client(cfg, now, "stack-a".into(), 0);
+    // Old schedule: ping interval 3600/3 = 1200 s.
+    assert_eq!(m.next_ping_at, now + Duration::from_secs(1200));
+    // Operator lowers the timeout to 3 s (interval 1 s) at now+10.
+    let later = now + Duration::from_secs(10);
+    m.set_liveness_timeout(Duration::from_secs(3), later);
+    // No ping outstanding → a probe is armed immediately.
+    assert_eq!(m.next_ping_at, later);
+    // The next tick sends the ping right away.
+    let actions = m.handle(Event::Tick { now: later });
+    assert!(sends(&actions)
+        .iter()
+        .any(|(_, msg)| matches!(msg, Message::Ping(_))));
+}
+
+#[test]
+fn liveness_timeout_update_with_outstanding_ping_enforces_new_deadline() {
+    // #166: with a ping outstanding, the new (smaller) timeout applies to
+    // the deadline check at the next tick, and the schedule is pulled in
+    // to at most the new interval.
+    let now = t0();
+    let cfg = Config {
+        liveness_timeout: Duration::from_secs(3600),
+        ..cfg()
+    };
+    let (mut m, _) = Machine::new_client(cfg, now, "stack-a".into(), 0);
+    // Force an outstanding ping at the old schedule time.
+    let ping_time = now + Duration::from_secs(1200);
+    m.handle(Event::Tick { now: ping_time });
+    assert_eq!(m.outstanding_pings.len(), 1);
+    // Lower the timeout to 3 s one second after the ping was sent.
+    let later = ping_time + Duration::from_secs(1);
+    m.set_liveness_timeout(Duration::from_secs(3), later);
+    // Schedule pulled in to at most the new interval (1 s), not 1200 s.
+    assert!(m.next_ping_at <= later + Duration::from_secs(1));
+    // Tick at sent+4 (> the new 3 s timeout) → peer declared dead.
+    let actions = m.handle(Event::Tick {
+        now: ping_time + Duration::from_secs(4),
+    });
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::PeerDead]
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // #112: receiver-side seq-exhaustion enforcement
 // ---------------------------------------------------------------------------
@@ -1321,7 +1376,7 @@ fn liveness_timeout_retunes_on_a_live_machine() {
     assert!(!actions.contains(&Action::PeerDead));
     // Lower the timeout to 6 s on the live machine: the same ping
     // (age 7 s at +12) now exceeds it → dead on the next tick.
-    m.set_liveness_timeout(Duration::from_secs(6));
+    m.set_liveness_timeout(Duration::from_secs(6), now + Duration::from_secs(12));
     let actions = m.handle(Event::Tick {
         now: now + Duration::from_secs(13),
     });
