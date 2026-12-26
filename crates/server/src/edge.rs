@@ -56,8 +56,10 @@ enum OpenError {
 
 /// Open a request stream on a client connection. The returned permit must
 /// be held for as long as the stream is in use (#13: bounds concurrent
-/// streams per client connection). #131: `timeout` bounds the wait for
-/// the driver to open the yamux stream.
+/// streams per client connection). #131/#150: ONE `timeout` around send +
+/// wait — the channel send itself can block when the driver is not
+/// draining `out_rx`, and visitors must not park holding their permits
+/// before the timeout even starts.
 async fn open_stream(
     dest: &ClientDest,
     timeout: Duration,
@@ -68,10 +70,16 @@ async fn open_stream(
         .try_acquire_owned()
         .map_err(|_| OpenError::Limit)?;
     let (resp_tx, resp_rx) = oneshot::channel();
-    dest.open.send(resp_tx).await.map_err(|_| OpenError::Gone)?;
-    match tokio::time::timeout(timeout, resp_rx).await {
-        Ok(Ok(Ok(s))) => Ok((permit, s.compat())),
-        Ok(Ok(Err(_))) | Ok(Err(_)) => Err(OpenError::Gone),
+    let open = async {
+        dest.open.send(resp_tx).await.map_err(|_| OpenError::Gone)?;
+        match resp_rx.await {
+            Ok(Ok(s)) => Ok(s),
+            Ok(Err(_)) | Err(_) => Err(OpenError::Gone),
+        }
+    };
+    match tokio::time::timeout(timeout, open).await {
+        Ok(Ok(s)) => Ok((permit, s.compat())),
+        Ok(Err(e)) => Err(e),
         Err(_) => Err(OpenError::Timeout),
     }
 }
@@ -282,4 +290,46 @@ pub async fn handle_passthrough(
         shared.limits.stream_idle_timeout(),
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn open_stream_timeout_covers_the_channel_send() {
+        // #150: with the driver not draining out_rx, the channel send
+        // itself blocks once the bounded channel is full. The timeout
+        // must cover the send too — previously only the recv was
+        // bounded, so visitors parked holding permits indefinitely.
+        let (tx, _rx) = mpsc::channel::<crate::state::OpenRequest>(1);
+        let (dummy_tx, _dummy_rx) = oneshot::channel();
+        tx.send(dummy_tx).await.expect("fill the channel");
+        let dest = ClientDest {
+            open: tx,
+            streams: Arc::new(tokio::sync::Semaphore::new(4)),
+        };
+        let err = open_stream(&dest, Duration::from_millis(50))
+            .await
+            .expect_err("a blocked send must time out");
+        assert!(
+            matches!(err, OpenError::Timeout),
+            "expected Timeout, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_stream_limit_is_reported_before_any_send() {
+        // #13: no permit, no request — the limit is answered instantly.
+        let (tx, _rx) = mpsc::channel::<crate::state::OpenRequest>(1);
+        let dest = ClientDest {
+            open: tx,
+            streams: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        let err = open_stream(&dest, Duration::from_millis(50))
+            .await
+            .expect_err("no permit must fail");
+        assert!(matches!(err, OpenError::Limit), "got {err:?}");
+    }
 }

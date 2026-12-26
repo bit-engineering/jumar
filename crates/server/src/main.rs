@@ -904,6 +904,13 @@ async fn drive_control_v4(
         result_logs: 0,
     };
 
+    // #150: bounded queue for stream-open requests. Timed-out visitors
+    // leave their OpenRequest behind (the oneshot receiver is dropped),
+    // so without a cap a slow driver plus visitor churn accumulates
+    // entries without bound. The cap equals the per-client stream limit:
+    // every queued request corresponds to a visitor holding a stream
+    // permit, so legitimate load never reaches it.
+    let max_pending_out = shared.limits.max_streams_per_client;
     let mut pending_out: VecDeque<OpenRequest> = VecDeque::new();
     let mut reader: Option<tokio::task::JoinHandle<()>> = None;
     // A connected client that never opens its control stream must not
@@ -981,7 +988,20 @@ async fn drive_control_v4(
             }
             req = out_rx.recv() => {
                 match req {
-                    Some(r) => pending_out.push_back(r),
+                    Some(r) => {
+                        // #150: at the cap, fail the OLDEST waiter
+                        // promptly (the send fails silently if that
+                        // visitor already timed out and left) and take
+                        // the new request — the queue stays bounded.
+                        if pending_out.len() >= max_pending_out {
+                            if let Some(stale) = pending_out.pop_front() {
+                                let _ = stale.send(Err(std::io::Error::other(
+                                    "stream open queue full (#150)",
+                                )));
+                            }
+                        }
+                        pending_out.push_back(r);
+                    }
                     None => break 'drive "edge channel closed".to_string(),
                 }
             }
