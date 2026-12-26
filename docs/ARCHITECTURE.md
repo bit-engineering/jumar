@@ -56,8 +56,12 @@ optional `[limits]` section of the server config (defaults in
   N seconds tears the pipe down, so silent connections cannot hold a
   stack's stream budget forever (#72). Operators serving long-idle
   protocols (WebSockets, downloads, SSE) can raise it or set it to 0.
-  The client similarly bounds its backend
-  connect (`backend_connect_timeout_secs`, default 10 s).
+  **The client has its own independent knob** (`stream_idle_timeout_secs`
+  in the client config, default 300 s since #128, #155): the two are
+  NOT negotiated, and a full opt-out requires setting **both** to 0 —
+  the client-side timer alone tears the stream down after 300 s idle
+  even when the server opted out. The client similarly bounds its
+  backend connect (`backend_connect_timeout_secs`, default 10 s).
 - **Authenticated growth bounds** (#70): client labels are capped at 128
   bytes (checked at `Hello` → `LABEL_INVALID`), each connection's owner
   is stored once and shared by its routes via `Arc`, and three config

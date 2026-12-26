@@ -186,7 +186,10 @@ are accepted design decisions (so they are not re-reported as findings).
   every few minutes — that variant is bounded by the per-IP limits and
   visible in logs/traffic. Operators serving genuinely long-idle
   protocols (WebSocket apps without pings, idle SSH, paused downloads)
-  should raise the knob or set it to 0 explicitly.
+  should raise the knob or set it to 0 explicitly. **Note (#155):** the
+  client enforces its own independent `stream_idle_timeout_secs`
+  (default 300 s, #128) — the two knobs are not negotiated, so a full
+  opt-out requires setting both to 0.
 - **The control hostname is reserved only on its exact (port, hostname)
   key** (#66/#80) — on other ports it behaves like any other hostname: a
   principal whose grants cover it may register it there, but that
