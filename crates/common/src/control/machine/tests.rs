@@ -919,7 +919,7 @@ fn snapshot_ack_over_hard_cap_is_rejected_before_decoding() {
     // elements (each `0x12 0x00`): closed on the raw count, no
     // 300-struct allocation.
     let (mut m, now) = server_ready();
-    let payload = vec![0x12, 0x00].repeat(300);
+    let payload = [0x12, 0x00].repeat(300);
     let actions = m.handle(Event::Frame {
         now,
         msg_type: msg_type::SNAPSHOT_ACK,
@@ -938,8 +938,8 @@ fn snapshot_ack_cap_counts_accepted_and_rejected_collectively() {
     // #164: 200 accepted + 100 rejected are each under the 256 hard cap
     // but 300 together — the collective count must close the connection.
     let (mut m, now) = server_ready();
-    let mut payload = vec![0x0a, 0x00].repeat(200); // tag 1 (accepted)
-    payload.extend(vec![0x12, 0x00].repeat(100)); // tag 2 (rejected)
+    let mut payload = [0x0a, 0x00].repeat(200); // tag 1 (accepted)
+    payload.extend([0x12, 0x00].repeat(100)); // tag 2 (rejected)
     let actions = m.handle(Event::Frame {
         now,
         msg_type: msg_type::SNAPSHOT_ACK,
