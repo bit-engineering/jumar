@@ -46,3 +46,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sh tests/e2e/run.sh
+      # #160: the edge-limits suite runs in CI too — it asserts the
+      # connection/stream/deadline/rate-limit invariants (slowloris,
+      # per-IP caps, per-client stream limits, auth throttling) that the
+      # release gate relies on. Sequential AFTER run.sh: the suites must
+      # never run concurrently (shared docker infrastructure); their
+      # host ports do not overlap (18443/18444/14465 vs 18445/18446)
+      # and run-limits.sh downs its own compose project before up.
+      - run: sh tests/e2e/run-limits.sh

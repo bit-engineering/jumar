@@ -91,22 +91,32 @@ jobs:
         # #135: only check runs from GitHub Actions itself count — any
         # third-party App with checks:write must not be able to fake a
         # green "test"/"audit"/"e2e" run for a tag SHA.
+        # #159: the DISTINCT set {test, audit, e2e} must each be present
+        # with all its runs green — the old logic counted runs, so three
+        # green "test" runs passed without audit/e2e. (A name with any
+        # non-green run — including a superseded failed attempt — keeps
+        # the gate waiting, matching the old strictness.)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           for i in $(seq 1 120); do
-            read total pending <<<$(gh api \
+            green=$(gh api \
               "repos/${{ github.repository }}/commits/${{ github.sha }}/check-runs?per_page=100" \
-              --jq '[.check_runs[] | select((.name == "test" or .name == "audit" or .name == "e2e") and .app.slug == "github-actions")]
-                    | "\(length) \(map(select(.status != "completed" or .conclusion != "success")) | length)"')
-            if [ "$total" -ge 3 ] && [ "$pending" -eq 0 ]; then
-              echo "CI green for ${{ github.sha }} — release may proceed"
+              --jq '[.check_runs[]
+                      | select(.app.slug == "github-actions"
+                               and (.name == "test" or .name == "audit" or .name == "e2e"))]
+                    | group_by(.name)
+                    | map(select([.[] | select(.status != "completed" or .conclusion != "success")] | length == 0)
+                          | .[0].name)
+                    | sort | join(",")')
+            if [ "$green" = "audit,e2e,test" ]; then
+              echo "CI green for ${{ github.sha }} (distinct jobs: $green) — release may proceed"
               exit 0
             fi
-            echo "waiting for CI ($total/3 check runs present, $pending not green)..."
+            echo "waiting for CI (distinct green jobs: ${green:-none}; need audit,e2e,test)..."
             sleep 10
           done
-          echo "CI not green for ${{ github.sha }} — refusing to publish (#85)"
+          echo "CI not green for ${{ github.sha }} — refusing to publish (#85/#159)"
           exit 1
 
   publish:
