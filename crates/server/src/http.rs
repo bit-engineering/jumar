@@ -1,5 +1,7 @@
 //! Minimal HTTP/1.1 helpers shared by the control channel and the edge.
 
+use std::time::Duration;
+
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -11,18 +13,38 @@ pub fn header<'h>(headers: &'h [httparse::Header<'h>], name: &str) -> Option<&'h
         .and_then(|h| std::str::from_utf8(h.value).ok())
 }
 
-pub async fn send_401(tls: &mut tokio_rustls::server::TlsStream<TcpStream>, msg: &str) {
+/// #165: write with a deadline — a backpressured peer must not hold the
+/// handshake task (and its global permit + per-IP guard) indefinitely.
+/// Returns false on timeout or I/O error. Generic over AsyncWrite so the
+/// backpressure behavior is unit-testable with a duplex stream.
+pub async fn write_deadline<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    bytes: &[u8],
+    timeout: Duration,
+) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, w.write_all(bytes)).await,
+        Ok(Ok(()))
+    )
+}
+
+pub async fn send_401(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    msg: &str,
+    write_timeout: Duration,
+) {
     let body = msg.as_bytes();
-    let _ = tls
-        .write_all(
-            format!(
-                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .as_bytes(),
+    let _ = write_deadline(
+        tls,
+        format!(
+            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
         )
-        .await;
-    let _ = tls.write_all(body).await;
+        .as_bytes(),
+        write_timeout,
+    )
+    .await;
+    let _ = write_deadline(tls, body, write_timeout).await;
 }
 
 /// Minimal error response with optional extra headers (e.g. Retry-After).
@@ -30,15 +52,17 @@ pub async fn send_simple(
     tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
     status: &str,
     extra_headers: &str,
+    write_timeout: Duration,
 ) {
-    let _ = tls
-        .write_all(
-            format!(
-                "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
-            )
-            .as_bytes(),
+    let _ = write_deadline(
+        tls,
+        format!(
+            "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
         )
-        .await;
+        .as_bytes(),
+        write_timeout,
+    )
+    .await;
 }
 
 /// Pre-built minimal responses, byte-identical to the literals they
@@ -54,12 +78,13 @@ pub const RESP_503: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 3
 // from handle_control so the response shapes are unit-testable without
 // any I/O. Byte-identical to the inline formats they replace.
 
-/// 400 for an unsupported Upgrade version (echoes the offered value).
-pub fn unsupported_version_response(offered: Option<&str>) -> String {
-    format!(
-        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\nX-Jumar-Error: unsupported protocol version {:?}\r\n\r\n",
-        offered
-    )
+/// 400 for an unsupported Upgrade version (#165: FIXED response — the
+/// offered value is NOT reflected. A peer-controlled value in a
+/// pre-auth response enabled backpressure permit-holds (Debug escaping
+/// amplifies it up to ~6x past the 64 KiB header cap) and Unicode log
+/// forging; the peer already knows what it offered).
+pub fn unsupported_version_response() -> &'static str {
+    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\nX-Jumar-Error: unsupported protocol version\r\n\r\n"
 }
 
 /// 101 Switching Protocols: echoes the negotiated version so the client
@@ -105,13 +130,36 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_version_response_echoes_the_offered_value() {
-        // #82/C4: byte-identical to the inline format it replaced.
-        assert_eq!(
-            unsupported_version_response(Some("jumar-control-v9")),
-            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\nX-Jumar-Error: unsupported protocol version Some(\"jumar-control-v9\")\r\n\r\n"
-        );
-        assert!(unsupported_version_response(None).contains("None"));
+    fn unsupported_version_response_is_fixed_without_reflection() {
+        // #165: no peer-controlled value in the response.
+        let resp = unsupported_version_response();
+        assert!(resp.contains("X-Jumar-Error: unsupported protocol version\r\n"));
+        assert!(!resp.contains("Some("));
+        assert_eq!(resp.matches("HTTP/1.1").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn write_deadline_releases_on_backpressure() {
+        // #165: a peer that never reads must not hold the writer past
+        // the deadline; a reading peer writes through.
+        let (mut w, mut r) = tokio::io::duplex(64);
+        // Fill the 64-byte buffer; the peer never reads.
+        use tokio::io::AsyncWriteExt as _;
+        w.write_all(&[0u8; 64]).await.unwrap();
+        let start = std::time::Instant::now();
+        let ok = write_deadline(&mut w, b"x", Duration::from_millis(50)).await;
+        assert!(!ok, "backpressured write must time out");
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let (mut w2, mut r2) = tokio::io::duplex(64);
+        let reader = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            let mut buf = [0u8; 16];
+            let _ = r2.read_exact(&mut buf).await;
+        });
+        assert!(write_deadline(&mut w2, b"0123456789abcdef", Duration::from_secs(1)).await);
+        reader.await.unwrap();
+        let _ = &mut r;
     }
 
     #[test]

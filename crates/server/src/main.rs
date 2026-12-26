@@ -79,6 +79,9 @@ async fn handle_control(
     // dual-stack listener appear as plain IPv4 — in logs.
     let peer = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port()).to_string();
     let ip = peer_addr.ip();
+    // #165: deadline for every post-header handshake WRITE — a
+    // backpressured peer must not hold the task's permits indefinitely.
+    let write_timeout = shared.limits.header_timeout();
 
     // #83: read the handshake header block here. Same caps as before: one
     // total deadline, 64 KiB, 64 headers.
@@ -89,7 +92,7 @@ async fn handle_control(
             return;
         }
         Err(HeaderReadError::TooLarge) => {
-            let _ = tls.write_all(RESP_431).await;
+            let _ = http::write_deadline(&mut tls, RESP_431, write_timeout).await;
             return;
         }
         Err(HeaderReadError::Closed) => return,
@@ -100,7 +103,7 @@ async fn handle_control(
         match req.parse(&buf) {
             Ok(httparse::Status::Complete(_)) => {}
             _ => {
-                let _ = tls.write_all(RESP_400).await;
+                let _ = http::write_deadline(&mut tls, RESP_400, write_timeout).await;
                 warn!("control {peer}: unparseable handshake request");
                 return;
             }
@@ -111,7 +114,13 @@ async fn handle_control(
     // #3: per-IP handshake rate limit, before any auth work.
     if !shared.control_rate.allow(ip) {
         warn!("control {peer}: handshake rate limit exceeded");
-        send_simple(&mut tls, "429 Too Many Requests", "Retry-After: 60\r\n").await;
+        send_simple(
+            &mut tls,
+            "429 Too Many Requests",
+            "Retry-After: 60\r\n",
+            write_timeout,
+        )
+        .await;
         return;
     }
 
@@ -121,11 +130,19 @@ async fn handle_control(
     match header(headers, "upgrade") {
         Some(CONTROL_PROTOCOL_V4) => {}
         other => {
-            let _ = tls
-                .write_all(http::unsupported_version_response(other).as_bytes())
-                .await;
+            // #165: fixed response without reflecting the offered value
+            // (backpressure permit-hold + log-forging vector), written
+            // under the handshake write deadline; the log field is
+            // sanitized and capped.
+            let _ = http::write_deadline(
+                &mut tls,
+                http::unsupported_version_response().as_bytes(),
+                write_timeout,
+            )
+            .await;
+            let offered = sanitize_log_field(&format!("{other:?}"), 64);
             warn!(
-                "control {peer}: unsupported protocol version {other:?} (this server speaks {CONTROL_PROTOCOL_V4})"
+                "control {peer}: unsupported protocol version {offered} (this server speaks {CONTROL_PROTOCOL_V4})"
             );
             return;
         }
@@ -142,10 +159,16 @@ async fn handle_control(
         // the response changes from 401 to 429. Valid tokens are unaffected.
         if shared.auth_failures.record(ip) {
             warn!("control {peer}: bad token, over failure threshold -> 429");
-            send_simple(&mut tls, "429 Too Many Requests", "Retry-After: 60\r\n").await;
+            send_simple(
+                &mut tls,
+                "429 Too Many Requests",
+                "Retry-After: 60\r\n",
+                write_timeout,
+            )
+            .await;
         } else {
             warn!("control {peer}: bad or missing bearer token");
-            send_401(&mut tls, "unauthorized").await;
+            send_401(&mut tls, "unauthorized", write_timeout).await;
         }
         return;
     };
@@ -169,7 +192,13 @@ async fn handle_control(
             "control {peer}: per-principal control connection cap ({}) reached -> 429 (raise limits.max_control_connections_per_principal)",
             shared.limits.max_control_connections_per_principal
         );
-        send_simple(&mut tls, "429 Too Many Requests", "Retry-After: 60\r\n").await;
+        send_simple(
+            &mut tls,
+            "429 Too Many Requests",
+            "Retry-After: 60\r\n",
+            write_timeout,
+        )
+        .await;
         return;
     };
 
@@ -187,7 +216,13 @@ async fn handle_control(
         edge::EdgePermit::Data(data) => {
             let Ok(p) = shared.control_semaphore.clone().try_acquire_owned() else {
                 warn!("control {peer}: global connection cap reached -> 429");
-                send_simple(&mut tls, "429 Too Many Requests", "Retry-After: 60\r\n").await;
+                send_simple(
+                    &mut tls,
+                    "429 Too Many Requests",
+                    "Retry-After: 60\r\n",
+                    write_timeout,
+                )
+                .await;
                 return;
             };
             drop(data);
@@ -199,7 +234,7 @@ async fn handle_control(
     // route results here anymore — registration moved into the control
     // stream (#91 amendment §2).
     let resp = http::switching_protocols_response(CONTROL_PROTOCOL_V4);
-    if tls.write_all(resp.as_bytes()).await.is_err() {
+    if !http::write_deadline(&mut tls, resp.as_bytes(), write_timeout).await {
         return;
     }
     info!(

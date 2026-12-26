@@ -73,7 +73,10 @@ server →  401 Unauthorized + WWW-Authenticate: Bearer   (bad/unknown token;
                                                        after a threshold)
    or     400 Bad Request + X-Jumar-Error              (unsupported Upgrade
                                                        version — pre-v4 offers
-                                                       included, flag day)
+                                                       included, flag day; the
+                                                       response is FIXED and does
+                                                       not echo the offered value,
+                                                       #165)
    or     429 Too Many Requests + Retry-After            (handshake rate limit or
                                                        auth-failure threshold
                                                        exceeded for this source IP)
