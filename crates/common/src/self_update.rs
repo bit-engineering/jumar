@@ -117,11 +117,19 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, String> {
     // Atomic replace: write next to the own executable (same filesystem),
     // then rename over it — works while the old binary is running on Linux.
     //
-    // #138: the temp name is unpredictable (pid + nanoseconds) and the file
-    // is created with create_new (O_EXCL) — a local attacker who can write
-    // to the install directory cannot pre-place a symlink at a predictable
-    // path to redirect the write or turn the binary into a symlink. The
-    // result is verified to be a regular file before the rename.
+    // #138/#162: the temp name is unpredictable (pid + nanoseconds) and
+    // the file is created with create_new (O_EXCL) — a local attacker
+    // cannot PRE-PLACE a symlink at a predictable path to redirect the
+    // write. Scope of the guarantee, stated honestly: create_new guards
+    // creation only. An attacker with write access to the install
+    // directory can still replace the path between the metadata check
+    // and the rename (TOCTOU) — but such an attacker can already replace
+    // the executable directly, so the residual race adds no privilege
+    // gain. The real requirement is that the install directory is not
+    // writable by others; release signing (#68) is the supply-chain
+    // mitigation (the checksum here comes from the same release as the
+    // binary). The result is verified to be a regular file before the
+    // rename.
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate own executable: {e}"))?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
