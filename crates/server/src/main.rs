@@ -13,7 +13,7 @@ mod config;
 mod edge;
 mod http;
 mod limits;
-mod pipe;
+
 mod register;
 mod state;
 mod tls;

@@ -10,6 +10,7 @@ pub mod config;
 pub mod control;
 pub mod headers;
 pub mod logging;
+pub mod pipe;
 pub mod self_update;
 pub mod startup;
 
@@ -271,6 +272,14 @@ pub struct ClientConfig {
     /// aligns it with the server's limits.liveness_timeout_secs.
     #[serde(default = "default_liveness_timeout_secs")]
     pub liveness_timeout_secs: u64,
+    /// Idle timeout of the backend pipe (#128): no bytes in either
+    /// direction for this many seconds tears the stream down, so a
+    /// malicious server cannot park request tasks/backend sockets
+    /// indefinitely. Mirrors the server's limits.stream_idle_timeout_secs
+    /// (#22). Default 300 s; 0 opts out explicitly (long-lived streams:
+    /// WebSockets, downloads, SSE).
+    #[serde(default = "default_stream_idle_timeout_secs")]
+    pub stream_idle_timeout_secs: u64,
     /// Logging format and level (#4). Optional — human/info by default.
     #[serde(default)]
     pub log: crate::logging::LogConfig,
@@ -291,6 +300,7 @@ impl std::fmt::Debug for ClientConfig {
                 &self.backend_connect_timeout_secs,
             )
             .field("liveness_timeout_secs", &self.liveness_timeout_secs)
+            .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
             .field("log", &self.log)
             .field("routes", &self.routes)
             .finish()
@@ -307,6 +317,11 @@ fn default_liveness_timeout_secs() -> u64 {
     15
 }
 
+fn default_stream_idle_timeout_secs() -> u64 {
+    // Matches the server's limits.stream_idle_timeout_secs default (#22/#72).
+    300
+}
+
 impl ClientConfig {
     pub fn backend_connect_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.backend_connect_timeout_secs)
@@ -314,6 +329,10 @@ impl ClientConfig {
 
     pub fn liveness_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.liveness_timeout_secs)
+    }
+
+    pub fn stream_idle_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stream_idle_timeout_secs)
     }
 }
 

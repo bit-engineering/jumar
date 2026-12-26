@@ -317,6 +317,8 @@ pub async fn run_connection(
     // mirroring the server's #115 counter — a malicious server must not be
     // able to flood the client log with nonterminal Result frames.
     let mut result_logs: u64 = 0;
+    // #128: JoinHandles of the spawned request tasks, aborted at teardown.
+    let mut request_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     let reason: String = 'drive: loop {
         while let Some(ev) = pending.pop_front() {
@@ -385,6 +387,9 @@ pub async fn run_connection(
             }
             _ = tick.tick() => {
                 pending.push_back(machine::Event::Tick { now: std::time::Instant::now() });
+                // #128: reap finished request-task handles so the tracker
+                // does not grow for the whole connection lifetime.
+                request_tasks.retain(|h| !h.is_finished());
             }
             item = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)) => {
                 match item {
@@ -397,14 +402,21 @@ pub async fn run_connection(
                         // held by a stalled stream.
                         match inbound_streams.clone().try_acquire_owned() {
                             Ok(permit) => {
-                                tokio::spawn(handle_request(
+                                // #128: keep the JoinHandle — teardown
+                                // aborts all request tasks (yamux's Drop
+                                // does not wake parked streams in the
+                                // Closing state, so without this the tasks
+                                // would leak across reconnects).
+                                let handle = tokio::spawn(handle_request(
                                     stream.compat(),
                                     routes.clone(),
                                     edge_ip,
                                     config.backend_connect_timeout(),
                                     cfg.liveness_timeout,
+                                    config.stream_idle_timeout(),
                                     permit,
                                 ));
+                                request_tasks.push(handle);
                             }
                             Err(_) => {
                                 stream_rejections = stream_rejections.saturating_add(1);
@@ -441,6 +453,13 @@ pub async fn run_connection(
     .await;
 
     reader.abort();
+    // #128: abort all request tasks — yamux's Drop for Connection does
+    // not wake parked streams in the Closing/Closed states, so without
+    // this the tasks (and their backend sockets/permits) would survive
+    // the teardown and leak across reconnects.
+    for handle in request_tasks {
+        handle.abort();
+    }
     warn!("connection to {host}:{port} ended: {reason}");
     (true, None)
 }

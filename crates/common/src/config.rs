@@ -95,6 +95,7 @@ mod tests {
             ca_cert: None,
             backend_connect_timeout_secs: 10,
             liveness_timeout_secs: 15,
+            stream_idle_timeout_secs: 300,
             log: crate::logging::LogConfig::default(),
             routes: vec![RouteConfig {
                 edge: crate::parse_edge("app.example.com").unwrap(),

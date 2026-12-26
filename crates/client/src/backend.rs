@@ -46,13 +46,16 @@ async fn read_open_frame(
 /// #107: `open_frame_timeout` bounds the open-frame read (a malicious
 /// server must not pin a buffer + task by declaring a length and sending
 /// nothing); `_permit` is the inbound-stream semaphore permit, held for
-/// the whole stream lifetime.
+/// the whole stream lifetime. #128: `idle_timeout` bounds the pipe itself
+/// (0 disables) — without it a malicious server could park the task and
+/// its backend socket indefinitely.
 pub async fn handle_request(
     mut stream: tokio_util::compat::Compat<yamux::Stream>,
     routes: Arc<Vec<RouteConfig>>,
     edge_ip: Option<IpAddr>,
     connect_timeout: Duration,
     open_frame_timeout: Duration,
+    idle_timeout: Duration,
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let open = match tokio::time::timeout(open_frame_timeout, read_open_frame(&mut stream)).await {
@@ -112,7 +115,15 @@ pub async fn handle_request(
                     return;
                 }
             }
-            let _ = tokio::io::copy_bidirectional(&mut stream, &mut backend_stream).await;
+            // #128: idle timeout on the client pipe too (mirrors the
+            // server's #22) — a malicious server must not be able to park
+            // this task and its backend socket indefinitely.
+            let _ = jumar_common::pipe::pipe_with_idle_timeout(
+                &mut stream,
+                &mut backend_stream,
+                idle_timeout,
+            )
+            .await;
         }
         Ok(Err(e)) => warn!("request for {label:?}: cannot reach backend {backend}: {e}"),
         Err(_) => warn!(

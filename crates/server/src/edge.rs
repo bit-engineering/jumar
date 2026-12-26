@@ -171,7 +171,7 @@ pub async fn handle_sni(
             }
             // Pipe raw from the first byte — the edge read nothing (#83).
             // Idle timeout (#22, default 300 s since #72; 0 opts out).
-            let _ = crate::pipe::pipe_with_idle_timeout(
+            let _ = jumar_common::pipe::pipe_with_idle_timeout(
                 &mut tls,
                 &mut stream,
                 shared.limits.stream_idle_timeout(),
@@ -215,7 +215,7 @@ pub async fn handle_passthrough(
         warn!("passthrough {peer}: cannot send open frame on port {port}");
         return;
     }
-    let _ = crate::pipe::pipe_with_idle_timeout(
+    let _ = jumar_common::pipe::pipe_with_idle_timeout(
         &mut visitor,
         &mut stream,
         shared.limits.stream_idle_timeout(),

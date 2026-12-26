@@ -1,6 +1,10 @@
 //! Bidirectional piping with an optional idle timeout (#22).
+//!
+//! Shared by the server edge (#22) and the client backend pipe (#128:
+//! the client previously used a plain copy_bidirectional, so a malicious
+//! server could park request tasks indefinitely).
 
-use jumar_common::logging::info;
+use crate::logging::info;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
