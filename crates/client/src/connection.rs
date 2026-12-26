@@ -310,7 +310,9 @@ pub async fn run_connection(
     let mut unknown_types: u64 = 0;
     // #107: bound concurrent inbound streams (see MAX_INBOUND_STREAMS).
     let inbound_streams = Arc::new(Semaphore::new(MAX_INBOUND_STREAMS));
-    let mut stream_rejections: u32 = 0;
+    // #143: u64 + saturating — a malicious server cannot overflow the
+    // counter into a debug panic or a release wrap that restarts logging.
+    let mut stream_rejections: u64 = 0;
 
     let reason: String = 'drive: loop {
         while let Some(ev) = pending.pop_front() {
@@ -400,7 +402,7 @@ pub async fn run_connection(
                                 ));
                             }
                             Err(_) => {
-                                stream_rejections += 1;
+                                stream_rejections = stream_rejections.saturating_add(1);
                                 if stream_rejections <= 8 {
                                     warn!(
                                         "connection to {host}:{port}: inbound stream limit ({MAX_INBOUND_STREAMS}) reached — dropping stream (#107)"
