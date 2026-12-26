@@ -325,11 +325,16 @@ pub const MAX_CLIENT_LABEL_LEN: usize = 128;
 /// up to MAX_CLIENT_LABEL_LEN bytes is allowed — internal pseudo-owners
 /// are represented as `None` in the routing table, so they can never
 /// collide with an external label. Header safety is enforced: no CR/LF
-/// or other control characters.
+/// or other control characters. #141: also rejects the log-unsafe
+/// Unicode ranges (bidi controls, line separators, zero-width chars) —
+/// labels reach `{:?}` log paths, and Debug escaping does not cover
+/// those categories either.
 pub fn is_valid_client_label(label: &str) -> bool {
     !label.is_empty()
         && label.len() <= MAX_CLIENT_LABEL_LEN
-        && !label.chars().any(|c| c.is_control())
+        && !label
+            .chars()
+            .any(|c| c.is_control() || crate::logging::is_log_unsafe_char(c))
 }
 
 /// Parse a numeric port string; must be 1-65535. `addr` is the full
