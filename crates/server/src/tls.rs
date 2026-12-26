@@ -2,7 +2,7 @@
 
 use jumar_common::logging::{info, warn};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use parking_lot::RwLock;
 
@@ -125,10 +125,17 @@ impl ResolvesServerCert for SniRecorder {
     }
 }
 
-fn load_certified_key(cert_file: &str, key_file: &str) -> std::io::Result<Arc<CertifiedKey>> {
+fn load_certified_key(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    cert_file: &str,
+    key_file: &str,
+) -> std::io::Result<Arc<CertifiedKey>> {
     // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile (#42).
-    let certs: Vec<CertificateDer> = CertificateDer::pem_file_iter(cert_file)
-        .map_err(std::io::Error::other)?
+    // #139: load from the exact bytes the caller read — the watcher
+    // compares CONTENT, so the loaded pair and the comparison baseline
+    // must be the same bytes.
+    let certs: Vec<CertificateDer> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<_, _>>()
         .map_err(std::io::Error::other)?;
     if certs.is_empty() {
@@ -138,7 +145,7 @@ fn load_certified_key(cert_file: &str, key_file: &str) -> std::io::Result<Arc<Ce
         ));
     }
     let key: PrivateKeyDer =
-        PrivateKeyDer::from_pem_file(key_file).map_err(std::io::Error::other)?;
+        PrivateKeyDer::from_pem_slice(key_pem).map_err(std::io::Error::other)?;
     let signing_key = rustls::crypto::ring::sign::any_supported_type(&key).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -164,11 +171,13 @@ pub struct PendingReload {
     pub cert_file: String,
     pub key_file: String,
     pub slot: Arc<RwLock<Arc<CertifiedKey>>>,
-    /// #118: mtimes of the pair as loaded by build_tls_config (statted
-    /// BEFORE the load). The watcher compares against these — not a
-    /// fresh stat at init — so a replace between load and watcher init
-    /// is still detected on the first poll.
-    pub loaded_mtimes: (Option<SystemTime>, Option<SystemTime>),
+    /// #118/#139: CONTENT of the pair as loaded by build_tls_config (read
+    /// BEFORE the load). The watcher compares content against these bytes —
+    /// not a fresh read at init — so a replace between load and watcher
+    /// init is still detected on the first poll, and timestamp-preserving
+    /// replaces (cp -p, rsync -t) are detected too; mtime-only watching
+    /// missed those (#139).
+    pub loaded_content: (Option<Vec<u8>>, Option<Vec<u8>>),
 }
 
 /// How often PEM certificate files are checked for changes (#55). Renewal
@@ -189,38 +198,50 @@ struct PemSlot {
     cert_file: String,
     key_file: String,
     slot: Arc<RwLock<Arc<CertifiedKey>>>,
-    /// mtimes of the last successfully loaded pair. A failed reload leaves
-    /// them untouched so the attempt is retried on the next poll: a writer
+    /// Content of the last successfully loaded pair. A failed reload leaves
+    /// it untouched so the attempt is retried on the next poll: a writer
     /// may replace cert and key in two steps, and the intermediate
     /// mismatched pair must not stick.
-    last_ok: (Option<SystemTime>, Option<SystemTime>),
+    last_ok: (Option<Vec<u8>>, Option<Vec<u8>>),
 }
 
-fn mtime(path: &str) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+/// Read the current content of a cert/key pair (None when unreadable).
+fn read_pair(cert_file: &str, key_file: &str) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    (std::fs::read(cert_file).ok(), std::fs::read(key_file).ok())
 }
 
 impl PemSlot {
-    /// #118: build watcher state from a PendingReload, comparing against
-    /// the mtimes of what build_tls_config actually loaded — not a fresh
-    /// stat at init (a replace in between would otherwise stick).
+    /// #118/#139: build watcher state from a PendingReload, comparing
+    /// against the content of what build_tls_config actually loaded — not
+    /// a fresh read at init (a replace in between would otherwise stick).
     fn from_pending(p: PendingReload) -> Self {
         PemSlot {
             zone: p.zone,
             cert_file: p.cert_file,
             key_file: p.key_file,
             slot: p.slot,
-            last_ok: p.loaded_mtimes,
+            last_ok: p.loaded_content,
         }
     }
 }
 
 fn poll_pem_slot(state: &mut PemSlot) -> PollOutcome {
-    let cur = (mtime(&state.cert_file), mtime(&state.key_file));
+    // #139: CONTENT comparison, not mtime — a timestamp-preserving replace
+    // (cp -p, rsync -t, some ACME hooks) must still trigger a reload.
+    let cur = read_pair(&state.cert_file, &state.key_file);
     if cur == state.last_ok {
         return PollOutcome::Unchanged;
     }
-    match load_certified_key(&state.cert_file, &state.key_file) {
+    let (Some(cert_pem), Some(key_pem)) = (&cur.0, &cur.1) else {
+        // Unreadable/missing file: keep the previous certificate and retry
+        // on the next poll (last_ok stays unchanged).
+        warn!(
+            "tls: reload of {} from {} failed: file unreadable; keeping previous certificate",
+            state.zone, state.cert_file
+        );
+        return PollOutcome::Failed("file unreadable".to_string());
+    };
+    match load_certified_key(cert_pem, key_pem, &state.cert_file, &state.key_file) {
         Ok(ck) => {
             *state.slot.write() = ck;
             state.last_ok = cur;
@@ -276,21 +297,28 @@ pub async fn build_tls_config(
         })?;
         let key: Arc<RwLock<Arc<CertifiedKey>>> = match (&c.cert_file, &c.key_file) {
             (Some(cf), Some(kf)) => {
-                // #118: stat BEFORE loading and carry these mtimes into
-                // the watcher — it must compare against what was actually
-                // loaded, not re-stat at init (a replace between load and
-                // watcher init would otherwise stick unnoticed). Statting
-                // before the load means a change during the load causes
-                // one harmless extra reload on the next poll rather than
-                // a missed one.
-                let loaded_mtimes = (mtime(cf), mtime(kf));
-                let slot = Arc::new(RwLock::new(load_certified_key(cf, kf)?));
+                // #118/#139: read the pair BEFORE loading and carry the
+                // exact bytes into the watcher — it must compare against
+                // what was actually loaded (a replace between load and
+                // watcher init would otherwise stick unnoticed), and
+                // content comparison catches timestamp-preserving replaces
+                // that mtime-only watching missed. Reading before the load
+                // means a change during the load causes one harmless extra
+                // reload on the next poll rather than a missed one.
+                let loaded_content = read_pair(cf, kf);
+                let (Some(cert_pem), Some(key_pem)) = (&loaded_content.0, &loaded_content.1) else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("cannot read certificate pair {cf} / {kf}"),
+                    ));
+                };
+                let slot = Arc::new(RwLock::new(load_certified_key(cert_pem, key_pem, cf, kf)?));
                 reloads.push(PendingReload {
                     zone: c.zone.clone(),
                     cert_file: cf.clone(),
                     key_file: kf.clone(),
                     slot: slot.clone(),
-                    loaded_mtimes,
+                    loaded_content,
                 });
                 slot
             }
@@ -363,13 +391,19 @@ mod tests {
     fn pem_slot(cert_file: &Path, key_file: &Path) -> (PemSlot, Arc<CertifiedKey>) {
         let cert_file = cert_file.to_string_lossy().into_owned();
         let key_file = key_file.to_string_lossy().into_owned();
-        // #118: mirror build_tls_config — stat before loading.
-        let loaded_mtimes = (mtime(&cert_file), mtime(&key_file));
-        let loaded = load_certified_key(&cert_file, &key_file).unwrap();
+        // #118/#139: mirror build_tls_config — read before loading.
+        let loaded_content = read_pair(&cert_file, &key_file);
+        let loaded = load_certified_key(
+            loaded_content.0.as_deref().unwrap(),
+            loaded_content.1.as_deref().unwrap(),
+            &cert_file,
+            &key_file,
+        )
+        .unwrap();
         let slot = Arc::new(RwLock::new(loaded.clone()));
         let state = PemSlot {
             zone: "*.test".into(),
-            last_ok: loaded_mtimes,
+            last_ok: loaded_content,
             cert_file,
             key_file,
             slot: slot.clone(),
@@ -383,7 +417,12 @@ mod tests {
         let (cert_a, _) = gen_pair(&dir, "a", "a.test");
         let (_, key_b) = gen_pair(&dir, "b", "b.test");
         // #24/#55: cert from A with key from B must not load.
-        assert!(load_certified_key(cert_a.to_str().unwrap(), key_b.to_str().unwrap()).is_err());
+        let cert_pem = std::fs::read(&cert_a).unwrap();
+        let key_pem = std::fs::read(&key_b).unwrap();
+        assert!(
+            load_certified_key(&cert_pem, &key_pem, "a.pem", "b.key").is_err(),
+            "mismatched pair must not load"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -395,17 +434,15 @@ mod tests {
         let (mut state, orig) = pem_slot(&cert_a, &key_a);
 
         // A writer replaces cert and key in two steps; the intermediate
-        // state (cert B + key A) is mismatched. Force "files changed"
-        // deterministically instead of relying on mtime granularity.
+        // state (cert B + key A) is mismatched. Content comparison detects
+        // the change deterministically — no mtime granularity involved.
         std::fs::copy(&cert_b, &cert_a).unwrap();
-        state.last_ok = (None, None);
         match poll_pem_slot(&mut state) {
             PollOutcome::Failed(_) => {}
             other => panic!("expected Failed, got {other:?}"),
         }
         // The old certificate stays in the slot and the attempt is retried.
         assert!(Arc::ptr_eq(&state.slot.read(), &orig));
-        assert_eq!(state.last_ok, (None, None));
 
         // The writer finishes (key B arrives): the next poll succeeds.
         std::fs::copy(&key_b, &key_a).unwrap();
@@ -428,13 +465,11 @@ mod tests {
     }
 
     #[test]
-    fn mtime_change_triggers_reload() {
-        let dir = temp_dir("mtime");
+    fn content_change_triggers_reload() {
+        let dir = temp_dir("content");
         let (cert_a, key_a) = gen_pair(&dir, "a", "a.test");
         let (cert_b, key_b) = gen_pair(&dir, "b", "b.test");
         let (mut state, orig) = pem_slot(&cert_a, &key_a);
-        // Real mtime-based change detection, no last_ok manipulation.
-        std::thread::sleep(Duration::from_millis(20));
         std::fs::copy(&cert_b, &cert_a).unwrap();
         std::fs::copy(&key_b, &key_a).unwrap();
         assert_eq!(poll_pem_slot(&mut state), PollOutcome::Reloaded);
@@ -443,29 +478,54 @@ mod tests {
     }
 
     #[test]
+    fn mtime_only_change_is_not_a_reload() {
+        // #139 inverse: detection is content-based, so rewriting the SAME
+        // bytes (new mtime) must NOT reload — and conversely a
+        // timestamp-preserving replace (same mtime, new content) IS
+        // detected, which mtime-only watching missed. The code no longer
+        // reads mtimes at all; this test pins the same-content side.
+        let dir = temp_dir("mtime-only");
+        let (cert_a, key_a) = gen_pair(&dir, "a", "a.test");
+        let (mut state, orig) = pem_slot(&cert_a, &key_a);
+        let cert_bytes = std::fs::read(&cert_a).unwrap();
+        let key_bytes = std::fs::read(&key_a).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&cert_a, &cert_bytes).unwrap();
+        std::fs::write(&key_a, &key_bytes).unwrap();
+        assert_eq!(poll_pem_slot(&mut state), PollOutcome::Unchanged);
+        assert!(Arc::ptr_eq(&state.slot.read(), &orig));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn replace_between_load_and_watcher_init_is_detected() {
-        // #118: the watcher must compare against the mtimes of what was
-        // loaded, not re-stat at init — otherwise a replace in the gap
+        // #118/#139: the watcher must compare against the content of what
+        // was loaded, not re-read at init — otherwise a replace in the gap
         // between build_tls_config's load and watcher init sticks
-        // unnoticed (slot holds the old pair, last_ok the new mtimes).
+        // unnoticed (slot holds the old pair, last_ok the new content).
         let dir = temp_dir("startup-race");
         let (cert_a, key_a) = gen_pair(&dir, "a", "a.test");
         let (cert_b, key_b) = gen_pair(&dir, "b", "b.test");
-        // Phase 1: build_tls_config loads pair A (stat before load).
+        // Phase 1: build_tls_config loads pair A (read before load).
         let cert_file = cert_a.to_string_lossy().into_owned();
         let key_file = key_a.to_string_lossy().into_owned();
-        let loaded_mtimes = (mtime(&cert_file), mtime(&key_file));
-        let loaded = load_certified_key(&cert_file, &key_file).unwrap();
+        let loaded_content = read_pair(&cert_file, &key_file);
+        let loaded = load_certified_key(
+            loaded_content.0.as_deref().unwrap(),
+            loaded_content.1.as_deref().unwrap(),
+            &cert_file,
+            &key_file,
+        )
+        .unwrap();
         let slot = Arc::new(RwLock::new(loaded.clone()));
         let pending = PendingReload {
             zone: "*.test".into(),
             cert_file,
             key_file,
             slot: slot.clone(),
-            loaded_mtimes,
+            loaded_content,
         };
         // Phase 2: files replaced with pair B before the watcher starts.
-        std::thread::sleep(Duration::from_millis(20));
         std::fs::copy(&cert_b, &cert_a).unwrap();
         std::fs::copy(&key_b, &key_a).unwrap();
         // Phase 3: watcher init from the PendingReload, then first poll.
