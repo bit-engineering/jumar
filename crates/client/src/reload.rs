@@ -19,6 +19,10 @@ pub struct ReloadNotice {
     /// response: an operator replacing ca.pem to remove trust in a CA
     /// must tear the connection down).
     pub ca_content_changed: bool,
+    /// #156: generation of the CA change this notice carries (0 when
+    /// `ca_content_changed` is false). Main echoes it in the ack so a
+    /// STALE ack cannot clear a newer unconsumed change.
+    pub ca_generation: u64,
 }
 
 /// How often the config file is checked for changes (#6). Operator-driven
@@ -102,23 +106,65 @@ fn check_ca_content(current: &ClientConfig, baseline: &mut Option<Vec<u8>>) -> b
     }
 }
 
+/// #132/#156: sticky CA-change state. A detected content change bumps
+/// the generation and parks it as pending until main acks THAT
+/// generation — a stale ack for an older generation cannot clear a
+/// newer unconsumed change (#156), and an unconsumed `true` cannot be
+/// overwritten by a later `false` notice on the watch channel (#132).
+#[derive(Default)]
+struct CaChangeState {
+    generation: u64,
+    pending: Option<u64>,
+}
+
+impl CaChangeState {
+    /// Record a newly detected CA content change; returns the generation
+    /// the notice carries.
+    fn notice(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = Some(self.generation);
+        self.generation
+    }
+
+    /// The generation an outgoing notice carries: the pending one if
+    /// any (sticky, #132), else 0.
+    fn carry(&self) -> u64 {
+        self.pending.unwrap_or(0)
+    }
+
+    fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Main consumed a notice carrying `gen`: clear only when it matches
+    /// the currently pending generation (#156).
+    fn ack(&mut self, gen: u64) {
+        if self.pending == Some(gen) {
+            self.pending = None;
+        }
+    }
+}
+
 /// #132: one watcher Reload iteration, extracted for tests. Computes the
 /// CA content change BEFORE retaking the baseline (the old code retook
 /// first and reported `false`, losing a revocation that landed in the
 /// same poll as a config edit) and ORs the result into the sticky pending
-/// flag so a later `false` notice cannot overwrite an unconsumed `true`.
+/// state so a later `false` notice cannot overwrite an unconsumed `true`.
 fn handle_reload(
     cfg: ClientConfig,
     current: &mut ClientConfig,
     ca_baseline: &mut Option<Vec<u8>>,
-    pending: &mut bool,
+    ca: &mut CaChangeState,
 ) -> ReloadNotice {
     let ca_changed = check_ca_content(&cfg, ca_baseline);
-    *pending |= ca_changed;
+    if ca_changed {
+        ca.notice();
+    }
     *current = cfg.clone();
     ReloadNotice {
         config: cfg,
-        ca_content_changed: *pending,
+        ca_content_changed: ca.is_pending(),
+        ca_generation: ca.carry(),
     }
 }
 
@@ -145,7 +191,7 @@ pub fn spawn_config_watcher(
     initial_config_bytes: Vec<u8>,
     initial_ca_bytes: Option<Vec<u8>>,
     tx: tokio::sync::watch::Sender<ReloadNotice>,
-    mut ack_rx: tokio::sync::mpsc::Receiver<()>,
+    mut ack_rx: tokio::sync::mpsc::Receiver<u64>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut state = WatchState {
@@ -154,12 +200,14 @@ pub fn spawn_config_watcher(
         };
         let mut current = initial;
         let mut ca_baseline: Option<Vec<u8>> = initial_ca_bytes;
-        let mut ca_change_pending = false;
+        let mut ca = CaChangeState::default();
         loop {
-            // #132: main consumed a CA-change notice — clear the sticky
-            // flag so later notices do not re-trigger teardowns.
-            while ack_rx.try_recv().is_ok() {
-                ca_change_pending = false;
+            // #132/#156: main consumed a CA-change notice — clear the
+            // sticky state only when the acked generation matches the
+            // currently pending one (a stale ack must not clear a newer
+            // unconsumed change).
+            while let Ok(gen) = ack_rx.try_recv() {
+                ca.ack(gen);
             }
             tokio::time::sleep(CONFIG_POLL_INTERVAL).await;
             match poll_config(&path, &mut state) {
@@ -167,10 +215,9 @@ pub fn spawn_config_watcher(
                 WatchOutcome::Reload(cfg) => {
                     info!("config file changed, reloading (#6)");
                     // #132: see handle_reload — the CA change is computed
-                    // before the baseline is retaken, and the sticky flag
+                    // before the baseline is retaken, and the sticky state
                     // protects an unconsumed `true` from being overwritten.
-                    let notice =
-                        handle_reload(cfg, &mut current, &mut ca_baseline, &mut ca_change_pending);
+                    let notice = handle_reload(cfg, &mut current, &mut ca_baseline, &mut ca);
                     // Sending fails only if the main loop is gone.
                     let _ = tx.send(notice);
                 }
@@ -182,10 +229,11 @@ pub fn spawn_config_watcher(
             // was just retaken, so this is a no-op then.
             if check_ca_content(&current, &mut ca_baseline) {
                 info!("CA file content changed at the same path — identity change (#111)");
-                ca_change_pending = true;
+                let gen = ca.notice();
                 let _ = tx.send(ReloadNotice {
                     config: current.clone(),
                     ca_content_changed: true,
+                    ca_generation: gen,
                 });
             }
         }
@@ -361,28 +409,84 @@ backend = "127.0.0.1:3000"
         cfg.ca_cert = Some(ca.to_string_lossy().into_owned());
         let mut current = cfg.clone();
         let mut baseline = std::fs::read(&ca).ok();
-        let mut pending = false;
+        let mut ca_state = CaChangeState::default();
 
         // Operator revokes the CA and edits the config within one poll.
         std::fs::write(&ca, "CA-V2").unwrap();
-        let notice = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut pending);
+        let notice = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state);
         assert!(
             notice.ca_content_changed,
             "same-poll revocation must surface as an identity change"
         );
-        assert!(pending);
+        assert!(ca_state.is_pending());
+        assert_eq!(notice.ca_generation, 1);
 
         // Sticky until main acks: a later routes-only reload still carries
         // `true` — an unconsumed true notice cannot be overwritten by a
         // later false one on the watch channel.
-        let notice2 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut pending);
+        let notice2 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state);
         assert!(notice2.ca_content_changed);
+        assert_eq!(notice2.ca_generation, 1);
 
         // After main acknowledges consumption, the flag clears and later
         // reloads are plain routes-only notices again.
-        pending = false;
-        let notice3 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut pending);
+        ca_state.ack(notice.ca_generation);
+        let notice3 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state);
         assert!(!notice3.ca_content_changed);
+        assert_eq!(notice3.ca_generation, 0);
+
+        let _ = std::fs::remove_file(&ca);
+        let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn stale_ack_does_not_clear_a_newer_pending_change() {
+        // #156 regression: an ack for generation 1 arriving AFTER
+        // generation 2 was emitted (but not yet consumed by main) must
+        // not clear the pending state — otherwise a later config-only
+        // reload overwrites the unconsumed `true` notice on the watch
+        // channel and the revocation is lost.
+        let ca = temp_file("ca156", "CA-V1");
+        let cfg_path = temp_file("cfg156", VALID);
+        let mut cfg: ClientConfig =
+            jumar_common::startup::load_config(cfg_path.to_str().unwrap()).unwrap();
+        cfg.ca_cert = Some(ca.to_string_lossy().into_owned());
+        let mut current = cfg.clone();
+        let mut baseline = std::fs::read(&ca).ok();
+        let mut ca_state = CaChangeState::default();
+
+        // Change 1: emitted and consumed (acked).
+        std::fs::write(&ca, "CA-V2").unwrap();
+        let n1 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state);
+        assert!(n1.ca_content_changed);
+        assert_eq!(n1.ca_generation, 1);
+        ca_state.ack(n1.ca_generation);
+        assert!(!ca_state.is_pending());
+
+        // Change 2: emitted, NOT yet consumed by main.
+        std::fs::write(&ca, "CA-V3").unwrap();
+        let n2 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state);
+        assert!(n2.ca_content_changed);
+        assert_eq!(n2.ca_generation, 2);
+
+        // The STALE ack for generation 1 arrives now — must not clear
+        // the pending generation 2.
+        ca_state.ack(1);
+        assert!(
+            ca_state.is_pending(),
+            "stale ack cleared a newer pending change (#156)"
+        );
+
+        // A later config-only reload still carries the pending change…
+        let n3 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state);
+        assert!(n3.ca_content_changed);
+        assert_eq!(n3.ca_generation, 2);
+
+        // …until main acks generation 2 itself.
+        ca_state.ack(2);
+        assert!(!ca_state.is_pending());
+        let n4 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state);
+        assert!(!n4.ca_content_changed);
 
         let _ = std::fs::remove_file(&ca);
         let _ = std::fs::remove_file(&cfg_path);

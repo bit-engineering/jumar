@@ -165,12 +165,14 @@ async fn main() {
     let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(reload::ReloadNotice {
         config: config.clone(),
         ca_content_changed: false,
+        ca_generation: 0,
     });
-    // #132: main acknowledges consumed CA-change notices so the watcher
-    // clears its sticky ca_content_changed flag (the watch channel keeps
-    // only the latest value; without the ack a true notice could be
-    // overwritten by a later false one before main polls).
-    let (ack_tx, ack_rx) = tokio::sync::mpsc::channel::<()>(1);
+    // #132/#156: main acknowledges consumed CA-change notices (echoing
+    // the generation) so the watcher clears its sticky state — the watch
+    // channel keeps only the latest value; without the ack a true notice
+    // could be overwritten by a later false one before main polls, and a
+    // stale ack must not clear a newer unconsumed change.
+    let (ack_tx, ack_rx) = tokio::sync::mpsc::channel::<u64>(1);
     // #152: the CA bytes this startup loaded seed the watcher's CA
     // baseline — a change racing the watcher startup is detected as an
     // identity change instead of being latched as already-applied.
@@ -200,7 +202,9 @@ async fn main() {
             if reload_rx.has_changed().unwrap_or(false) {
                 let notice = reload_rx.borrow_and_update().clone();
                 if notice.ca_content_changed {
-                    let _ = ack_tx.try_send(());
+                    // #156: echo the generation so a stale ack cannot
+                    // clear a newer unconsumed change.
+                    let _ = ack_tx.try_send(notice.ca_generation);
                 }
                 config = notice.config;
                 routes = Arc::new(config.routes.clone());
@@ -249,7 +253,8 @@ async fn main() {
                                 Ok(()) => {
                                     let notice = reload_rx.borrow_and_update().clone();
                                     if notice.ca_content_changed {
-                                        let _ = ack_tx.try_send(());
+                                        // #156: echo the generation.
+                                        let _ = ack_tx.try_send(notice.ca_generation);
                                     }
                                     let identity = is_identity_change(&notice, &config);
                                     config = notice.config;
@@ -280,7 +285,8 @@ async fn main() {
                 if res.is_ok() {
                     let notice = reload_rx.borrow_and_update().clone();
                     if notice.ca_content_changed {
-                        let _ = ack_tx.try_send(());
+                        // #156: echo the generation.
+                        let _ = ack_tx.try_send(notice.ca_generation);
                     }
                     // #121/#151: classify the reload before the config
                     // assignment below.
@@ -354,6 +360,7 @@ mod tests {
         reload::ReloadNotice {
             config,
             ca_content_changed: false,
+            ca_generation: 0,
         }
     }
 
