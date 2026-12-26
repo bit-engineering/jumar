@@ -68,7 +68,10 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
                 return Err(format!("invalid route hostname {host:?}"));
             }
         }
-        if !keys.insert(r.edge.clone()) {
+        // #142: compare NORMALIZED keys — case/trailing-dot variants of the
+        // same host must not pass as distinct routes (lookups, conflicts and
+        // backend resolution all use the normalized canonical form).
+        if !keys.insert(r.edge.normalized()) {
             return Err(format!(
                 "duplicate route edge {:?}",
                 crate::format_edge(&r.edge)
@@ -361,6 +364,17 @@ backend = "127.0.0.1:3000"
                 proxy_protocol: crate::ProxyMode::Off,
             });
         }
+        assert!(validate_client_config(&c)
+            .unwrap_err()
+            .contains("duplicate route edge"));
+        // #142: semantically identical keys (case / trailing-dot variants)
+        // must also be rejected — they normalize to the same RouteKey.
+        let mut c = valid();
+        c.routes.push(RouteConfig {
+            edge: crate::parse_edge("APP.example.com.").unwrap(),
+            backend: "127.0.0.1:3002".to_string(),
+            proxy_protocol: crate::ProxyMode::Off,
+        });
         assert!(validate_client_config(&c)
             .unwrap_err()
             .contains("duplicate route edge"));
