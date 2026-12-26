@@ -179,10 +179,11 @@ async fn main() {
     // identity change instead of being latched as already-applied.
     // (Connections re-read the CA file per dial; a difference from these
     // bytes surfaces as a watcher notice and a teardown+redial.)
-    let initial_ca = config
-        .ca_cert
-        .as_deref()
-        .and_then(|p| std::fs::read(p).ok());
+    // #171: capped read (mirrors the server's #161) — a huge/sparse file
+    // at the CA path must not be read whole at startup either.
+    let initial_ca = config.ca_cert.as_deref().and_then(|p| {
+        jumar_common::fsutil::read_file_capped(p, jumar_common::fsutil::MAX_PEM_BYTES).ok()
+    });
     reload::spawn_config_watcher(
         std::path::PathBuf::from(&path),
         config.clone(),

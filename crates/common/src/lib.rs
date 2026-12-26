@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub mod build_info;
 pub mod config;
 pub mod control;
+pub mod fsutil;
 pub mod headers;
 pub mod logging;
 pub mod pipe;

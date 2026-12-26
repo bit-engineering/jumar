@@ -61,9 +61,12 @@ fn tls_connector(ca_cert: &Option<String>) -> Result<tokio_rustls::TlsConnector,
     let mut roots =
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(path) = ca_cert {
-        let pem = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        // #171: capped read (mirrors the server's #161) — a huge/sparse
+        // file at the CA path must not be read whole on every dial.
+        let pem =
+            jumar_common::fsutil::read_file_capped(path, jumar_common::fsutil::MAX_PEM_BYTES)?;
         // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile (#42).
-        let certs: Vec<_> = CertificateDer::pem_slice_iter(pem.as_bytes())
+        let certs: Vec<_> = CertificateDer::pem_slice_iter(&pem)
             .collect::<Result<_, _>>()
             .map_err(|e| format!("cannot parse {path}: {e}"))?;
         for c in certs {

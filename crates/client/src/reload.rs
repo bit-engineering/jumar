@@ -97,7 +97,11 @@ fn check_ca_content(current: &ClientConfig, baseline: &mut Option<Vec<u8>>) -> b
     let Some(path) = current.ca_cert.as_deref() else {
         return false;
     };
-    let now = std::fs::read(path).ok();
+    // #171: capped read (mirrors the server's #161) — a huge/sparse file
+    // at the CA path must not be read whole on every poll; over-cap reads
+    // as unreadable, i.e. a content change → teardown (fail-closed).
+    let now =
+        jumar_common::fsutil::read_file_capped(path, jumar_common::fsutil::MAX_PEM_BYTES).ok();
     if now != *baseline {
         *baseline = now;
         true
