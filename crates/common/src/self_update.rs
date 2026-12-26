@@ -9,7 +9,7 @@
 //! versioning: pre-1.0 `0.a.b` with `a` the breaking line, from 1.0 the
 //! major version) is refused unless `--force` is given.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::time::Duration;
 
 use sha2::Digest;
@@ -116,14 +116,43 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, String> {
 
     // Atomic replace: write next to the own executable (same filesystem),
     // then rename over it — works while the old binary is running on Linux.
+    //
+    // #138: the temp name is unpredictable (pid + nanoseconds) and the file
+    // is created with create_new (O_EXCL) — a local attacker who can write
+    // to the install directory cannot pre-place a symlink at a predictable
+    // path to redirect the write or turn the binary into a symlink. The
+    // result is verified to be a regular file before the rename.
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate own executable: {e}"))?;
-    let tmp = exe.with_extension("jumar-new");
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("cannot chmod {}: {e}", tmp.display()))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp = exe.with_extension(format!("jumar-new-{}-{nanos}", std::process::id()));
+    let write_result = (|| -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
+        file.write_all(&bytes)
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("cannot chmod {}: {e}", tmp.display()))?;
+        }
+        let meta = std::fs::symlink_metadata(&tmp)
+            .map_err(|e| format!("cannot stat {}: {e}", tmp.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("{} is not a regular file", tmp.display()));
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     std::fs::rename(&tmp, &exe).map_err(|e| format!("cannot replace {}: {e}", exe.display()))?;
     Ok(UpdateOutcome::Updated {
