@@ -126,10 +126,12 @@ pub fn decode_data_frame(buf: &[u8], max_payload: u32) -> Result<(usize, &[u8]),
 // happen on the RAW bytes before decoding (#91 §6/§7: decode → re-encode →
 // length-compare). These helpers walk the wire format directly.
 
-/// Read a varint at `pos`; returns (value, new_pos). None on truncation,
-/// overlong encodings, or u64 overflow (#122: the 10th byte may carry only
-/// the low bit — prost rejects larger payloads; we must too, rather than
-/// silently wrapping).
+/// Read a varint at `pos`; returns (value, new_pos). None on truncation
+/// or u64 overflow (#122: the 10th byte may carry only the low bit —
+/// prost rejects larger payloads; we must too, rather than silently
+/// wrapping). NOTE: overlong (non-minimal) encodings are NOT rejected
+/// here — non-canonical Identity encodings are caught separately by
+/// `has_unknown_content` via the re-encode length compare (#91 §6).
 fn read_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
     let mut value: u64 = 0;
     let mut shift: u32 = 0;

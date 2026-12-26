@@ -143,8 +143,12 @@ pub struct LimitsConfig {
     /// Max routes accepted per RouteSnapshot (#70). Excess routes are
     /// rejected per-route as `too_many_routes` (ErrorCode::RouteLimit).
     pub max_routes_per_snapshot: usize,
-    /// Max live owners (distinct labels) per principal (#70). A handshake
-    /// that would create an owner beyond the cap is refused with 429.
+    /// Max live owners (distinct labels) per principal (#70). A Hello
+    /// that would create an owner beyond the cap is refused with a
+    /// post-upgrade `Result{OwnerCapExceeded}` + close (v4 moved the
+    /// check out of the HTTP handshake; pre-v4 it was an HTTP 429).
+    /// Since #129 the same value also caps live control connections per
+    /// principal, counting pre-registration connections.
     pub max_owners_per_principal: usize,
     /// Global cap on live control connections across all principals
     /// (#70 backstop): a handshake beyond the cap is refused with 429.
@@ -356,7 +360,8 @@ impl ClientConfig {
 /// per-connection memory an authenticated client can pin on the server.
 pub const MAX_CLIENT_LABEL_LEN: usize = 128;
 
-/// A client-chosen ownership label (X-Jumar-Client). Any non-empty value
+/// A client-chosen ownership label (sent in the v4 `Hello` message;
+/// pre-v4 it was the X-Jumar-Client header). Any non-empty value
 /// up to MAX_CLIENT_LABEL_LEN bytes is allowed — internal pseudo-owners
 /// are represented as `None` in the routing table, so they can never
 /// collide with an external label. Header safety is enforced: no CR/LF

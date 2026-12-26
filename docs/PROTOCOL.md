@@ -247,7 +247,9 @@ closes without correlation.
   route with `IDENTITY_UNSUPPORTED`. Unknown fields elsewhere
   (including the `Route` wrapper, where future payload like `alpn`
   attaches) are ignored — Tier 1 additive growth needs no bump and no
-  capability.
+  capability. Caveat: protobuf *groups* (wire types 3/4) are rejected by
+  the raw wire walker — a snapshot containing one is a protocol-error
+  close, not an ignore (#146).
 - **Evolution policy (#91 §6)**: Tier 1 additive (new optional fields,
   new message types — skipped via `length`); Tier 2 new semantics
   (gated by the negotiated `capabilities` intersection); Tier 3
@@ -278,7 +280,10 @@ closes without correlation.
   `limits.max_routes_per_snapshot`, #70). Identity-level problems
   (unknown content, invalid port, missing identity) are rejected with
   `IDENTITY_UNSUPPORTED` before policy checks. Rejections are per-route
-  in the `SnapshotAck`; the accepted subset applies.
+  in the `SnapshotAck`; the accepted subset applies. Additionally, a
+  raw snapshot beyond 4× the soft cap (minimum 256 routes, counted on
+  the raw bytes before decoding, #104) is abuse — the connection is
+  protocol-error-closed instead of per-route rejection.
 - Port-only routes are a strict allowlist: only configured passthrough
   listener ports granted to the principal via `allowed_tcp_ports`.
   Clients declare all routes — host and port-only — from one unified
@@ -297,7 +302,9 @@ closes without correlation.
 Each stream the server opens for an incoming connection starts with one
 **`StreamOpenV4` protobuf frame** — `u32 LE length + payload` (minimal
 data framing, #91 amendment §6: one frame per stream, unambiguous by
-position, version fixed per control connection) — followed by the raw
+position, version fixed per control connection; payload capped at the
+same 1 MiB `MAX_FRAME_PAYLOAD` as control frames, checked before
+allocation, #146) — followed by the raw
 visitor bytes (unexamined by the edge); the client pipes the stream to
 the matching local backend and the response flows back on the same
 stream. The local backend address never leaves the client.

@@ -58,7 +58,7 @@ message Result {
 // #91 amendment §6). Successor of the v3 JSON StreamOpenV3 (#61).
 message StreamOpenV4 {
   uint32 port           = 1;  // edge port; route key part + PROXY destination port
-  string hostname       = 2;  // SNI name; absent/empty for port-only routes
+  optional string hostname       = 2;  // SNI name; absent for port-only routes (matches the Rust Option<String>)
   string peer           = 3;  // visitor address as observed by the edge
   bool   tls_terminated = 4;  // whether the edge terminated the visitor's TLS
 }

@@ -142,9 +142,13 @@ are accepted design decisions (so they are not re-reported as findings).
 - **Per-IP tracker maps are bounded at 10k entries** — a deliberate
   bounded-memory tradeoff; with /64 keying (#20) reaching it needs 10k
   distinct /64 networks, not 10k addresses. On overflow the OLDEST
-  (idle) entries are evicted in batches (#74) — never a wholesale
+  entries are evicted in batches (#74) — never a wholesale
   clear, which would reset every client's rate bucket and auth-failure
-  counter at once. This bound applies to the
+  counter at once. Eviction recency differs per map (#146): rate-limit
+  buckets evict by last activity, auth-failure windows by window start
+  (an active entry with an old window start can be evicted and get a
+  fresh counter — bounded by the 10k-entry pressure precondition).
+  This bound applies to the
   rate-limit and auth-failure maps; the concurrent-connection map
   (ConnLimiter) is bounded differently — its entries live only while
   connections are open, so it is bounded by open connections, not by
@@ -173,6 +177,6 @@ are accepted design decisions (so they are not re-reported as findings).
   decision as any other hostname or port).
 - **Tokens are plaintext in the TOML** (the server must compare them);
   config file permissions are the operator's responsibility. Minimum
-  length 32 characters is enforced at config validation (#31).
+  length 32 bytes (UTF-8) is enforced at config validation (#31/#124).
 - **No clustering, persistence or UI** — server restart means clients
   reconnect and re-register (Hello + first snapshot).

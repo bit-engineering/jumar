@@ -1,5 +1,6 @@
-//! Reading HTTP/1.1 header blocks off a stream, shared by the server edge
-//! (visitor requests) and the client (control handshake response). One
+//! Reading HTTP/1.1 header blocks off a stream, shared by the server
+//! (control handshake request — visitor HTTP is never parsed on data
+//! routes, #83) and the client (control handshake response). One
 //! implementation so the deadline and byte-cap hardening cannot drift
 //! apart between the two sides (#33 added the cap on one side only).
 

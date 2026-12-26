@@ -1,7 +1,8 @@
 //! Live config reload (#6): watch the config file and push validated new
-//! configs to the main loop, which reconnects with them. The old
-//! connection keeps serving in-flight streams until the server's
-//! soft-drain retires it.
+//! configs to the main loop. Routes-only changes are pushed as a
+//! RouteSnapshot on the live control stream (#91); identity changes
+//! (server/token/label/CA) tear the connection down first and redial —
+//! there is no soft-drain in v4.
 
 use jumar_common::logging::{info, warn};
 use std::path::{Path, PathBuf};
