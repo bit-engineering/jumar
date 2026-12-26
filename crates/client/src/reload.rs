@@ -101,15 +101,42 @@ fn check_ca_content(current: &ClientConfig, baseline: &mut Option<Vec<u8>>) -> b
     }
 }
 
+/// #132: one watcher Reload iteration, extracted for tests. Computes the
+/// CA content change BEFORE retaking the baseline (the old code retook
+/// first and reported `false`, losing a revocation that landed in the
+/// same poll as a config edit) and ORs the result into the sticky pending
+/// flag so a later `false` notice cannot overwrite an unconsumed `true`.
+fn handle_reload(
+    cfg: ClientConfig,
+    current: &mut ClientConfig,
+    ca_baseline: &mut Option<Vec<u8>>,
+    pending: &mut bool,
+) -> ReloadNotice {
+    let ca_changed = check_ca_content(&cfg, ca_baseline);
+    *pending |= ca_changed;
+    *current = cfg.clone();
+    ReloadNotice {
+        config: cfg,
+        ca_content_changed: *pending,
+    }
+}
+
 /// Spawn the config watcher. Valid new configs are sent on `tx`; invalid
 /// ones are logged and the previous config keeps running (a bad edit must
 /// never kill working tunnels — startup remains fail-fast). The CA file
 /// of the current config is watched too (#111): a content change at the
 /// same path is pushed as an identity change.
+///
+/// #132: `ca_content_changed` is STICKY in the watcher until main
+/// acknowledges consumption on `ack_rx`. The watch channel keeps only the
+/// latest value, so without stickiness a `true` notice could be
+/// overwritten by a later `false` notice before main polls — losing a
+/// revocation. Main acks whenever it consumes a notice carrying `true`.
 pub fn spawn_config_watcher(
     path: PathBuf,
     initial: ClientConfig,
     tx: tokio::sync::watch::Sender<ReloadNotice>,
+    mut ack_rx: tokio::sync::mpsc::Receiver<()>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut state = WatchState {
@@ -121,19 +148,25 @@ pub fn spawn_config_watcher(
             .ca_cert
             .as_deref()
             .and_then(|p| std::fs::read(p).ok());
+        let mut ca_change_pending = false;
         loop {
+            // #132: main consumed a CA-change notice — clear the sticky
+            // flag so later notices do not re-trigger teardowns.
+            while ack_rx.try_recv().is_ok() {
+                ca_change_pending = false;
+            }
             tokio::time::sleep(CONFIG_POLL_INTERVAL).await;
             match poll_config(&path, &mut state) {
                 WatchOutcome::Unchanged => {}
                 WatchOutcome::Reload(cfg) => {
                     info!("config file changed, reloading (#6)");
-                    ca_baseline = cfg.ca_cert.as_deref().and_then(|p| std::fs::read(p).ok());
-                    current = cfg.clone();
+                    // #132: see handle_reload — the CA change is computed
+                    // before the baseline is retaken, and the sticky flag
+                    // protects an unconsumed `true` from being overwritten.
+                    let notice =
+                        handle_reload(cfg, &mut current, &mut ca_baseline, &mut ca_change_pending);
                     // Sending fails only if the main loop is gone.
-                    let _ = tx.send(ReloadNotice {
-                        config: cfg,
-                        ca_content_changed: false,
-                    });
+                    let _ = tx.send(notice);
                 }
                 WatchOutcome::Invalid(e) => {
                     warn!("config reload failed, keeping previous config: {e}")
@@ -143,6 +176,7 @@ pub fn spawn_config_watcher(
             // was just retaken, so this is a no-op then.
             if check_ca_content(&current, &mut ca_baseline) {
                 info!("CA file content changed at the same path — identity change (#111)");
+                ca_change_pending = true;
                 let _ = tx.send(ReloadNotice {
                     config: current.clone(),
                     ca_content_changed: true,
@@ -284,6 +318,47 @@ backend = "127.0.0.1:3000"
             WatchOutcome::Invalid(_)
         ));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ca_revocation_in_same_poll_as_reload_is_not_lost() {
+        // #132 regression: the Reload branch must compute the CA content
+        // change BEFORE retaking the baseline. The old code retook the
+        // baseline from the new file first and reported `false`, so a
+        // revocation landing in the same poll as any config edit was lost
+        // and the old connection kept trusting the removed CA.
+        let ca = temp_file("ca132", "CA-V1");
+        let cfg_path = temp_file("cfg132", VALID);
+        let mut cfg: ClientConfig =
+            jumar_common::startup::load_config(cfg_path.to_str().unwrap()).unwrap();
+        cfg.ca_cert = Some(ca.to_string_lossy().into_owned());
+        let mut current = cfg.clone();
+        let mut baseline = std::fs::read(&ca).ok();
+        let mut pending = false;
+
+        // Operator revokes the CA and edits the config within one poll.
+        std::fs::write(&ca, "CA-V2").unwrap();
+        let notice = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut pending);
+        assert!(
+            notice.ca_content_changed,
+            "same-poll revocation must surface as an identity change"
+        );
+        assert!(pending);
+
+        // Sticky until main acks: a later routes-only reload still carries
+        // `true` — an unconsumed true notice cannot be overwritten by a
+        // later false one on the watch channel.
+        let notice2 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut pending);
+        assert!(notice2.ca_content_changed);
+
+        // After main acknowledges consumption, the flag clears and later
+        // reloads are plain routes-only notices again.
+        pending = false;
+        let notice3 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut pending);
+        assert!(!notice3.ca_content_changed);
+
+        let _ = std::fs::remove_file(&ca);
+        let _ = std::fs::remove_file(&cfg_path);
     }
 
     #[test]

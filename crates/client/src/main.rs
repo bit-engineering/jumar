@@ -121,7 +121,17 @@ async fn main() {
         config: config.clone(),
         ca_content_changed: false,
     });
-    reload::spawn_config_watcher(std::path::PathBuf::from(&path), config.clone(), reload_tx);
+    // #132: main acknowledges consumed CA-change notices so the watcher
+    // clears its sticky ca_content_changed flag (the watch channel keeps
+    // only the latest value; without the ack a true notice could be
+    // overwritten by a later false one before main polls).
+    let (ack_tx, ack_rx) = tokio::sync::mpsc::channel::<()>(1);
+    reload::spawn_config_watcher(
+        std::path::PathBuf::from(&path),
+        config.clone(),
+        reload_tx,
+        ack_rx,
+    );
 
     let mut routes = Arc::new(config.routes.clone());
     let mut backoff = MIN_BACKOFF;
@@ -132,7 +142,11 @@ async fn main() {
         if task.is_none() {
             // Pick up reloads that arrived while backing off.
             if reload_rx.has_changed().unwrap_or(false) {
-                config = reload_rx.borrow_and_update().clone().config;
+                let notice = reload_rx.borrow_and_update().clone();
+                if notice.ca_content_changed {
+                    let _ = ack_tx.try_send(());
+                }
+                config = notice.config;
                 routes = Arc::new(config.routes.clone());
                 backoff = MIN_BACKOFF;
             }
@@ -178,6 +192,9 @@ async fn main() {
                             match res {
                                 Ok(()) => {
                                     let notice = reload_rx.borrow_and_update().clone();
+                                    if notice.ca_content_changed {
+                                        let _ = ack_tx.try_send(());
+                                    }
                                     let identity = is_identity_change(&notice, &config);
                                     config = notice.config;
                                     routes = Arc::new(config.routes.clone());
@@ -206,6 +223,9 @@ async fn main() {
             res = reload_rx.changed() => {
                 if res.is_ok() {
                     let notice = reload_rx.borrow_and_update().clone();
+                    if notice.ca_content_changed {
+                        let _ = ack_tx.try_send(());
+                    }
                     let identity_changed = is_identity_change(&notice, &config);
                     // #121: non-route timing knobs go through the command
                     // channel so the live task applies them without
