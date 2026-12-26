@@ -40,6 +40,28 @@ Pre-v4 clients and servers are not compatible with 0.4.0.
   selectors, so emoji labels built from ZWJ sequences no longer
   validate. Labels are operator-chosen identifiers; use plain
   identifier characters (international letters like `Grüße` are fine).
+- **Control-port handshake admission (#169).** `control_only` listeners
+  no longer take the global control permit at accept: pre-auth
+  handshakes hold handshake-phase slots only — a per-IP cap
+  (`listeners[].max_handshakes_per_ip`, default **8**) plus a global
+  backstop (`limits.max_control_handshakes`, default 1024) — and the
+  real control permit is acquired only after auth. Unauthenticated
+  peers can never spend authenticated control slots, and one source's
+  flood holds only its own IP's slots. Same-IP boot bursts (e.g. ~25
+  containers starting together) converge within seconds via the
+  client's reconnect backoff; raise `max_handshakes_per_ip` for larger
+  bursts.
+- **Client stream-open rate knob (#167).** New client knob
+  `max_inbound_streams_per_sec` (default **50/s**, burst =
+  `max_inbound_streams`, 0 = off): a malicious server is throttled at
+  the data plane instead of being able to churn tasks, backend dials
+  and logs. Reload changes reconnect (same class as
+  `max_inbound_streams`, #151).
+- **Arbitration probe cooldown (#163).** Duplicate Hellos for an owner
+  key inside one `liveness_timeout` of the last probe are rejected
+  with `probe cooldown — retry later`; the client retries with
+  backoff, so a restarting duplicate converges within ~15–30 s instead
+  of probing unboundedly.
 
 ### Security
 
@@ -60,3 +82,35 @@ Pre-v4 clients and servers are not compatible with 0.4.0.
 - PEM watcher reads are size-capped (#161); release gate requires the
   distinct test/audit/e2e checks (#159); CI now runs the edge-limits
   suite (#160).
+- Arbitration probes are throttled per owner key and Pong arrivals are
+  recorded at read time, so a timely Pong cannot lose to a
+  cross-driver tick; outstanding pings are capped (#163).
+- Protobuf decode amplification is capped before validation: the hard
+  route cap applies to both snapshot types on both roles, and known
+  wrong-direction message types are rejected by header before payload
+  decode (#164).
+- Pre-auth handshake responses are fixed (no reflection of the offered
+  version) and every handshake write runs under a deadline;
+  version-rejection logs are sanitized and capped (#165).
+- A liveness-timeout reload reschedules the ping schedule immediately
+  instead of waiting for the old schedule (#166).
+- PROXY header build errors are static (no peer content), the
+  server-controlled peer string is length-capped, and peer-related
+  client warnings run under a per-connection budget (#168).
+- The self-update temp file is created 0600 and chmodded through the
+  open descriptor (#170); client CA reads are size-capped at 1 MiB
+  like the server's (#171).
+
+### Fixed
+
+- Logging (level/format) changes during live reload now warn
+  "restart required" instead of being misreported as a routes-only
+  reload (#172).
+- An unreadable or deleted runtime config is reported once (latched)
+  instead of being silently classified as unchanged (#173).
+- Routes on a `control_only` port are rejected at snapshot validation
+  (`port_not_routable`) instead of being acked as accepted while
+  dispatch closes every visitor (#174).
+- The e2e "#103 contender-death abort" phase waits out the #163 probe
+  cooldown, and cooldown rejections now log their actual reason
+  instead of a fixed "third connection" message (#175).
