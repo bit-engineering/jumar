@@ -58,6 +58,11 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
     if config.liveness_timeout_secs == 0 {
         return Err("liveness_timeout_secs must be > 0".to_string());
     }
+    // #137: the inbound stream cap must be positive (0 would drop every
+    // visitor stream silently).
+    if config.max_inbound_streams == 0 {
+        return Err("max_inbound_streams must be > 0".to_string());
+    }
     // #66: unified routes — hostname (if present) must be valid, route
     // keys must be unique, backends must parse. (Server-side listener and
     // grant checks happen at registration.)
@@ -96,6 +101,7 @@ mod tests {
             backend_connect_timeout_secs: 10,
             liveness_timeout_secs: 15,
             stream_idle_timeout_secs: 300,
+            max_inbound_streams: crate::DEFAULT_MAX_INBOUND_STREAMS,
             log: crate::logging::LogConfig::default(),
             routes: vec![RouteConfig {
                 edge: crate::parse_edge("app.example.com").unwrap(),

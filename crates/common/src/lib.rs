@@ -280,6 +280,13 @@ pub struct ClientConfig {
     /// WebSockets, downloads, SSE).
     #[serde(default = "default_stream_idle_timeout_secs")]
     pub stream_idle_timeout_secs: u64,
+    /// Cap on concurrently live inbound (visitor) streams per control
+    /// connection (#107/#137). Bounds what a malicious server can pin
+    /// (buffers, tasks, backend sockets). Default 256; the effective
+    /// end-to-end limit is min(server limits.max_streams_per_client,
+    /// this knob) — documented in PROTOCOL.md.
+    #[serde(default = "default_max_inbound_streams")]
+    pub max_inbound_streams: usize,
     /// Logging format and level (#4). Optional — human/info by default.
     #[serde(default)]
     pub log: crate::logging::LogConfig,
@@ -301,6 +308,7 @@ impl std::fmt::Debug for ClientConfig {
             )
             .field("liveness_timeout_secs", &self.liveness_timeout_secs)
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
+            .field("max_inbound_streams", &self.max_inbound_streams)
             .field("log", &self.log)
             .field("routes", &self.routes)
             .finish()
@@ -320,6 +328,14 @@ fn default_liveness_timeout_secs() -> u64 {
 fn default_stream_idle_timeout_secs() -> u64 {
     // Matches the server's limits.stream_idle_timeout_secs default (#22/#72).
     300
+}
+
+/// Default cap on concurrent inbound streams per control connection
+/// (#107/#137) — mirrors the server's max_streams_per_client default.
+pub const DEFAULT_MAX_INBOUND_STREAMS: usize = 256;
+
+fn default_max_inbound_streams() -> usize {
+    DEFAULT_MAX_INBOUND_STREAMS
 }
 
 impl ClientConfig {

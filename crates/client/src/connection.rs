@@ -27,11 +27,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// #77: bound the TCP connect so a blackholed host cannot hang until the
 /// kernel SYN timeout (~2 min) instead of following the backoff cadence.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// #107: cap on concurrently live inbound (visitor) streams per control
-/// connection — mirrors the server's max_streams_per_client default.
-/// Without it a malicious server pins ~1 MiB per stalled open frame
-/// (yamux allows ~512 streams) plus task overhead, indefinitely.
-const MAX_INBOUND_STREAMS: usize = 256;
 
 /// Commands from the main loop to a live connection.
 pub enum ConnCommand {
@@ -308,8 +303,11 @@ pub async fn run_connection(
 
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let mut unknown_types: u64 = 0;
-    // #107: bound concurrent inbound streams (see MAX_INBOUND_STREAMS).
-    let inbound_streams = Arc::new(Semaphore::new(MAX_INBOUND_STREAMS));
+    // #107/#137: bound concurrent inbound streams (client config knob
+    // max_inbound_streams, default 256 — without it a malicious server
+    // pins ~1 MiB per stalled open frame plus task overhead).
+    let max_inbound = config.max_inbound_streams;
+    let inbound_streams = Arc::new(Semaphore::new(max_inbound));
     // #143: u64 + saturating — a malicious server cannot overflow the
     // counter into a debug panic or a release wrap that restarts logging.
     let mut stream_rejections: u64 = 0;
@@ -422,7 +420,7 @@ pub async fn run_connection(
                                 stream_rejections = stream_rejections.saturating_add(1);
                                 if stream_rejections <= 8 {
                                     warn!(
-                                        "connection to {host}:{port}: inbound stream limit ({MAX_INBOUND_STREAMS}) reached — dropping stream (#107)"
+                                        "connection to {host}:{port}: inbound stream limit ({max_inbound}) reached — dropping stream (#107)"
                                     );
                                 } else if stream_rejections == 9 {
                                     warn!(
