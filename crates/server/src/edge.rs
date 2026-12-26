@@ -25,6 +25,22 @@ use prost::Message as _;
 use crate::http::{RESP_502, RESP_503};
 use crate::state::{ClientDest, Dest, Shared};
 
+/// The global edge permit a connection holds from accept (#147/#149).
+/// Decided once, at accept, from the listener's admission policy — each
+/// connection holds exactly one permit for its whole life, with a single
+/// handover point (post-auth) on data-capped listeners.
+pub enum EdgePermit {
+    /// Acquired at accept on `data_capped` listeners; bounds every
+    /// connection including pre-auth control handshakes (#147). Released
+    /// only after the control permit is secured post-auth, or held for
+    /// the whole stream lifetime on visitor routes.
+    Data(OwnedSemaphorePermit),
+    /// Acquired at accept on `control_only` listeners (dedicated control
+    /// port, #149); passed through to the control handler, which skips
+    /// its own acquisition.
+    Control(OwnedSemaphorePermit),
+}
+
 /// Why a client stream could not be opened (#13).
 #[derive(Debug)]
 enum OpenError {
@@ -130,10 +146,11 @@ pub async fn handle_sni(
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
     port: u16,
-    // #130: the global edge permit, passed in so the control dispatch can
-    // release it (control connections count against max_control_connections
-    // only — a visitor flood must not starve client reconnects).
-    data_permit: OwnedSemaphorePermit,
+    // #147/#149: the global edge permit, acquired at accept per the
+    // listener's admission policy. Passed through to the control handler
+    // (which releases a Data permit only post-auth) or held for the
+    // whole stream lifetime on visitor routes.
+    permit: EdgePermit,
 ) {
     let peer = peer_string(peer_addr);
 
@@ -157,15 +174,27 @@ pub async fn handle_sni(
         Some(Dest::Control) => {
             // Reachable only on the control route's configured port (#83:
             // dispatch by SNI, not by Host header).
-            // #130: release the global edge permit — from here on this is
-            // a control connection, capped by max_control_connections.
-            drop(data_permit);
-            crate::handle_control(tls, shared, peer_addr).await;
+            // #147: NO permit release at dispatch — the permit moves into
+            // handle_control, which releases a Data permit only after
+            // auth succeeded and the control permit is secured, so
+            // pre-auth handshakes stay globally bounded.
+            crate::handle_control(tls, shared, peer_addr, permit).await;
         }
         Some(Dest::Client(dest)) => {
-            // Visitor data connection: the edge permit stays held for the
-            // whole stream lifetime.
-            let _data_permit = data_permit;
+            // Visitor data connection: a Data permit stays held for the
+            // whole stream lifetime. A Control permit here means a client
+            // route was registered on a control_only listener — an
+            // operator misconfiguration; refuse it loudly rather than
+            // letting visitors consume control slots.
+            let _data_permit = match permit {
+                EdgePermit::Data(p) => p,
+                EdgePermit::Control(_) => {
+                    warn!(
+                        "sni {peer}: client route for {host:?} on control_only port {port} — closing (misconfiguration, #149)"
+                    );
+                    return;
+                }
+            };
             let (_permit, mut stream) =
                 match open_stream(&dest, shared.limits.liveness_timeout()).await {
                     Ok(s) => s,

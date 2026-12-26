@@ -67,6 +67,10 @@ pub struct ListenerConfig {
     /// testing.
     #[serde(default = "default_listener_address")]
     pub address: String,
+    /// Admission policy (#147/#149): which global semaphore bounds the
+    /// connections accepted on this listener. Defaults to `data_capped`.
+    #[serde(default)]
+    pub admission: AdmissionPolicy,
 }
 
 fn default_listener_address() -> String {
@@ -100,6 +104,39 @@ impl ListenerMode {
         match self {
             ListenerMode::Sni => "sni",
             ListenerMode::Passthrough => "passthrough",
+        }
+    }
+}
+
+/// Edge admission policy (#147/#149): which global semaphore bounds the
+/// connections a listener accepts, decided once at accept from the
+/// listener config — each connection holds exactly one permit for its
+/// whole life, with a single handover point (post-auth) on shared
+/// listeners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionPolicy {
+    /// Shared listener: the global DATA permit is acquired at accept and
+    /// bounds every connection, including pre-auth control handshakes
+    /// (#147: it is released only after the control permit is secured
+    /// post-auth, not at SNI dispatch). A visitor flood can still drop
+    /// reconnecting clients at accept on a shared port — before TLS/SNI
+    /// nothing distinguishes visitors from clients; use a dedicated
+    /// control listener for full protection (#149).
+    #[default]
+    DataCapped,
+    /// Dedicated control listener: never touches the data cap; the global
+    /// CONTROL permit is acquired at accept (bounding pre-auth handshakes
+    /// by max_control_connections) and passed through to the control
+    /// handler. Only valid on sni-mode listeners.
+    ControlOnly,
+}
+
+impl AdmissionPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AdmissionPolicy::DataCapped => "data_capped",
+            AdmissionPolicy::ControlOnly => "control_only",
         }
     }
 }

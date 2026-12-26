@@ -77,6 +77,20 @@ are accepted design decisions (so they are not re-reported as findings).
   TLS-handshake holders, #125), per-client stream limit, auth-failure
   throttling (401 → 429; a successful auth resets the counter so
   legitimate clients behind the same IP are never locked out).
+- Edge permit lifecycle (#147/#149): each listener has an `admission`
+  policy, decided once at accept — `data_capped` (default) acquires the
+  global data permit, which bounds every connection including pre-auth
+  control handshakes; on the control dispatch the permit moves into the
+  control handler and is released only after auth succeeded and the
+  global control permit is secured, so pre-auth handshakes cannot park
+  outside any global cap. `control_only` (dedicated control port) never
+  touches the data cap: the global control permit is acquired at accept
+  and passed through to the control handler. Accepted limitation: on a
+  SHARED port a visitor flood can still drop reconnecting clients at
+  accept — before TLS/SNI nothing distinguishes visitors from clients —
+  so operators needing reconnect guarantees should put the control
+  hostname on a dedicated `control_only` listener (and restrict that
+  port to client IPs by firewall where possible).
 - Authenticated memory growth is bounded (#70): client labels are capped
   at 128 bytes (checked at `Hello`); each connection's owner is stored
   ONCE and shared by its route entries via `Arc` (no per-route string

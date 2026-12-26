@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use jumar_common::{
-    host_matches, is_valid_hostname, normalize_hostname, validate_pattern, ListenerMode,
-    ServerConfig,
+    host_matches, is_valid_hostname, normalize_hostname, validate_pattern, AdmissionPolicy,
+    ListenerMode, ServerConfig,
 };
 
 // ---------------------------------------------------------------------------
@@ -33,6 +33,16 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
                 "duplicate listener port {} (modes {} and {})",
                 l.port,
                 existing.as_str(),
+                l.mode.as_str()
+            ));
+        }
+        // #147/#149: a control_only listener never dispatches visitor
+        // routes, which only passthrough/sni data paths serve — and
+        // passthrough never dispatches to the control route at all.
+        if l.admission == AdmissionPolicy::ControlOnly && l.mode != ListenerMode::Sni {
+            return Err(format!(
+                "listener port {} has admission = \"control_only\" but mode is {} (control_only requires an sni-mode listener)",
+                l.port,
                 l.mode.as_str()
             ));
         }
@@ -474,5 +484,30 @@ allowed_hostnames = ["*.example.com"]
             "{VALID}\n[[listeners]]\nport = 25\nmode = \"passthrough\"\n[[auth]]\ntoken = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nallowed_hostnames = [\"a.example.com\"]\nallowed_tcp_ports = [25]\n"
         );
         assert!(check(&toml).is_ok());
+    }
+
+    #[test]
+    fn admission_defaults_to_data_capped_and_parses() {
+        // #147/#149: absent → data_capped; explicit values parse.
+        let cfg: ServerConfig = toml::from_str(VALID).unwrap();
+        assert_eq!(cfg.listeners[0].admission, AdmissionPolicy::DataCapped);
+        let toml = VALID.replace(
+            "mode = \"sni\"",
+            "mode = \"sni\"\nadmission = \"control_only\"",
+        );
+        let cfg: ServerConfig = toml::from_str(&toml).unwrap();
+        assert_eq!(cfg.listeners[0].admission, AdmissionPolicy::ControlOnly);
+        assert!(check(&toml).is_ok());
+    }
+
+    #[test]
+    fn rejects_control_only_on_passthrough_listener() {
+        // #147/#149: passthrough never dispatches to the control route.
+        let toml = format!(
+            "{VALID}\n[[listeners]]\nport = 25\nmode = \"passthrough\"\nadmission = \"control_only\"\n"
+        );
+        assert!(check(&toml)
+            .unwrap_err()
+            .contains("control_only requires an sni-mode listener"));
     }
 }

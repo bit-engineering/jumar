@@ -36,7 +36,8 @@ use jumar_common::control::proto::ErrorCode;
 use jumar_common::control::{frame, machine};
 use jumar_common::headers::{read_headers, HeaderReadError};
 use jumar_common::{
-    format_edge, normalize_hostname, ListenerMode, RouteKey, ServerConfig, CONTROL_PROTOCOL_V4,
+    format_edge, normalize_hostname, AdmissionPolicy, ListenerMode, RouteKey, ServerConfig,
+    CONTROL_PROTOCOL_V4,
 };
 use limits::{ConnLimiter, FailureTracker, RateLimiter};
 use state::{
@@ -66,6 +67,12 @@ async fn handle_control(
     mut tls: tokio_rustls::server::TlsStream<TcpStream>,
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
+    // #147/#149: the global edge permit acquired at accept per the
+    // listener's admission policy. A Data permit is released only after
+    // auth succeeded and the control permit is secured (below), so
+    // pre-auth handshakes stay globally bounded; a Control permit was
+    // acquired at accept on a control_only listener and passes through.
+    permit: edge::EdgePermit,
 ) {
     // #16: canonicalize (::ffff:a.b.c.d → a.b.c.d) so IPv4 visitors on a
     // dual-stack listener appear as plain IPv4 — in logs.
@@ -160,10 +167,22 @@ async fn handle_control(
     // principals. Fail fast rather than queue behind the cap. The permit
     // is held for the whole connection (binding lives across the driver
     // await below).
-    let Ok(_conn_permit) = shared.control_semaphore.clone().try_acquire_owned() else {
-        warn!("control {peer}: global connection cap reached -> 429");
-        send_simple(&mut tls, "429 Too Many Requests", "Retry-After: 60\r\n").await;
-        return;
+    // #147/#149: on data_capped listeners the edge permit moved in here
+    // and is released only NOW — after auth and after the control permit
+    // is secured — so pre-auth handshakes stayed globally bounded by the
+    // data cap until this point. On control_only listeners the control
+    // permit was acquired at accept and simply passes through.
+    let _conn_permit = match permit {
+        edge::EdgePermit::Control(p) => p,
+        edge::EdgePermit::Data(data) => {
+            let Ok(p) = shared.control_semaphore.clone().try_acquire_owned() else {
+                warn!("control {peer}: global connection cap reached -> 429");
+                send_simple(&mut tls, "429 Too Many Requests", "Retry-After: 60\r\n").await;
+                return;
+            };
+            drop(data);
+            p
+        }
     };
 
     // 101: echo the negotiated version so the client can verify it. No
@@ -1230,7 +1249,12 @@ async fn main() {
 
     info!("jumar-server");
     for l in &config.listeners {
-        info!("  listen   : {} ({})", l.bind_addr(), l.mode.as_str());
+        info!(
+            "  listen   : {} ({}, admission {})",
+            l.bind_addr(),
+            l.mode.as_str(),
+            l.admission.as_str()
+        );
     }
     info!(
         "  control  : {} (sni-mode listener)",
@@ -1262,8 +1286,9 @@ async fn main() {
         let tls_config = tls_config.clone();
         let mode = l.mode;
         let port = l.port;
+        let admission = l.admission;
         tokio::spawn(async move {
-            accept_loop(tcp, mode, port, shared, tls_config).await;
+            accept_loop(tcp, mode, port, admission, shared, tls_config).await;
         });
     }
 
@@ -1285,10 +1310,13 @@ fn accept_retry_delay(consecutive_failures: u32) -> Duration {
 
 /// Accept loop for one configured listener (#62). Applies the per-IP
 /// connection limits before any protocol work, then dispatches by mode.
+/// The global permit is acquired once at accept per the listener's
+/// admission policy (#147/#149).
 async fn accept_loop(
     listener: TcpListener,
     mode: ListenerMode,
     port: u16,
+    admission: AdmissionPolicy,
     shared: Arc<Shared>,
     tls_config: Arc<rustls::ServerConfig>,
 ) {
@@ -1316,13 +1344,29 @@ async fn accept_loop(
                     warn!("edge {ip}: concurrent connection limit exceeded");
                     continue;
                 };
-                // #125: global cap on live edge connections — visitors from
-                // many source IPs (or IPv6 /64s) must not accumulate
-                // tasks/sockets without bound. The permit lives as long as
-                // the connection task, like the per-IP guard.
-                let Ok(data_permit) = shared.data_semaphore.clone().try_acquire_owned() else {
-                    warn!("edge {ip}: global data-connection limit exceeded");
-                    continue;
+                // #125/#147/#149: global cap on live edge connections,
+                // decided once at accept from the listener's admission
+                // policy — visitors from many source IPs (or IPv6 /64s)
+                // must not accumulate tasks/sockets without bound.
+                // Data-capped listeners acquire the data permit, which
+                // also bounds pre-auth control handshakes (#147);
+                // control_only listeners acquire the control permit
+                // instead and never touch the data cap (#149).
+                let permit = match admission {
+                    AdmissionPolicy::DataCapped => {
+                        let Ok(p) = shared.data_semaphore.clone().try_acquire_owned() else {
+                            warn!("edge {ip}: global data-connection limit exceeded");
+                            continue;
+                        };
+                        edge::EdgePermit::Data(p)
+                    }
+                    AdmissionPolicy::ControlOnly => {
+                        let Ok(p) = shared.control_semaphore.clone().try_acquire_owned() else {
+                            warn!("edge {ip}: global control-connection limit exceeded");
+                            continue;
+                        };
+                        edge::EdgePermit::Control(p)
+                    }
                 };
                 // TCP keepalive so silently dead control/data connections
                 // are noticed (issue #8). Best effort.
@@ -1339,8 +1383,19 @@ async fn accept_loop(
                         // Passthrough never dispatches to the control route
                         // (the control key carries a hostname), so the data
                         // permit is held for the whole connection here.
-                        let _data_permit = data_permit;
-                        edge::handle_passthrough(stream, shared, peer_addr, port).await;
+                        // Config validation rejects control_only on
+                        // passthrough listeners; defend anyway.
+                        match permit {
+                            edge::EdgePermit::Data(p) => {
+                                let _data_permit = p;
+                                edge::handle_passthrough(stream, shared, peer_addr, port).await;
+                            }
+                            edge::EdgePermit::Control(_) => {
+                                warn!(
+                                    "edge {ip}: control_only admission on passthrough port {port} — closing (misconfiguration)"
+                                );
+                            }
+                        }
                         return;
                     }
                     // Per-connection acceptor: clone the shared config and
@@ -1370,9 +1425,11 @@ async fn accept_loop(
                     };
                     // #83: single TLS-terminating mode — SNI routing, no
                     // visitor HTTP parsing on data routes.
-                    // #130: the data permit moves into handle_sni, which
-                    // releases it when the SNI dispatch is the control route.
-                    edge::handle_sni(tls, shared, peer_addr, port, data_permit).await;
+                    // #147/#149: the permit moves into handle_sni, which
+                    // passes it to handle_control on the control dispatch
+                    // (released there only post-auth) or holds it for the
+                    // whole stream lifetime on visitor routes.
+                    edge::handle_sni(tls, shared, peer_addr, port, permit).await;
                 });
             }
             Err(e) => {
