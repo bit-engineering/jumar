@@ -77,7 +77,12 @@ pub async fn handle_request(
         hostname: open.hostname.clone(),
     }
     .normalized();
-    let label = format_edge(&key);
+    // #134: the label derives from the server-controlled StreamOpenV4
+    // (port + hostname) and is only used for logging — sanitize and cap
+    // it here so every log site below is safe (a malicious server must
+    // not be able to flood or forge the client log via oversized or
+    // bidi-laden hostnames).
+    let label = jumar_common::logging::sanitize_log_field(&format_edge(&key), 128);
     let Some(route) = routes.iter().find(|r| r.edge.normalized() == key).cloned() else {
         warn!("request for {label:?}: no local route, dropping stream");
         return;

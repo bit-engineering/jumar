@@ -313,6 +313,10 @@ pub async fn run_connection(
     // #143: u64 + saturating — a malicious server cannot overflow the
     // counter into a debug panic or a release wrap that restarts logging.
     let mut stream_rejections: u64 = 0;
+    // #134: per-connection cap on logged server-controlled Result details,
+    // mirroring the server's #115 counter — a malicious server must not be
+    // able to flood the client log with nonterminal Result frames.
+    let mut result_logs: u64 = 0;
 
     let reason: String = 'drive: loop {
         while let Some(ev) = pending.pop_front() {
@@ -326,6 +330,7 @@ pub async fn run_connection(
                 &host,
                 port,
                 &mut unknown_types,
+                &mut result_logs,
             )
             .await
             {
@@ -499,6 +504,7 @@ async fn process(
     host: &str,
     port: u16,
     unknown_types: &mut u64,
+    result_logs: &mut u64,
 ) -> bool {
     let actions = machine.handle(event);
     for action in actions {
@@ -573,11 +579,21 @@ async fn process(
                 detail,
                 in_reply_to,
             } => {
-                // #115: server-controlled detail — sanitize before logging.
-                warn!(
-                    "connection to {host}:{port}: Result from server (code {code}, in_reply_to {in_reply_to}): {}",
-                    sanitize_log_field(&detail, 256)
-                );
+                // #134: server-controlled detail — sanitized and
+                // rate-limited per connection (mirrors the server's #115),
+                // so a malicious server cannot flood the log with
+                // nonterminal Result frames.
+                *result_logs = result_logs.saturating_add(1);
+                if *result_logs <= 8 {
+                    warn!(
+                        "connection to {host}:{port}: Result from server (code {code}, in_reply_to {in_reply_to}): {}",
+                        sanitize_log_field(&detail, 256)
+                    );
+                } else if *result_logs == 9 {
+                    warn!(
+                        "connection to {host}:{port}: further Result details from this server are not logged (#134)"
+                    );
+                }
             }
             machine::Action::PongMatched { .. } => {
                 // Liveness proof — nothing to do client-side.
