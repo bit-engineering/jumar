@@ -38,10 +38,20 @@ const CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// the completed file (new content) is retried. Failed content is
 /// remembered in `last_failed` so a genuinely invalid config is logged
 /// once, not every poll.
+///
+/// #173: `read_error_latched` tracks READ failures distinctly from
+/// "no previously failed byte string" — after every success
+/// `last_failed` is None, and a read failure also yields None, so
+/// comparing the two would silently classify an unreadable/deleted
+/// config as "unchanged" forever. The first read error is reported once
+/// (latched so a persistent failure is not logged every poll) without
+/// advancing `last_ok`, so a readable file with new content is still
+/// applied when it reappears.
 #[derive(Default)]
 struct WatchState {
     last_ok: Option<Vec<u8>>,
     last_failed: Option<Vec<u8>>,
+    read_error_latched: bool,
 }
 
 #[derive(Debug)]
@@ -53,6 +63,18 @@ enum WatchOutcome {
 
 fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
     let content = std::fs::read(path).ok();
+    if content.is_none() {
+        // #173: a read failure is NOT "unchanged" — report the first one
+        // (latched; a persistent failure is not logged every poll) and
+        // keep last_ok untouched so a reappearing file is still compared
+        // against the last good content.
+        if state.read_error_latched {
+            return WatchOutcome::Unchanged;
+        }
+        state.read_error_latched = true;
+        return WatchOutcome::Invalid(format!("cannot read config {}", path.display()));
+    }
+    state.read_error_latched = false;
     if content == state.last_ok || content == state.last_failed {
         return WatchOutcome::Unchanged;
     }
@@ -201,6 +223,7 @@ pub fn spawn_config_watcher(
         let mut state = WatchState {
             last_ok: Some(initial_config_bytes),
             last_failed: None,
+            read_error_latched: false,
         };
         let mut current = initial;
         let mut ca_baseline: Option<Vec<u8>> = initial_ca_bytes;
@@ -277,6 +300,7 @@ backend = "127.0.0.1:3000"
         let mut state = WatchState {
             last_ok: Some(main_bytes),
             last_failed: None,
+            read_error_latched: false,
         };
         match poll_config(&path, &mut state) {
             WatchOutcome::Reload(cfg) => assert_eq!(cfg.client_id, "stack-b"),
@@ -291,6 +315,7 @@ backend = "127.0.0.1:3000"
         let mut state = WatchState {
             last_ok: std::fs::read(&path).ok(),
             last_failed: None,
+            read_error_latched: false,
         };
         assert!(matches!(
             poll_config(&path, &mut state),
@@ -321,6 +346,7 @@ backend = "127.0.0.1:3000"
         let mut state = WatchState {
             last_ok: std::fs::read(&path).ok(),
             last_failed: None,
+            read_error_latched: false,
         };
         std::fs::write(&path, VALID).unwrap();
         assert!(matches!(
@@ -336,6 +362,7 @@ backend = "127.0.0.1:3000"
         let mut state = WatchState {
             last_ok: std::fs::read(&path).ok(),
             last_failed: None,
+            read_error_latched: false,
         };
         // A broken edit: logged once, previous config keeps running.
         std::fs::write(&path, "this is not toml [[[").unwrap();
@@ -367,6 +394,7 @@ backend = "127.0.0.1:3000"
         let mut state = WatchState {
             last_ok: std::fs::read(&path).ok(),
             last_failed: None,
+            read_error_latched: false,
         };
         std::fs::write(&path, "broken [[[").unwrap();
         assert!(matches!(
@@ -391,6 +419,7 @@ backend = "127.0.0.1:3000"
         let mut state = WatchState {
             last_ok: None,
             last_failed: None,
+            read_error_latched: false,
         };
         assert!(matches!(
             poll_config(&path, &mut state),
@@ -524,5 +553,55 @@ backend = "127.0.0.1:3000"
         let mut empty: Option<Vec<u8>> = None;
         assert!(!check_ca_content(&no_ca, &mut empty));
         let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn unreadable_config_is_reported_once_not_silently_unchanged() {
+        // #173: after a successful load, an unreadable/deleted config
+        // must surface as Invalid (warned) — previously content None ==
+        // last_failed None classified it as Unchanged forever, so an
+        // operator revoking the config saw no reaction at all.
+        let path = temp_file("unreadable", VALID);
+        let mut state = WatchState {
+            last_ok: std::fs::read(&path).ok(),
+            last_failed: None,
+            read_error_latched: false,
+        };
+        assert!(matches!(
+            poll_config(&path, &mut state),
+            WatchOutcome::Unchanged
+        ));
+        // The file becomes unreadable (deleted): the first poll reports
+        // the read failure...
+        std::fs::remove_file(&path).unwrap();
+        match poll_config(&path, &mut state) {
+            WatchOutcome::Invalid(e) => assert!(e.contains("cannot read config")),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+        // ...and a persistent failure is not re-logged every poll.
+        assert!(matches!(
+            poll_config(&path, &mut state),
+            WatchOutcome::Unchanged
+        ));
+        // The file reappears with the SAME content: no reload, and the
+        // latch resets so a future failure is reported again.
+        std::fs::write(&path, VALID).unwrap();
+        assert!(matches!(
+            poll_config(&path, &mut state),
+            WatchOutcome::Unchanged
+        ));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            poll_config(&path, &mut state),
+            WatchOutcome::Invalid(_)
+        ));
+        // Reappearing with NEW content still reloads (last_ok untouched
+        // by the read failure).
+        std::fs::write(&path, VALID.replace("stack-a", "stack-b")).unwrap();
+        match poll_config(&path, &mut state) {
+            WatchOutcome::Reload(cfg) => assert_eq!(cfg.client_id, "stack-b"),
+            other => panic!("expected Reload, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }
