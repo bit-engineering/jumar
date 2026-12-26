@@ -583,18 +583,27 @@ impl ControlDriver {
             );
             return;
         }
+        // #133: cap + sanitize the echoed rejected list — the keys and
+        // details are peer-controlled and were logged unbounded (up to
+        // ~1 MiB per snapshot line, no rate limit). Mirrors the client's
+        // 512-byte cap; the count stays in the message.
+        let rejected_log = sanitize_log_field(
+            &rejected
+                .iter()
+                .map(|r| format!("{}:{}", format_edge(&r.key), r.detail))
+                .collect::<Vec<_>>()
+                .join(", "),
+            512,
+        );
         info!(
-            "control {}: principal {} label {:?}: applied snapshot seq {seq} (gen {}): {} accepted, {} rejected{:?}",
+            "control {}: principal {} label {:?}: applied snapshot seq {seq} (gen {}): {} accepted, {} rejected: {}",
             self.peer,
             owner.principal,
             owner.label,
             self.generation,
             accepted.len(),
             rejected.len(),
-            rejected
-                .iter()
-                .map(|r| format!("{}:{}", format_edge(&r.key), r.detail))
-                .collect::<Vec<_>>()
+            rejected_log
         );
         self.pending.push_back(machine::Event::SnapshotDecision {
             seq,
