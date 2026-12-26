@@ -93,11 +93,21 @@ async fn main() {
         jumar_common::startup::Action::ExitFailure => std::process::exit(1),
         jumar_common::startup::Action::Config(p) => p,
     };
-    let mut config: ClientConfig = jumar_common::startup::load_config(&path).unwrap_or_else(|e| {
+    // #152: read the config ONCE and parse the very bytes read — the same
+    // bytes seed the reload watcher's baseline, so a write racing the
+    // watcher startup is detected as a change instead of being latched
+    // as "already applied" (the #140 pattern, applied at initialization).
+    let raw_config = std::fs::read_to_string(&path).unwrap_or_else(|e| {
         // #76: pre-init — no logging subscriber yet, error! would be dropped.
-        eprintln!("{e}");
+        eprintln!("cannot read config {path}: {e}");
         std::process::exit(1);
     });
+    let mut config: ClientConfig = jumar_common::startup::load_config_str(&raw_config, &path)
+        .unwrap_or_else(|e| {
+            // #76: pre-init — no logging subscriber yet, error! would be dropped.
+            eprintln!("{e}");
+            std::process::exit(1);
+        });
     if let Err(e) = jumar_common::config::validate_client_config(&config) {
         // #76: pre-init, see above.
         eprintln!("invalid config {path}: {e}");
@@ -161,9 +171,20 @@ async fn main() {
     // only the latest value; without the ack a true notice could be
     // overwritten by a later false one before main polls).
     let (ack_tx, ack_rx) = tokio::sync::mpsc::channel::<()>(1);
+    // #152: the CA bytes this startup loaded seed the watcher's CA
+    // baseline — a change racing the watcher startup is detected as an
+    // identity change instead of being latched as already-applied.
+    // (Connections re-read the CA file per dial; a difference from these
+    // bytes surfaces as a watcher notice and a teardown+redial.)
+    let initial_ca = config
+        .ca_cert
+        .as_deref()
+        .and_then(|p| std::fs::read(p).ok());
     reload::spawn_config_watcher(
         std::path::PathBuf::from(&path),
         config.clone(),
+        raw_config.into_bytes(),
+        initial_ca,
         reload_tx,
         ack_rx,
     );

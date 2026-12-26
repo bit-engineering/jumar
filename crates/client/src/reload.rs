@@ -133,22 +133,27 @@ fn handle_reload(
 /// latest value, so without stickiness a `true` notice could be
 /// overwritten by a later `false` notice before main polls — losing a
 /// revocation. Main acks whenever it consumes a notice carrying `true`.
+///
+/// #152: `initial_config_bytes` / `initial_ca_bytes` are the exact bytes
+/// main loaded at startup (it parses the very bytes it read, #140
+/// pattern). They seed `last_ok` / `ca_baseline` so a write racing the
+/// watcher startup is detected as a change instead of being latched as
+/// already-applied.
 pub fn spawn_config_watcher(
     path: PathBuf,
     initial: ClientConfig,
+    initial_config_bytes: Vec<u8>,
+    initial_ca_bytes: Option<Vec<u8>>,
     tx: tokio::sync::watch::Sender<ReloadNotice>,
     mut ack_rx: tokio::sync::mpsc::Receiver<()>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut state = WatchState {
-            last_ok: std::fs::read(&path).ok(),
+            last_ok: Some(initial_config_bytes),
             last_failed: None,
         };
         let mut current = initial;
-        let mut ca_baseline: Option<Vec<u8>> = current
-            .ca_cert
-            .as_deref()
-            .and_then(|p| std::fs::read(p).ok());
+        let mut ca_baseline: Option<Vec<u8>> = initial_ca_bytes;
         let mut ca_change_pending = false;
         loop {
             // #132: main consumed a CA-change notice — clear the sticky
@@ -205,6 +210,27 @@ backend = "127.0.0.1:3000"
         let path = std::env::temp_dir().join(format!("jumar-reload-{name}-{}", std::process::id()));
         std::fs::write(&path, content).unwrap();
         path
+    }
+
+    #[test]
+    fn watcher_seeded_with_main_bytes_detects_racing_write() {
+        // #152: main loaded A; the file was replaced with B before the
+        // watcher started. Seeded with main's bytes (A), the first poll
+        // must report a Reload — previously the watcher re-read the file
+        // itself, latched B as last_ok, and B was never applied.
+        let path = temp_file("race", VALID);
+        let main_bytes = std::fs::read(&path).unwrap();
+        // The racing write, before the watcher's first poll:
+        std::fs::write(&path, VALID.replace("stack-a", "stack-b")).unwrap();
+        let mut state = WatchState {
+            last_ok: Some(main_bytes),
+            last_failed: None,
+        };
+        match poll_config(&path, &mut state) {
+            WatchOutcome::Reload(cfg) => assert_eq!(cfg.client_id, "stack-b"),
+            other => panic!("expected Reload, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
