@@ -798,6 +798,11 @@ fn spawn_control_reader(
     max_frame_payload: u32,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        // #148/#153: one token bucket over ALL incoming control-channel
+        // frames (flat cost 1, burst 64, refill 10/s) — a flooding peer
+        // is closed as a protocol error instead of starving the driver's
+        // tick/out_rx branches or driving unthrottled snapshot work.
+        let mut rate = frame::FrameRateLimit::new();
         loop {
             let mut hdr = [0u8; frame::HEADER_LEN];
             if rd.read_exact(&mut hdr).await.is_err() {
@@ -811,6 +816,14 @@ fn spawn_control_reader(
                     return;
                 }
             };
+            if !rate.charge() {
+                let _ = tx
+                    .send(DriverMsg::ProtocolError(
+                        "control frame rate limit exceeded (#148/#153)".to_string(),
+                    ))
+                    .await;
+                return;
+            }
             let mut payload = vec![0u8; h.payload_len as usize];
             if rd.read_exact(&mut payload).await.is_err() {
                 let _ = tx.send(DriverMsg::ControlStreamEof).await;

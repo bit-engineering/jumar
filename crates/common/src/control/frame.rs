@@ -57,6 +57,62 @@ impl std::fmt::Display for FrameError {
     }
 }
 
+/// Per-connection inbound control-frame rate limit (#148/#153): ONE token
+/// bucket over ALL incoming control-channel frames, flat cost 1 per frame
+/// — no per-type weighting (KISS). Burst 64, sustained refill 10 tokens/s;
+/// an empty bucket means the peer is flooding and the connection is closed
+/// as a protocol error. Both sides enforce it in their control-reader
+/// loop, so a frame flood can neither starve the driver's tick/out_rx
+/// branches (#148) nor drive unthrottled snapshot work (#153).
+///
+/// Legitimate traffic stays far below the bucket: one Pong per ping
+/// interval, occasional Result frames, and rare RouteSnapshots (initial
+/// Hello + config reloads).
+#[derive(Debug)]
+pub struct FrameRateLimit {
+    tokens: f64,
+    last: std::time::Instant,
+}
+
+impl FrameRateLimit {
+    /// Frames that may arrive instantly before the bucket runs dry.
+    pub const BURST: u32 = 64;
+    /// Sustained refill rate, tokens per second.
+    pub const REFILL_PER_SEC: f64 = 10.0;
+
+    pub fn new() -> Self {
+        Self {
+            tokens: Self::BURST as f64,
+            last: std::time::Instant::now(),
+        }
+    }
+
+    /// Charge one incoming control frame. Returns false when the bucket
+    /// is empty — the caller must close the connection as a protocol
+    /// error (#148/#153).
+    pub fn charge(&mut self) -> bool {
+        self.charge_at(std::time::Instant::now())
+    }
+
+    fn charge_at(&mut self, now: std::time::Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * Self::REFILL_PER_SEC).min(Self::BURST as f64);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Default for FrameRateLimit {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub fn encode_header(msg_type: u8, seq: u32, payload_len: u32, out: &mut Vec<u8>) {
     out.push(WIRE_VERSION);
     out.push(msg_type);
@@ -349,6 +405,52 @@ pub fn has_unknown_content<M: Message + Default>(raw: &[u8]) -> Result<bool, pro
 mod tests {
     use super::*;
     use crate::control::proto::{Hello, Identity};
+
+    #[test]
+    fn rate_limit_allows_burst_then_blocks() {
+        // #148/#153: burst 64 frames instantly, the 65th is refused.
+        let mut l = FrameRateLimit::new();
+        for _ in 0..FrameRateLimit::BURST {
+            assert!(l.charge(), "burst frame must be allowed");
+        }
+        assert!(!l.charge(), "frame beyond the burst must be refused");
+    }
+
+    #[test]
+    fn rate_limit_refills_sustained_rate() {
+        // #148/#153: 10 tokens/s — after exhausting the burst, 100 ms
+        // buys exactly one more frame, not two.
+        let mut l = FrameRateLimit::new();
+        for _ in 0..FrameRateLimit::BURST {
+            assert!(l.charge());
+        }
+        assert!(!l.charge());
+        // Pretend 100 ms passed since the last charge (in-module field
+        // access; real elapsed time in between is negligible).
+        l.last = std::time::Instant::now() - std::time::Duration::from_millis(100);
+        assert!(l.charge(), "100 ms refills one token at 10/s");
+        assert!(!l.charge(), "the refilled token is spent");
+        // A full second refills ten tokens.
+        l.last = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        for _ in 0..10 {
+            assert!(l.charge(), "1 s refills ten tokens at 10/s");
+        }
+        assert!(!l.charge(), "eleven frames in one second is a flood");
+    }
+
+    #[test]
+    fn rate_limit_never_exceeds_burst() {
+        // #148/#153: idle time accumulates at most up to the burst cap.
+        let mut l = FrameRateLimit::new();
+        for _ in 0..FrameRateLimit::BURST {
+            assert!(l.charge());
+        }
+        l.last = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+        for _ in 0..FrameRateLimit::BURST {
+            assert!(l.charge(), "an hour idle refills at most the burst");
+        }
+        assert!(!l.charge(), "the bucket caps at the burst, not above");
+    }
 
     #[test]
     fn header_roundtrip() {

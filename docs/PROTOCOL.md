@@ -120,6 +120,18 @@ entirely with v4.
 - `length`: always present so unknown types can be skipped. Max payload
   **1 MiB** (protocol constant); oversize → protocol-error close.
 
+**Inbound frame rate limit (#148/#153).** Each side enforces ONE token
+bucket over **all** incoming control-channel frames, flat cost 1 per
+frame (no per-type weighting): burst **64** frames, sustained refill
+**10 frames/s**. An empty bucket → protocol-error close. Legitimate
+traffic stays far below the bucket (one Pong per ping interval,
+occasional Result frames, rare RouteSnapshots on connect/reload); the
+limit exists so a flooding peer can neither starve the receiver's
+liveness/deadline ticks and stream-open processing (#148) nor drive
+unthrottled snapshot validate/apply work and logging (#153). The limit
+is enforced in each side's control-stream reader, before the frame
+reaches the state machine.
+
 **Message types (#91 §3):**
 
 | ID | Message | Direction | Receiver behavior |
