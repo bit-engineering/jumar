@@ -83,11 +83,27 @@ pub fn init(log: &LogConfig) {
 /// Rust's Debug escaping (`{:?}`) does not escape these either, so log
 /// sites must not rely on `{:?}` for peer-controlled strings.
 pub fn is_log_unsafe_char(c: char) -> bool {
+    // #141/#158: the COMPLETE Unicode Cf (format control) set as of
+    // Unicode 16.0, plus the Mongolian free variation selectors
+    // (U+180B..U+180D, category Mn) the #141 list already covered. The
+    // original hand-maintained partial list let U+0600, U+180E, the tag
+    // characters and others through raw into logs and labels (#158).
+    // Cf characters are invisible or reordering — they must never reach
+    // logs unescaped or labels unvalidated. This includes ZWJ (U+200D)
+    // and variation selectors (U+FE00..U+FE0F): labels built from emoji
+    // ZWJ sequences are rejected — labels are operator-chosen
+    // identifiers, and the strict rule keeps log integrity simple (see
+    // CHANGELOG 0.4.0).
     matches!(
         c,
         '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
             | '\u{061C}'
-            | '\u{180B}'..='\u{180D}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180B}'..='\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
@@ -95,6 +111,13 @@ pub fn is_log_unsafe_char(c: char) -> bool {
             | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
             | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
     )
 }
 
@@ -177,5 +200,42 @@ mod tests {
             sanitize_log_field("Grüße aus München", 256),
             "Grüße aus München"
         );
+    }
+
+    #[test]
+    fn sanitize_escapes_the_complete_cf_set() {
+        // #158: the previously omitted Cf characters must be escaped
+        // too — U+0600, U+180E, tag characters, Egyptian hieroglyph
+        // format controls, shorthand controls, musical controls, …
+        for c in [
+            '\u{0600}',
+            '\u{0605}',
+            '\u{06DD}',
+            '\u{070F}',
+            '\u{0890}',
+            '\u{08E2}',
+            '\u{180E}',
+            '\u{110BD}',
+            '\u{110CD}',
+            '\u{13430}',
+            '\u{1343F}',
+            '\u{1BCA0}',
+            '\u{1D173}',
+            '\u{1D17A}',
+            '\u{E0001}',
+            '\u{E0020}',
+            '\u{E007F}',
+        ] {
+            let input = format!("a{c}b");
+            let out = sanitize_log_field(&input, 256);
+            assert!(
+                out.starts_with("a\\u{"),
+                "U+{:04X} must be escaped, got {out:?}",
+                c as u32
+            );
+            assert!(out.ends_with('b'), "got {out:?}");
+        }
+        // …and ordinary letters/emoji without format controls pass.
+        assert_eq!(sanitize_log_field("plain 🔒 ok", 256), "plain 🔒 ok");
     }
 }

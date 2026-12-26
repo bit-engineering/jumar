@@ -34,9 +34,12 @@ Pre-v4 clients and servers are not compatible with 0.4.0.
   no longer answer the per-client stream limit with HTTP 503 bytes
   (raw-TCP protocols must never see HTTP); the connection is simply
   closed. The HTTP 503 remains on sni/HTTP paths.
-- **Client label validation (#158).** Labels are validated against
-  Unicode format-control characters; see #158 for the exact accepted
-  set if your labels use emoji or internationalized characters.
+- **Client label validation (#158).** The Unicode format-control (Cf)
+  denylist is now complete (Unicode 16.0): labels containing any Cf
+  character are rejected — including ZWJ (U+200D) and variation
+  selectors, so emoji labels built from ZWJ sequences no longer
+  validate. Labels are operator-chosen identifiers; use plain
+  identifier characters (international letters like `Grüße` are fine).
 
 ### Security
 

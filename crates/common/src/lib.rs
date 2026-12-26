@@ -887,6 +887,19 @@ mod tests {
         assert!(!is_valid_client_label(
             &"a".repeat(MAX_CLIENT_LABEL_LEN + 1)
         ));
+        // #141/#158: format-control characters are rejected — including
+        // the previously omitted ones (U+0600, U+180E, tag characters)
+        // and ZWJ/variation selectors (emoji ZWJ labels are rejected;
+        // labels are operator-chosen identifiers, see CHANGELOG 0.4.0).
+        assert!(!is_valid_client_label("bad\u{0600}label"));
+        assert!(!is_valid_client_label("bad\u{180E}label"));
+        assert!(!is_valid_client_label("bad\u{E0001}label"));
+        assert!(!is_valid_client_label("bad\u{E0020}label"));
+        assert!(!is_valid_client_label("family\u{200D}emoji"));
+        assert!(!is_valid_client_label("emoji\u{FE0F}selector"));
+        // Ordinary international text remains valid.
+        assert!(is_valid_client_label("Grüße-München"));
+        assert!(is_valid_client_label("client-🔒"));
     }
 
     #[test]
