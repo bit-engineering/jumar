@@ -37,13 +37,15 @@ pub enum ConnCommand {
     /// down first; the main loop redials (#91 amendment: a live old
     /// connection would win arbitration or leak its routes).
     Shutdown,
-    /// #121: non-route timing config changed on reload → apply to the
-    /// live task without dropping visitor streams (new streams get the
-    /// new backend connect timeout immediately; the machine's liveness
-    /// timeout updates in place).
+    /// #121/#151: non-route timing config changed on reload → apply to the
+    /// live task without dropping visitor streams (new streams get the new
+    /// backend connect timeout and stream idle timeout immediately; the
+    /// machine's liveness timeout updates in place). Existing streams keep
+    /// their spawn-time idle timeout.
     UpdateTiming {
         backend_connect_timeout_secs: u64,
         liveness_timeout_secs: u64,
+        stream_idle_timeout_secs: u64,
     },
 }
 
@@ -367,19 +369,23 @@ pub async fn run_connection(
                     Some(ConnCommand::UpdateTiming {
                         backend_connect_timeout_secs,
                         liveness_timeout_secs,
+                        stream_idle_timeout_secs,
                     }) => {
-                        // #121: apply non-route timing changes to the live
+                        // #121/#151: apply non-route timing changes to the live
                         // task — new inbound streams get the new backend
-                        // connect timeout and open-frame deadline
-                        // immediately; the machine's liveness timeout
-                        // updates in place (outstanding pings keep their
-                        // send timestamps). No visitor stream is dropped.
+                        // connect timeout, open-frame deadline and stream
+                        // idle timeout immediately (read per spawn from this
+                        // config); the machine's liveness timeout updates in
+                        // place (outstanding pings keep their send
+                        // timestamps). No visitor stream is dropped; existing
+                        // streams keep their spawn-time idle timeout.
                         config.backend_connect_timeout_secs = backend_connect_timeout_secs;
                         config.liveness_timeout_secs = liveness_timeout_secs;
+                        config.stream_idle_timeout_secs = stream_idle_timeout_secs;
                         cfg.liveness_timeout = config.liveness_timeout();
                         machine.set_liveness_timeout(cfg.liveness_timeout);
                         info!(
-                            "timing config applied on the live connection (#121): backend_connect_timeout_secs={backend_connect_timeout_secs}, liveness_timeout_secs={liveness_timeout_secs}"
+                            "timing config applied on the live connection (#121/#151): backend_connect_timeout_secs={backend_connect_timeout_secs}, liveness_timeout_secs={liveness_timeout_secs}, stream_idle_timeout_secs={stream_idle_timeout_secs}"
                         );
                     }
                     None => break 'drive "command channel closed".to_string(),

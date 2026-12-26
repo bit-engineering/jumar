@@ -41,6 +41,41 @@ fn is_identity_change(notice: &reload::ReloadNotice, config: &ClientConfig) -> b
         || notice.ca_content_changed
 }
 
+/// #121/#151: how a reloaded config affects the live connection.
+/// Classified BEFORE the config assignment in the main loop.
+/// - identity change (server/token/label/CA) or a max_inbound_streams
+///   change → reconnect (Shutdown + redial): the inbound limit backs a
+///   semaphore created once per connection, and a live resize is not
+///   cleanly supported
+/// - timing knobs (backend connect timeout, liveness timeout, stream
+///   idle timeout) → UpdateTiming on the live task: new streams get the
+///   new values immediately (the idle timeout is read per spawn from the
+///   live config); existing streams keep their spawn-time idle timeout;
+///   no visitor stream is dropped
+/// - otherwise → routes-only snapshot push on the live control stream
+struct ReloadImpact {
+    identity_changed: bool,
+    inbound_limit_changed: bool,
+    timing_changed: bool,
+}
+
+impl ReloadImpact {
+    fn reconnect(&self) -> bool {
+        self.identity_changed || self.inbound_limit_changed
+    }
+}
+
+fn reload_impact(notice: &reload::ReloadNotice, config: &ClientConfig) -> ReloadImpact {
+    let new = &notice.config;
+    ReloadImpact {
+        identity_changed: is_identity_change(notice, config),
+        inbound_limit_changed: new.max_inbound_streams != config.max_inbound_streams,
+        timing_changed: new.backend_connect_timeout_secs != config.backend_connect_timeout_secs
+            || new.liveness_timeout_secs != config.liveness_timeout_secs
+            || new.stream_idle_timeout_secs != config.stream_idle_timeout_secs,
+    }
+}
+
 #[tokio::main]
 async fn main() {
     // Process-level rustls provider (ring) — also used by ureq for the
@@ -226,34 +261,36 @@ async fn main() {
                     if notice.ca_content_changed {
                         let _ = ack_tx.try_send(());
                     }
-                    let identity_changed = is_identity_change(&notice, &config);
-                    // #121: non-route timing knobs go through the command
-                    // channel so the live task applies them without
-                    // dropping visitor streams (compared before the
-                    // config assignment below).
-                    let timing_changed = notice.config.backend_connect_timeout_secs
-                        != config.backend_connect_timeout_secs
-                        || notice.config.liveness_timeout_secs != config.liveness_timeout_secs;
+                    // #121/#151: classify the reload before the config
+                    // assignment below.
+                    let impact = reload_impact(&notice, &config);
                     config = notice.config;
                     routes = Arc::new(config.routes.clone());
-                    if identity_changed {
+                    if impact.reconnect() {
                         // Tear down first, then redial (#91 amendment): a
                         // live old connection would win arbitration against
                         // the new one, and a new label is a new owner key
                         // whose old routes would leak (#88 class).
-                        info!("config reloaded with new identity — tearing down and redialing");
+                        if impact.identity_changed {
+                            info!("config reloaded with new identity — tearing down and redialing");
+                        } else {
+                            info!(
+                                "max_inbound_streams changed — tearing down and redialing (#151)"
+                            );
+                        }
                         if let Some(tx) = &cmd_tx {
                             let _ = tx.send(ConnCommand::Shutdown).await;
                         }
                         backoff = MIN_BACKOFF;
                     } else {
-                        if timing_changed {
+                        if impact.timing_changed {
                             if let Some(tx) = &cmd_tx {
                                 let _ = tx
                                     .send(ConnCommand::UpdateTiming {
                                         backend_connect_timeout_secs: config
                                             .backend_connect_timeout_secs,
                                         liveness_timeout_secs: config.liveness_timeout_secs,
+                                        stream_idle_timeout_secs: config.stream_idle_timeout_secs,
                                     })
                                     .await;
                             }
@@ -270,5 +307,88 @@ async fn main() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_config() -> ClientConfig {
+        ClientConfig {
+            server_addr: "jumar.example.com".to_string(),
+            client_id: "test-client".to_string(),
+            token: "0123456789abcdef0123456789abcdef".to_string(),
+            ca_cert: None,
+            backend_connect_timeout_secs: 5,
+            liveness_timeout_secs: 30,
+            stream_idle_timeout_secs: 300,
+            max_inbound_streams: 256,
+            log: Default::default(),
+            routes: vec![],
+        }
+    }
+
+    fn notice(config: ClientConfig) -> reload::ReloadNotice {
+        reload::ReloadNotice {
+            config,
+            ca_content_changed: false,
+        }
+    }
+
+    #[test]
+    fn reload_impact_routes_only_change() {
+        let cfg = base_config();
+        let mut new = base_config();
+        new.routes = vec![]; // same routes; nothing else changed
+        let impact = reload_impact(&notice(new), &cfg);
+        assert!(!impact.reconnect());
+        assert!(!impact.timing_changed);
+    }
+
+    #[test]
+    fn reload_impact_stream_idle_timeout_is_live_timing() {
+        // #151: the idle timeout goes through UpdateTiming — new streams
+        // get the new value, no reconnect.
+        let cfg = base_config();
+        let mut new = base_config();
+        new.stream_idle_timeout_secs = 60;
+        let impact = reload_impact(&notice(new), &cfg);
+        assert!(!impact.reconnect());
+        assert!(impact.timing_changed);
+    }
+
+    #[test]
+    fn reload_impact_backend_and_liveness_timeouts_are_live_timing() {
+        let cfg = base_config();
+        let mut new = base_config();
+        new.backend_connect_timeout_secs = 10;
+        new.liveness_timeout_secs = 60;
+        let impact = reload_impact(&notice(new), &cfg);
+        assert!(!impact.reconnect());
+        assert!(impact.timing_changed);
+    }
+
+    #[test]
+    fn reload_impact_max_inbound_streams_reconnects() {
+        // #151: the inbound limit backs a once-created semaphore — a
+        // change reconnects (without being an identity change).
+        let cfg = base_config();
+        let mut new = base_config();
+        new.max_inbound_streams = 128;
+        let impact = reload_impact(&notice(new), &cfg);
+        assert!(impact.reconnect());
+        assert!(!impact.identity_changed);
+        assert!(impact.inbound_limit_changed);
+    }
+
+    #[test]
+    fn reload_impact_identity_change_reconnects() {
+        let cfg = base_config();
+        let mut new = base_config();
+        new.token = "ffffffffffffffffffffffffffffffff".to_string();
+        let impact = reload_impact(&notice(new), &cfg);
+        assert!(impact.reconnect());
+        assert!(impact.identity_changed);
     }
 }
