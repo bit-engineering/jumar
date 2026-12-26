@@ -1183,3 +1183,58 @@ fn liveness_timeout_retunes_on_a_live_machine() {
     });
     assert!(actions.contains(&Action::PeerDead));
 }
+
+#[test]
+fn hello_deadline_closes_pre_hello_connection() {
+    // #129: a server connection whose control stream opened but never
+    // received a Hello must be closed at the deadline — even though it
+    // answers every ping (pre-Hello connections must not hold permits
+    // indefinitely).
+    let mut m = Machine::new_server(cfg(), t0());
+    let start = t0();
+    m.arm_hello_deadline(start);
+    // Before the deadline: ticks (with answered pings) keep it alive.
+    let mut now = start;
+    for _ in 0..5 {
+        now += Duration::from_secs(1);
+        let actions = m.handle(Event::Tick { now });
+        // Answer every ping so liveness never fires.
+        for a in actions {
+            if let Action::Send {
+                seq,
+                msg: Message::Ping(l),
+            } = a
+            {
+                let _ = m.handle(frame(now, seq, &Message::Pong(l)));
+            }
+        }
+        assert!(!m.is_closed(), "alive before the hello deadline");
+    }
+    // Past the deadline (default hello_timeout = 10 s): protocol-error close.
+    now = start + Duration::from_secs(11);
+    let actions = m.handle(Event::Tick { now });
+    assert!(m.is_closed());
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, Action::Close(CloseReason::ProtocolError(_)))));
+}
+
+#[test]
+fn hello_deadline_disarms_once_hello_arrives() {
+    // #129: once the Hello is received the deadline no longer applies —
+    // the connection moves to AwaitHelloDecision/AwaitSnapshot.
+    let mut m = Machine::new_server(cfg(), t0());
+    let start = t0();
+    m.arm_hello_deadline(start);
+    let actions = m.handle(frame(start, 1, &hello("stack-a")));
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, Action::HelloReceived { .. })));
+    // Well past the deadline: no close from the hello deadline.
+    let later = start + Duration::from_secs(3600);
+    let actions = m.handle(Event::Tick { now: later });
+    assert!(!m.is_closed());
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a, Action::Close(CloseReason::ProtocolError(_)))));
+}

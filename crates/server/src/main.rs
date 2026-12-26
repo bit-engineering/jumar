@@ -144,6 +144,18 @@ async fn handle_control(
     // Auth succeeded: reset the failure counter for this source IP.
     shared.auth_failures.reset(ip);
 
+    // #129: per-principal cap on live control connections — pre-Hello
+    // connections count too, so one token cannot park the global slots
+    // with connections that never send a Hello (the Hello deadline
+    // bounds each one's lifetime; this cap bounds their number).
+    let Some(_principal_guard) =
+        shared.try_acquire_principal_conn(&principal.id, shared.limits.max_owners_per_principal)
+    else {
+        warn!("control {peer}: per-principal connection cap reached -> 429");
+        send_simple(&mut tls, "429 Too Many Requests", "Retry-After: 60\r\n").await;
+        return;
+    };
+
     // #70: global backstop on live control connections, across all
     // principals. Fail fast rather than queue behind the cap. The permit
     // is held for the whole connection (binding lives across the driver
@@ -817,6 +829,10 @@ async fn drive_control_v4(
     let cfg = machine::Config {
         liveness_timeout: shared.limits.liveness_timeout(),
         max_snapshot_routes: shared.limits.max_routes_per_snapshot as u32,
+        // #129: a control stream that never receives a Hello is closed
+        // after this deadline (pre-Hello connections must not hold their
+        // permits indefinitely).
+        hello_timeout: shared.limits.header_timeout(),
         ..machine::Config::default()
     };
     let (out_tx, mut out_rx) = mpsc::channel::<OpenRequest>(64);
@@ -963,6 +979,11 @@ async fn drive_control_v4(
                         }
                         let (rd, wr) = tokio::io::split(stream.compat());
                         driver.control_w = Some(wr);
+                        // #129: the Hello deadline starts when the control
+                        // stream opens — until then the client may still
+                        // be setting up, and the accept-time deadline
+                        // covered that phase.
+                        driver.machine.arm_hello_deadline(Instant::now());
                         reader = Some(spawn_control_reader(rd, driver_tx.clone(), cfg.max_frame_payload));
                         info!("control {peer}: control stream open (conn {conn_id})");
                     }
@@ -1199,6 +1220,7 @@ async fn main() {
         next_conn_id: AtomicU64::new(1),
         control_semaphore: Arc::new(Semaphore::new(limits.max_control_connections)),
         data_semaphore: Arc::new(Semaphore::new(limits.max_data_connections)),
+        principal_conns: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
         conn_limiter: Arc::new(ConnLimiter::new(limits.max_connections_per_ip)),
         conn_rate: RateLimiter::new(limits.conn_rate_per_sec as f64),
         control_rate: RateLimiter::new(limits.control_rate_per_min as f64 / 60.0),

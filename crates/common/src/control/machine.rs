@@ -47,6 +47,12 @@ pub struct Config {
     pub seq_close_threshold: u32,
     /// Client cap on the arbitration wait: min(hint, max_wait_secs).
     pub max_wait_secs: u32,
+    /// #129: server — no Hello within this timeout after the control
+    /// stream opens (armed by the adapter via arm_hello_deadline) →
+    /// protocol-error close. Pre-Hello connections answer pings and
+    /// would otherwise hold their permits indefinitely. Injected by the
+    /// server adapter (limits.header_timeout).
+    pub hello_timeout: Duration,
     /// Capability bits this side honors (Hello/HelloAck intersection).
     /// No bits are defined yet (SERVER_EVENTS is #98).
     pub local_capabilities: u64,
@@ -60,6 +66,7 @@ impl Default for Config {
             max_snapshot_routes: 64,
             seq_close_threshold: u32::MAX - 7, // 2^32 − 8
             max_wait_secs: 30,
+            hello_timeout: Duration::from_secs(10),
             local_capabilities: 0,
         }
     }
@@ -246,6 +253,8 @@ pub struct Machine {
     deferred_hello_seq: u32,
     /// Server: the client's capabilities from Hello (for the intersection).
     peer_capabilities: u64,
+    /// #129: Hello deadline (server, armed when the control stream opens).
+    hello_deadline: Option<Instant>,
 }
 
 impl Machine {
@@ -298,6 +307,7 @@ impl Machine {
             awaiting_decision: VecDeque::new(),
             deferred_hello_seq: 0,
             peer_capabilities: 0,
+            hello_deadline: None,
         }
     }
 
@@ -315,6 +325,15 @@ impl Machine {
     /// checks and the ping schedule (recomputed after each ping).
     pub fn set_liveness_timeout(&mut self, timeout: Duration) {
         self.cfg.liveness_timeout = timeout;
+    }
+
+    /// #129: arm the Hello deadline (server role, AwaitHello state) —
+    /// called by the adapter when the control stream opens. A connection
+    /// that never sends a Hello must not hold its permits indefinitely.
+    pub fn arm_hello_deadline(&mut self, now: Instant) {
+        if self.role == Role::Server && self.state == State::AwaitHello {
+            self.hello_deadline = Some(now + self.cfg.hello_timeout);
+        }
     }
 
     pub fn handle(&mut self, event: Event) -> Vec<Action> {
@@ -747,6 +766,20 @@ impl Machine {
                 actions.push(Action::Close(CloseReason::PeerDead));
                 self.state = State::Closed;
                 return;
+            }
+        }
+        // #129: Hello deadline — a pre-Hello connection answers pings and
+        // would otherwise hold its permits (control semaphore, drivers
+        // entry, data permit) forever.
+        if self.role == Role::Server && self.state == State::AwaitHello {
+            if let Some(d) = self.hello_deadline {
+                if now >= d {
+                    self.protocol_error(
+                        actions,
+                        "no Hello within the hello deadline (#129)".into(),
+                    );
+                    return;
+                }
             }
         }
         // Client arbitration wait cap: min(hint, max_wait_secs).

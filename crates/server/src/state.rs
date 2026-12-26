@@ -155,6 +155,12 @@ pub struct Shared {
     /// accepted TCP connection, held for the connection task's lifetime —
     /// bounds task/socket accumulation across many source IPs.
     pub data_semaphore: Arc<Semaphore>,
+    /// #129: principal id → live control connections (pre-registration
+    /// connections count too), capped per principal so one token cannot
+    /// park the global control slots with pre-Hello connections. std
+    /// Mutex in an Arc: the critical section never awaits and the RAII
+    /// guard must decrement synchronously on drop.
+    pub principal_conns: std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
     /// Edge hardening limits and their per-IP trackers.
     pub limits: LimitsConfig,
     pub conn_limiter: Arc<ConnLimiter>,
@@ -167,5 +173,49 @@ impl Shared {
     pub fn next_conn_id(&self) -> ConnId {
         self.next_conn_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// #129: count one more live control connection for this principal
+    /// (pre-registration connections count too, so one token cannot park
+    /// the global slots with connections that never send a Hello).
+    /// Returns None when the per-principal cap is reached; the cap reuses
+    /// limits.max_owners_per_principal.
+    pub fn try_acquire_principal_conn(
+        self: &Arc<Self>,
+        principal: &str,
+        cap: usize,
+    ) -> Option<PrincipalConnGuard> {
+        let mut counts = self
+            .principal_conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let c = counts.entry(principal.to_string()).or_insert(0);
+        if *c >= cap {
+            return None;
+        }
+        *c += 1;
+        Some(PrincipalConnGuard {
+            principal: principal.to_string(),
+            counts: Arc::clone(&self.principal_conns),
+        })
+    }
+}
+
+/// #129: RAII guard for one live control connection of a principal.
+/// Decrements the count on drop (connection end, any reason).
+pub struct PrincipalConnGuard {
+    principal: String,
+    counts: std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
+}
+
+impl Drop for PrincipalConnGuard {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = counts.get_mut(&self.principal) {
+            *c -= 1;
+            if *c == 0 {
+                counts.remove(&self.principal);
+            }
+        }
     }
 }
