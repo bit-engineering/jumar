@@ -137,20 +137,32 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, String> {
         .unwrap_or(0);
     let tmp = exe.with_extension(format!("jumar-new-{}-{nanos}", std::process::id()));
     let write_result = (|| -> Result<(), String> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        // #170: create 0600 regardless of umask — under a permissive
+        // umask (e.g. 000) or a setgid shared-group install directory the
+        // temp file would otherwise be group/other-writable between
+        // creation and the chmod, letting a local reader hold a writable
+        // descriptor across the rename and rewrite the installed binary.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
             .open(&tmp)
             .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
         file.write_all(&bytes)
             .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        drop(file);
+        // #170: final permissions through the OPEN descriptor, before it
+        // is dropped — there is no window with umask-derived permissions.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            file.set_permissions(std::fs::Permissions::from_mode(0o755))
                 .map_err(|e| format!("cannot chmod {}: {e}", tmp.display()))?;
         }
+        drop(file);
         let meta = std::fs::symlink_metadata(&tmp)
             .map_err(|e| format!("cannot stat {}: {e}", tmp.display()))?;
         if !meta.file_type().is_file() {
