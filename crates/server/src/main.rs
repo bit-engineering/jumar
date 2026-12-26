@@ -800,9 +800,14 @@ impl ControlDriver {
                     code,
                     detail,
                 } => {
+                    // #175: log the ACTUAL rejection reason — #163 reuses
+                    // this action for probe-cooldown rejections, and the
+                    // old fixed "third connection mid-arbitration"
+                    // message hid the real cause from the server log.
                     warn!(
-                        "control {}: third connection mid-arbitration — conn {contender} rejected",
-                        self.peer
+                        "control {}: conn {contender} Hello rejected ({code:?}): {}",
+                        self.peer,
+                        sanitize_log_field(&detail, 256)
                     );
                     self.feed_conn(
                         contender,

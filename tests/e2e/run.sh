@@ -362,6 +362,14 @@ done
 # must ABORT it — the incumbent keeps everything. Without the fix the
 # death is never reported and the arbitration runs to its deadline.
 echo "== arbitration abort phase (#103) =="
+# #175/#163: the arbitrator's per-owner-key probe cooldown (one probe per
+# liveness_timeout, 15 s default here) rejects duplicate Hellos inside the
+# window with "probe cooldown — retry later". The #102 phase's winning
+# Hello probed this owner key seconds ago, so the abort-phase contender
+# must wait out the cooldown — otherwise its Hello is rejected, no
+# arbitration ever starts, and there is nothing to abort. 20 s = 15 s
+# cooldown + margin (the last probe predates the #102 recovery check).
+sleep 20
 aborted_before=$(docker compose logs server 2>/dev/null | grep -c "aborted — contender gone")
 docker compose kill -s STOP client-a >/dev/null 2>&1 # freeze so the probe goes unanswered
 sleep 2
