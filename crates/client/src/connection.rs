@@ -6,6 +6,7 @@
 
 use jumar_common::logging::{info, sanitize_log_field, warn};
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -323,6 +324,10 @@ pub async fn run_connection(
     // pins ~1 MiB per stalled open frame plus task overhead).
     let max_inbound = config.max_inbound_streams;
     let inbound_streams = Arc::new(Semaphore::new(max_inbound));
+    // #168: per-connection budget for PROXY/peer-related warnings in
+    // handle_request (a malicious server must not flood the client log
+    // via repeated bad StreamOpenV4 frames).
+    let proxy_log_budget = Arc::new(AtomicU64::new(8));
     // #167: data-plane stream-open RATE limit (token bucket; knob
     // max_inbound_streams_per_sec, burst = max_inbound_streams, 0 = off).
     // The semaphore bounds concurrency only — a malicious server could
@@ -472,6 +477,7 @@ pub async fn run_connection(
                                     cfg.liveness_timeout,
                                     config.stream_idle_timeout(),
                                     permit,
+                                    proxy_log_budget.clone(),
                                 ));
                                 request_tasks.push(handle);
                             }

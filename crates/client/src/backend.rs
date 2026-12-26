@@ -10,6 +10,7 @@
 
 use jumar_common::logging::warn;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,6 +40,36 @@ async fn read_open_frame(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+/// #168: cap for the server-controlled peer string (a real socket
+/// address is ≤ ~60 chars; 128 is generous).
+const MAX_PEER_LEN: usize = 128;
+
+/// #168: validate the server-controlled peer string before it reaches
+/// the PROXY builders. Only checked when PROXY is on — otherwise the
+/// peer is unused. Pure; unit-tested.
+fn check_peer(peer: &str, mode: ProxyMode) -> Result<(), &'static str> {
+    if mode != ProxyMode::Off && peer.len() > MAX_PEER_LEN {
+        return Err("oversized peer address");
+    }
+    Ok(())
+}
+
+/// #168: per-connection budget for peer-related warnings — a malicious
+/// server must not flood the client log via repeated bad StreamOpenV4
+/// frames. Returns true while budget remains (saturating, never wraps).
+fn take_log_budget(budget: &AtomicU64) -> bool {
+    let mut cur = budget.load(Ordering::Relaxed);
+    loop {
+        if cur == 0 {
+            return false;
+        }
+        match budget.compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 /// One inbound stream: read the StreamOpenV4 frame, resolve the route by
 /// its exact (port, optional hostname) key (#66), dial the local backend,
 /// optionally prepend a PROXY header, then pipe raw bytes.
@@ -48,7 +79,9 @@ async fn read_open_frame(
 /// nothing); `_permit` is the inbound-stream semaphore permit, held for
 /// the whole stream lifetime. #128: `idle_timeout` bounds the pipe itself
 /// (0 disables) — without it a malicious server could park the task and
-/// its backend socket indefinitely.
+/// its backend socket indefinitely. #168: `proxy_log_budget` is the
+/// per-connection warning budget for peer-related log lines.
+#[allow(clippy::too_many_arguments)] // stream handler context; grouped args would obscure the data flow
 pub async fn handle_request(
     mut stream: tokio_util::compat::Compat<yamux::Stream>,
     routes: Arc<Vec<RouteConfig>>,
@@ -57,6 +90,7 @@ pub async fn handle_request(
     open_frame_timeout: Duration,
     idle_timeout: Duration,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    proxy_log_budget: Arc<AtomicU64>,
 ) {
     let open = match tokio::time::timeout(open_frame_timeout, read_open_frame(&mut stream)).await {
         Ok(Ok(f)) => f,
@@ -92,6 +126,18 @@ pub async fn handle_request(
     };
     let backend = route.backend;
     let mode = route.proxy_protocol;
+    // #168: the peer string is server-controlled (a StreamOpenV4 field,
+    // up to ~1 MiB). Reject oversized values before they reach the PROXY
+    // builders and their error paths (log flooding / Unicode forging).
+    if let Err(reason) = check_peer(&open.peer, mode) {
+        if take_log_budget(&proxy_log_budget) {
+            warn!(
+                "request for {label:?}: {reason} ({} bytes) — dropping stream (#168)",
+                open.peer.len()
+            );
+        }
+        return;
+    }
     // #22: bound the backend connect so a dead backend cannot hold the
     // stream (and the visitor) indefinitely.
     match tokio::time::timeout(connect_timeout, TcpStream::connect(&backend)).await {
@@ -111,7 +157,11 @@ pub async fn handle_request(
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    warn!("request for {label:?}: cannot build PROXY header: {e}");
+                    // #168: e is a static message (no peer content); the
+                    // budget only bounds log volume.
+                    if take_log_budget(&proxy_log_budget) {
+                        warn!("request for {label:?}: cannot build PROXY header: {e}");
+                    }
                     return;
                 }
             }
@@ -184,9 +234,11 @@ fn proxy_line_v1(visitor: &str, dst_ip: Option<IpAddr>, dst_port: u16) -> std::i
     let src = src_ip
         .parse::<IpAddr>()
         .map_err(|_| {
+            // #168: static message — the visitor address is
+            // server-controlled and must never reach a log line raw.
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("unparseable visitor address {src_ip:?}"),
+                "unparseable visitor address",
             )
         })?
         .to_canonical();
@@ -235,9 +287,11 @@ fn proxy_header_v2(
     let src = src_ip
         .parse::<IpAddr>()
         .map_err(|_| {
+            // #168: static message — the visitor address is
+            // server-controlled and must never reach a log line raw.
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("unparseable visitor address {src_ip:?}"),
+                "unparseable visitor address",
             )
         })?
         .to_canonical();
@@ -517,5 +571,50 @@ mod tests {
         // dport at bytes 26..28).
         assert_eq!(&terminated[26..28], &465u16.to_be_bytes());
         assert_eq!(&passthrough[26..28], &25u16.to_be_bytes());
+    }
+
+    #[test]
+    fn proxy_line_unparseable_visitor_static_error() {
+        // #168: the error must not embed the server-controlled address
+        // (log flooding / Unicode forging via a malicious server).
+        let evil = "evil\u{2028}\u{202e}forged\r\nPROXY TCP4 1.2.3.4 5.6.7.8 1 443";
+        let err = proxy_line_v1(evil, v4("192.0.2.10"), 443).unwrap_err();
+        assert_eq!(err.to_string(), "unparseable visitor address");
+        assert!(!err.to_string().contains("evil"));
+    }
+
+    #[test]
+    fn proxy_v2_unparseable_visitor_static_error() {
+        // #168: same for the binary v2 path.
+        let evil = "evil\u{2028}forged";
+        let err = proxy_header_v2(evil, v4("192.0.2.10"), 443, false).unwrap_err();
+        assert_eq!(err.to_string(), "unparseable visitor address");
+        assert!(!err.to_string().contains("evil"));
+    }
+
+    #[test]
+    fn check_peer_caps_oversized_only_when_proxy_on() {
+        // #168
+        assert!(check_peer("203.0.113.7:51234", ProxyMode::V1).is_ok());
+        assert!(check_peer("[2001:db8::7]:51234", ProxyMode::V2).is_ok());
+        // Unused when PROXY is off — no false drops.
+        assert!(check_peer(&"x".repeat(200), ProxyMode::Off).is_ok());
+        // Oversized rejected on every PROXY mode; boundary accepted.
+        assert!(check_peer(&"x".repeat(200), ProxyMode::V1).is_err());
+        assert!(check_peer(&"x".repeat(200), ProxyMode::V2Ssl).is_err());
+        assert!(check_peer(&"x".repeat(128), ProxyMode::V1).is_ok());
+        assert!(check_peer(&"x".repeat(129), ProxyMode::V1).is_err());
+    }
+
+    #[test]
+    fn log_budget_saturates_and_never_wraps() {
+        // #168: warnings stop once the budget is exhausted; the counter
+        // saturates at 0 instead of wrapping to a huge value.
+        let b = AtomicU64::new(2);
+        assert!(take_log_budget(&b));
+        assert!(take_log_budget(&b));
+        assert!(!take_log_budget(&b));
+        assert!(!take_log_budget(&b));
+        assert_eq!(b.load(Ordering::Relaxed), 0);
     }
 }
