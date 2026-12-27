@@ -13,7 +13,7 @@
 //! framing-level seq enforcement, message ordering, ping/pong liveness,
 //! seq exhaustion, and the hello/snapshot choreography.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use prost::Message as _;
@@ -31,7 +31,8 @@ use super::proto::{
 #[derive(Clone, Debug)]
 pub struct Config {
     /// No Pong within this timeout → peer dead. Ping interval = timeout/3.
-    /// Also the arbitration deadline and the HelloAck wait hint.
+    /// Also the post-transmission arbitration response deadline; the
+    /// HelloAck wait hint is 4× this value (#181).
     pub liveness_timeout: Duration,
     /// Max frame payload accepted (oversize → protocol-error close).
     pub max_frame_payload: u32,
@@ -49,7 +50,9 @@ pub struct Config {
     /// Result{SEQ_EXHAUSTED} (using that next seq) and closes gracefully.
     /// Default 2^32 − 8; tests lower it to ~100.
     pub seq_close_threshold: u32,
-    /// Client cap on the arbitration wait: min(hint, max_wait_secs).
+    /// Additional absolute cap on the client arbitration wait. The
+    /// effective cap is min(hint, max_wait_secs, 4× liveness_timeout),
+    /// so it scales with timing config and live reloads (#181).
     pub max_wait_secs: u32,
     /// #129: server — no Hello within this timeout after the control
     /// stream opens (armed by the adapter via arm_hello_deadline) →
@@ -69,7 +72,9 @@ impl Default for Config {
             max_frame_payload: frame::MAX_FRAME_PAYLOAD,
             max_snapshot_routes: 64,
             seq_close_threshold: u32::MAX - 7, // 2^32 − 8
-            max_wait_secs: 30,
+            // #181: no separate absolute cap by default; the effective
+            // cap below is 4× liveness_timeout (60 s at the default 15 s).
+            max_wait_secs: u32::MAX,
             hello_timeout: Duration::from_secs(10),
             local_capabilities: 0,
         }
@@ -79,6 +84,19 @@ impl Default for Config {
 impl Config {
     pub fn ping_interval(&self) -> Duration {
         self.liveness_timeout / 3
+    }
+
+    /// #181: bound a server wait hint by both the additional absolute cap
+    /// and 4× the LOCAL liveness timeout. The latter covers queue + bounded
+    /// write + response + margin and automatically follows live timing
+    /// reloads; a malicious server cannot extend the wait beyond it.
+    pub fn arbitration_wait_cap(&self, hint_secs: u32) -> u32 {
+        let local_cap = self
+            .liveness_timeout
+            .as_secs()
+            .saturating_mul(4)
+            .clamp(1, u32::MAX as u64) as u32;
+        hint_secs.min(self.max_wait_secs).min(local_cap)
     }
 }
 
@@ -145,8 +163,17 @@ pub enum Event {
     /// Server adapter: arbitration resolved for this deferred connection.
     ArbitrationResolved { outcome: ArbitrationOutcome },
     /// Server adapter: arbitration asks this connection to prove liveness
-    /// with this exact nonce (top bit set by the arbitrator).
-    Probe { nonce: u64, now: Instant },
+    /// with this exact nonce (top bit set by the arbitrator). No timestamp
+    /// is attached: queueing time is not transmission time (#181).
+    Probe { nonce: u64 },
+    /// Server adapter: the probe Ping was written successfully. The
+    /// arbitrator arms its response window; the machine only enables Pong
+    /// correlation for this nonce (#181).
+    ProbeSent { nonce: u64 },
+    /// Server adapter: the arbitration aborted or its queue timeout fired.
+    /// Retire this nonce and remove its pending/sent matching state so a
+    /// stale event cannot recreate it (#181).
+    ProbeAborted { nonce: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -241,9 +268,23 @@ pub struct Machine {
     /// Next seq expected from the peer (strict +1 per frame).
     seq_recv: u32,
     outstanding_pings: VecDeque<(u64, Instant)>,
+    /// #181: arbitration probes are matched here but NEVER participate in
+    /// the generic PeerDead check. Only the arbitrator can resolve their
+    /// response deadline, so stale Probe/Sent/Abort orderings cannot purge
+    /// an incumbent through the machine's ordinary liveness path.
+    outstanding_probes: VecDeque<u64>,
+    /// Arbitration probes whose Ping action exists but whose write
+    /// feedback has not arrived.
+    probes_awaiting_send: HashSet<u64>,
+    /// Highest aborted probe nonce. Arbitrator nonces increase, so this
+    /// constant-memory floor also rejects a stale Probe that overtakes its
+    /// cancellation in the adapter (#181).
+    probe_nonce_floor: u64,
     next_ping_at: Instant,
     nonce_counter: u64,
     wait_deadline: Option<Instant>,
+    wait_started_at: Option<Instant>,
+    wait_hint_secs: u32,
     /// Client: seqs of snapshots awaiting their SnapshotAck (FIFO).
     outstanding_snapshots: VecDeque<u32>,
     /// Client: seq of our Hello, for Result correlation (#113).
@@ -303,9 +344,14 @@ impl Machine {
             seq_send: 1,
             seq_recv: 1,
             outstanding_pings: VecDeque::new(),
+            outstanding_probes: VecDeque::new(),
+            probes_awaiting_send: HashSet::new(),
+            probe_nonce_floor: 0,
             next_ping_at: now + ping_interval,
             nonce_counter: 0,
             wait_deadline: None,
+            wait_started_at: None,
+            wait_hint_secs: 0,
             outstanding_snapshots: VecDeque::new(),
             hello_seq: 0,
             awaiting_decision: VecDeque::new(),
@@ -334,6 +380,12 @@ impl Machine {
     /// is enforced from now.
     pub fn set_liveness_timeout(&mut self, timeout: Duration, now: Instant) {
         self.cfg.liveness_timeout = timeout;
+        // #181: an existing deferred client wait uses the NEW local cap
+        // from its ORIGINAL start, not a deadline frozen at HelloAck time.
+        if let Some(started) = self.wait_started_at {
+            let cap = self.cfg.arbitration_wait_cap(self.wait_hint_secs);
+            self.wait_deadline = Some(started + Duration::from_secs(u64::from(cap)));
+        }
         let interval = self.cfg.ping_interval();
         self.next_ping_at = self.next_ping_at.min(now + interval);
         if self.outstanding_pings.is_empty() {
@@ -372,7 +424,9 @@ impl Machine {
             Event::ArbitrationResolved { outcome } => {
                 self.on_arbitration_resolved(outcome, &mut actions)
             }
-            Event::Probe { nonce, now } => self.on_probe(nonce, now, &mut actions),
+            Event::Probe { nonce } => self.on_probe(nonce, &mut actions),
+            Event::ProbeSent { nonce } => self.on_probe_sent(nonce),
+            Event::ProbeAborted { nonce } => self.on_probe_aborted(nonce),
         }
         actions
     }
@@ -584,21 +638,27 @@ impl Machine {
                 return;
             }
             Message::Pong(l) => {
-                if let Some(pos) = self
+                let regular = self
                     .outstanding_pings
                     .iter()
-                    .position(|(n, _)| *n == l.nonce)
-                {
+                    .position(|(n, _)| *n == l.nonce);
+                let probe = self.outstanding_probes.iter().position(|n| *n == l.nonce);
+                if let Some(pos) = regular {
                     self.outstanding_pings.remove(pos);
-                    // #110: carry the frame-arrival time (on_frame's
-                    // `now`, stamped by the reader at TCP read) through
-                    // to the adapter.
-                    actions.push(Action::PongMatched {
-                        nonce: l.nonce,
-                        at: now,
-                    });
+                } else if let Some(pos) = probe {
+                    self.outstanding_probes.remove(pos);
+                } else {
+                    // Unmatched/late Pong: ignored, never answered.
+                    return;
                 }
-                // Unmatched/late Pong: ignored, never answered.
+                // #110: carry the frame-arrival time (on_frame's `now`,
+                // stamped by the reader at TCP read) through to the adapter.
+                // Probe Pongs go to the arbitrator; ordinary Pongs simply
+                // find no matching arbitration nonce there.
+                actions.push(Action::PongMatched {
+                    nonce: l.nonce,
+                    at: now,
+                });
                 return;
             }
             Message::Result(r) => {
@@ -616,14 +676,18 @@ impl Machine {
                     actions.push(Action::ReadyForSnapshot);
                 } else {
                     self.state = State::AwaitFinalAck;
-                    let cap_secs = self.cfg.max_wait_secs.min(ack.wait_hint_secs);
-                    self.wait_deadline = Some(now + Duration::from_secs(cap_secs as u64));
+                    let cap_secs = self.cfg.arbitration_wait_cap(ack.wait_hint_secs);
+                    self.wait_started_at = Some(now);
+                    self.wait_hint_secs = ack.wait_hint_secs;
+                    self.wait_deadline = Some(now + Duration::from_secs(u64::from(cap_secs)));
                 }
             }
             (Role::Client, State::AwaitFinalAck, Message::HelloAck(ack)) => {
                 if ack.wait_hint_secs == 0 {
                     self.state = State::Established;
                     self.wait_deadline = None;
+                    self.wait_started_at = None;
+                    self.wait_hint_secs = 0;
                     actions.push(Action::ReadyForSnapshot);
                 } else {
                     self.protocol_error(actions, "repeated wait-HelloAck".into());
@@ -849,7 +913,7 @@ impl Machine {
                 }
             }
         }
-        // Client arbitration wait cap: min(hint, max_wait_secs).
+        // Client arbitration wait cap: min(hint, absolute cap, 4× local timeout).
         if self.state == State::AwaitFinalAck {
             if let Some(d) = self.wait_deadline {
                 if now >= d {
@@ -997,22 +1061,50 @@ impl Machine {
         }
     }
 
-    fn on_probe(&mut self, nonce: u64, now: Instant, actions: &mut Vec<Action>) {
-        if self.state == State::Closed {
+    fn on_probe(&mut self, nonce: u64, actions: &mut Vec<Action>) {
+        // #181: a stale Probe that overtakes its cancellation is inert.
+        // Arbitrator nonces increase, so the floor needs no growing
+        // tombstone set. Even without this check, probes never enter the
+        // generic PeerDead path and the arbitrator has no active deadline.
+        if self.state == State::Closed || nonce <= self.probe_nonce_floor {
             return;
         }
-        // #163: bound probe-driven growth of outstanding_pings. Legit
-        // outstanding count is ~1 own ping + a few probes (the #163
-        // arbitrator cooldown bounds the probe rate); under a flood,
-        // evict the oldest entry so memory stays bounded. An evicted
-        // entry's late Pong becomes unmatched (ignored) — acceptable
-        // only on the flood path the cap exists for.
-        const MAX_OUTSTANDING_PINGS: usize = 64;
-        if self.outstanding_pings.len() >= MAX_OUTSTANDING_PINGS {
-            self.outstanding_pings.pop_front();
-        }
-        self.outstanding_pings.push_back((nonce, now));
+        // Queueing does not start the response window. ProbeSent enables
+        // matching separately from ordinary pings; the arbitrator owns the
+        // actual transmission timestamp and response deadline.
+        self.probes_awaiting_send.insert(nonce);
         self.send(Message::Ping(Liveness { nonce }), actions);
+        if self.state == State::Closed {
+            self.probes_awaiting_send.remove(&nonce);
+        }
+    }
+
+    fn on_probe_sent(&mut self, nonce: u64) {
+        if self.state == State::Closed || nonce <= self.probe_nonce_floor {
+            return;
+        }
+        // If the arbitration aborted before this feedback, the wire Ping
+        // may already exist, but it must not become probe matching state.
+        if !self.probes_awaiting_send.remove(&nonce) {
+            return;
+        }
+        // #163/#181: bound probe matching state independently of ordinary
+        // pings. Evicting a probe can NEVER evict an ordinary liveness
+        // deadline or cause PeerDead; only the arbitrator owns probe expiry.
+        const MAX_OUTSTANDING_PROBES: usize = 64;
+        if self.outstanding_probes.len() >= MAX_OUTSTANDING_PROBES {
+            self.outstanding_probes.pop_front();
+        }
+        self.outstanding_probes.push_back(nonce);
+    }
+
+    fn on_probe_aborted(&mut self, nonce: u64) {
+        // #181: retire the nonce against stale future Probe/Sent events and
+        // remove both pending and sent matching state. No ordinary ping is
+        // touched, and probe expiry itself belongs only to the arbitrator.
+        self.probe_nonce_floor = self.probe_nonce_floor.max(nonce);
+        self.probes_awaiting_send.remove(&nonce);
+        self.outstanding_probes.retain(|n| *n != nonce);
     }
 }
 

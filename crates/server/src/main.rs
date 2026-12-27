@@ -32,7 +32,7 @@ use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 use config::validate_config;
 use http::{header, send_401, send_simple, RESP_400, RESP_431};
 use jumar_common::control::arbitration::{ArbAction, ArbEvent, Arbitrator, ConnId};
-use jumar_common::control::proto::{msg_type, ErrorCode, Liveness};
+use jumar_common::control::proto::{msg_type, ErrorCode, Liveness, Message};
 use jumar_common::control::{frame, machine};
 use jumar_common::headers::{read_headers, HeaderReadError};
 use jumar_common::{
@@ -317,8 +317,40 @@ impl ControlDriver {
                         );
                         return false;
                     }
+                    // #181: top-bit nonces are arbitration probes. Capture
+                    // the owner key before borrowing the write half; regular
+                    // machine pings keep their existing schedule timestamps.
+                    let probe = match &msg {
+                        Message::Ping(l) if l.nonce >> 63 == 1 => {
+                            let Some(owner) = &self.owner else {
+                                warn!(
+                                    "control {}: arbitration probe without a registered owner — closing (internal error)",
+                                    self.peer
+                                );
+                                return false;
+                            };
+                            Some((l.nonce, owner.key()))
+                        }
+                        _ => None,
+                    };
                     let mut buf = Vec::with_capacity(frame::HEADER_LEN + payload.len());
                     frame::encode_frame(msg.type_id(), seq, &payload, &mut buf);
+                    if let Some((nonce, key)) = &probe {
+                        let actions =
+                            self.shared
+                                .arbitrator
+                                .lock()
+                                .await
+                                .handle(ArbEvent::ProbeSending {
+                                    key: key.clone(),
+                                    conn: self.conn_id,
+                                    nonce: *nonce,
+                                    now: Instant::now(),
+                                });
+                        // A delayed write can fail the queue deadline here,
+                        // even when no Tick ran while the driver was stalled.
+                        self.route_arb_actions(actions).await;
+                    }
                     let Some(w) = &mut self.control_w else {
                         warn!("control {}: send before control stream open", self.peer);
                         return false;
@@ -343,6 +375,28 @@ impl ControlDriver {
                             );
                             return false;
                         }
+                    }
+                    if let Some((nonce, key)) = probe {
+                        // #181: only a successful write arms the arbitration
+                        // deadline and starts the machine's response window.
+                        // If the arbitration aborted before/during the write,
+                        // these events are no-ops; the already-sequenced Ping
+                        // remains a valid ordinary liveness ping, so no seq
+                        // gap is introduced.
+                        let sent_at = Instant::now();
+                        let actions =
+                            self.shared
+                                .arbitrator
+                                .lock()
+                                .await
+                                .handle(ArbEvent::ProbeSent {
+                                    key,
+                                    conn: self.conn_id,
+                                    nonce,
+                                    now: sent_at,
+                                });
+                        self.route_arb_actions(actions).await;
+                        self.pending.push_back(machine::Event::ProbeSent { nonce });
                     }
                 }
                 machine::Action::Close(reason) => {
@@ -723,13 +777,7 @@ impl ControlDriver {
                     };
                     let delivered = incumbent_live
                         && self
-                            .feed_conn(
-                                incumbent,
-                                machine::Event::Probe {
-                                    nonce,
-                                    now: Instant::now(),
-                                },
-                            )
+                            .feed_conn(incumbent, machine::Event::Probe { nonce })
                             .await;
                     if !delivered {
                         let actions =
@@ -765,6 +813,25 @@ impl ControlDriver {
                         "control {}: arbitration won by incumbent — conn {contender} superseded",
                         self.peer
                     );
+                    self.feed_conn(
+                        contender,
+                        machine::Event::ArbitrationResolved {
+                            outcome: machine::ArbitrationOutcome::Superseded,
+                        },
+                    )
+                    .await;
+                }
+                ArbAction::ProbeDeliveryTimeout {
+                    contender,
+                    incumbent,
+                    nonce,
+                } => {
+                    warn!(
+                        "control {}: probe delivery timed out — contender {contender} rejected, incumbent keeps the owner key (#181)",
+                        self.peer
+                    );
+                    self.feed_conn(incumbent, machine::Event::ProbeAborted { nonce })
+                        .await;
                     self.feed_conn(
                         contender,
                         machine::Event::ArbitrationResolved {
@@ -818,13 +885,21 @@ impl ControlDriver {
                     )
                     .await;
                 }
-                ArbAction::Aborted { key } => {
+                ArbAction::Aborted {
+                    key,
+                    incumbent,
+                    nonce,
+                } => {
                     info!(
                         "control {}: arbitration for {}/{} aborted — contender gone, incumbent keeps everything",
                         self.peer,
                         key.principal,
                         sanitize_log_field(&key.client_id, 128)
                     );
+                    // Retract both a still-queued probe and an already-sent
+                    // probe's outstanding liveness deadline (#181).
+                    self.feed_conn(incumbent, machine::Event::ProbeAborted { nonce })
+                        .await;
                 }
             }
         }

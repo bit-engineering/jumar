@@ -160,12 +160,15 @@ are accepted design decisions (so they are not re-reported as findings).
   amendment §5): rejected routes are dropped, an all-rejected snapshot
   leaves the owner serving nothing — this deliberately supersedes #14's
   handshake-era "an empty handshake never evicts".
-- **Silently-dead paths cost up to ≈ 2× `liveness_timeout_secs` of
-  visitor outage (#91).** A blackholed connection is detected by the
-  client at ~timeout, and the reconnect's arbitration probe adds
-  another timeout before the new registration applies. Clean TCP
-  deaths purge instantly. Operators can lower the knob; the default
-  (15 s) bounds the worst case at ~30 s.
+- **Silently-dead paths cost up to ≈ 4× `liveness_timeout_secs` of
+  visitor outage (#91/#181).** A blackholed connection is detected by the
+  client at ~timeout; the reconnect's arbitration can then spend up to
+  one timeout queued, one in the bounded probe write, and one awaiting
+  the post-transmission response before the new registration applies.
+  Clean TCP deaths purge instantly. Operators can lower the knob; the
+  default (15 s) bounds the worst case at ~60 s. The client wait cap
+  scales to 4× its local timeout (including live reloads), leaving a
+  one-timeout margin after the server's latest resolution.
 - **Changing the client label requires a reconnect** (#101 open): the
   label is fixed per connection (it is part of the owner key claimed at
   Hello), so a label change tears the old connection down first and

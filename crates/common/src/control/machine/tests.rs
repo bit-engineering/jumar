@@ -115,6 +115,34 @@ fn client_handshake_flow() {
 }
 
 #[test]
+fn arbitration_wait_cap_scales_with_liveness_and_keeps_absolute_cap() {
+    // #181: default 15 s → 60 s; non-default 30 s → 120 s. The separate
+    // absolute cap still wins when lower, and huge server hints cannot
+    // extend either bound.
+    let mut cfg = cfg();
+    assert_eq!(cfg.arbitration_wait_cap(120), 60);
+    cfg.liveness_timeout = Duration::from_secs(30);
+    assert_eq!(cfg.arbitration_wait_cap(u32::MAX), 120);
+    cfg.max_wait_secs = 30;
+    assert_eq!(cfg.arbitration_wait_cap(u32::MAX), 30);
+}
+
+#[test]
+fn live_timing_reload_rescales_an_existing_arbitration_wait() {
+    // #181: the deadline is not frozen when HelloAck arrives. Raising and
+    // lowering the local timeout recomputes it from the ORIGINAL start.
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    m.handle(frame(now, 1, &hello_ack(120)));
+    assert_eq!(m.wait_deadline, Some(now + Duration::from_secs(60)));
+
+    m.set_liveness_timeout(Duration::from_secs(30), now + Duration::from_secs(10));
+    assert_eq!(m.wait_deadline, Some(now + Duration::from_secs(120)));
+    m.set_liveness_timeout(Duration::from_secs(5), now + Duration::from_secs(20));
+    assert_eq!(m.wait_deadline, Some(now + Duration::from_secs(20)));
+}
+
+#[test]
 fn client_deferred_flow_and_wait_cap() {
     let now = t0();
     let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
@@ -127,7 +155,7 @@ fn client_deferred_flow_and_wait_cap() {
     });
     assert!(sends(&actions).is_empty(), "held while deferred");
 
-    // Wait cap: hint 15 < max 30 → deadline at +15 s.
+    // Wait cap: hint 15 < max 60 → deadline at +15 s.
     let actions = m.handle(Event::Tick {
         now: now + Duration::from_secs(14),
     });
@@ -138,15 +166,15 @@ fn client_deferred_flow_and_wait_cap() {
     assert!(actions.contains(&Action::WaitExpired));
     assert!(closes(&actions).contains(&CloseReason::WaitExpired));
 
-    // Hint above the cap is clamped to max_wait_secs (30).
+    // Hint above the effective 4× local-timeout cap is clamped to 60 s.
     let (mut m2, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
-    m2.handle(frame(now, 1, &hello_ack(60)));
+    m2.handle(frame(now, 1, &hello_ack(120)));
     let actions = m2.handle(Event::Tick {
-        now: now + Duration::from_secs(29),
+        now: now + Duration::from_secs(59),
     });
     assert!(!actions.contains(&Action::WaitExpired));
     let actions = m2.handle(Event::Tick {
-        now: now + Duration::from_secs(31),
+        now: now + Duration::from_secs(61),
     });
     assert!(actions.contains(&Action::WaitExpired));
 }
@@ -628,14 +656,12 @@ fn probe_event_sends_ping_with_the_given_nonce() {
     let now = t0();
     let mut m = Machine::new_server(cfg(), now);
     let probe_nonce = (1u64 << 63) | 7;
-    let actions = m.handle(Event::Probe {
-        nonce: probe_nonce,
-        now,
-    });
+    let actions = m.handle(Event::Probe { nonce: probe_nonce });
     assert_eq!(
         sends(&actions),
         vec![(1, Message::Ping(Liveness { nonce: probe_nonce }))]
     );
+    m.handle(Event::ProbeSent { nonce: probe_nonce });
     // The Pong for it is surfaced as PongMatched (adapter → arbitrator),
     // carrying the frame-arrival time (#110).
     let actions = m.handle(frame(
@@ -650,6 +676,87 @@ fn probe_event_sends_ping_with_the_given_nonce() {
             at: now,
         }]
     );
+}
+
+#[test]
+fn probe_sent_enables_matching_without_generic_peer_dead() {
+    // #181: queueing does not age a probe. ProbeSent enables Pong matching,
+    // but ONLY the arbitrator owns the transmission deadline and expiry.
+    let now = t0();
+    let mut m = Machine::new_server(cfg(), now);
+    m.next_ping_at = now + Duration::from_secs(3600);
+    let nonce = (1u64 << 63) | 7;
+    m.handle(Event::Probe { nonce });
+    let actions = m.handle(Event::Tick {
+        now: now + Duration::from_secs(20),
+    });
+    assert!(!actions.contains(&Action::PeerDead));
+
+    let sent_at = now + Duration::from_secs(20);
+    m.handle(Event::ProbeSent { nonce });
+    assert_eq!(m.outstanding_probes.front(), Some(&nonce));
+    assert!(m.outstanding_pings.is_empty());
+    let actions = m.handle(Event::Tick {
+        now: sent_at + Duration::from_secs(16),
+    });
+    assert!(!actions.contains(&Action::PeerDead));
+}
+
+#[test]
+fn abort_before_send_feedback_retracts_the_queued_probe() {
+    let now = t0();
+    let mut m = Machine::new_server(cfg(), now);
+    m.next_ping_at = now + Duration::from_secs(3600);
+    let nonce = (1u64 << 63) | 7;
+    m.handle(Event::Probe { nonce });
+    m.handle(Event::ProbeAborted { nonce });
+    m.handle(Event::ProbeSent { nonce });
+    assert!(m.probes_awaiting_send.is_empty());
+    assert!(m.outstanding_probes.is_empty());
+    let actions = m.handle(Event::Tick {
+        now: now + Duration::from_secs(16),
+    });
+    assert!(!actions.contains(&Action::PeerDead));
+}
+
+#[test]
+fn abort_after_send_feedback_removes_the_outstanding_probe() {
+    let now = t0();
+    let mut m = Machine::new_server(cfg(), now);
+    m.next_ping_at = now + Duration::from_secs(3600);
+    let nonce = (1u64 << 63) | 7;
+    m.handle(Event::Probe { nonce });
+    m.handle(Event::ProbeSent { nonce });
+    assert_eq!(m.outstanding_probes.len(), 1);
+
+    m.handle(Event::ProbeAborted { nonce });
+    assert!(m.outstanding_probes.is_empty());
+    let actions = m.handle(Event::Tick {
+        now: now + Duration::from_secs(16),
+    });
+    assert!(!actions.contains(&Action::PeerDead));
+}
+
+#[test]
+fn abort_then_stale_probe_and_sent_is_inert() {
+    // #181: adapter cross-driver ordering can deliver Abort before the
+    // stale Probe. The nonce floor rejects both later events in constant
+    // memory; even without it, no generic PeerDead or arbitrator deadline
+    // could result.
+    let now = t0();
+    let mut m = Machine::new_server(cfg(), now);
+    m.next_ping_at = now + Duration::from_secs(3600);
+    let nonce = (1u64 << 63) | 7;
+    m.handle(Event::ProbeAborted { nonce });
+    let actions = m.handle(Event::Probe { nonce });
+    assert!(sends(&actions).is_empty());
+    m.handle(Event::ProbeSent { nonce });
+    assert!(m.probes_awaiting_send.is_empty());
+    assert!(m.outstanding_probes.is_empty());
+    let actions = m.handle(Event::Tick {
+        now: now + Duration::from_secs(100),
+    });
+    assert!(!actions.contains(&Action::PeerDead));
 }
 
 // ---------------------------------------------------------------------------
@@ -1075,24 +1182,26 @@ fn legit_large_snapshot_ack_within_self_tuned_cap_is_applied() {
 }
 
 #[test]
-fn outstanding_pings_cap_holds_under_probe_flood() {
-    // #163: each arbitration probe pushed an outstanding_pings entry
-    // unboundedly; the cap evicts the oldest so memory stays bounded
-    // under a probe flood (legit count is ~1 own ping + few probes).
+fn outstanding_probes_cap_holds_without_evicting_ordinary_pings() {
+    // #163/#181: probe matching state is capped independently. A probe
+    // flood can neither grow it without bound nor evict ordinary liveness.
     let now = t0();
     let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
     m.handle(frame(now, 1, &hello_ack(0))); // → Established
+    m.next_ping_at = now;
+    m.handle(Event::Tick { now }); // one ordinary outstanding ping
+    assert_eq!(m.outstanding_pings.len(), 1);
     for i in 0..70u64 {
-        m.handle(Event::Probe {
-            nonce: (1 << 63) | i, // probe nonces carry the top bit
-            now,
-        });
+        let nonce = (1 << 63) | i; // probe nonces carry the top bit
+        m.handle(Event::Probe { nonce });
+        m.handle(Event::ProbeSent { nonce });
     }
     assert!(
-        m.outstanding_pings.len() <= 64,
+        m.outstanding_probes.len() <= 64,
         "cap must hold, got {}",
-        m.outstanding_pings.len()
+        m.outstanding_probes.len()
     );
+    assert_eq!(m.outstanding_pings.len(), 1);
     assert!(!m.is_closed(), "probe flood must not close the machine");
 }
 

@@ -194,10 +194,11 @@ pub struct LimitsConfig {
     /// out. The default bounds how long a silent connection can hold a
     /// per-client stream permit (#72).
     pub stream_idle_timeout_secs: u64,
-    /// Liveness timeout of the v4 control channel (#91): the ping interval
-    /// is timeout/3; no Pong within the timeout declares the peer dead.
-    /// Also the arbitration deadline and the HelloAck wait hint. Worst-case
-    /// visitor outage on a silently-dead path is ~2x this timeout (a clean
+    /// Liveness timeout of the v4 control channel (#91/#181): the ping
+    /// interval is timeout/3; no Pong within the timeout declares the peer
+    /// dead. The arbitration response deadline starts at actual probe
+    /// transmission and the HelloAck wait hint is 4× this timeout. Worst-case
+    /// visitor outage on a silently-dead path is ~4× this timeout (a clean
     /// TCP death purges instantly).
     pub liveness_timeout_secs: u64,
     /// Max routes accepted per RouteSnapshot (#70). Excess routes are

@@ -235,16 +235,40 @@ closes without correlation.
   - a third connection mid-arbitration is rejected (`OWNER_CONFLICT`);
     a contender that dies mid-arbitration aborts it (incumbent keeps
     everything).
+
+  The probe's response window starts when its Ping write **completes**, not
+  when the Hello or probe event is queued (#181). If the probe has not
+  started writing within one `liveness_timeout`, the deferred contender is
+  resolved as `SUPERSEDED` and the incumbent keeps the owner key. This
+  queue bound is enforced both by timer ticks and by the actual write-start
+  event, so a stalled driver cannot bypass it. A stalled write is bounded
+  by the write/close path; after a successful write, the fresh response
+  deadline determines the outcome. Only the earliest valid post-transmission
+  Pong arrival is retained, so duplicate Pongs cannot overwrite timely
+  proof with a later timestamp. Probe Pong matching is separate from
+  ordinary ping liveness: only the arbitrator can expire a probe, never
+  the machine's generic `PeerDead` check, so stale adapter event orderings
+  cannot purge an incumbent.
+  Aborting an arbitration retracts the probe's arbitration **and liveness**
+  effect, both before and after send feedback. An already-sequenced Ping
+  may still be written (avoiding a sequence gap), but late send feedback
+  can neither revive the aborted arbitration nor arm a liveness deadline.
 - **Liveness**: one knob per side — server `limits.liveness_timeout_secs`,
   client `liveness_timeout_secs` (both default 15 s; the value is NOT
   negotiated — the operator aligns the two, #114).
   Ping interval = timeout/3, both directions; no `Pong` within the
   timeout → peer dead → the server purges, the client reconnects.
-  Arbitration deadline = the same timeout; `wait_hint_secs` = the same
-  value; the client caps its wait at `min(hint, 30 s)` and reconnects
-  on expiry. **Worst-case visitor outage on a silently-dead path
-  (blackhole) is ≈ 2× the timeout** (client detects at ~timeout,
-  arbitration adds another); a clean TCP death purges instantly.
+  Arbitration deadline = the same timeout, measured from successful probe
+  transmission. `wait_hint_secs` = **4× the timeout**: queue (1×) +
+  bounded write (1×) + response (1×) + scheduling margin (1×). The client
+  caps its wait at `min(hint, absolute_cap, 4× local_timeout)` — an
+  effective 60 s by default, scaling automatically with non-default
+  timeouts and live timing reloads — and reconnects on expiry. The local
+  cap still leaves the 1× margin after the server's latest resolution;
+  the server and client liveness values themselves must be aligned. **Worst-case visitor outage on a silently-dead
+  path (blackhole) is ≈ 4× the timeout** (client detection at ~1× plus
+  queue/write/response arbitration at up to 3×); a clean TCP death purges
+  instantly.
 - **Errors**: `Result` is the exception channel — every message has
   exactly one normal reply, *or* a `Result` with non-OK code, never
   both. `Pong` and `Result` are never answered. `Result.in_reply_to`
@@ -417,7 +441,8 @@ append to — any `X-Forwarded-For` the visitor sent.
   snapshot).
 - **Liveness**: silently-dead paths (NAT timeout, blackhole) are
   detected by ping/pong within `liveness_timeout`; worst-case visitor
-  outage ≈ 2× the timeout (see Semantics).
+  outage ≈ 4× the timeout including delayed-probe arbitration (see
+  Semantics).
 
 ## Versioning & compatibility
 

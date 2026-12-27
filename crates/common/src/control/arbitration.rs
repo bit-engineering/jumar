@@ -70,6 +70,22 @@ pub enum ArbEvent {
         nonce: u64,
         at: Instant,
     },
+    /// #181: the adapter is starting the actual probe write. This is the
+    /// lower bound for a valid Pong arrival, not the queue/enqueue time.
+    ProbeSending {
+        key: OwnerKey,
+        conn: ConnId,
+        nonce: u64,
+        now: Instant,
+    },
+    /// #181: the probe write completed successfully. The arbitration
+    /// response deadline starts here, not when the probe was queued.
+    ProbeSent {
+        key: OwnerKey,
+        conn: ConnId,
+        nonce: u64,
+        now: Instant,
+    },
     /// Adapter timer tick — deadline enforcement.
     Tick { now: Instant },
 }
@@ -93,6 +109,15 @@ pub enum ArbAction {
     },
     /// Incumbent proved live: the contender gets Result{SUPERSEDED}.
     SupersedeContender { contender: ConnId },
+    /// #181: the probe never started writing within the outer queue
+    /// timeout. Keep the incumbent, cancel the queued probe's liveness
+    /// effect, and resolve the deferred contender as Superseded rather
+    /// than leaving the owner key locked forever.
+    ProbeDeliveryTimeout {
+        contender: ConnId,
+        incumbent: ConnId,
+        nonce: u64,
+    },
     /// Incumbent lost: the winner's driver purges the loser and claims
     /// the owner key atomically under one lock hold (#110 race 3) —
     /// delivered as a driver message, not two separate actions, so no
@@ -111,13 +136,24 @@ pub enum ArbAction {
         detail: String,
     },
     /// The contender died mid-arbitration: the incumbent keeps everything.
-    Aborted { key: OwnerKey },
+    /// The adapter retracts the queued/sent probe's liveness effect.
+    Aborted {
+        key: OwnerKey,
+        incumbent: ConnId,
+        nonce: u64,
+    },
 }
 
 struct Arbitration {
     incumbent: ConnId,
     contender: ConnId,
-    deadline: Instant,
+    /// #181: Hello/arbitration creation bounds the time a probe may sit
+    /// queued before its write starts.
+    created_at: Instant,
+    /// #181: armed only after a successful probe write.
+    deadline: Option<Instant>,
+    /// #181: actual write start; valid Pong proof must not predate it.
+    probe_started_at: Option<Instant>,
     probe_nonce: u64,
     /// #182: reader-recorded arrival for THIS probe only. Keeping the
     /// timestamp here bounds arrival state by active arbitrations and
@@ -222,7 +258,9 @@ impl Arbitrator {
                     Arbitration {
                         incumbent,
                         contender,
-                        deadline: now + self.liveness_timeout,
+                        created_at: now,
+                        deadline: None,
+                        probe_started_at: None,
                         probe_nonce: nonce,
                         pong_arrival: None,
                     },
@@ -236,7 +274,15 @@ impl Arbitrator {
                     },
                     ArbAction::WaitHint {
                         contender,
-                        hint_secs: self.liveness_timeout.as_secs() as u32,
+                        // #181: queue (1×) + bounded write (1×) + fresh
+                        // response window (1×), plus one timeout of
+                        // scheduling margin so the client cannot abort
+                        // just before the server's latest resolution.
+                        hint_secs: self
+                            .liveness_timeout
+                            .as_secs()
+                            .saturating_mul(4)
+                            .clamp(1, u32::MAX as u64) as u32,
                         seq: hello_seq,
                     },
                 ]
@@ -253,12 +299,21 @@ impl Arbitrator {
                 if conn != arb.incumbent || nonce != arb.probe_nonce {
                     return vec![];
                 }
-                let arb = self.remove_arbitration(&key);
+                // #181: a Pong cannot resolve an arbitration before the
+                // probe was actually written.
+                let (Some(started), Some(deadline)) = (arb.probe_started_at, arb.deadline) else {
+                    return vec![];
+                };
                 // #180: prefer the reader's arrival record over the later
                 // driver-processing timestamp. `now` remains a fallback for
                 // direct/synthetic events without a reader record.
                 let arrived_at = arb.pong_arrival.unwrap_or(now);
-                if arrived_at <= arb.deadline {
+                if arrived_at < started {
+                    // Pre-transmission nonce spraying is not liveness proof.
+                    return vec![];
+                }
+                let arb = self.remove_arbitration(&key);
+                if arrived_at <= deadline {
                     vec![ArbAction::SupersedeContender {
                         contender: arb.contender,
                     }]
@@ -271,15 +326,70 @@ impl Arbitrator {
                     }]
                 }
             }
-            // #163/#182: record only an arrival for an ACTIVE probe.
-            // The index makes this an O(1) lookup; unmatched and pre-probe
-            // Pongs are ignored instead of growing a global map.
+            // #163/#180/#182/#181: record only an arrival for an ACTIVE,
+            // already-transmitting probe. The index makes this an O(1)
+            // lookup; unmatched and pre-transmission Pongs are ignored.
+            // Keep the EARLIEST valid arrival: a duplicate nonce spray must
+            // not overwrite timely proof with a later, losing timestamp.
             ArbEvent::PongArrived { conn, nonce, at } => {
                 let Some(key) = self.active_probes.get(&(conn, nonce)).cloned() else {
                     return vec![];
                 };
                 if let Some(arb) = self.in_progress.get_mut(&key) {
-                    arb.pong_arrival = Some(at);
+                    if arb.probe_started_at.is_some_and(|started| at >= started) {
+                        arb.pong_arrival = Some(arb.pong_arrival.map_or(at, |first| first.min(at)));
+                    }
+                }
+                vec![]
+            }
+            ArbEvent::ProbeSending {
+                key,
+                conn,
+                nonce,
+                now,
+            } => {
+                let Some(arb) = self.in_progress.get(&key) else {
+                    return vec![];
+                };
+                if arb.incumbent != conn
+                    || arb.probe_nonce != nonce
+                    || arb.probe_started_at.is_some()
+                {
+                    return vec![];
+                }
+                // #181: enforce the queue bound at the transmission event
+                // itself, not only on Tick. A stalled driver processes its
+                // pending Probe before its next Tick; without this check a
+                // late write could bypass the queue timeout and arm a fresh
+                // arbitration deadline after the contender should have been
+                // rejected.
+                if now > arb.created_at + self.liveness_timeout {
+                    let arb = self.remove_arbitration(&key);
+                    return vec![ArbAction::ProbeDeliveryTimeout {
+                        contender: arb.contender,
+                        incumbent: arb.incumbent,
+                        nonce: arb.probe_nonce,
+                    }];
+                }
+                if let Some(arb) = self.in_progress.get_mut(&key) {
+                    arb.probe_started_at = Some(now);
+                }
+                vec![]
+            }
+            ArbEvent::ProbeSent {
+                key,
+                conn,
+                nonce,
+                now,
+            } => {
+                let timeout = self.liveness_timeout;
+                if let Some(arb) = self.in_progress.get_mut(&key) {
+                    if arb.incumbent == conn
+                        && arb.probe_nonce == nonce
+                        && arb.probe_started_at.is_some()
+                    {
+                        arb.deadline = Some(now + timeout);
+                    }
                 }
                 vec![]
             }
@@ -288,8 +398,12 @@ impl Arbitrator {
                     return vec![];
                 };
                 if conn == arb.contender {
-                    self.remove_arbitration(&key);
-                    vec![ArbAction::Aborted { key }]
+                    let arb = self.remove_arbitration(&key);
+                    vec![ArbAction::Aborted {
+                        key,
+                        incumbent: arb.incumbent,
+                        nonce: arb.probe_nonce,
+                    }]
                 } else if conn == arb.incumbent {
                     // Demonstrable death — no need to wait out the probe.
                     let arb = self.remove_arbitration(&key);
@@ -308,23 +422,40 @@ impl Arbitrator {
                 // it is stored on, and removed with, each active arbitration.
                 self.last_probe
                     .retain(|_, ts| now.saturating_duration_since(*ts) < self.liveness_timeout);
+                let timeout = self.liveness_timeout;
                 let expired: Vec<OwnerKey> = self
                     .in_progress
                     .iter()
-                    .filter(|(_, a)| now > a.deadline)
+                    .filter(|(_, a)| match a.deadline {
+                        Some(deadline) => now > deadline,
+                        None => {
+                            // #181: a probe that never started writing gets
+                            // a bounded, fail-safe contender rejection. Once
+                            // writing started, the bounded write/close path
+                            // owns the outcome instead of this queue timeout.
+                            a.probe_started_at.is_none() && now > a.created_at + timeout
+                        }
+                    })
                     .map(|(k, _)| k.clone())
                     .collect();
                 let mut actions = Vec::new();
                 for key in expired {
                     let arb = self.remove_arbitration(&key);
-                    // #163: a Pong that ARRIVED before the deadline wins
-                    // even when its driver processing lags past it —
-                    // check the reader-recorded arrival before declaring
-                    // the incumbent dead (cross-driver tick race).
-                    let timely_pong = arb
-                        .pong_arrival
-                        .map(|at| at <= arb.deadline)
-                        .unwrap_or(false);
+                    let Some(deadline) = arb.deadline else {
+                        actions.push(ArbAction::ProbeDeliveryTimeout {
+                            contender: arb.contender,
+                            incumbent: arb.incumbent,
+                            nonce: arb.probe_nonce,
+                        });
+                        continue;
+                    };
+                    // #163/#180/#181: a Pong that ARRIVED after write start
+                    // and before the deadline wins even when driver
+                    // processing lags past it (cross-driver tick race).
+                    let timely_pong = match (arb.probe_started_at, arb.pong_arrival) {
+                        (Some(started), Some(at)) => at >= started && at <= deadline,
+                        _ => false,
+                    };
                     if timely_pong {
                         actions.push(ArbAction::SupersedeContender {
                             contender: arb.contender,
@@ -393,7 +524,7 @@ mod tests {
             actions[1],
             ArbAction::WaitHint {
                 contender: 2,
-                hint_secs: 15,
+                hint_secs: 60,
                 seq: 1
             }
         );
@@ -415,6 +546,7 @@ mod tests {
             _ => panic!(),
         };
         assert_eq!(a.active_probes.len(), 1);
+        mark_probe_sent(&mut a, key(), 1, nonce, now);
         // Pong from the incumbent with the probe nonce, within the deadline.
         let actions = a.handle(ArbEvent::Pong {
             key: key(),
@@ -450,6 +582,7 @@ mod tests {
             ArbAction::Probe { nonce, .. } => nonce,
             _ => panic!(),
         };
+        mark_probe_sent(&mut a, key(), 1, nonce, now);
         let actions = a.handle(ArbEvent::Pong {
             key: key(),
             conn: 1,
@@ -480,6 +613,7 @@ mod tests {
             now,
         });
         let nonce = probe_nonce(&actions);
+        mark_probe_sent(&mut a, key(), 1, nonce, now);
         a.handle(ArbEvent::PongArrived {
             conn: 1,
             nonce,
@@ -502,13 +636,15 @@ mod tests {
     fn silence_past_deadline_purges_the_incumbent() {
         let mut a = Arbitrator::new(&cfg());
         let now = t0();
-        a.handle(ArbEvent::DuplicateHello {
+        let actions = a.handle(ArbEvent::DuplicateHello {
             key: key(),
             incumbent: 1,
             contender: 2,
             hello_seq: 1,
             now,
         });
+        let nonce = probe_nonce(&actions);
+        mark_probe_sent(&mut a, key(), 1, nonce, now);
         // Before the deadline: nothing.
         assert!(a
             .handle(ArbEvent::Tick {
@@ -546,6 +682,7 @@ mod tests {
             ArbAction::Probe { nonce, .. } => nonce,
             _ => panic!(),
         };
+        mark_probe_sent(&mut a, key(), 1, nonce, now);
         // Wrong connection.
         assert!(a
             .handle(ArbEvent::Pong {
@@ -582,18 +719,26 @@ mod tests {
     fn contender_death_aborts_incumbent_keeps() {
         let mut a = Arbitrator::new(&cfg());
         let now = t0();
-        a.handle(ArbEvent::DuplicateHello {
+        let initial = a.handle(ArbEvent::DuplicateHello {
             key: key(),
             incumbent: 1,
             contender: 2,
             hello_seq: 1,
             now,
         });
+        let nonce = probe_nonce(&initial);
         let actions = a.handle(ArbEvent::Closed {
             key: key(),
             conn: 2,
         });
-        assert_eq!(actions, vec![ArbAction::Aborted { key: key() }]);
+        assert_eq!(
+            actions,
+            vec![ArbAction::Aborted {
+                key: key(),
+                incumbent: 1,
+                nonce,
+            }]
+        );
         assert!(a.active_probes.is_empty());
         // No purge, no accept — and the deadline no longer fires.
         assert!(a
@@ -660,13 +805,15 @@ mod tests {
     fn third_connection_mid_arbitration_is_rejected() {
         let mut a = Arbitrator::new(&cfg());
         let now = t0();
-        a.handle(ArbEvent::DuplicateHello {
+        let initial = a.handle(ArbEvent::DuplicateHello {
             key: key(),
             incumbent: 1,
             contender: 2,
             hello_seq: 1,
             now,
         });
+        let nonce = probe_nonce(&initial);
+        mark_probe_sent(&mut a, key(), 1, nonce, now);
         let actions = a.handle(ArbEvent::DuplicateHello {
             key: key(),
             incumbent: 1,
@@ -738,7 +885,7 @@ mod tests {
             actions[1],
             ArbAction::WaitHint {
                 contender: 4,
-                hint_secs: 15,
+                hint_secs: 60,
                 seq: 1
             }
         );
@@ -752,7 +899,7 @@ mod tests {
             principal: "p1".into(),
             client_id: "stack-b".into(),
         };
-        a.handle(ArbEvent::DuplicateHello {
+        let initial = a.handle(ArbEvent::DuplicateHello {
             key: key(),
             incumbent: 1,
             contender: 2,
@@ -771,6 +918,8 @@ mod tests {
             2,
             "a different key is not a third connection"
         );
+        mark_probe_sent(&mut a, key(), 1, probe_nonce(&initial), now);
+        mark_probe_sent(&mut a, other.clone(), 5, probe_nonce(&actions), now);
         // Deadline expiry hits only the expired key.
         let actions = a.handle(ArbEvent::Tick {
             now: now + Duration::from_secs(16),
@@ -789,6 +938,29 @@ mod tests {
         }
     }
 
+    fn probe_sending(a: &mut Arbitrator, key: OwnerKey, conn: ConnId, nonce: u64, now: Instant) {
+        a.handle(ArbEvent::ProbeSending {
+            key,
+            conn,
+            nonce,
+            now,
+        });
+    }
+
+    fn probe_sent(a: &mut Arbitrator, key: OwnerKey, conn: ConnId, nonce: u64, now: Instant) {
+        a.handle(ArbEvent::ProbeSent {
+            key,
+            conn,
+            nonce,
+            now,
+        });
+    }
+
+    fn mark_probe_sent(a: &mut Arbitrator, key: OwnerKey, conn: ConnId, nonce: u64, now: Instant) {
+        probe_sending(a, key.clone(), conn, nonce, now);
+        probe_sent(a, key, conn, nonce, now);
+    }
+
     #[test]
     fn probe_cooldown_rejects_contender_churn_within_window() {
         // #163: contender close aborts the arbitration, but an immediate
@@ -804,12 +976,20 @@ mod tests {
             now,
         });
         assert_eq!(actions.len(), 2, "first Hello starts a probe");
+        let nonce = probe_nonce(&actions);
         // Contender dies mid-arbitration → aborted.
         let actions = a.handle(ArbEvent::Closed {
             key: key(),
             conn: 2,
         });
-        assert_eq!(actions, vec![ArbAction::Aborted { key: key() }]);
+        assert_eq!(
+            actions,
+            vec![ArbAction::Aborted {
+                key: key(),
+                incumbent: 1,
+                nonce,
+            }]
+        );
         // Immediate re-Hello from a new contender → cooldown rejection.
         let actions = a.handle(ArbEvent::DuplicateHello {
             key: key(),
@@ -863,6 +1043,230 @@ mod tests {
     }
 
     #[test]
+    fn unsent_probe_times_out_without_takeover() {
+        // #181: if the probe never starts writing, the incumbent keeps the
+        // key and the deferred contender is rejected instead of winning by
+        // default or leaving the key locked forever.
+        let mut a = Arbitrator::new(&cfg());
+        let now = t0();
+        let initial = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        });
+        let nonce = probe_nonce(&initial);
+
+        let actions = a.handle(ArbEvent::Tick {
+            now: now + Duration::from_secs(16),
+        });
+        assert_eq!(
+            actions,
+            vec![ArbAction::ProbeDeliveryTimeout {
+                contender: 2,
+                incumbent: 1,
+                nonce,
+            }]
+        );
+        assert!(!a.in_progress(&key()));
+        assert!(a.active_probes.is_empty());
+    }
+
+    #[test]
+    fn delayed_probe_gets_a_full_window_from_transmission() {
+        // #181: the write starts at t+10 (inside the queue bound), so the
+        // response window ends at t+25 — beyond the original Hello+15 deadline.
+        let mut a = Arbitrator::new(&cfg());
+        let now = t0();
+        let actions = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        });
+        let nonce = probe_nonce(&actions);
+        let sent_at = now + Duration::from_secs(10);
+        probe_sending(&mut a, key(), 1, nonce, sent_at);
+        probe_sent(&mut a, key(), 1, nonce, sent_at);
+        a.handle(ArbEvent::PongArrived {
+            conn: 1,
+            nonce,
+            at: now + Duration::from_secs(20),
+        });
+
+        let actions = a.handle(ArbEvent::Tick {
+            now: now + Duration::from_secs(24),
+        });
+        assert!(actions.is_empty(), "new deadline is t+25, not t+15");
+        let actions = a.handle(ArbEvent::Tick {
+            now: now + Duration::from_secs(26),
+        });
+        assert_eq!(
+            actions,
+            vec![ArbAction::SupersedeContender { contender: 2 }]
+        );
+    }
+
+    #[test]
+    fn pre_transmission_pong_is_not_liveness_proof() {
+        let mut a = Arbitrator::new(&cfg());
+        let now = t0();
+        let actions = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        });
+        let nonce = probe_nonce(&actions);
+        a.handle(ArbEvent::PongArrived {
+            conn: 1,
+            nonce,
+            at: now + Duration::from_secs(5),
+        });
+        probe_sending(&mut a, key(), 1, nonce, now + Duration::from_secs(10));
+        probe_sent(&mut a, key(), 1, nonce, now + Duration::from_secs(10));
+        assert_eq!(a.in_progress.get(&key()).unwrap().pong_arrival, None);
+
+        let actions = a.handle(ArbEvent::Tick {
+            now: now + Duration::from_secs(26),
+        });
+        assert!(matches!(
+            actions.as_slice(),
+            [ArbAction::ContenderWon { contender: 2, .. }]
+        ));
+    }
+
+    #[test]
+    fn duplicate_pong_cannot_overwrite_the_earliest_valid_arrival() {
+        // #180/#181: a timely Pong followed by a duplicate nonce spray after
+        // the deadline must still prove liveness. Overwriting the first
+        // arrival with the later duplicate would purge a live incumbent.
+        let mut a = Arbitrator::new(&cfg());
+        let now = t0();
+        let actions = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        });
+        let nonce = probe_nonce(&actions);
+        mark_probe_sent(&mut a, key(), 1, nonce, now);
+        let timely = now + Duration::from_secs(14);
+        a.handle(ArbEvent::PongArrived {
+            conn: 1,
+            nonce,
+            at: timely,
+        });
+        a.handle(ArbEvent::PongArrived {
+            conn: 1,
+            nonce,
+            at: now + Duration::from_secs(16),
+        });
+        assert_eq!(
+            a.in_progress.get(&key()).unwrap().pong_arrival,
+            Some(timely)
+        );
+
+        let actions = a.handle(ArbEvent::Pong {
+            key: key(),
+            conn: 1,
+            nonce,
+            now: now + Duration::from_secs(17),
+        });
+        assert_eq!(
+            actions,
+            vec![ArbAction::SupersedeContender { contender: 2 }]
+        );
+    }
+
+    #[test]
+    fn late_probe_send_is_rejected_even_without_a_prior_tick() {
+        // #181: a stalled driver can drain Probe before its next Tick. The
+        // transmission event itself must enforce the queue deadline.
+        let mut a = Arbitrator::new(&cfg());
+        let now = t0();
+        let actions = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        });
+        let nonce = probe_nonce(&actions);
+        let late = now + Duration::from_secs(20);
+        let actions = a.handle(ArbEvent::ProbeSending {
+            key: key(),
+            conn: 1,
+            nonce,
+            now: late,
+        });
+        assert_eq!(
+            actions,
+            vec![ArbAction::ProbeDeliveryTimeout {
+                contender: 2,
+                incumbent: 1,
+                nonce,
+            }]
+        );
+
+        assert!(a
+            .handle(ArbEvent::ProbeSent {
+                key: key(),
+                conn: 1,
+                nonce,
+                now: late,
+            })
+            .is_empty());
+        assert!(a
+            .handle(ArbEvent::Tick {
+                now: now + Duration::from_secs(40),
+            })
+            .is_empty());
+        assert!(a.active_probes.is_empty());
+    }
+
+    #[test]
+    fn send_feedback_after_abort_has_no_arbitration_effect() {
+        let mut a = Arbitrator::new(&cfg());
+        let now = t0();
+        let actions = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        });
+        let nonce = probe_nonce(&actions);
+        let actions = a.handle(ArbEvent::Closed {
+            key: key(),
+            conn: 2,
+        });
+        assert_eq!(
+            actions,
+            vec![ArbAction::Aborted {
+                key: key(),
+                incumbent: 1,
+                nonce,
+            }]
+        );
+
+        // An already-sequenced Ping may still be written, but late feedback
+        // must not resurrect the arbitration or its liveness deadline.
+        probe_sending(&mut a, key(), 1, nonce, now + Duration::from_secs(20));
+        probe_sent(&mut a, key(), 1, nonce, now + Duration::from_secs(20));
+        assert!(a
+            .handle(ArbEvent::Tick {
+                now: now + Duration::from_secs(40),
+            })
+            .is_empty());
+        assert!(a.active_probes.is_empty());
+    }
+
+    #[test]
     fn pre_probe_pong_arrival_is_ignored() {
         // #182: the next probe nonce is predictable, but a record made
         // BEFORE the arbitration exists must not prove liveness for it.
@@ -883,6 +1287,7 @@ mod tests {
         });
         assert_eq!(probe_nonce(&actions), nonce);
         assert_eq!(a.in_progress.get(&key()).unwrap().pong_arrival, None);
+        mark_probe_sent(&mut a, key(), 1, nonce, now);
 
         let actions = a.handle(ArbEvent::Tick {
             now: now + Duration::from_secs(20),
@@ -905,6 +1310,7 @@ mod tests {
             now,
         });
         let nonce = probe_nonce(&actions);
+        probe_sending(&mut a, key(), 1, nonce, now);
 
         a.handle(ArbEvent::PongArrived {
             conn: 2, // wrong connection
@@ -939,6 +1345,7 @@ mod tests {
             now,
         });
         let nonce = probe_nonce(&actions);
+        mark_probe_sent(&mut a, key(), 1, nonce, now);
         // Pong arrives at t+5 (deadline is t+15), recorded at read time.
         a.handle(ArbEvent::PongArrived {
             conn: 1,
@@ -971,6 +1378,7 @@ mod tests {
             now,
         });
         let nonce = probe_nonce(&actions);
+        mark_probe_sent(&mut a, key(), 1, nonce, now);
         a.handle(ArbEvent::PongArrived {
             conn: 1,
             nonce,
@@ -1000,6 +1408,7 @@ mod tests {
             now,
         });
         let nonce = probe_nonce(&actions);
+        mark_probe_sent(&mut a, key(), 1, nonce, now);
         a.handle(ArbEvent::PongArrived {
             conn: 1,
             nonce,

@@ -70,11 +70,13 @@ optional `[limits]` section of the server config (defaults in
   (`max_owners_per_principal`, default 256 → `OWNER_CAP_EXCEEDED` at
   Hello) and live control connections globally
   (`max_control_connections`, default 1024 → 429 at the handshake).
-- **Control-channel liveness** (#91): `liveness_timeout_secs` (default
+- **Control-channel liveness** (#91/#181): `liveness_timeout_secs` (default
   15 s) — ping interval is timeout/3, no Pong within the timeout
-  declares the peer dead; it is also the arbitration deadline and the
-  HelloAck wait hint. Worst-case visitor outage on a silently-dead path
-  is ≈ 2× the timeout (a clean TCP death purges instantly).
+  declares the peer dead. The arbitration response deadline starts at
+  actual probe transmission; the HelloAck wait hint is 4× the timeout to
+  cover queueing, the bounded write, the response window and margin.
+  Worst-case visitor outage on a silently-dead path is ≈ 4× the timeout
+  (a clean TCP death purges instantly).
 
 Deliberate limitation: **request-level** rate limiting is not possible at
 the edge — the server pipes raw bytes and routes per connection, never per
