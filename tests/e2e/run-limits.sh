@@ -175,17 +175,38 @@ done
 # G. Connection rate limit (2/s, burst 20): 60 rapid sequential requests.
 # #83: unknown hosts no longer get a 404 body (SNI routing, strict refusal)
 # — count drops via the server's log lines instead of response bodies.
-gdrop_before=$($COMPOSE logs server-ratelimit 2>/dev/null | grep -c 'connection rate limit exceeded')
+# #183: drops are aggregate summaries flushed every 10 s, not per-connection
+# lines. Sum every window and poll until the next flush arrives.
+rate_drops() {
+    $COMPOSE logs server-ratelimit 2>/dev/null | awk '
+        /reason=connection_rate_limit[ ]/ {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^count=/) {
+                    sub(/^count=/, "", $i)
+                    sum += $i
+                }
+            }
+        }
+        END { print sum + 0 }
+    '
+}
+gdrop_before=$(rate_drops)
 i=0
 while [ $i -lt 60 ]; do
     curl -s --max-time 4 --cacert "$CA" --resolve "nope.jumar.test:$RAT:127.0.0.1" "https://nope.jumar.test:$RAT/" >/dev/null 2>&1
     i=$((i+1))
 done
-gdrop_after=$($COMPOSE logs server-ratelimit 2>/dev/null | grep -c 'connection rate limit exceeded')
+gdrop_after=$(rate_drops)
+i=0
+while [ $i -lt 15 ] && [ $((gdrop_after - gdrop_before)) -lt 1 ]; do
+    sleep 1
+    gdrop_after=$(rate_drops)
+    i=$((i+1))
+done
 gdrop=$((gdrop_after - gdrop_before))
 gserved=$((60 - gdrop))
 [ "$gdrop" -ge 1 ] && [ "$gserved" -ge 1 ] \
-    && ok "connection rate limit: $gserved served, $gdrop dropped at accept" \
+    && ok "connection rate limit: $gserved served, $gdrop dropped at accept (aggregate log)" \
     || bad "connection rate limit: served=$gserved dropped=$gdrop"
 
 # H. v4 invariant (#91): a bare upgrade WITHOUT a Hello on the control
