@@ -6,6 +6,8 @@
 
 use jumar_common::logging::{info, warn};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use jumar_common::ClientConfig;
@@ -224,10 +226,18 @@ async fn handle_reload(
 /// same path is pushed as an identity change.
 ///
 /// #132: `ca_content_changed` is STICKY in the watcher until main
-/// acknowledges consumption on `ack_rx`. The watch channel keeps only the
-/// latest value, so without stickiness a `true` notice could be
+/// acknowledges consumption via `acked`. The watch channel keeps only
+/// the latest value, so without stickiness a `true` notice could be
 /// overwritten by a later `false` notice before main polls — losing a
 /// revocation. Main acks whenever it consumes a notice carrying `true`.
+///
+/// #195: `acked` is an AtomicU64 holding the LATEST acked generation
+/// (main uses fetch_max), not a queue — only the latest ack is
+/// meaningful (ack(gen) clears only an exactly-matching pending
+/// generation), so no acknowledgement can be dropped. The previous
+/// capacity-1 try_send channel could lose an ack when two notices
+/// landed between watcher drains, leaving the pending generation set
+/// and causing spurious identity reconnects on later reloads.
 ///
 /// #152: `initial_config_bytes` / `initial_ca_bytes` are the exact bytes
 /// main loaded at startup (it parses the very bytes it read, #140
@@ -240,7 +250,7 @@ pub fn spawn_config_watcher(
     initial_config_bytes: Vec<u8>,
     initial_ca_bytes: Option<Vec<u8>>,
     tx: tokio::sync::watch::Sender<ReloadNotice>,
-    mut ack_rx: tokio::sync::mpsc::Receiver<u64>,
+    acked: Arc<AtomicU64>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut state = WatchState {
@@ -252,11 +262,13 @@ pub fn spawn_config_watcher(
         let mut ca_baseline: Option<Vec<u8>> = initial_ca_bytes;
         let mut ca = CaChangeState::default();
         loop {
-            // #132/#156: main consumed a CA-change notice — clear the
-            // sticky state only when the acked generation matches the
-            // currently pending one (a stale ack must not clear a newer
-            // unconsumed change).
-            while let Ok(gen) = ack_rx.try_recv() {
+            // #132/#156/#195: main consumed a CA-change notice — clear
+            // the sticky state only when the acked generation matches
+            // the currently pending one (a stale ack must not clear a
+            // newer unconsumed change). Reading the latest acked
+            // generation is idempotent and cannot miss an ack.
+            let gen = acked.load(Ordering::Relaxed);
+            if gen != 0 {
                 ca.ack(gen);
             }
             tokio::time::sleep(CONFIG_POLL_INTERVAL).await;
@@ -609,6 +621,50 @@ backend = "127.0.0.1:3000"
         let mut empty: Option<Vec<u8>> = None;
         assert!(!check_ca_content(&no_ca, &mut empty).await);
         let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[tokio::test]
+    async fn latest_ack_clears_pending_when_two_notices_land_before_drain() {
+        // #195 regression: two CA-change notices (generations 1 and 2)
+        // are consumed by main before the watcher polls again. The old
+        // capacity-1 try_send ack queue DROPPED the second ack, leaving
+        // generation 2 pending forever — every later reload then carried
+        // ca_content_changed=true and caused spurious identity
+        // reconnects. With the AtomicU64 fetch_max ack the watcher sees
+        // the latest generation and clears exactly it.
+        let acked = Arc::new(AtomicU64::new(0));
+        let mut ca = CaChangeState::default();
+
+        // Notice 1 emitted (pending = 1) and consumed by main.
+        let g1 = ca.notice();
+        assert_eq!(g1, 1);
+        acked.fetch_max(g1, Ordering::Relaxed);
+        // Notice 2 emitted before the watcher drains (pending = 2) and
+        // consumed by main — the old queue would have dropped this ack.
+        let g2 = ca.notice();
+        assert_eq!(g2, 2);
+        acked.fetch_max(g2, Ordering::Relaxed);
+
+        // Watcher poll start: read the latest acked generation.
+        let gen = acked.load(Ordering::Relaxed);
+        assert_eq!(gen, 2, "fetch_max keeps the latest ack");
+        ca.ack(gen);
+        assert!(
+            !ca.is_pending(),
+            "the latest ack must clear the pending generation (#195)"
+        );
+
+        // A stale ack can never clear a NEWER pending change (#156
+        // still holds with the atomic ack).
+        let g3 = ca.notice();
+        acked.fetch_max(g2, Ordering::Relaxed); // stale ack for gen 2
+        let gen = acked.load(Ordering::Relaxed);
+        ca.ack(gen);
+        assert!(ca.is_pending(), "stale ack cleared a newer pending change");
+        acked.fetch_max(g3, Ordering::Relaxed);
+        let gen = acked.load(Ordering::Relaxed);
+        ca.ack(gen);
+        assert!(!ca.is_pending());
     }
 
     #[tokio::test]

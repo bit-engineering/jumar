@@ -14,6 +14,7 @@ mod handshake;
 mod reload;
 
 use jumar_common::logging::{info, warn};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -204,12 +205,17 @@ async fn main() {
         ca_content_changed: false,
         ca_generation: 0,
     });
-    // #132/#156: main acknowledges consumed CA-change notices (echoing
-    // the generation) so the watcher clears its sticky state — the watch
-    // channel keeps only the latest value; without the ack a true notice
-    // could be overwritten by a later false one before main polls, and a
-    // stale ack must not clear a newer unconsumed change.
-    let (ack_tx, ack_rx) = tokio::sync::mpsc::channel::<u64>(1);
+    // #132/#156/#195: main acknowledges consumed CA-change notices
+    // (echoing the generation) so the watcher clears its sticky state —
+    // the watch channel keeps only the latest value; without the ack a
+    // true notice could be overwritten by a later false one before main
+    // polls, and a stale ack must not clear a newer unconsumed change.
+    // The ack is an AtomicU64 (fetch_max), not a queue: only the LATEST
+    // ack is meaningful (ack(gen) clears only an exactly-matching
+    // pending generation), so no acknowledgement can ever be dropped —
+    // the old capacity-1 try_send channel could lose one when two
+    // notices landed between watcher drains (#195).
+    let acked = Arc::new(AtomicU64::new(0));
     // #152: the CA bytes this startup loaded seed the watcher's CA
     // baseline — a change racing the watcher startup is detected as an
     // identity change instead of being latched as already-applied.
@@ -226,7 +232,7 @@ async fn main() {
         raw_config.into_bytes(),
         initial_ca,
         reload_tx,
-        ack_rx,
+        acked.clone(),
     );
 
     let mut routes = Arc::new(config.routes.clone());
@@ -242,7 +248,7 @@ async fn main() {
                 if notice.ca_content_changed {
                     // #156: echo the generation so a stale ack cannot
                     // clear a newer unconsumed change.
-                    let _ = ack_tx.try_send(notice.ca_generation);
+                    acked.fetch_max(notice.ca_generation, Ordering::Relaxed);
                 }
                 // #194: classify + warn consistently with the connected
                 // path — a logging-only change must not pass silently
@@ -294,7 +300,7 @@ async fn main() {
                                     let notice = reload_rx.borrow_and_update().clone();
                                     if notice.ca_content_changed {
                                         // #156: echo the generation.
-                                        let _ = ack_tx.try_send(notice.ca_generation);
+                                        acked.fetch_max(notice.ca_generation, Ordering::Relaxed);
                                     }
                                     // #194: same classification as the
                                     // connected path — a logging-only
@@ -328,7 +334,7 @@ async fn main() {
                     let notice = reload_rx.borrow_and_update().clone();
                     if notice.ca_content_changed {
                         // #156: echo the generation.
-                        let _ = ack_tx.try_send(notice.ca_generation);
+                        acked.fetch_max(notice.ca_generation, Ordering::Relaxed);
                     }
                     // #121/#151/#194: classify the reload before the
                     // config assignment below (the shared helper also
