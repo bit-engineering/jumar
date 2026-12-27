@@ -28,7 +28,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, Notify, Semaphore};
 
 use config::validate_config;
 use edge_log::{EdgeLog, EdgeRejectReason, FLUSH_INTERVAL};
@@ -295,6 +295,8 @@ struct ControlDriver {
     hello_seq: u32,
     dest: ClientDest,
     shutdown: Arc<Notify>,
+    /// #187: set during cleanup to cancel every visitor pipe using dest.
+    visitor_shutdown: watch::Sender<bool>,
     unknown_types: u64,
     /// #115: per-connection cap on logged peer-controlled Result details
     /// (flooding protection — see the ResultReceived arm).
@@ -1106,6 +1108,9 @@ async fn drive_control_v4(
     let (driver_tx, mut driver_rx) = mpsc::channel::<DriverMsg>(32);
     let (arb_tx, mut arb_rx) = mpsc::unbounded_channel::<DriverMsg>();
     shared.drivers.lock().await.insert(conn_id, arb_tx);
+    // #187: watch (not Notify) retains the terminal value for visitor tasks
+    // that subscribed just before cleanup or inherit a cloned route dest.
+    let (visitor_shutdown, _) = watch::channel(false);
 
     let mut driver = ControlDriver {
         shared: shared.clone(),
@@ -1123,8 +1128,10 @@ async fn drive_control_v4(
         dest: ClientDest {
             open: out_tx,
             streams: streams.clone(),
+            visitor_shutdown: visitor_shutdown.clone(),
         },
         shutdown: Arc::new(Notify::new()),
+        visitor_shutdown,
         unknown_types: 0,
         result_logs: 0,
     };
@@ -1276,6 +1283,12 @@ async fn drive_control_v4(
             }
         }
     };
+
+    // #187: cancel visitor pipes BEFORE the graceful control close. Their
+    // accept tasks then return and release stream/data permits even when
+    // stream_idle_timeout_secs=0. The watch value remains true for late
+    // subscribers holding a cloned destination.
+    driver.visitor_shutdown.send_replace(true);
 
     // Flush + graceful close: frames written just before the close
     // (e.g. a SUPERSEDED Result) must reach the socket before the

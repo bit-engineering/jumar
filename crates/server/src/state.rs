@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, oneshot, Mutex, Notify, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify, Semaphore};
 
 use jumar_common::control::arbitration::{Arbitrator, ConnId, OwnerKey};
 use jumar_common::control::machine::Event as MachineEvent;
@@ -82,6 +82,11 @@ pub enum Dest {
 pub struct ClientDest {
     pub open: mpsc::Sender<OpenRequest>,
     pub streams: Arc<Semaphore>,
+    /// #187: terminal watch value set during this control connection's
+    /// cleanup. Visitor pipes select on it so idle-timeout=0 cannot leave
+    /// tasks/permits parked after the owning client disappears. Unlike
+    /// Notify::notify_waiters, late subscribers also observe the value.
+    pub visitor_shutdown: watch::Sender<bool>,
 }
 
 /// Request to open a new stream on a client's connection; the driver task

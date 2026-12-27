@@ -7,13 +7,14 @@
 //! exclusively by the TLS SNI name under the (port, hostname) key (#66),
 //! with strict refusal of unmatched SNI names at the handshake (#73).
 
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{oneshot, OwnedSemaphorePermit};
+use tokio::sync::{oneshot, watch, OwnedSemaphorePermit};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 
 use jumar_common::control::frame;
@@ -89,6 +90,45 @@ async fn open_stream(
         Ok(Ok(s)) => Ok((permit, s.compat())),
         Ok(Err(e)) => Err(e),
         Err(_) => Err(OpenError::Timeout),
+    }
+}
+
+/// #187: pipe until either side closes, the optional idle timeout fires,
+/// or the owning control connection tears down. The watch value is
+/// terminal and remains visible to late subscribers, so idle=0 cannot
+/// park visitor tasks/permits after their owner disappears.
+async fn pipe_with_owner_shutdown<A, B>(
+    a: A,
+    b: B,
+    idle: Duration,
+    shutdown: watch::Sender<bool>,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let closed = || {
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "owning control connection closed (#187)",
+        )
+    };
+    let mut rx = shutdown.subscribe();
+    if *rx.borrow_and_update() {
+        return Err(closed());
+    }
+    let pipe = jumar_common::pipe::pipe_with_idle_timeout(a, b, idle);
+    tokio::pin!(pipe);
+    loop {
+        tokio::select! {
+            biased;
+            changed = rx.changed() => {
+                if changed.is_err() || *rx.borrow_and_update() {
+                    return Err(closed());
+                }
+            }
+            result = &mut pipe => return result,
+        }
     }
 }
 
@@ -268,10 +308,11 @@ pub async fn handle_sni(
             }
             // Pipe raw from the first byte — the edge read nothing (#83).
             // Idle timeout (#22, default 300 s since #72; 0 opts out).
-            let _ = jumar_common::pipe::pipe_with_idle_timeout(
+            let _ = pipe_with_owner_shutdown(
                 &mut tls,
                 &mut stream,
                 shared.limits.stream_idle_timeout(),
+                dest.visitor_shutdown.clone(),
             )
             .await;
         }
@@ -337,10 +378,11 @@ pub async fn handle_passthrough(
             .record(EdgeRejectReason::SendOpenFrameFailed, peer_addr.ip());
         return;
     }
-    let _ = jumar_common::pipe::pipe_with_idle_timeout(
+    let _ = pipe_with_owner_shutdown(
         &mut visitor,
         &mut stream,
         shared.limits.stream_idle_timeout(),
+        dest.visitor_shutdown.clone(),
     )
     .await;
 }
@@ -362,6 +404,7 @@ mod tests {
         let dest = ClientDest {
             open: tx,
             streams: Arc::new(tokio::sync::Semaphore::new(4)),
+            visitor_shutdown: watch::channel(false).0,
         };
         let err = open_stream(&dest, Duration::from_millis(50))
             .await
@@ -379,10 +422,52 @@ mod tests {
         let dest = ClientDest {
             open: tx,
             streams: Arc::new(tokio::sync::Semaphore::new(0)),
+            visitor_shutdown: watch::channel(false).0,
         };
         let err = open_stream(&dest, Duration::from_millis(50))
             .await
             .expect_err("no permit must fail");
         assert!(matches!(err, OpenError::Limit), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn owner_shutdown_tears_down_idle_zero_pipe() {
+        // Keep both peer ends open and silent: only owner cancellation may
+        // finish this pipe (idle timeout explicitly disabled).
+        let (_a_keep, a) = tokio::io::duplex(64);
+        let (_b_keep, b) = tokio::io::duplex(64);
+        let (shutdown, _rx) = watch::channel(false);
+        let task = tokio::spawn(pipe_with_owner_shutdown(
+            a,
+            b,
+            Duration::ZERO,
+            shutdown.clone(),
+        ));
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished(), "idle pipe must still be parked");
+
+        shutdown.send_replace(true);
+        let err = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("owner shutdown must wake the idle-zero pipe")
+            .expect("pipe task joined")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[tokio::test]
+    async fn late_subscriber_observes_terminal_shutdown() {
+        let (_a_keep, a) = tokio::io::duplex(64);
+        let (_b_keep, b) = tokio::io::duplex(64);
+        let (shutdown, _rx) = watch::channel(false);
+        shutdown.send_replace(true);
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            pipe_with_owner_shutdown(a, b, Duration::ZERO, shutdown),
+        )
+        .await
+        .expect("late subscriber must not start a pipe")
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
     }
 }
