@@ -163,14 +163,22 @@ jobs:
       - name: Build image (this arch, before any login — #85)
         run: |
           for BIN in jumar-server jumar-client; do
-            RUN_USER=root
-            [ "$BIN" = jumar-client ] && RUN_USER=65534:65534
-            # #81: the client image runs as non-root (uid/gid 65534);
-            # the server image stays root (binds :443, reads root-owned
-            # certificate keys).
-            docker build --build-arg BINARY=$BIN --build-arg RUN_USER=$RUN_USER \
+            # #81/#198: BOTH images run as the numeric non-root user
+            # 65534:65534; the server binary carries the file capability
+            # cap_net_bind_service=+ep for low-port binding (see the
+            # Dockerfile header).
+            docker build --build-arg BINARY=$BIN --build-arg RUN_USER=65534:65534 \
               -t $REGISTRY/$IMAGE_REPO/$BIN:${GITHUB_REF_NAME}-${{ matrix.arch }} .
           done
+
+      # #198: verify the non-root image on this NATIVE arch (the matrix
+      # runs on ubuntu-24.04 and ubuntu-24.04-arm, so both release
+      # architectures are covered): high port, low port via the file
+      # capability, low port with the capability dropped (must fail).
+      # Runs before the registry login, like the build itself.
+      - name: Smoke test server image (this arch — #198)
+        run: |
+          sh tests/image-smoke.sh $REGISTRY/$IMAGE_REPO/jumar-server:${GITHUB_REF_NAME}-${{ matrix.arch }}
 
       - name: Log in to ghcr.io
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin

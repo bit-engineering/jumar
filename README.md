@@ -123,6 +123,16 @@ curl https://app.example.com/    # "Welcome to nginx" from the demo web server
     ghcr.io/bit-engineering/jumar/jumar-server:latest /etc/jumar/server.toml
   ```
 
+  The image runs as the numeric non-root user 65534:65534 (#198); the
+  server binary carries the file capability `cap_net_bind_service=+ep`,
+  so binding :443 works out of the box (no `--cap-add` needed — that
+  alone would not work for a non-root user). Operators can remove the
+  capability with `--cap-drop NET_BIND_SERVICE`; low ports then need
+  `--sysctl net.ipv4.ip_unprivileged_port_start=0`. Mounted config and
+  certificate files must be readable by that uid — root-owned 0600 files
+  are not (world-readable copies or `chown 65534:65534`; note that a
+  default `/etc/letsencrypt` is root-only, so emit world-readable PEM
+  copies from your ACME hook).
   Use `--network host`, not `-p 443:443`: with port-publishing every
   visitor appears as the docker gateway IP, so the per-IP limits collapse
   into one shared budget and PROXY lines name the gateway (see
