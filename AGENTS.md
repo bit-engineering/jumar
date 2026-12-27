@@ -48,3 +48,8 @@
 ## Release
 - Tag `v*` triggers `release.yml`: build (read-only token) → gate (requires green test/audit/e2e check runs from the github-actions app for the tag SHA) → publish (only job holding write tokens).
 - Self-update downloads release binaries + `.sha256` from the same release (signing tracked in #68).
+- Release checklist (before tagging):
+  1. Bump `version` in the root `Cargo.toml` (the workspace version is the release version).
+  2. Bump the client image tag in `examples/compose.yml` to the new tag and verify the example deployment — a 0.3.x client cannot talk to a 0.4 server (protocol v4 is a flag day, #200); the compose comment alone has been missed before.
+  3. Run both e2e suites locally: `tests/e2e/run.sh`, then `docker compose down` and `tests/e2e/run-limits.sh`.
+  4. Tag `v*`. The publish job runs `tests/image-smoke.sh` per native arch (amd64 + arm64) before pushing images (#198); a smoke failure blocks the release.
