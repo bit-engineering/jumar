@@ -238,6 +238,16 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
             return Err(format!("limits.{name} must be > 0"));
         }
     }
+    // #185: every server value used to size a Tokio semaphore must fit
+    // Tokio's permit bound, not only be non-zero.
+    for (name, value) in [
+        ("limits.max_streams_per_client", l.max_streams_per_client),
+        ("limits.max_control_connections", l.max_control_connections),
+        ("limits.max_data_connections", l.max_data_connections),
+        ("limits.max_control_handshakes", l.max_control_handshakes),
+    ] {
+        jumar_common::config::validate_semaphore_permits(name, value)?;
+    }
     // #184: the control machine stores this cap as u32. Reject values that
     // would truncate in the adapter instead of silently changing the hard
     // cap (2^32 used to become zero and fall back to the minimum 256).
@@ -455,6 +465,34 @@ allowed_hostnames = ["*.example.com"]
             assert!(validate_config(&cfg)
                 .unwrap_err()
                 .contains("max_routes_per_snapshot must be <="));
+        }
+    }
+
+    #[test]
+    fn semaphore_caps_validate_tokio_upper_bound() {
+        type Setter = fn(&mut jumar_common::LimitsConfig, usize);
+        let setters: [(&str, Setter); 4] = [
+            ("limits.max_streams_per_client", |c, v| {
+                c.max_streams_per_client = v
+            }),
+            ("limits.max_control_connections", |c, v| {
+                c.max_control_connections = v
+            }),
+            ("limits.max_data_connections", |c, v| {
+                c.max_data_connections = v
+            }),
+            ("limits.max_control_handshakes", |c, v| {
+                c.max_control_handshakes = v
+            }),
+        ];
+        for (name, set) in setters {
+            let mut cfg: ServerConfig = toml::from_str(VALID).unwrap();
+            set(&mut cfg.limits, tokio::sync::Semaphore::MAX_PERMITS);
+            assert!(validate_config(&cfg).is_ok(), "{name} maximum must pass");
+            set(&mut cfg.limits, tokio::sync::Semaphore::MAX_PERMITS + 1);
+            let error = validate_config(&cfg).unwrap_err();
+            assert!(error.contains(name), "{name}: {error}");
+            assert!(error.contains("Tokio semaphore maximum"), "{error}");
         }
     }
 

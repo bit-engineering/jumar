@@ -5,6 +5,18 @@
 use crate::{
     is_valid_client_label, is_valid_hostname, parse_port, parse_server_addr, ClientConfig,
 };
+
+/// #185: validate a value used as `tokio::sync::Semaphore::new` permits.
+/// Tokio panics above MAX_PERMITS; centralize the bound so startup and
+/// reload reject the named knob instead of crashing or crash-looping.
+pub fn validate_semaphore_permits(name: &str, value: usize) -> Result<(), String> {
+    let max = tokio::sync::Semaphore::MAX_PERMITS;
+    if value > max {
+        return Err(format!("{name} must be <= {max} (Tokio semaphore maximum)"));
+    }
+    Ok(())
+}
+
 /// Validate a backend `host:port` address (bracketed IPv6 hosts allowed).
 fn validate_backend(backend: &str) -> Result<(), String> {
     match backend.rsplit_once(':') {
@@ -63,6 +75,7 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
     if config.max_inbound_streams == 0 {
         return Err("max_inbound_streams must be > 0".to_string());
     }
+    validate_semaphore_permits("max_inbound_streams", config.max_inbound_streams)?;
     // #66: unified routes — hostname (if present) must be valid, route
     // keys must be unique, backends must parse. (Server-side listener and
     // grant checks happen at registration.)
@@ -120,6 +133,22 @@ mod tests {
         c.server_addr = "jumar.example.com:8443".to_string();
         c.routes[0].backend = "[::1]:3000".to_string();
         assert!(validate_client_config(&c).is_ok());
+    }
+
+    #[test]
+    fn semaphore_permit_boundary_is_enforced() {
+        let mut c = valid();
+        c.max_inbound_streams = 0;
+        assert!(validate_client_config(&c)
+            .unwrap_err()
+            .contains("max_inbound_streams must be > 0"));
+
+        c.max_inbound_streams = tokio::sync::Semaphore::MAX_PERMITS;
+        assert!(validate_client_config(&c).is_ok());
+        c.max_inbound_streams = tokio::sync::Semaphore::MAX_PERMITS + 1;
+        let error = validate_client_config(&c).unwrap_err();
+        assert!(error.contains("max_inbound_streams"), "{error}");
+        assert!(error.contains("Tokio semaphore maximum"), "{error}");
     }
 
     #[test]

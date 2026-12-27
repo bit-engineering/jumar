@@ -429,6 +429,39 @@ backend = "127.0.0.1:3000"
     }
 
     #[test]
+    fn semaphore_overflow_reload_preserves_previous_and_recovers() {
+        let path = temp_file("semaphore185", VALID);
+        let previous = std::fs::read(&path).unwrap();
+        let mut state = WatchState {
+            last_ok: Some(previous),
+            last_failed: None,
+            read_error_latched: false,
+        };
+        let overflow = (tokio::sync::Semaphore::MAX_PERMITS + 1).to_string();
+        let invalid = VALID.replace(
+            "[[routes]]",
+            &format!("max_inbound_streams = {overflow}\n\n[[routes]]"),
+        );
+        std::fs::write(&path, invalid).unwrap();
+        match poll_config(&path, &mut state) {
+            WatchOutcome::Invalid(error) => {
+                assert!(error.contains("max_inbound_streams"), "{error}");
+                assert!(error.contains("Tokio semaphore maximum"), "{error}");
+            }
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+        assert!(state.last_ok.is_some(), "previous good bytes must be kept");
+
+        // A later valid edit is not blocked by the rejected content.
+        std::fs::write(&path, VALID.replace("stack-a", "stack-b")).unwrap();
+        match poll_config(&path, &mut state) {
+            WatchOutcome::Reload(cfg) => assert_eq!(cfg.client_id, "stack-b"),
+            other => panic!("expected recovered Reload, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn ca_revocation_in_same_poll_as_reload_is_not_lost() {
         // #132 regression: the Reload branch must compute the CA content
         // change BEFORE retaking the baseline. The old code retook the
