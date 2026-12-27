@@ -24,3 +24,7 @@ tracing-subscriber = { version = "0.3", features = ["json"] }
 # binaries install at startup.
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 sha2 = "0.11"
+
+# O_NONBLOCK for race-free non-regular-file rejection on open (#205).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

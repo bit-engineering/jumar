@@ -63,18 +63,17 @@ enum WatchOutcome {
     Invalid(String),
 }
 
-/// #193: read the config file with a bounded wait and a non-regular-file
-/// rejection — sync `std::fs::read` in the async watcher task could be
-/// parked indefinitely by a FIFO at the config path (open blocks until a
-/// writer appears) or a stalled filesystem.
+/// #193/#205: read the config file with a bounded wait and a
+/// race-free non-regular-file rejection — the whole operation (open +
+/// fstat + read) runs inside one deadline, and the type check is an
+/// fstat on the opened descriptor after a nonblocking open, so a FIFO
+/// swapped in at the config path can neither block the open nor pass
+/// the check (see `jumar_common::fsutil`).
 async fn read_config_bytes(path: &Path) -> Option<Vec<u8>> {
-    let meta = tokio::fs::metadata(path).await.ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    tokio::time::timeout(jumar_common::fsutil::READ_TIMEOUT, tokio::fs::read(path))
+    // Config reads are uncapped here (#206 adds the byte cap); the
+    // fsutil helper provides the deadline and the TOCTOU-safe open.
+    jumar_common::fsutil::read_file_capped_async(&path.to_string_lossy(), u64::MAX)
         .await
-        .ok()?
         .ok()
 }
 

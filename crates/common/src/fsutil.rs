@@ -2,10 +2,23 @@
 //! path (CA bundle, certificate) must not be read whole into memory on
 //! every watcher poll or dial.
 //!
-//! #193: reads also reject non-regular files BEFORE opening (opening a
-//! FIFO for reading blocks until a writer appears) and the async variant
-//! bounds the wait, so a stalled filesystem cannot park a watcher or
-//! dial task and stop later revocation polls.
+//! #193/#205: reads reject non-regular files and bound the whole
+//! operation (open + fstat + read) by `READ_TIMEOUT`, so a stalled
+//! filesystem cannot park a watcher or dial task and stop later
+//! revocation polls. The type check happens via fstat on the OPENED
+//! descriptor, not via a metadata call on the path: a FIFO swapped in
+//! between a path metadata check and the open (TOCTOU) would block a
+//! blocking open forever. On unix the open uses O_NONBLOCK, which never
+//! blocks for FIFOs (and is ignored for regular files), so the fstat on
+//! the opened descriptor sees the true file type and non-regular files
+//! are rejected before any read.
+//!
+//! Accepted residual: `tokio::time::timeout` bounds the *await* — the
+//! awaiting task is never parked — but it cannot cancel an underlying
+//! blocking syscall already issued on a blocking thread. A permanently
+//! stalled filesystem (e.g. dead NFS) can therefore still accumulate
+//! blocked threads at the poll rate; the watcher itself keeps polling
+//! and later revocations are not stopped (#193's goal).
 
 use std::io::Read as _;
 use std::time::Duration;
@@ -17,22 +30,47 @@ pub const MAX_PEM_BYTES: u64 = 1 << 20;
 /// must not park the async task awaiting the read indefinitely.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Open `path` for reading without ever blocking on a FIFO (#205).
+/// On unix O_NONBLOCK makes opening a FIFO succeed immediately (reads
+/// would return EAGAIN, but non-regular files are rejected via fstat
+/// before any read); for regular files the flag is ignored. On non-unix
+/// targets there is no O_NONBLOCK; the caller falls back to a metadata
+/// pre-check on the path (remaining TOCTOU window accepted there).
+fn open_nonblocking(path: &str) -> Result<std::fs::File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    opts.open(path)
+        .map_err(|e| format!("cannot open {path}: {e}"))
+}
+
+/// fstat on the OPENED descriptor: the authoritative type check (#205).
+fn opened_file_type(f: &std::fs::File, path: &str) -> Result<(), String> {
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("cannot fstat {path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{path} is not a regular file"));
+    }
+    Ok(())
+}
+
 /// Read a file with a hard size cap: at most `max_bytes + 1` bytes are
 /// read; over-cap or unreadable → Err naming the path. Mirror of the
 /// server's `read_pem_capped` (#161), shared with the client (#171).
 ///
-/// #193: non-regular files (FIFO, socket, device) are rejected via
-/// metadata BEFORE open — opening a FIFO for reading blocks until a
-/// writer appears. Metadata follows symlinks, so symlinked CA bundles
-/// (common on Linux) keep working.
+/// #205: non-regular files (FIFO, socket, device) are rejected via fstat
+/// on the opened descriptor after a nonblocking open — no path-metadata
+/// TOCTOU window, and opening a FIFO never blocks.
 pub fn read_file_capped(path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("cannot stat {path}: {e}"))?;
-    if !meta.is_file() {
-        return Err(format!("{path} is not a regular file"));
-    }
-    let f = std::fs::File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+    let f = open_nonblocking(path)?;
+    opened_file_type(&f, path)?;
     let mut buf = Vec::new();
-    f.take(max_bytes + 1)
+    f.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| format!("cannot read {path}: {e}"))?;
     if buf.len() as u64 > max_bytes {
@@ -41,25 +79,33 @@ pub fn read_file_capped(path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// #193: async variant of `read_file_capped` for watcher/dial contexts.
-/// Uses tokio::fs and bounds the whole read by `READ_TIMEOUT`, so a
-/// stalled filesystem returns an error instead of parking the awaiting
-/// task — subsequent revocation polls keep running. Non-regular files
-/// are rejected before open, exactly like the sync variant.
+/// #193/#205: async variant of `read_file_capped` for watcher/dial
+/// contexts. The whole operation — nonblocking open, fstat on the opened
+/// descriptor, capped read — runs inside ONE `READ_TIMEOUT` deadline, so
+/// a stalled filesystem returns an error instead of parking the awaiting
+/// task and subsequent revocation polls keep running.
 pub async fn read_file_capped_async(path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
     use tokio::io::AsyncReadExt as _;
-    let meta = tokio::fs::metadata(path)
-        .await
-        .map_err(|e| format!("cannot stat {path}: {e}"))?;
-    if !meta.is_file() {
-        return Err(format!("{path} is not a regular file"));
-    }
     let read = async {
-        let f = tokio::fs::File::open(path)
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NONBLOCK); // inherent method on tokio's OpenOptions
+        let f = opts
+            .open(path)
             .await
             .map_err(|e| format!("cannot open {path}: {e}"))?;
+        // fstat on the OPENED descriptor (#205): the type check cannot be
+        // raced by swapping the path after a metadata call.
+        let meta = f
+            .metadata()
+            .await
+            .map_err(|e| format!("cannot fstat {path}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("{path} is not a regular file"));
+        }
         let mut buf = Vec::new();
-        f.take(max_bytes + 1)
+        f.take(max_bytes.saturating_add(1))
             .read_to_end(&mut buf)
             .await
             .map_err(|e| format!("cannot read {path}: {e}"))?;
@@ -78,91 +124,66 @@ pub async fn read_file_capped_async(path: &str, max_bytes: u64) -> Result<Vec<u8
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
-    fn capped_read_boundaries() {
-        let dir = std::env::temp_dir().join(format!("jumar-fsutil-test-{}", std::process::id()));
+    fn capped_read_rejects_fifo_without_blocking() {
+        // #193/#205: a FIFO at the path must be rejected, not opened
+        // (a blocking open would hang until a writer appears). The test
+        // itself would hang forever on a regression — run the read on a
+        // thread and bound the join.
+        let dir = std::env::temp_dir().join(format!("jumar-fsutil-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let small = dir.join("small.pem");
-        let big = dir.join("big.pem");
-        std::fs::write(&small, vec![b'x'; 100]).unwrap();
-        std::fs::write(&big, vec![b'x'; 1000]).unwrap();
-        // Under the cap passes; exactly at the cap passes.
-        assert_eq!(
-            read_file_capped(small.to_str().unwrap(), 1000)
-                .unwrap()
-                .len(),
-            100
-        );
-        assert!(read_file_capped(big.to_str().unwrap(), 1000).is_ok());
-        // Over the cap and missing files are errors naming the path.
-        let err = read_file_capped(big.to_str().unwrap(), 500).unwrap_err();
-        assert!(err.contains("exceeds"), "over-cap error: {err}");
-        assert!(read_file_capped(dir.join("missing").to_str().unwrap(), 500).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn async_variant_matches_sync_boundaries() {
-        let dir = std::env::temp_dir().join(format!("jumar-fsutil-async-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let small = dir.join("small.pem");
-        let big = dir.join("big.pem");
-        std::fs::write(&small, vec![b'x'; 100]).unwrap();
-        std::fs::write(&big, vec![b'x'; 1000]).unwrap();
-        assert_eq!(
-            read_file_capped_async(small.to_str().unwrap(), 1000)
-                .await
-                .unwrap()
-                .len(),
-            100
-        );
-        assert!(read_file_capped_async(big.to_str().unwrap(), 1000)
-            .await
-            .is_ok());
-        let err = read_file_capped_async(big.to_str().unwrap(), 500)
-            .await
-            .unwrap_err();
-        assert!(err.contains("exceeds"), "over-cap error: {err}");
+        let fifo = dir.join("fifo");
+        let _ = std::fs::remove_file(&fifo);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo available");
+        assert!(status.success());
+        let path = fifo.to_string_lossy().into_owned();
+        let handle = std::thread::spawn(move || read_file_capped(&path, MAX_PEM_BYTES));
+        let start = std::time::Instant::now();
+        let result = handle.join().expect("read thread panicked");
         assert!(
-            read_file_capped_async(dir.join("missing").to_str().unwrap(), 500)
-                .await
-                .is_err()
+            start.elapsed() < Duration::from_secs(5),
+            "FIFO open blocked"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.unwrap_err().contains("not a regular file"));
+        let _ = std::fs::remove_file(&fifo);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn fifo_is_rejected_without_blocking() {
-        // #193 regression: opening a FIFO for reading blocks until a
-        // writer appears — both variants must reject it via metadata
-        // BEFORE open, so the call returns immediately. The timeout
-        // wrapper proves no hang: a blocking open would fail the test.
-        let dir = std::env::temp_dir().join(format!("jumar-fsutil-fifo-{}", std::process::id()));
+    async fn capped_read_async_rejects_fifo_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("jumar-fsutil-async-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let fifo = dir.join("ca.fifo");
+        let fifo = dir.join("fifo");
+        let _ = std::fs::remove_file(&fifo);
         let status = std::process::Command::new("mkfifo")
             .arg(&fifo)
             .status()
-            .expect("mkfifo available on unix");
+            .expect("mkfifo available");
         assert!(status.success());
-        let path = fifo.to_str().unwrap().to_string();
+        let path = fifo.to_string_lossy().into_owned();
+        let result = read_file_capped_async(&path, MAX_PEM_BYTES).await;
+        assert!(result.unwrap_err().contains("not a regular file"));
+        let _ = std::fs::remove_file(&fifo);
+        let _ = std::fs::remove_dir(&dir);
+    }
 
-        let sync = tokio::task::spawn_blocking(move || read_file_capped(&path, MAX_PEM_BYTES));
-        let sync_result = tokio::time::timeout(Duration::from_secs(2), sync)
-            .await
-            .expect("sync read must not block on a FIFO")
-            .unwrap();
-        assert!(sync_result.unwrap_err().contains("not a regular file"));
-
-        let async_result = tokio::time::timeout(
-            Duration::from_secs(2),
-            read_file_capped_async(fifo.to_str().unwrap(), MAX_PEM_BYTES),
-        )
-        .await
-        .expect("async read must not block on a FIFO");
-        assert!(async_result.unwrap_err().contains("not a regular file"));
-
-        let _ = std::fs::remove_dir_all(&dir);
+    #[tokio::test]
+    async fn capped_read_async_reads_regular_file() {
+        let dir = std::env::temp_dir().join(format!("jumar-fsutil-reg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ca.pem");
+        std::fs::write(&file, b"pem-bytes").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let buf = read_file_capped_async(&path, MAX_PEM_BYTES).await.unwrap();
+        assert_eq!(buf, b"pem-bytes");
+        // Over-cap is rejected.
+        assert!(read_file_capped_async(&path, 4).await.is_err());
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

@@ -223,9 +223,16 @@ async fn main() {
     // bytes surfaces as a watcher notice and a teardown+redial.)
     // #171: capped read (mirrors the server's #161) — a huge/sparse file
     // at the CA path must not be read whole at startup either.
-    let initial_ca = config.ca_cert.as_deref().and_then(|p| {
-        jumar_common::fsutil::read_file_capped(p, jumar_common::fsutil::MAX_PEM_BYTES).ok()
-    });
+    // #205: async variant — the whole open+fstat+read runs inside one
+    // deadline with a race-free non-regular-file check.
+    let initial_ca = match config.ca_cert.as_deref() {
+        Some(p) => {
+            jumar_common::fsutil::read_file_capped_async(p, jumar_common::fsutil::MAX_PEM_BYTES)
+                .await
+                .ok()
+        }
+        None => None,
+    };
     reload::spawn_config_watcher(
         std::path::PathBuf::from(&path),
         config.clone(),
