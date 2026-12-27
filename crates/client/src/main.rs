@@ -114,6 +114,30 @@ fn pickup_reload(
     impact
 }
 
+/// #207: dedupe CA-change notices by generation and echo the ack.
+///
+/// The watcher re-samples the ack immediately before emitting, but a
+/// notice can still arrive for a generation main ALREADY acted on (the
+/// ack landed between the watcher's re-sample and its send). Such a
+/// duplicate must apply its config but NOT tear the connection down
+/// again — without this dedupe every CA change could produce one extra
+/// identity reconnect per poll interval. Generations are monotonic, so
+/// `ca_generation <= last_acted` means "already acted".
+fn dedupe_ca_notice(notice: &mut reload::ReloadNotice, last_acted: &mut u64, acked: &AtomicU64) {
+    if !notice.ca_content_changed || notice.ca_generation == 0 {
+        return;
+    }
+    // #156: echo the generation so a stale ack cannot clear a newer
+    // unconsumed change.
+    acked.fetch_max(notice.ca_generation, Ordering::Relaxed);
+    if notice.ca_generation <= *last_acted {
+        // Already acted on this generation — duplicate emit (#207).
+        notice.ca_content_changed = false;
+    } else {
+        *last_acted = notice.ca_generation;
+    }
+}
+
 #[tokio::main]
 async fn main() {
     // Process-level rustls provider (ring) — also used by ureq for the
@@ -230,6 +254,10 @@ async fn main() {
     // the old capacity-1 try_send channel could lose one when two
     // notices landed between watcher drains (#195).
     let acked = Arc::new(AtomicU64::new(0));
+    // #207: latest CA-change generation main actually acted on — a
+    // notice carrying an already-acted generation applies its config
+    // but does not tear the connection down again.
+    let mut last_acted_ca_generation = 0u64;
     // #152: the CA bytes this startup loaded seed the watcher's CA
     // baseline — a change racing the watcher startup is detected as an
     // identity change instead of being latched as already-applied.
@@ -265,12 +293,10 @@ async fn main() {
         if task.is_none() {
             // Pick up reloads that arrived while backing off.
             if reload_rx.has_changed().unwrap_or(false) {
-                let notice = reload_rx.borrow_and_update().clone();
-                if notice.ca_content_changed {
-                    // #156: echo the generation so a stale ack cannot
-                    // clear a newer unconsumed change.
-                    acked.fetch_max(notice.ca_generation, Ordering::Relaxed);
-                }
+                let mut notice = reload_rx.borrow_and_update().clone();
+                // #207/#156: dedupe already-acted CA generations and
+                // echo the ack.
+                dedupe_ca_notice(&mut notice, &mut last_acted_ca_generation, &acked);
                 // #194: classify + warn consistently with the connected
                 // path — a logging-only change must not pass silently
                 // here either.
@@ -318,11 +344,13 @@ async fn main() {
                         res = reload_rx.changed() => {
                             match res {
                                 Ok(()) => {
-                                    let notice = reload_rx.borrow_and_update().clone();
-                                    if notice.ca_content_changed {
-                                        // #156: echo the generation.
-                                        acked.fetch_max(notice.ca_generation, Ordering::Relaxed);
-                                    }
+                                    let mut notice = reload_rx.borrow_and_update().clone();
+                                    // #207/#156: dedupe + echo the ack.
+                                    dedupe_ca_notice(
+                                        &mut notice,
+                                        &mut last_acted_ca_generation,
+                                        &acked,
+                                    );
                                     // #194: same classification as the
                                     // connected path — a logging-only
                                     // change must not be reported as an
@@ -352,11 +380,10 @@ async fn main() {
             }
             res = reload_rx.changed() => {
                 if res.is_ok() {
-                    let notice = reload_rx.borrow_and_update().clone();
-                    if notice.ca_content_changed {
-                        // #156: echo the generation.
-                        acked.fetch_max(notice.ca_generation, Ordering::Relaxed);
-                    }
+                    let mut notice = reload_rx.borrow_and_update().clone();
+                    // #207/#156: dedupe already-acted CA generations and
+                    // echo the ack.
+                    dedupe_ca_notice(&mut notice, &mut last_acted_ca_generation, &acked);
                     // #121/#151/#194: classify the reload before the
                     // config assignment below (the shared helper also
                     // warns about logging changes, #172).
@@ -433,6 +460,47 @@ mod tests {
             ca_content_changed: false,
             ca_generation: 0,
         }
+    }
+
+    #[test]
+    fn ca_notice_dedupe_skips_already_acted_generations() {
+        // #207: a duplicate notice for an already-acted generation must
+        // not trigger another identity teardown; a newer generation must.
+        let acked = AtomicU64::new(0);
+        let mut last_acted = 0u64;
+        let cfg = base_config();
+
+        // First notice for generation 1: acted on, ack echoed.
+        let mut n1 = notice(cfg.clone());
+        n1.ca_content_changed = true;
+        n1.ca_generation = 1;
+        dedupe_ca_notice(&mut n1, &mut last_acted, &acked);
+        assert!(n1.ca_content_changed);
+        assert_eq!(last_acted, 1);
+        assert_eq!(acked.load(Ordering::Relaxed), 1);
+
+        // Duplicate of generation 1: flag cleared, no new teardown.
+        let mut n1dup = notice(cfg.clone());
+        n1dup.ca_content_changed = true;
+        n1dup.ca_generation = 1;
+        dedupe_ca_notice(&mut n1dup, &mut last_acted, &acked);
+        assert!(!n1dup.ca_content_changed);
+        assert_eq!(last_acted, 1);
+
+        // Generation 2 is new: acted on, ack advanced.
+        let mut n2 = notice(cfg.clone());
+        n2.ca_content_changed = true;
+        n2.ca_generation = 2;
+        dedupe_ca_notice(&mut n2, &mut last_acted, &acked);
+        assert!(n2.ca_content_changed);
+        assert_eq!(last_acted, 2);
+        assert_eq!(acked.load(Ordering::Relaxed), 2);
+
+        // Routes-only notices pass through untouched.
+        let mut n3 = notice(cfg.clone());
+        dedupe_ca_notice(&mut n3, &mut last_acted, &acked);
+        assert!(!n3.ca_content_changed);
+        assert_eq!(last_acted, 2);
     }
 
     #[test]
