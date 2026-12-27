@@ -220,6 +220,23 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
         if v == 0 {
             return Err(format!("limits.{name} must be > 0"));
         }
+        // #208: upper bound — an overflowing duration would panic
+        // Instant arithmetic in connection tasks (see
+        // jumar_common::config::MAX_CONFIG_DURATION_SECS).
+        if v > jumar_common::config::MAX_CONFIG_DURATION_SECS {
+            return Err(format!(
+                "limits.{name} must be <= {} (31 days)",
+                jumar_common::config::MAX_CONFIG_DURATION_SECS
+            ));
+        }
+    }
+    // #208: stream_idle_timeout_secs may be 0 (explicit opt-out for
+    // long-lived streams), so only the upper bound applies.
+    if l.stream_idle_timeout_secs > jumar_common::config::MAX_CONFIG_DURATION_SECS {
+        return Err(format!(
+            "limits.stream_idle_timeout_secs must be <= {} (31 days)",
+            jumar_common::config::MAX_CONFIG_DURATION_SECS
+        ));
     }
     for (name, v) in [
         ("max_connections_per_ip", l.max_connections_per_ip),
@@ -298,6 +315,36 @@ allowed_hostnames = ["*.example.com"]
     fn valid_config_passes() {
         assert!(check(VALID).is_ok());
         assert!(check(&format!("{VALID}\n[limits]\nheader_timeout_secs = 5\n")).is_ok());
+    }
+
+    #[test]
+    fn overflowing_durations_are_rejected() {
+        // #208: a duration typo (u64::MAX) would panic Instant
+        // arithmetic in connection tasks — validation must reject it.
+        for knob in [
+            "header_timeout_secs",
+            "tls_handshake_timeout_secs",
+            "auth_fail_window_secs",
+            "liveness_timeout_secs",
+            "stream_idle_timeout_secs",
+        ] {
+            let err = check(&format!("{VALID}\n[limits]\n{knob} = {}\n", u64::MAX)).unwrap_err();
+            assert!(
+                err.contains(knob) && err.contains("31 days"),
+                "unexpected error for {knob}: {err}"
+            );
+        }
+        // The boundary value itself is accepted.
+        assert!(check(&format!(
+            "{VALID}\n[limits]\nheader_timeout_secs = {}\n",
+            jumar_common::config::MAX_CONFIG_DURATION_SECS
+        ))
+        .is_ok());
+        // stream_idle_timeout_secs = 0 remains a valid explicit opt-out.
+        assert!(check(&format!(
+            "{VALID}\n[limits]\nstream_idle_timeout_secs = 0\n"
+        ))
+        .is_ok());
     }
 
     #[test]

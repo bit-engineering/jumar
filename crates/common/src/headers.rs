@@ -17,6 +17,11 @@ pub enum HeaderReadError {
     Deadline,
     /// More than `cap` bytes without a complete header block.
     TooLarge,
+    /// #208: the timeout overflows the representable Instant range
+    /// (`Instant::now() + timeout` would panic). A local
+    /// misconfiguration — config validation rejects such values at
+    /// startup (MAX_CONFIG_DURATION_SECS); this is defense in depth.
+    InvalidTimeout,
 }
 
 /// Read until the `\r\n\r\n` header terminator, within one total
@@ -32,7 +37,13 @@ pub async fn read_headers<S: AsyncRead + Unpin>(
     timeout: Duration,
     cap: usize,
 ) -> Result<(Vec<u8>, usize), HeaderReadError> {
-    let deadline = Instant::now() + timeout;
+    // #208: checked_add — a config-derived timeout that overflows the
+    // representable Instant range must fail closed with an error, not
+    // panic the connection task.
+    let deadline = match Instant::now().checked_add(timeout) {
+        Some(d) => d,
+        None => return Err(HeaderReadError::InvalidTimeout),
+    };
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     // #82/C2: everything before `scanned` was already searched and cannot
     // start a terminator — rescanning the whole buffer after every read
@@ -112,6 +123,16 @@ mod tests {
             .unwrap();
         writer.await.unwrap();
         assert_eq!(&buf[..end], b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    }
+
+    #[tokio::test]
+    async fn overflowing_timeout_fails_closed_without_panicking() {
+        // #208: Instant::now() + timeout panicked on overflow; a
+        // config typo (u64::MAX secs) must return an error instead of
+        // panicking the connection task.
+        let (mut a, _b) = tokio::io::duplex(256);
+        let result = read_headers(&mut a, Duration::from_secs(u64::MAX), 64 * 1024).await;
+        assert_eq!(result.unwrap_err(), HeaderReadError::InvalidTimeout);
     }
 
     #[tokio::test]

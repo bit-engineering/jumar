@@ -35,6 +35,19 @@ fn validate_backend(backend: &str) -> Result<(), String> {
     }
 }
 
+/// #208: upper bound for every config-derived duration (seconds).
+///
+/// `Instant::now() + duration` (and tokio's timers, which add the
+/// duration to the current instant internally) PANIC when the sum
+/// overflows the representable instant range — a typo like
+/// `header_timeout_secs = 18446744073709551615` would take down
+/// connection tasks with panic logs. 31 days is far beyond any
+/// legitimate timeout, idle timeout or failure-counting window, so the
+/// bound rejects only misconfiguration. Validated on both the server
+/// (limits.*) and the client side; `read_headers` additionally uses
+/// checked_add as defense in depth.
+pub const MAX_CONFIG_DURATION_SECS: u64 = 31 * 24 * 60 * 60;
+
 pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
     // Strict address parsing: a typo'd port fails here, not after
     // reconnecting forever.
@@ -69,6 +82,24 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
     // #114: the client's liveness timeout is configurable now.
     if config.liveness_timeout_secs == 0 {
         return Err("liveness_timeout_secs must be > 0".to_string());
+    }
+    // #208: upper bounds on every config-derived duration — an
+    // overflowing value would panic Instant arithmetic in connection
+    // tasks (see MAX_CONFIG_DURATION_SECS). stream_idle_timeout_secs
+    // may be 0 (explicit opt-out), so only the upper bound applies.
+    for (name, v) in [
+        (
+            "backend_connect_timeout_secs",
+            config.backend_connect_timeout_secs,
+        ),
+        ("liveness_timeout_secs", config.liveness_timeout_secs),
+        ("stream_idle_timeout_secs", config.stream_idle_timeout_secs),
+    ] {
+        if v > MAX_CONFIG_DURATION_SECS {
+            return Err(format!(
+                "{name} must be <= {MAX_CONFIG_DURATION_SECS} (31 days)"
+            ));
+        }
     }
     // #137: the inbound stream cap must be positive (0 would drop every
     // visitor stream silently).
@@ -213,6 +244,43 @@ mod tests {
         assert!(validate_client_config(&c)
             .unwrap_err()
             .contains("liveness_timeout_secs"));
+    }
+
+    #[test]
+    fn rejects_overflowing_durations() {
+        // #208: a duration typo (u64::MAX) would panic Instant
+        // arithmetic in connection tasks — validation must reject it.
+        for (name, set) in [
+            (
+                "backend_connect_timeout_secs",
+                (|c: &mut ClientConfig| c.backend_connect_timeout_secs = u64::MAX)
+                    as fn(&mut ClientConfig),
+            ),
+            ("liveness_timeout_secs", |c: &mut ClientConfig| {
+                c.liveness_timeout_secs = u64::MAX
+            }),
+            ("stream_idle_timeout_secs", |c: &mut ClientConfig| {
+                c.stream_idle_timeout_secs = u64::MAX
+            }),
+        ] {
+            let mut c = valid();
+            set(&mut c);
+            let err = validate_client_config(&c).unwrap_err();
+            assert!(
+                err.contains(name) && err.contains("31 days"),
+                "unexpected error for {name}: {err}"
+            );
+        }
+        // The boundary value is accepted; stream_idle_timeout_secs = 0
+        // remains a valid explicit opt-out.
+        let mut c = valid();
+        c.backend_connect_timeout_secs = MAX_CONFIG_DURATION_SECS;
+        c.liveness_timeout_secs = MAX_CONFIG_DURATION_SECS;
+        c.stream_idle_timeout_secs = MAX_CONFIG_DURATION_SECS;
+        assert!(validate_client_config(&c).is_ok());
+        let mut c = valid();
+        c.stream_idle_timeout_secs = 0;
+        assert!(validate_client_config(&c).is_ok());
     }
 
     #[test]

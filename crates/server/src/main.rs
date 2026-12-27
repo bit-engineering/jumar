@@ -108,6 +108,9 @@ async fn handle_control(
                 return;
             }
             Err(HeaderReadError::Closed) => return,
+            // #208: local misconfiguration (validation rejects
+            // overflowing durations at startup) — fail closed.
+            Err(HeaderReadError::InvalidTimeout) => return,
         };
     let mut headers = [httparse::EMPTY_HEADER; 64];
     {
