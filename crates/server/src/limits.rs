@@ -40,7 +40,7 @@ fn evict_oldest<V>(map: &mut HashMap<IpAddr, V>, age: impl Fn(&V) -> Instant) {
 /// attacker rotate source addresses to bypass every per-IP limit. Done
 /// inside the limiters so no call site can forget it; logs keep the real
 /// address.
-fn limit_key(ip: IpAddr) -> IpAddr {
+pub(crate) fn limit_key(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => {
@@ -80,11 +80,6 @@ impl ConnLimiter {
             max,
             counts: Mutex::new(HashMap::new()),
         }
-    }
-
-    /// The configured per-IP cap (for log messages that name the knob).
-    pub fn max(&self) -> usize {
-        self.max
     }
 
     pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {

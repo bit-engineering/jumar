@@ -7,7 +7,6 @@
 //! exclusively by the TLS SNI name under the (port, hostname) key (#66),
 //! with strict refusal of unmatched SNI names at the handshake (#73).
 
-use jumar_common::logging::warn;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +21,7 @@ use jumar_common::control::proto::StreamOpenV4;
 use jumar_common::{is_valid_hostname, normalize_hostname, RouteKey};
 use prost::Message as _;
 
+use crate::edge_log::EdgeRejectReason;
 use crate::http::{RESP_502, RESP_503};
 use crate::state::{ClientDest, Dest, Shared};
 
@@ -172,12 +172,16 @@ pub async fn handle_sni(
 
     let sni = tls.get_ref().1.server_name().map(str::to_owned);
     let Some(sni) = sni else {
-        warn!("sni {peer}: no SNI name on port {port} — closing");
+        shared
+            .edge_log
+            .record(EdgeRejectReason::MissingSni, peer_addr.ip());
         return;
     };
     let host = normalize_hostname(&sni);
     if !is_valid_hostname(&host) {
-        warn!("sni {peer}: invalid SNI name {sni:?} on port {port} — closing");
+        shared
+            .edge_log
+            .record_with_detail(EdgeRejectReason::InvalidSni, peer_addr.ip(), &sni);
         return;
     }
 
@@ -186,7 +190,11 @@ pub async fn handle_sni(
         hostname: Some(host.clone()),
     };
     match lookup(&shared, &key).await {
-        None => warn!("sni {peer}: no route for {host:?} on port {port} — closing"),
+        None => {
+            shared
+                .edge_log
+                .record_with_detail(EdgeRejectReason::NoRoute, peer_addr.ip(), &host);
+        }
         Some(Dest::Control) => {
             // Reachable only on the control route's configured port (#83:
             // dispatch by SNI, not by Host header).
@@ -205,8 +213,10 @@ pub async fn handle_sni(
             let _data_permit = match permit {
                 EdgePermit::Data(p) => p,
                 EdgePermit::ControlHandshake { .. } => {
-                    warn!(
-                        "sni {peer}: client route for {host:?} on control_only port {port} — closing (misconfiguration, #149)"
+                    shared.edge_log.record_with_detail(
+                        EdgeRejectReason::ControlOnlyMisconfiguration,
+                        peer_addr.ip(),
+                        &host,
                     );
                     return;
                 }
@@ -215,19 +225,31 @@ pub async fn handle_sni(
                 match open_stream(&dest, shared.limits.liveness_timeout()).await {
                     Ok(s) => s,
                     Err(OpenError::Limit) => {
-                        warn!("sni {peer}: stream limit reached for {host:?}");
+                        shared.edge_log.record_with_detail(
+                            EdgeRejectReason::StreamLimit,
+                            peer_addr.ip(),
+                            &host,
+                        );
                         respond_and_close(&mut tls, RESP_503).await;
                         return;
                     }
                     Err(OpenError::Gone) => {
-                        warn!("sni {peer}: owner of {host:?} is gone");
+                        shared.edge_log.record_with_detail(
+                            EdgeRejectReason::OwnerGone,
+                            peer_addr.ip(),
+                            &host,
+                        );
                         respond_and_close(&mut tls, RESP_502).await;
                         return;
                     }
                     Err(OpenError::Timeout) => {
                         // #131: the client's yamux window is exhausted — the
                         // open did not complete within the liveness timeout.
-                        warn!("sni {peer}: stream open timed out for {host:?} (#131)");
+                        shared.edge_log.record_with_detail(
+                            EdgeRejectReason::StreamOpenTimeout,
+                            peer_addr.ip(),
+                            &host,
+                        );
                         respond_and_close(&mut tls, RESP_503).await;
                         return;
                     }
@@ -237,6 +259,11 @@ pub async fn handle_sni(
                 .await
                 .is_err()
             {
+                shared.edge_log.record_with_detail(
+                    EdgeRejectReason::SendOpenFrameFailed,
+                    peer_addr.ip(),
+                    &host,
+                );
                 return;
             }
             // Pipe raw from the first byte — the edge read nothing (#83).
@@ -267,7 +294,9 @@ pub async fn handle_passthrough(
     };
 
     let Some(Dest::Client(dest)) = lookup(&shared, &key).await else {
-        warn!("passthrough {peer}: no client route on port {port} — closing");
+        shared
+            .edge_log
+            .record(EdgeRejectReason::NoRoute, peer_addr.ip());
         return;
     };
     let (_permit, mut stream) = match open_stream(&dest, shared.limits.liveness_timeout()).await {
@@ -280,11 +309,21 @@ pub async fn handle_passthrough(
         // overridden in the round-3 review); the HTTP 503 remains on
         // the sni path where visitors actually speak HTTP.
         Err(OpenError::Limit) => {
-            warn!("passthrough {peer}: stream limit reached on port {port} — closing (#157)");
+            shared
+                .edge_log
+                .record(EdgeRejectReason::StreamLimit, peer_addr.ip());
             return;
         }
-        Err(e) => {
-            warn!("passthrough {peer}: cannot open stream on port {port}: {e:?}");
+        Err(OpenError::Gone) => {
+            shared
+                .edge_log
+                .record(EdgeRejectReason::StreamOpenFailed, peer_addr.ip());
+            return;
+        }
+        Err(OpenError::Timeout) => {
+            shared
+                .edge_log
+                .record(EdgeRejectReason::StreamOpenTimeout, peer_addr.ip());
             return;
         }
     };
@@ -293,7 +332,9 @@ pub async fn handle_passthrough(
         .await
         .is_err()
     {
-        warn!("passthrough {peer}: cannot send open frame on port {port}");
+        shared
+            .edge_log
+            .record(EdgeRejectReason::SendOpenFrameFailed, peer_addr.ip());
         return;
     }
     let _ = jumar_common::pipe::pipe_with_idle_timeout(

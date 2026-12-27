@@ -44,6 +44,15 @@ are accepted design decisions (so they are not re-reported as findings).
   Safety rests on SHA-256 preimage resistance plus the map's
   randomized bucket placement; a timing side channel would reveal at
   most digest-prefix length, not the token.
+- **High-volume edge rejections are aggregated, not logged per connection
+  (#183).** Fixed-reason windows flush every 10 s with the exact drop count,
+  a best-effort top source IP/IPv6 /64, and an optional sanitized, capped,
+  hex-encoded last detail (such as requested SNI). Each reason tracks at most
+  256 source networks plus one retired top candidate with batched oldest-first
+  eviction. Eviction sets `top_source_approx=true` rather than presenting a
+  misleading exact value under unlimited source rotation. Memory and log
+  cardinality stay bounded, and hex details cannot inject extra log fields.
+  Post-auth control diagnostics retain their separate per-connection budgets.
 - The control route is owned internally (`None`) under its (port,
   hostname) key (#66) and can never be claimed, conflict-matched or
   cleaned up by an external label.

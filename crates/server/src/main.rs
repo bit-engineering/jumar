@@ -11,6 +11,7 @@
 
 mod config;
 mod edge;
+mod edge_log;
 mod http;
 mod limits;
 
@@ -30,6 +31,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 
 use config::validate_config;
+use edge_log::{EdgeLog, EdgeRejectReason, FLUSH_INTERVAL};
 use http::{header, send_401, send_simple, RESP_400, RESP_431};
 use jumar_common::control::arbitration::{ArbAction, ArbEvent, Arbitrator, ConnId};
 use jumar_common::control::proto::{msg_type, ErrorCode, Liveness, Message};
@@ -91,10 +93,15 @@ async fn handle_control(
     let (buf, _) = match read_headers(&mut tls, shared.limits.header_timeout(), 64 * 1024).await {
         Ok(r) => r,
         Err(HeaderReadError::Deadline) => {
-            warn!("control {peer}: total header deadline exceeded");
+            shared
+                .edge_log
+                .record(EdgeRejectReason::ControlHeaderDeadline, ip);
             return;
         }
         Err(HeaderReadError::TooLarge) => {
+            shared
+                .edge_log
+                .record(EdgeRejectReason::ControlHeaderTooLarge, ip);
             let _ = http::write_deadline(&mut tls, RESP_431, write_timeout).await;
             return;
         }
@@ -106,8 +113,10 @@ async fn handle_control(
         match req.parse(&buf) {
             Ok(httparse::Status::Complete(_)) => {}
             _ => {
+                shared
+                    .edge_log
+                    .record(EdgeRejectReason::ControlHeaderUnparseable, ip);
                 let _ = http::write_deadline(&mut tls, RESP_400, write_timeout).await;
-                warn!("control {peer}: unparseable handshake request");
                 return;
             }
         }
@@ -116,7 +125,9 @@ async fn handle_control(
 
     // #3: per-IP handshake rate limit, before any auth work.
     if !shared.control_rate.allow(ip) {
-        warn!("control {peer}: handshake rate limit exceeded");
+        shared
+            .edge_log
+            .record(EdgeRejectReason::ControlRateLimit, ip);
         send_simple(
             &mut tls,
             "429 Too Many Requests",
@@ -143,9 +154,10 @@ async fn handle_control(
                 write_timeout,
             )
             .await;
-            let offered = sanitize_log_field(&format!("{other:?}"), 64);
-            warn!(
-                "control {peer}: unsupported protocol version {offered} (this server speaks {CONTROL_PROTOCOL_V4})"
+            shared.edge_log.record_with_detail(
+                EdgeRejectReason::UnsupportedVersion,
+                ip,
+                &format!("{other:?}"),
             );
             return;
         }
@@ -161,7 +173,7 @@ async fn handle_control(
         // #5: count bad-token failures per source IP; over the threshold
         // the response changes from 401 to 429. Valid tokens are unaffected.
         if shared.auth_failures.record(ip) {
-            warn!("control {peer}: bad token, over failure threshold -> 429");
+            shared.edge_log.record(EdgeRejectReason::AuthThrottled, ip);
             send_simple(
                 &mut tls,
                 "429 Too Many Requests",
@@ -170,7 +182,7 @@ async fn handle_control(
             )
             .await;
         } else {
-            warn!("control {peer}: bad or missing bearer token");
+            shared.edge_log.record(EdgeRejectReason::AuthFailed, ip);
             send_401(&mut tls, "unauthorized", write_timeout).await;
         }
         return;
@@ -187,14 +199,11 @@ async fn handle_control(
         &principal.id,
         shared.limits.max_control_connections_per_principal,
     ) else {
-        // #154: name the knob and the current value so affected
-        // operators (e.g. self-hosters sharing one token across many
-        // client labels) self-serve instead of hitting a silent
-        // capacity cut.
-        warn!(
-            "control {peer}: per-principal control connection cap ({}) reached -> 429 (raise limits.max_control_connections_per_principal)",
-            shared.limits.max_control_connections_per_principal
-        );
+        // #154/#183: aggregate the rejection; the fixed reason names the
+        // principal-cap policy without logging every authenticated attempt.
+        shared
+            .edge_log
+            .record(EdgeRejectReason::PrincipalConnectionLimit, ip);
         send_simple(
             &mut tls,
             "429 Too Many Requests",
@@ -226,7 +235,9 @@ async fn handle_control(
         }
     }
     let Ok(_conn_permit) = control_permit else {
-        warn!("control {peer}: global control-connection cap reached -> 429");
+        shared
+            .edge_log
+            .record(EdgeRejectReason::ControlConnectionLimit, ip);
         send_simple(
             &mut tls,
             "429 Too Many Requests",
@@ -1451,7 +1462,21 @@ async fn main() {
         conn_rate: RateLimiter::new(limits.conn_rate_per_sec as f64),
         control_rate: RateLimiter::new(limits.control_rate_per_min as f64 / 60.0),
         auth_failures: FailureTracker::new(limits.auth_fail_threshold, limits.auth_fail_window()),
+        edge_log: Arc::new(EdgeLog::default()),
         limits,
+    });
+
+    // #183: one timer for all fixed-reason edge rejection summaries. The
+    // task owns only the aggregator, not Shared, and flushes final partial
+    // windows even when the flood stops.
+    let edge_log = shared.edge_log.clone();
+    tokio::spawn(async move {
+        let mut tick =
+            tokio::time::interval_at(tokio::time::Instant::now() + FLUSH_INTERVAL, FLUSH_INTERVAL);
+        loop {
+            tick.tick().await;
+            edge_log.flush();
+        }
     });
 
     info!("jumar-server");
@@ -1556,13 +1581,15 @@ async fn accept_loop(
                 // #3: connection-rate limit per source IP — before TLS, the
                 // most expensive part. Excess connections are dropped.
                 if !shared.conn_rate.allow(ip) {
-                    warn!("edge {ip}: connection rate limit exceeded");
+                    shared.edge_log.record(EdgeRejectReason::ConnectionRate, ip);
                     continue;
                 }
                 // #13: concurrent connection limit per source IP. The guard
                 // lives as long as the connection task.
                 let Some(guard) = shared.conn_limiter.try_acquire(ip) else {
-                    warn!("edge {ip}: concurrent connection limit exceeded");
+                    shared
+                        .edge_log
+                        .record(EdgeRejectReason::ConnectionLimit, ip);
                     continue;
                 };
                 // #125/#147/#149/#169: global cap on live edge connections,
@@ -1580,24 +1607,25 @@ async fn accept_loop(
                 let permit = match admission {
                     AdmissionPolicy::DataCapped => {
                         let Ok(p) = shared.data_semaphore.clone().try_acquire_owned() else {
-                            warn!("edge {ip}: global data-connection limit exceeded");
+                            shared
+                                .edge_log
+                                .record(EdgeRejectReason::DataConnectionLimit, ip);
                             continue;
                         };
                         edge::EdgePermit::Data(p)
                     }
                     AdmissionPolicy::ControlOnly => {
                         let Some(per_ip) = handshake_limiter.try_acquire(ip) else {
-                            warn!(
-                                "edge {ip}: per-IP handshake limit ({}) exceeded on control port {port} — dropping (#169)",
-                                handshake_limiter.max()
-                            );
+                            shared
+                                .edge_log
+                                .record(EdgeRejectReason::HandshakePerIpLimit, ip);
                             continue;
                         };
                         let Ok(global) = shared.handshake_semaphore.clone().try_acquire_owned()
                         else {
-                            warn!(
-                                "edge {ip}: global handshake limit exceeded on control port {port} — dropping (#169)"
-                            );
+                            shared
+                                .edge_log
+                                .record(EdgeRejectReason::HandshakeGlobalLimit, ip);
                             continue;
                         };
                         edge::EdgePermit::ControlHandshake { per_ip, global }
@@ -1626,17 +1654,17 @@ async fn accept_loop(
                                 edge::handle_passthrough(stream, shared, peer_addr, port).await;
                             }
                             edge::EdgePermit::ControlHandshake { .. } => {
-                                warn!(
-                                    "edge {ip}: control_only admission on passthrough port {port} — closing (misconfiguration)"
-                                );
+                                shared
+                                    .edge_log
+                                    .record(EdgeRejectReason::ControlOnlyMisconfiguration, ip);
                             }
                         }
                         return;
                     }
                     // Per-connection acceptor: clone the shared config and
                     // wrap the cert resolver so the requested SNI is recorded
-                    // for the failure log below (normalized hostname; see
-                    // SniRecorder in tls.rs).
+                    // for the bounded aggregate failure summary below
+                    // (normalized hostname; see SniRecorder in tls.rs).
                     let (recorder, sni_log) = SniRecorder::new(tls_config.cert_resolver.clone());
                     let mut conn_config = (*tls_config).clone();
                     conn_config.cert_resolver = Arc::new(recorder);
@@ -1646,15 +1674,20 @@ async fn accept_loop(
                         .await
                     {
                         Ok(Ok(tls)) => tls,
-                        Ok(Err(e)) => {
-                            warn!(
-                                "edge {ip}: tls handshake failed: {e}; sni: {}",
-                                sni_log.get()
+                        Ok(Err(_e)) => {
+                            shared.edge_log.record_with_detail(
+                                EdgeRejectReason::TlsHandshakeFailed,
+                                ip,
+                                &sni_log.get().to_string(),
                             );
                             return;
                         }
                         Err(_) => {
-                            warn!("edge {ip}: tls handshake timeout; sni: {}", sni_log.get());
+                            shared.edge_log.record_with_detail(
+                                EdgeRejectReason::TlsHandshakeTimeout,
+                                ip,
+                                &sni_log.get().to_string(),
+                            );
                             return;
                         }
                     };

@@ -10,6 +10,7 @@ use jumar_common::control::arbitration::{Arbitrator, ConnId, OwnerKey};
 use jumar_common::control::machine::Event as MachineEvent;
 use jumar_common::{LimitsConfig, ListenerMode, RouteKey};
 
+use crate::edge_log::EdgeLog;
 use crate::limits::{ConnLimiter, FailureTracker, RateLimiter};
 
 /// Messages a control-connection driver accepts from other tasks: machine
@@ -170,6 +171,8 @@ pub struct Shared {
     /// Mutex in an Arc: the critical section never awaits and the RAII
     /// guard must decrement synchronously on drop.
     pub principal_conns: std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    /// #183: bounded, fixed-reason aggregation for high-volume edge rejects.
+    pub edge_log: Arc<EdgeLog>,
     /// Edge hardening limits and their per-IP trackers.
     pub limits: LimitsConfig,
     pub conn_limiter: Arc<ConnLimiter>,
