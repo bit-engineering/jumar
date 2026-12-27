@@ -119,18 +119,22 @@ struct Arbitration {
     contender: ConnId,
     deadline: Instant,
     probe_nonce: u64,
+    /// #182: reader-recorded arrival for THIS probe only. Keeping the
+    /// timestamp here bounds arrival state by active arbitrations and
+    /// gives unmatched/pre-probe Pongs nowhere to accumulate.
+    pong_arrival: Option<Instant>,
 }
 
 pub struct Arbitrator {
     liveness_timeout: Duration,
     next_nonce: u64,
     in_progress: HashMap<OwnerKey, Arbitration>,
+    /// #182: O(1) lookup from an active probe to its owner key. Entries
+    /// are inserted with `in_progress` and removed by `remove_arbitration`,
+    /// so this index is bounded by the active arbitrations themselves.
+    active_probes: HashMap<(ConnId, u64), OwnerKey>,
     /// #163: last probe emission per owner key — the cooldown bound.
     last_probe: HashMap<OwnerKey, Instant>,
-    /// #163: Pong arrivals recorded by the reader at read time, keyed
-    /// by (conn, nonce) — checked by Tick before declaring an incumbent
-    /// dead.
-    pong_arrivals: HashMap<(ConnId, u64), Instant>,
 }
 
 impl Arbitrator {
@@ -139,8 +143,8 @@ impl Arbitrator {
             liveness_timeout: cfg.liveness_timeout,
             next_nonce: 1,
             in_progress: HashMap::new(),
+            active_probes: HashMap::new(),
             last_probe: HashMap::new(),
-            pong_arrivals: HashMap::new(),
         }
     }
 
@@ -158,6 +162,18 @@ impl Arbitrator {
     /// arbitration.
     pub fn in_progress(&self, key: &OwnerKey) -> bool {
         self.in_progress.contains_key(key)
+    }
+
+    /// Remove an arbitration and its active-probe index entry together.
+    /// Every resolution path uses this helper so arrival/index state cannot
+    /// outlive the arbitration (#182). Callers check membership first.
+    fn remove_arbitration(&mut self, key: &OwnerKey) -> Arbitration {
+        let arb = self
+            .in_progress
+            .remove(key)
+            .expect("caller checked arbitration membership");
+        self.active_probes.remove(&(arb.incumbent, arb.probe_nonce));
+        arb
     }
 
     pub fn handle(&mut self, event: ArbEvent) -> Vec<ArbAction> {
@@ -208,8 +224,10 @@ impl Arbitrator {
                         contender,
                         deadline: now + self.liveness_timeout,
                         probe_nonce: nonce,
+                        pong_arrival: None,
                     },
                 );
+                self.active_probes.insert((incumbent, nonce), key.clone());
                 vec![
                     ArbAction::Probe {
                         key,
@@ -235,7 +253,7 @@ impl Arbitrator {
                 if conn != arb.incumbent || nonce != arb.probe_nonce {
                     return vec![];
                 }
-                let arb = self.in_progress.remove(&key).expect("checked above");
+                let arb = self.remove_arbitration(&key);
                 if now <= arb.deadline {
                     vec![ArbAction::SupersedeContender {
                         contender: arb.contender,
@@ -249,10 +267,16 @@ impl Arbitrator {
                     }]
                 }
             }
-            // #163: reader-recorded Pong arrival — pure record; resolution
-            // happens via the driver-processed Pong or the Tick arm.
+            // #163/#182: record only an arrival for an ACTIVE probe.
+            // The index makes this an O(1) lookup; unmatched and pre-probe
+            // Pongs are ignored instead of growing a global map.
             ArbEvent::PongArrived { conn, nonce, at } => {
-                self.pong_arrivals.insert((conn, nonce), at);
+                let Some(key) = self.active_probes.get(&(conn, nonce)).cloned() else {
+                    return vec![];
+                };
+                if let Some(arb) = self.in_progress.get_mut(&key) {
+                    arb.pong_arrival = Some(at);
+                }
                 vec![]
             }
             ArbEvent::Closed { key, conn } => {
@@ -260,11 +284,11 @@ impl Arbitrator {
                     return vec![];
                 };
                 if conn == arb.contender {
-                    self.in_progress.remove(&key);
+                    self.remove_arbitration(&key);
                     vec![ArbAction::Aborted { key }]
                 } else if conn == arb.incumbent {
                     // Demonstrable death — no need to wait out the probe.
-                    let arb = self.in_progress.remove(&key).expect("checked above");
+                    let arb = self.remove_arbitration(&key);
                     vec![ArbAction::ContenderWon {
                         key,
                         incumbent: arb.incumbent,
@@ -275,12 +299,9 @@ impl Arbitrator {
                 }
             }
             ArbEvent::Tick { now } => {
-                // #163: purge stale records (bounded memory): arrival
-                // records older than two liveness timeouts can never
-                // satisfy a deadline check; cooldown records past their
-                // window no longer bind.
-                self.pong_arrivals
-                    .retain(|_, at| now.saturating_duration_since(*at) < self.liveness_timeout * 2);
+                // #163: cooldown records past their window no longer bind.
+                // Pong arrival state needs no global retention pass (#182):
+                // it is stored on, and removed with, each active arbitration.
                 self.last_probe
                     .retain(|_, ts| now.saturating_duration_since(*ts) < self.liveness_timeout);
                 let expired: Vec<OwnerKey> = self
@@ -291,15 +312,14 @@ impl Arbitrator {
                     .collect();
                 let mut actions = Vec::new();
                 for key in expired {
-                    let arb = self.in_progress.remove(&key).expect("collected above");
+                    let arb = self.remove_arbitration(&key);
                     // #163: a Pong that ARRIVED before the deadline wins
                     // even when its driver processing lags past it —
                     // check the reader-recorded arrival before declaring
                     // the incumbent dead (cross-driver tick race).
-                    let timely_pong = self
-                        .pong_arrivals
-                        .get(&(arb.incumbent, arb.probe_nonce))
-                        .map(|at| *at <= arb.deadline)
+                    let timely_pong = arb
+                        .pong_arrival
+                        .map(|at| at <= arb.deadline)
                         .unwrap_or(false);
                     if timely_pong {
                         actions.push(ArbAction::SupersedeContender {
@@ -390,6 +410,7 @@ mod tests {
             ArbAction::Probe { nonce, .. } => nonce,
             _ => panic!(),
         };
+        assert_eq!(a.active_probes.len(), 1);
         // Pong from the incumbent with the probe nonce, within the deadline.
         let actions = a.handle(ArbEvent::Pong {
             key: key(),
@@ -401,6 +422,7 @@ mod tests {
             actions,
             vec![ArbAction::SupersedeContender { contender: 2 }]
         );
+        assert!(a.active_probes.is_empty());
         // Arbitration is over: further events are no-ops.
         assert!(a
             .handle(ArbEvent::Tick {
@@ -470,6 +492,7 @@ mod tests {
                 contender: 2,
             }]
         );
+        assert!(a.active_probes.is_empty());
     }
 
     #[test]
@@ -535,6 +558,7 @@ mod tests {
             conn: 2,
         });
         assert_eq!(actions, vec![ArbAction::Aborted { key: key() }]);
+        assert!(a.active_probes.is_empty());
         // No purge, no accept — and the deadline no longer fires.
         assert!(a
             .handle(ArbEvent::Tick {
@@ -566,6 +590,7 @@ mod tests {
                 contender: 2,
             }]
         );
+        assert!(a.active_probes.is_empty());
     }
 
     #[test]
@@ -799,6 +824,67 @@ mod tests {
         });
         assert_eq!(actions.len(), 2, "cooldown expired — probe allowed");
         assert!(matches!(actions[0], ArbAction::Probe { .. }));
+    }
+
+    #[test]
+    fn pre_probe_pong_arrival_is_ignored() {
+        // #182: the next probe nonce is predictable, but a record made
+        // BEFORE the arbitration exists must not prove liveness for it.
+        let mut a = Arbitrator::new(&cfg());
+        let now = t0();
+        let nonce = (1u64 << 63) | 1; // first fresh_probe_nonce()
+        a.handle(ArbEvent::PongArrived {
+            conn: 1,
+            nonce,
+            at: now + Duration::from_secs(5),
+        });
+        let actions = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        });
+        assert_eq!(probe_nonce(&actions), nonce);
+        assert_eq!(a.in_progress.get(&key()).unwrap().pong_arrival, None);
+
+        let actions = a.handle(ArbEvent::Tick {
+            now: now + Duration::from_secs(20),
+        });
+        assert!(matches!(
+            actions.as_slice(),
+            [ArbAction::ContenderWon { contender: 2, .. }]
+        ));
+    }
+
+    #[test]
+    fn unmatched_pong_arrivals_do_not_populate_active_arbitration() {
+        let mut a = Arbitrator::new(&cfg());
+        let now = t0();
+        let actions = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        });
+        let nonce = probe_nonce(&actions);
+
+        a.handle(ArbEvent::PongArrived {
+            conn: 2, // wrong connection
+            nonce,
+            at: now + Duration::from_secs(5),
+        });
+        a.handle(ArbEvent::PongArrived {
+            conn: 1,
+            nonce: nonce + 1, // wrong nonce
+            at: now + Duration::from_secs(5),
+        });
+        assert_eq!(a.in_progress.get(&key()).unwrap().pong_arrival, None);
+
+        let at = now + Duration::from_secs(6);
+        a.handle(ArbEvent::PongArrived { conn: 1, nonce, at });
+        assert_eq!(a.in_progress.get(&key()).unwrap().pong_arrival, Some(at));
     }
 
     #[test]
