@@ -130,6 +130,7 @@ fn load_certified_key(
     key_pem: &[u8],
     cert_file: &str,
     key_file: &str,
+    zone: &str,
 ) -> std::io::Result<Arc<CertifiedKey>> {
     // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile (#42).
     // #139: load from the exact bytes the caller read — the watcher
@@ -162,7 +163,123 @@ fn load_certified_key(
             format!("private key {key_file} does not match certificate {cert_file}: {e}"),
         )
     })?;
+    // #199: X.509 content checks on the leaf — refuse expired /
+    // not-yet-valid certificates, warn on SAN/zone mismatch and
+    // approaching expiry.
+    check_leaf_certificate(&ck.cert[0], zone, cert_file)?;
     Ok(Arc::new(ck))
+}
+
+/// #199: warn when the leaf expires within this many days — flags a
+/// broken ACME renewal early. Fixed constant, not a config knob (keep
+/// the configuration surface minimal).
+const EXPIRY_WARN_DAYS: i64 = 14;
+
+/// #199: warnings from the pure leaf check, logged by the caller.
+#[derive(Debug, PartialEq)]
+struct LeafWarnings {
+    san_mismatch: bool,
+    days_to_expiry: i64,
+}
+
+/// #199: pure leaf-certificate checks against an injectable `now`
+/// (unix seconds) — unit-tested without waiting on real time.
+///
+/// Hard refusals (Err): unparseable leaf, not-yet-valid, expired — a
+/// deploy mix-up must not be served until someone notices; at reload
+/// the caller keeps the previous certificate. Warnings (Ok): SANs not
+/// covering the configured zone (the strict SNI resolver matches the
+/// configured zone, so clients would reject the cert) and expiry
+/// within EXPIRY_WARN_DAYS.
+fn check_leaf_at(leaf: &CertificateDer, zone: &str, now_ts: i64) -> Result<LeafWarnings, String> {
+    let (_, cert) = x509_parser::parse_x509_certificate(leaf.as_ref())
+        .map_err(|e| format!("cannot parse leaf certificate: {e}"))?;
+    let validity = cert.validity();
+    let not_before = validity.not_before.timestamp();
+    let not_after = validity.not_after.timestamp();
+    if now_ts < not_before {
+        return Err(format!(
+            "certificate is not yet valid (notBefore {})",
+            validity.not_before
+        ));
+    }
+    if now_ts > not_after {
+        return Err(format!(
+            "certificate is expired (notAfter {})",
+            validity.not_after
+        ));
+    }
+    let sans: Vec<String> = cert
+        .subject_alternative_name()
+        .ok()
+        .flatten()
+        .map(|ext| {
+            ext.value
+                .general_names
+                .iter()
+                .filter_map(|n| match n {
+                    x509_parser::extensions::GeneralName::DNSName(d) => Some(d.to_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(LeafWarnings {
+        san_mismatch: !san_covers_zone(&sans, zone),
+        days_to_expiry: (not_after - now_ts) / 86_400,
+    })
+}
+
+/// #199: do the certificate's DNS SANs cover the configured zone?
+///
+/// The strict SNI resolver (#73/#83) matches the CONFIGURED zone, so
+/// coverage is what clients will actually validate:
+/// - exact zone `app.example.com`: covered by an exact SAN of the same
+///   name or a wildcard SAN that matches it (`*.example.com`);
+/// - wildcard zone `*.example.com`: covered only by the same wildcard
+///   SAN — an apex SAN covers no subdomain, and a shallower wildcard
+///   (`*.com`) matches different names than the zone does.
+fn san_covers_zone(sans: &[String], zone: &str) -> bool {
+    let zone = normalize_hostname(zone);
+    if zone.starts_with("*.") {
+        sans.iter().any(|s| normalize_hostname(s) == zone)
+    } else {
+        sans.iter().any(|s| host_matches(s, &zone))
+    }
+}
+
+/// #199: io wrapper around `check_leaf_at` — hard refusals become
+/// InvalidData errors (startup fails fast; reload keeps the previous
+/// certificate), warnings are logged.
+fn check_leaf_certificate(
+    leaf: &CertificateDer,
+    zone: &str,
+    cert_file: &str,
+) -> std::io::Result<()> {
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    match check_leaf_at(leaf, zone, now_ts) {
+        Ok(w) => {
+            if w.san_mismatch {
+                warn!(
+                    "tls: certificate {cert_file} SANs do not cover the configured zone {zone:?} — clients will reject it (#199)"
+                );
+            }
+            if w.days_to_expiry < EXPIRY_WARN_DAYS {
+                warn!(
+                    "tls: certificate {cert_file} for zone {zone:?} expires in {} day(s) — check the ACME renewal (#199)",
+                    w.days_to_expiry
+                );
+            }
+            Ok(())
+        }
+        Err(e) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{cert_file}: {e}"),
+        )),
+    }
 }
 
 /// One PEM-sourced certificate slot to watch for file changes (#55).
@@ -262,7 +379,13 @@ fn poll_pem_slot(state: &mut PemSlot) -> PollOutcome {
         );
         return PollOutcome::Failed("file unreadable".to_string());
     };
-    match load_certified_key(cert_pem, key_pem, &state.cert_file, &state.key_file) {
+    match load_certified_key(
+        cert_pem,
+        key_pem,
+        &state.cert_file,
+        &state.key_file,
+        &state.zone,
+    ) {
         Ok(ck) => {
             *state.slot.write() = ck;
             state.last_ok = cur;
@@ -333,7 +456,9 @@ pub async fn build_tls_config(
                         format!("cannot read certificate pair {cf} / {kf}"),
                     ));
                 };
-                let slot = Arc::new(RwLock::new(load_certified_key(cert_pem, key_pem, cf, kf)?));
+                let slot = Arc::new(RwLock::new(load_certified_key(
+                    cert_pem, key_pem, cf, kf, &c.zone,
+                )?));
                 reloads.push(PendingReload {
                     zone: c.zone.clone(),
                     cert_file: cf.clone(),
@@ -449,17 +574,177 @@ mod tests {
             loaded_content.1.as_deref().unwrap(),
             &cert_file,
             &key_file,
+            "a.test",
         )
         .unwrap();
         let slot = Arc::new(RwLock::new(loaded.clone()));
         let state = PemSlot {
-            zone: "*.test".into(),
+            zone: "a.test".into(),
             last_ok: loaded_content,
             cert_file,
             key_file,
             slot: slot.clone(),
         };
         (state, loaded)
+    }
+
+    /// Cert+key PEM pair with fully controlled validity dates and SANs
+    /// (rcgen, test-only) — dates as (year, month, day) tuples so tests
+    /// never wait on real time.
+    fn gen_pair_dates(
+        dir: &Path,
+        name: &str,
+        sans: Vec<String>,
+        not_before: (i32, u8, u8),
+        not_after: (i32, u8, u8),
+    ) -> (PathBuf, PathBuf) {
+        let mut params = rcgen::CertificateParams::new(sans).unwrap();
+        params.not_before = rcgen::date_time_ymd(not_before.0, not_before.1, not_before.2);
+        params.not_after = rcgen::date_time_ymd(not_after.0, not_after.1, not_after.2);
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let cert_path = dir.join(format!("{name}.pem"));
+        let key_path = dir.join(format!("{name}.key"));
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, key_pair.serialize_pem()).unwrap();
+        (cert_path, key_path)
+    }
+
+    fn leaf_of(pem: &[u8]) -> CertificateDer<'_> {
+        CertificateDer::pem_slice_iter(pem).next().unwrap().unwrap()
+    }
+
+    /// 2025-06-01T00:00:00Z as unix seconds — the injectable "now" for
+    /// the pure leaf checks.
+    const NOW_TS: i64 = 1_748_736_000;
+
+    #[test]
+    fn leaf_check_accepts_valid_covering_cert() {
+        let dir = temp_dir("leaf-valid");
+        let (cert_path, _) =
+            gen_pair_dates(&dir, "v", vec!["a.test".into()], (2020, 1, 1), (2035, 1, 1));
+        let pem = std::fs::read(&cert_path).unwrap();
+        let w = check_leaf_at(&leaf_of(&pem), "a.test", NOW_TS).unwrap();
+        assert!(!w.san_mismatch);
+        assert!(w.days_to_expiry > 365, "{:?}", w.days_to_expiry);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaf_check_refuses_expired_and_not_yet_valid() {
+        // #199: hard refusals — a deploy mix-up must not be served.
+        let dir = temp_dir("leaf-dates");
+        let (expired, _) = gen_pair_dates(
+            &dir,
+            "exp",
+            vec!["a.test".into()],
+            (2020, 1, 1),
+            (2021, 1, 1),
+        );
+        let pem = std::fs::read(&expired).unwrap();
+        let err = check_leaf_at(&leaf_of(&pem), "a.test", NOW_TS).unwrap_err();
+        assert!(err.contains("expired"), "{err}");
+        let (future, _) = gen_pair_dates(
+            &dir,
+            "fut",
+            vec!["a.test".into()],
+            (2030, 1, 1),
+            (2035, 1, 1),
+        );
+        let pem = std::fs::read(&future).unwrap();
+        let err = check_leaf_at(&leaf_of(&pem), "a.test", NOW_TS).unwrap_err();
+        assert!(err.contains("not yet valid"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaf_check_flags_san_mismatch_and_approaching_expiry() {
+        // #199: warnings, not refusals (decision A).
+        let dir = temp_dir("leaf-warn");
+        let (wrong, _) = gen_pair_dates(
+            &dir,
+            "w",
+            vec!["other.test".into()],
+            (2020, 1, 1),
+            (2035, 1, 1),
+        );
+        let pem = std::fs::read(&wrong).unwrap();
+        let w = check_leaf_at(&leaf_of(&pem), "a.test", NOW_TS).unwrap();
+        assert!(w.san_mismatch, "SAN outside the zone must warn");
+        // Expires 2025-06-10, nine days after NOW_TS (< EXPIRY_WARN_DAYS).
+        let (soon, _) = gen_pair_dates(
+            &dir,
+            "s",
+            vec!["a.test".into()],
+            (2020, 1, 1),
+            (2025, 6, 10),
+        );
+        let pem = std::fs::read(&soon).unwrap();
+        let w = check_leaf_at(&leaf_of(&pem), "a.test", NOW_TS).unwrap();
+        assert!(!w.san_mismatch);
+        assert_eq!(w.days_to_expiry, 9);
+        assert!(w.days_to_expiry < EXPIRY_WARN_DAYS);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn san_covers_zone_semantics() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // Exact zone: an exact SAN or a matching wildcard SAN covers it.
+        assert!(san_covers_zone(&s(&["app.example.com"]), "app.example.com"));
+        assert!(san_covers_zone(&s(&["*.example.com"]), "app.example.com"));
+        assert!(!san_covers_zone(&s(&["example.com"]), "app.example.com"));
+        assert!(!san_covers_zone(&s(&["other.com"]), "app.example.com"));
+        // Wildcard zone: only the same wildcard SAN covers it.
+        assert!(san_covers_zone(&s(&["*.example.com"]), "*.example.com"));
+        assert!(
+            !san_covers_zone(&s(&["example.com"]), "*.example.com"),
+            "an apex SAN covers no subdomain"
+        );
+        assert!(
+            !san_covers_zone(&s(&["*.com"]), "*.example.com"),
+            "a shallower wildcard matches different names than the zone"
+        );
+        assert!(!san_covers_zone(&s(&["app.example.com"]), "*.example.com"));
+        // Case / trailing-dot normalization.
+        assert!(san_covers_zone(
+            &s(&["APP.Example.COM."]),
+            "app.example.com"
+        ));
+        // No SANs at all → mismatch.
+        assert!(!san_covers_zone(&[], "app.example.com"));
+    }
+
+    #[test]
+    fn load_refuses_expired_certificate_pair() {
+        // #199 end-to-end at the loader: an expired pair must not load
+        // (startup fails fast; at reload the caller keeps the previous
+        // certificate). Uses real "now" — the dates are far in the past
+        // and far in the future respectively.
+        let dir = temp_dir("leaf-load");
+        let (cert_path, key_path) = gen_pair_dates(
+            &dir,
+            "exp",
+            vec!["a.test".into()],
+            (2020, 1, 1),
+            (2021, 1, 1),
+        );
+        let cert_pem = std::fs::read(&cert_path).unwrap();
+        let key_pem = std::fs::read(&key_path).unwrap();
+        let err = load_certified_key(&cert_pem, &key_pem, "c.pem", "k.key", "a.test").unwrap_err();
+        assert!(err.to_string().contains("expired"), "{err}");
+        // A valid pair still loads.
+        let (cert_path, key_path) = gen_pair_dates(
+            &dir,
+            "ok",
+            vec!["a.test".into()],
+            (2020, 1, 1),
+            (2035, 1, 1),
+        );
+        let cert_pem = std::fs::read(&cert_path).unwrap();
+        let key_pem = std::fs::read(&key_path).unwrap();
+        assert!(load_certified_key(&cert_pem, &key_pem, "c.pem", "k.key", "a.test").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -471,7 +756,7 @@ mod tests {
         let cert_pem = std::fs::read(&cert_a).unwrap();
         let key_pem = std::fs::read(&key_b).unwrap();
         assert!(
-            load_certified_key(&cert_pem, &key_pem, "a.pem", "b.key").is_err(),
+            load_certified_key(&cert_pem, &key_pem, "a.pem", "b.key", "a.test").is_err(),
             "mismatched pair must not load"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -566,6 +851,7 @@ mod tests {
             loaded_content.1.as_deref().unwrap(),
             &cert_file,
             &key_file,
+            "a.test",
         )
         .unwrap();
         let slot = Arc::new(RwLock::new(loaded.clone()));

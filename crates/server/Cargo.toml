@@ -26,6 +26,9 @@ futures = "0.3"
 httparse = "1"
 socket2 = "0.6"
 parking_lot = "0.13"
+# #199: X.509 leaf content checks (validity period, SAN vs configured
+# zone, approaching expiry) at load and reload time.
+x509-parser = "0.18"
 
 [dev-dependencies]
 # Test-only: self-signed cert+key pairs in tls.rs tests. Kept out of

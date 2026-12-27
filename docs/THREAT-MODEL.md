@@ -136,6 +136,12 @@ are accepted design decisions (so they are not re-reported as findings).
   the defaults sit far above legitimate self-hosting use.
 - PEM certificate reloads verify the key matches the certificate before
   swapping; a failed reload keeps the previous certificate serving (#55).
+  Since #199 the leaf is also checked at load and reload: expired or
+  not-yet-valid certificates are REFUSED (startup fails fast, reload
+  keeps the previous pair), while SANs not covering the configured zone
+  and expiry within 14 days are warned about — a deploy mix-up or a
+  broken ACME renewal is caught at the edge instead of being served
+  until someone notices.
 
 ## Accepted limitations (design decisions)
 
