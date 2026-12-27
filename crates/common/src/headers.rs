@@ -22,7 +22,8 @@ pub enum HeaderReadError {
 /// Read until the `\r\n\r\n` header terminator, within one total
 /// `timeout` and at most `cap` bytes. Returns the buffer and the offset
 /// just past the terminator (bytes after it belong to the next protocol
-/// layer — e.g. the first yamux frame, #10).
+/// layer — e.g. the first yamux frame, #10 client / #190 server — and must
+/// be handed over via `prefixed::PrefixedStream`, not discarded).
 ///
 /// The cap is checked before the terminator, so an over-long block is
 /// rejected even when the terminator arrives in the same chunk.

@@ -37,6 +37,7 @@ use jumar_common::control::arbitration::{ArbAction, ArbEvent, Arbitrator, ConnId
 use jumar_common::control::proto::{msg_type, ErrorCode, Liveness, Message};
 use jumar_common::control::{frame, machine};
 use jumar_common::headers::{read_headers, HeaderReadError};
+use jumar_common::prefixed::PrefixedStream;
 use jumar_common::{
     format_edge, normalize_hostname, AdmissionPolicy, ListenerMode, RouteKey, ServerConfig,
     CONTROL_PROTOCOL_V4,
@@ -90,23 +91,24 @@ async fn handle_control(
 
     // #83: read the handshake header block here. Same caps as before: one
     // total deadline, 64 KiB, 64 headers.
-    let (buf, _) = match read_headers(&mut tls, shared.limits.header_timeout(), 64 * 1024).await {
-        Ok(r) => r,
-        Err(HeaderReadError::Deadline) => {
-            shared
-                .edge_log
-                .record(EdgeRejectReason::ControlHeaderDeadline, ip);
-            return;
-        }
-        Err(HeaderReadError::TooLarge) => {
-            shared
-                .edge_log
-                .record(EdgeRejectReason::ControlHeaderTooLarge, ip);
-            let _ = http::write_deadline(&mut tls, RESP_431, write_timeout).await;
-            return;
-        }
-        Err(HeaderReadError::Closed) => return,
-    };
+    let (buf, header_end) =
+        match read_headers(&mut tls, shared.limits.header_timeout(), 64 * 1024).await {
+            Ok(r) => r,
+            Err(HeaderReadError::Deadline) => {
+                shared
+                    .edge_log
+                    .record(EdgeRejectReason::ControlHeaderDeadline, ip);
+                return;
+            }
+            Err(HeaderReadError::TooLarge) => {
+                shared
+                    .edge_log
+                    .record(EdgeRejectReason::ControlHeaderTooLarge, ip);
+                let _ = http::write_deadline(&mut tls, RESP_431, write_timeout).await;
+                return;
+            }
+            Err(HeaderReadError::Closed) => return,
+        };
     let mut headers = [httparse::EMPTY_HEADER; 64];
     {
         let mut req = httparse::Request::new(&mut headers);
@@ -263,7 +265,15 @@ async fn handle_control(
     // Data plane: yamux over the TLS stream. The client opens exactly one
     // stream — the control stream; the server opens one stream per
     // incoming visitor connection.
-    let conn = yamux::Connection::new(tls.compat(), yamux::Config::default(), yamux::Mode::Server);
+    // #190: a client may pipeline its first yamux bytes with the Upgrade
+    // request; read_headers can consume them past the terminator, so they
+    // are prepended to the stream yamux reads instead of being discarded
+    // (the client already does the same for the 101 response, #10).
+    let io = PrefixedStream {
+        prefix: std::io::Cursor::new(buf[header_end..].to_vec()),
+        inner: tls,
+    };
+    let conn = yamux::Connection::new(io.compat(), yamux::Config::default(), yamux::Mode::Server);
     drive_control_v4(conn, shared, principal, peer).await;
 }
 
@@ -1075,7 +1085,7 @@ fn spawn_control_reader(
 /// registration, routes and arbitration state.
 async fn drive_control_v4(
     mut conn: yamux::Connection<
-        tokio_util::compat::Compat<tokio_rustls::server::TlsStream<TcpStream>>,
+        tokio_util::compat::Compat<PrefixedStream<tokio_rustls::server::TlsStream<TcpStream>>>,
     >,
     shared: Arc<Shared>,
     principal: Principal,

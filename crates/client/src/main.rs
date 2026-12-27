@@ -12,7 +12,6 @@ mod backend;
 mod connection;
 mod handshake;
 mod reload;
-mod stream;
 
 use jumar_common::logging::{info, warn};
 use std::sync::Arc;

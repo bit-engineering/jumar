@@ -22,7 +22,7 @@ use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
 use crate::backend::handle_request;
 use crate::handshake::{build_handshake_request, parse_handshake_response, HandshakeOutcome};
-use crate::stream::PrefixedStream;
+use jumar_common::prefixed::PrefixedStream;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// #77: bound the TCP connect so a blackholed host cannot hang until the

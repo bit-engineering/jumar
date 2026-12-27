@@ -12,6 +12,7 @@ pub mod fsutil;
 pub mod headers;
 pub mod logging;
 pub mod pipe;
+pub mod prefixed;
 pub mod self_update;
 pub mod startup;
 
