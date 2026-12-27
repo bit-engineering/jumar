@@ -327,9 +327,9 @@ pub async fn run_connection(
     // pins ~1 MiB per stalled open frame plus task overhead).
     let max_inbound = config.max_inbound_streams;
     let inbound_streams = Arc::new(Semaphore::new(max_inbound));
-    // #168: per-connection budget for PROXY/peer-related warnings in
+    // #168/#192: per-connection budget for ALL stream-open warnings in
     // handle_request (a malicious server must not flood the client log
-    // via repeated bad StreamOpenV4 frames).
+    // via repeated StreamOpenV4 frames on any warning path).
     let proxy_log_budget = Arc::new(AtomicU64::new(8));
     // #167: data-plane stream-open RATE limit (token bucket; knob
     // max_inbound_streams_per_sec, burst = max_inbound_streams, 0 = off).

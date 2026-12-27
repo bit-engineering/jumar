@@ -77,9 +77,10 @@ fn check_peer(peer: &str, mode: ProxyMode) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// #168: per-connection budget for peer-related warnings — a malicious
-/// server must not flood the client log via repeated bad StreamOpenV4
-/// frames. Returns true while budget remains (saturating, never wraps).
+/// #168/#192: per-connection budget for stream-open warnings — a
+/// malicious server must not flood the client log via repeated
+/// StreamOpenV4 frames on ANY warning path. Returns true while budget
+/// remains (saturating, never wraps).
 fn take_log_budget(budget: &AtomicU64) -> bool {
     let mut cur = budget.load(Ordering::Relaxed);
     loop {
@@ -102,11 +103,14 @@ fn take_log_budget(budget: &AtomicU64) -> bool {
 /// nothing); `_permit` is the inbound-stream semaphore permit, held for
 /// the whole stream lifetime. #128: `idle_timeout` bounds the pipe itself
 /// (0 disables) — without it a malicious server could park the task and
-/// its backend socket indefinitely. #168: `proxy_log_budget` is the
-/// per-connection warning budget for peer-related log lines.
+/// its backend socket indefinitely. #168/#192: `proxy_log_budget` is the
+/// per-connection warning budget — EVERY warning in this handler is
+/// gated by it, because every one is triggered by server-controlled
+/// stream-open frames (a compromised server must not flood the client
+/// log through any of these paths).
 #[allow(clippy::too_many_arguments)] // stream handler context; grouped args would obscure the data flow
-pub async fn handle_request(
-    mut stream: tokio_util::compat::Compat<yamux::Stream>,
+pub async fn handle_request<S>(
+    mut stream: S,
     routes: Arc<Vec<RouteConfig>>,
     edge_ip: Option<IpAddr>,
     connect_timeout: Duration,
@@ -114,32 +118,42 @@ pub async fn handle_request(
     idle_timeout: Duration,
     _permit: tokio::sync::OwnedSemaphorePermit,
     proxy_log_budget: Arc<AtomicU64>,
-) {
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let open = match tokio::time::timeout(open_frame_timeout, read_open_frame(&mut stream)).await {
         Ok(Ok(f)) => f,
         Ok(Err(e)) => {
-            warn!("cannot read stream-open frame: {e}");
+            if take_log_budget(&proxy_log_budget) {
+                warn!("cannot read stream-open frame: {e}");
+            }
             return;
         }
         Err(_) => {
-            warn!(
-                "stream-open frame not received within {open_frame_timeout:?} — dropping stream (#107)"
-            );
+            if take_log_budget(&proxy_log_budget) {
+                warn!(
+                    "stream-open frame not received within {open_frame_timeout:?} — dropping stream (#107)"
+                );
+            }
             return;
         }
     };
     if open.port == 0 || open.port > u16::MAX as u32 {
-        warn!("stream-open frame with invalid port {}", open.port);
+        if take_log_budget(&proxy_log_budget) {
+            warn!("stream-open frame with invalid port {}", open.port);
+        }
         return;
     }
     // #191: the hostname is server-controlled; enforce the DNS length
     // limit before cloning/normalizing it (static reason, length only —
     // the value itself never reaches the log raw).
     if let Err(reason) = check_hostname(&open.hostname) {
-        warn!(
-            "stream-open frame with {reason} ({} bytes) — dropping stream (#191)",
-            open.hostname.as_deref().map_or(0, str::len)
-        );
+        if take_log_budget(&proxy_log_budget) {
+            warn!(
+                "stream-open frame with {reason} ({} bytes) — dropping stream (#191)",
+                open.hostname.as_deref().map_or(0, str::len)
+            );
+        }
         return;
     }
     let key = RouteKey {
@@ -154,7 +168,9 @@ pub async fn handle_request(
     // bidi-laden hostnames).
     let label = jumar_common::logging::sanitize_log_field(&format_edge(&key), 128);
     let Some(route) = routes.iter().find(|r| r.edge.normalized() == key).cloned() else {
-        warn!("request for {label:?}: no local route, dropping stream");
+        if take_log_budget(&proxy_log_budget) {
+            warn!("request for {label:?}: no local route, dropping stream");
+        }
         return;
     };
     let backend = route.backend;
@@ -184,7 +200,9 @@ pub async fn handle_request(
             ) {
                 Ok(Some(bytes)) => {
                     if let Err(e) = backend_stream.write_all(&bytes).await {
-                        warn!("request for {label:?}: cannot write PROXY header: {e}");
+                        if take_log_budget(&proxy_log_budget) {
+                            warn!("request for {label:?}: cannot write PROXY header: {e}");
+                        }
                         return;
                     }
                 }
@@ -208,10 +226,18 @@ pub async fn handle_request(
             )
             .await;
         }
-        Ok(Err(e)) => warn!("request for {label:?}: cannot reach backend {backend}: {e}"),
-        Err(_) => warn!(
-            "request for {label:?}: backend {backend} connect timed out after {connect_timeout:?}"
-        ),
+        Ok(Err(e)) => {
+            if take_log_budget(&proxy_log_budget) {
+                warn!("request for {label:?}: cannot reach backend {backend}: {e}");
+            }
+        }
+        Err(_) => {
+            if take_log_budget(&proxy_log_budget) {
+                warn!(
+                    "request for {label:?}: backend {backend} connect timed out after {connect_timeout:?}"
+                );
+            }
+        }
     }
 }
 
@@ -695,5 +721,130 @@ mod tests {
         assert!(!take_log_budget(&b));
         assert!(!take_log_budget(&b));
         assert_eq!(b.load(Ordering::Relaxed), 0);
+    }
+
+    // ------------------------------------------------------------------
+    // #192: flood regression — every server-controlled warning path in
+    // handle_request must draw from the per-connection budget.
+    // ------------------------------------------------------------------
+
+    fn open_frame_bytes(port: u32, hostname: Option<&str>) -> Vec<u8> {
+        let msg = StreamOpenV4 {
+            port,
+            hostname: hostname.map(str::to_string),
+            peer: "203.0.113.7:51234".into(),
+            tls_terminated: false,
+        };
+        let payload = msg.encode_to_vec();
+        let mut out = (payload.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    async fn run_one_stream(
+        budget: Arc<AtomicU64>,
+        routes: Arc<Vec<RouteConfig>>,
+        frame: Option<Vec<u8>>,
+        open_frame_timeout: Duration,
+    ) {
+        let (a, mut b) = tokio::io::duplex(4096);
+        if let Some(bytes) = frame {
+            b.write_all(&bytes).await.unwrap();
+        }
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap();
+        handle_request(
+            a,
+            routes,
+            None,
+            Duration::from_millis(50),
+            open_frame_timeout,
+            Duration::ZERO,
+            permit,
+            budget,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn every_stream_open_warning_path_draws_from_the_budget() {
+        let routes: Arc<Vec<RouteConfig>> = Arc::new(Vec::new());
+        let flooded = |budget: &Arc<AtomicU64>| {
+            assert_eq!(
+                budget.load(Ordering::Relaxed),
+                0,
+                "budget must be exhausted by the flood"
+            );
+            assert!(
+                !take_log_budget(budget),
+                "further warnings must be suppressed"
+            );
+        };
+
+        // Invalid-port path.
+        let budget = Arc::new(AtomicU64::new(2));
+        for _ in 0..4 {
+            run_one_stream(
+                budget.clone(),
+                routes.clone(),
+                Some(open_frame_bytes(0, None)),
+                Duration::from_secs(1),
+            )
+            .await;
+        }
+        flooded(&budget);
+
+        // No-local-route path (valid frame, empty route table).
+        let budget = Arc::new(AtomicU64::new(2));
+        for _ in 0..4 {
+            run_one_stream(
+                budget.clone(),
+                routes.clone(),
+                Some(open_frame_bytes(443, Some("a.example.com"))),
+                Duration::from_secs(1),
+            )
+            .await;
+        }
+        flooded(&budget);
+
+        // Read-failure path (declared length beyond the #191 cap).
+        let budget = Arc::new(AtomicU64::new(2));
+        for _ in 0..4 {
+            run_one_stream(
+                budget.clone(),
+                routes.clone(),
+                Some(0xffff_ffffu32.to_le_bytes().to_vec()),
+                Duration::from_secs(1),
+            )
+            .await;
+        }
+        flooded(&budget);
+
+        // Oversized-hostname path (#191).
+        let budget = Arc::new(AtomicU64::new(2));
+        for _ in 0..4 {
+            run_one_stream(
+                budget.clone(),
+                routes.clone(),
+                Some(open_frame_bytes(443, Some(&"a".repeat(254)))),
+                Duration::from_secs(1),
+            )
+            .await;
+        }
+        flooded(&budget);
+
+        // Open-frame timeout path (peer sends nothing).
+        let budget = Arc::new(AtomicU64::new(2));
+        for _ in 0..4 {
+            run_one_stream(
+                budget.clone(),
+                routes.clone(),
+                None,
+                Duration::from_millis(20),
+            )
+            .await;
+        }
+        flooded(&budget);
     }
 }
