@@ -52,8 +52,11 @@ Pre-v4 clients and servers are not compatible with 0.4.0.
   client's reconnect backoff; raise `max_handshakes_per_ip` for larger
   bursts.
 - **Client stream-open rate knob (#167).** New client knob
-  `max_inbound_streams_per_sec` (default **50/s**, burst =
-  `max_inbound_streams`, 0 = off): a malicious server is throttled at
+  `max_inbound_streams_per_sec` (default **500/s** — raised from the
+  initial 50/s in #196: the server's own per-source connection rate is
+  20/s, so a few source addresses could otherwise keep the bucket empty
+  and drop legitimate visitors; burst = `max_inbound_streams`, 0 = off):
+  a malicious server is throttled at
   the data plane instead of being able to churn tasks, backend dials
   and logs. Reload changes reconnect (same class as
   `max_inbound_streams`, #151).
