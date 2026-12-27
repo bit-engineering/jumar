@@ -238,6 +238,15 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
             return Err(format!("limits.{name} must be > 0"));
         }
     }
+    // #184: the control machine stores this cap as u32. Reject values that
+    // would truncate in the adapter instead of silently changing the hard
+    // cap (2^32 used to become zero and fall back to the minimum 256).
+    if l.max_routes_per_snapshot > u32::MAX as usize {
+        return Err(format!(
+            "limits.max_routes_per_snapshot must be <= {}",
+            u32::MAX
+        ));
+    }
     for (name, v) in [
         ("control_rate_per_min", l.control_rate_per_min),
         ("conn_rate_per_sec", l.conn_rate_per_sec),
@@ -427,6 +436,26 @@ allowed_hostnames = ["*.example.com"]
         // #125: the global data-connection cap is validated too.
         let toml = format!("{VALID}\n[limits]\nmax_data_connections = 0\n");
         assert!(check(&toml).unwrap_err().contains("must be > 0"));
+    }
+
+    #[test]
+    fn snapshot_route_cap_validates_u32_boundary() {
+        let mut cfg: ServerConfig = toml::from_str(VALID).unwrap();
+        cfg.limits.max_routes_per_snapshot = 0;
+        assert!(validate_config(&cfg)
+            .unwrap_err()
+            .contains("max_routes_per_snapshot must be > 0"));
+
+        cfg.limits.max_routes_per_snapshot = u32::MAX as usize;
+        assert!(validate_config(&cfg).is_ok());
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            cfg.limits.max_routes_per_snapshot = (u64::from(u32::MAX) + 1) as usize;
+            assert!(validate_config(&cfg)
+                .unwrap_err()
+                .contains("max_routes_per_snapshot must be <="));
+        }
     }
 
     #[test]

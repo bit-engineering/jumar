@@ -1027,7 +1027,8 @@ async fn drive_control_v4(
     let conn_id = shared.next_conn_id();
     let cfg = machine::Config {
         liveness_timeout: shared.limits.liveness_timeout(),
-        max_snapshot_routes: shared.limits.max_routes_per_snapshot as u32,
+        max_snapshot_routes: u32::try_from(shared.limits.max_routes_per_snapshot)
+            .expect("max_routes_per_snapshot is validated to fit u32 (#184)"),
         // #129: a control stream that never receives a Hello is closed
         // after this deadline (pre-Hello connections must not hold their
         // permits indefinitely).
