@@ -18,26 +18,49 @@ use prost::Message as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use jumar_common::control::frame;
 use jumar_common::control::proto::StreamOpenV4;
 use jumar_common::{format_edge, ProxyMode, RouteConfig, RouteKey};
 
+/// #191: stream-open frames are tiny (a real one is well under 200
+/// bytes); cap the payload far below the general 1 MiB
+/// `MAX_FRAME_PAYLOAD` so a compromised server cannot amplify each open
+/// into large transient allocations and decode CPU before any route
+/// lookup or log capping happens.
+const MAX_OPEN_FRAME_PAYLOAD: u32 = 4096;
+
+/// #191: DNS name limit (253 octets) for the server-controlled hostname —
+/// checked before the value is cloned, Unicode-normalized and looked up.
+const MAX_HOSTNAME_LEN: usize = 253;
+
 /// Read the StreamOpenV4 data frame: u32 LE length + protobuf payload
 /// (#91 amendment §6, minimal data framing).
-async fn read_open_frame(
-    stream: &mut tokio_util::compat::Compat<yamux::Stream>,
+async fn read_open_frame<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
 ) -> std::io::Result<StreamOpenV4> {
     let len = stream.read_u32_le().await?;
-    if len > frame::MAX_FRAME_PAYLOAD {
+    if len > MAX_OPEN_FRAME_PAYLOAD {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "frame too large",
+            "stream-open frame too large",
         ));
     }
     let mut buf = vec![0u8; len as usize];
     stream.read_exact(&mut buf).await?;
     StreamOpenV4::decode(buf.as_slice())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// #191: validate the server-controlled hostname against the DNS length
+/// limit before it reaches normalization, route lookup and logging.
+/// Pure; unit-tested.
+fn check_hostname(hostname: &Option<String>) -> Result<(), &'static str> {
+    if hostname
+        .as_deref()
+        .is_some_and(|h| h.len() > MAX_HOSTNAME_LEN)
+    {
+        return Err("oversized hostname");
+    }
+    Ok(())
 }
 
 /// #168: cap for the server-controlled peer string (a real socket
@@ -107,6 +130,16 @@ pub async fn handle_request(
     };
     if open.port == 0 || open.port > u16::MAX as u32 {
         warn!("stream-open frame with invalid port {}", open.port);
+        return;
+    }
+    // #191: the hostname is server-controlled; enforce the DNS length
+    // limit before cloning/normalizing it (static reason, length only —
+    // the value itself never reaches the log raw).
+    if let Err(reason) = check_hostname(&open.hostname) {
+        warn!(
+            "stream-open frame with {reason} ({} bytes) — dropping stream (#191)",
+            open.hostname.as_deref().map_or(0, str::len)
+        );
         return;
     }
     let key = RouteKey {
@@ -363,6 +396,52 @@ mod tests {
 
     fn v4(s: &str) -> Option<IpAddr> {
         Some(s.parse().unwrap())
+    }
+
+    #[tokio::test]
+    async fn open_frame_rejects_oversized_payload_before_allocation() {
+        // #191: the length check happens before any allocation, so a
+        // declared 1 MiB payload is refused after the 4-byte header.
+        let (mut a, mut b) = tokio::io::duplex(64);
+        b.write_u32_le(MAX_OPEN_FRAME_PAYLOAD + 1).await.unwrap();
+        let err = read_open_frame(&mut a).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        // The general 1 MiB control-frame max must not apply here.
+        let (mut a2, mut b2) = tokio::io::duplex(64);
+        b2.write_u32_le(jumar_common::control::frame::MAX_FRAME_PAYLOAD)
+            .await
+            .unwrap();
+        let err = read_open_frame(&mut a2).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn open_frame_decodes_within_the_cap() {
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        let msg = StreamOpenV4 {
+            port: 443,
+            hostname: Some("a.example.com".into()),
+            peer: "203.0.113.7:51234".into(),
+            tls_terminated: true,
+        };
+        let payload = msg.encode_to_vec();
+        b.write_u32_le(payload.len() as u32).await.unwrap();
+        b.write_all(&payload).await.unwrap();
+        let got = read_open_frame(&mut a).await.unwrap();
+        assert_eq!(got.port, 443);
+        assert_eq!(got.hostname.as_deref(), Some("a.example.com"));
+        assert_eq!(got.peer, "203.0.113.7:51234");
+        assert!(got.tls_terminated);
+    }
+
+    #[test]
+    fn check_hostname_enforces_the_dns_length_limit() {
+        // #191
+        assert!(check_hostname(&None).is_ok());
+        assert!(check_hostname(&Some("a.example.com".into())).is_ok());
+        assert!(check_hostname(&Some("a".repeat(253))).is_ok());
+        assert!(check_hostname(&Some("a".repeat(254))).is_err());
+        assert!(check_hostname(&Some("x".repeat(4096))).is_err());
     }
 
     #[test]

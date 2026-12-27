@@ -349,9 +349,11 @@ closes without correlation.
 Each stream the server opens for an incoming connection starts with one
 **`StreamOpenV4` protobuf frame** — `u32 LE length + payload` (minimal
 data framing, #91 amendment §6: one frame per stream, unambiguous by
-position, version fixed per control connection; payload capped at the
-same 1 MiB `MAX_FRAME_PAYLOAD` as control frames, checked before
-allocation, #146) — followed by the raw
+position, version fixed per control connection; payload capped at 4 KiB
+on the client read — far below the general 1 MiB `MAX_FRAME_PAYLOAD`,
+since a real stream-open is well under 200 bytes (#191, checked before
+allocation; the hostname is additionally validated against the 253-octet
+DNS limit) — followed by the raw
 visitor bytes (unexamined by the edge); the client pipes the stream to
 the matching local backend and the response flows back on the same
 stream. The local backend address never leaves the client.
