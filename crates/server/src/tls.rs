@@ -125,12 +125,18 @@ impl ResolvesServerCert for SniRecorder {
     }
 }
 
+/// Load a certificate/key pair — STRUCTURAL checks only (PEM parse,
+/// non-empty chain, supported key, key matches leaf). The #199 leaf
+/// content check (validity period, SAN coverage) is deliberately NOT
+/// done here: since #203 each caller applies its own policy via
+/// `check_leaf_certificate` — startup serves an invalid leaf with a
+/// loud warning (one bad zone must not take down all zones + control),
+/// reload refuses it (keeps the previous certificate).
 fn load_certified_key(
     cert_pem: &[u8],
     key_pem: &[u8],
     cert_file: &str,
     key_file: &str,
-    zone: &str,
 ) -> std::io::Result<Arc<CertifiedKey>> {
     // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile (#42).
     // #139: load from the exact bytes the caller read — the watcher
@@ -163,10 +169,6 @@ fn load_certified_key(
             format!("private key {key_file} does not match certificate {cert_file}: {e}"),
         )
     })?;
-    // #199: X.509 content checks on the leaf — refuse expired /
-    // not-yet-valid certificates, warn on SAN/zone mismatch and
-    // approaching expiry.
-    check_leaf_certificate(&ck.cert[0], zone, cert_file)?;
     Ok(Arc::new(ck))
 }
 
@@ -251,11 +253,19 @@ fn san_covers_zone(sans: &[String], zone: &str) -> bool {
 /// #199: io wrapper around `check_leaf_at` — hard refusals become
 /// InvalidData errors (startup fails fast; reload keeps the previous
 /// certificate), warnings are logged.
-fn check_leaf_certificate(
-    leaf: &CertificateDer,
-    zone: &str,
-    cert_file: &str,
-) -> std::io::Result<()> {
+/// #203: outcome of the #199 leaf check. Callers apply their own policy
+/// (decision A, #203): startup serves an `Invalid` leaf with a loud
+/// warning, reload refuses it and keeps the previous certificate.
+enum LeafStatus {
+    Valid,
+    /// Expired or not yet valid — the message names the reason.
+    Invalid(String),
+}
+
+/// #199/#203: X.509 leaf content check — warns on SAN/zone mismatch and
+/// approaching expiry (both paths), reports expired / not-yet-valid as
+/// `LeafStatus::Invalid` for the caller's policy decision.
+fn check_leaf_certificate(leaf: &CertificateDer, zone: &str, cert_file: &str) -> LeafStatus {
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -273,12 +283,9 @@ fn check_leaf_certificate(
                     w.days_to_expiry
                 );
             }
-            Ok(())
+            LeafStatus::Valid
         }
-        Err(e) => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{cert_file}: {e}"),
-        )),
+        Err(e) => LeafStatus::Invalid(format!("{cert_file}: {e}")),
     }
 }
 
@@ -379,14 +386,21 @@ fn poll_pem_slot(state: &mut PemSlot) -> PollOutcome {
         );
         return PollOutcome::Failed("file unreadable".to_string());
     };
-    match load_certified_key(
-        cert_pem,
-        key_pem,
-        &state.cert_file,
-        &state.key_file,
-        &state.zone,
-    ) {
+    match load_certified_key(cert_pem, key_pem, &state.cert_file, &state.key_file) {
         Ok(ck) => {
+            // #203 (decision A): reload stays STRICT — an expired or
+            // not-yet-valid new pair is not swapped in; the previous
+            // certificate keeps serving and the attempt is retried on
+            // the next poll (last_ok stays unchanged).
+            if let LeafStatus::Invalid(msg) =
+                check_leaf_certificate(&ck.cert[0], &state.zone, &state.cert_file)
+            {
+                warn!(
+                    "tls: reload of {} from {} refused: {msg}; keeping previous certificate (#203)",
+                    state.zone, state.cert_file
+                );
+                return PollOutcome::Failed(msg);
+            }
             *state.slot.write() = ck;
             state.last_ok = cur;
             info!(
@@ -456,9 +470,21 @@ pub async fn build_tls_config(
                         format!("cannot read certificate pair {cf} / {kf}"),
                     ));
                 };
-                let slot = Arc::new(RwLock::new(load_certified_key(
-                    cert_pem, key_pem, cf, kf, &c.zone,
-                )?));
+                let key = load_certified_key(cert_pem, key_pem, cf, kf)?;
+                // #203 (decision A): at startup a leaf failing only the
+                // #199 validity check is served ANYWAY with a loud
+                // warning — one expired zone must not take down all
+                // zones + the control port (clients reject this zone
+                // until renewed; the pre-#199 blast radius). Structural
+                // errors above still fail startup fast.
+                if let LeafStatus::Invalid(msg) = check_leaf_certificate(&key.cert[0], &c.zone, cf)
+                {
+                    warn!(
+                        "tls: zone {:?}: {msg} — serving anyway at startup; clients will reject this zone until the certificate is renewed (#203)",
+                        c.zone
+                    );
+                }
+                let slot = Arc::new(RwLock::new(key));
                 reloads.push(PendingReload {
                     zone: c.zone.clone(),
                     cert_file: cf.clone(),
@@ -574,7 +600,6 @@ mod tests {
             loaded_content.1.as_deref().unwrap(),
             &cert_file,
             &key_file,
-            "a.test",
         )
         .unwrap();
         let slot = Arc::new(RwLock::new(loaded.clone()));
@@ -715,35 +740,90 @@ mod tests {
         assert!(!san_covers_zone(&[], "app.example.com"));
     }
 
-    #[test]
-    fn load_refuses_expired_certificate_pair() {
-        // #199 end-to-end at the loader: an expired pair must not load
-        // (startup fails fast; at reload the caller keeps the previous
-        // certificate). Uses real "now" — the dates are far in the past
-        // and far in the future respectively.
-        let dir = temp_dir("leaf-load");
-        let (cert_path, key_path) = gen_pair_dates(
+    #[tokio::test]
+    async fn leaf_policy_split_startup_serves_reload_refuses() {
+        // #199/#203: load_certified_key is structural-only; the leaf
+        // policy lives in the callers. Startup (build_tls_config) serves
+        // an expired zone with a warning (decision A — one bad zone must
+        // not take down all zones + control); reload (poll_pem_slot)
+        // refuses it and keeps the previous certificate. Uses real
+        // "now" — the dates are far in the past / future respectively.
+        let dir = temp_dir("leaf-policy");
+        let (exp_cert, exp_key) = gen_pair_dates(
             &dir,
             "exp",
             vec!["a.test".into()],
             (2020, 1, 1),
             (2021, 1, 1),
         );
-        let cert_pem = std::fs::read(&cert_path).unwrap();
-        let key_pem = std::fs::read(&key_path).unwrap();
-        let err = load_certified_key(&cert_pem, &key_pem, "c.pem", "k.key", "a.test").unwrap_err();
-        assert!(err.to_string().contains("expired"), "{err}");
-        // A valid pair still loads.
-        let (cert_path, key_path) = gen_pair_dates(
+        let (ok_cert, ok_key) = gen_pair_dates(
             &dir,
             "ok",
             vec!["a.test".into()],
             (2020, 1, 1),
             (2035, 1, 1),
         );
-        let cert_pem = std::fs::read(&cert_path).unwrap();
-        let key_pem = std::fs::read(&key_path).unwrap();
-        assert!(load_certified_key(&cert_pem, &key_pem, "c.pem", "k.key", "a.test").is_ok());
+        let exp_pem = std::fs::read(&exp_cert).unwrap();
+        let exp_key_pem = std::fs::read(&exp_key).unwrap();
+
+        // Structural load succeeds on the expired pair (policy is the
+        // caller's job now); the leaf check reports Invalid.
+        let ck = load_certified_key(&exp_pem, &exp_key_pem, "c.pem", "k.key").unwrap();
+        assert!(matches!(
+            check_leaf_certificate(&ck.cert[0], "a.test", "c.pem"),
+            LeafStatus::Invalid(_)
+        ));
+
+        // Reload strictness: a watched slot holding a VALID pair refuses
+        // an expired replacement and keeps serving the previous one.
+        std::fs::copy(&ok_cert, dir.join("watched.pem")).unwrap();
+        std::fs::copy(&ok_key, dir.join("watched.key")).unwrap();
+        let (mut state, _orig) = pem_slot(&dir.join("watched.pem"), &dir.join("watched.key"));
+        std::fs::copy(&exp_cert, dir.join("watched.pem")).unwrap();
+        std::fs::copy(&exp_key, dir.join("watched.key")).unwrap();
+        match poll_pem_slot(&mut state) {
+            PollOutcome::Failed(msg) => assert!(msg.contains("expired"), "{msg}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        // The previous (valid) certificate is still the live one.
+        let live = state.slot.read().clone();
+        assert!(matches!(
+            check_leaf_certificate(&live.cert[0], "a.test", "watched.pem"),
+            LeafStatus::Valid
+        ));
+
+        // Startup policy: build_tls_config with one EXPIRED zone and one
+        // valid zone must SUCCEED (serve-anyway) — the #203 regression
+        // test: before this fix the expired zone failed the whole build.
+        let (b_cert, b_key) =
+            gen_pair_dates(&dir, "b", vec!["b.test".into()], (2020, 1, 1), (2035, 1, 1));
+        let cfg = ServerConfig {
+            listeners: vec![],
+            control: jumar_common::RouteKey {
+                port: 443,
+                hostname: Some("edge.a.test".into()),
+            },
+            certificates: vec![
+                jumar_common::CertificateConfig {
+                    zone: "a.test".into(),
+                    cert_file: Some(exp_cert.to_string_lossy().into_owned()),
+                    key_file: Some(exp_key.to_string_lossy().into_owned()),
+                },
+                jumar_common::CertificateConfig {
+                    zone: "b.test".into(),
+                    cert_file: Some(b_cert.to_string_lossy().into_owned()),
+                    key_file: Some(b_key.to_string_lossy().into_owned()),
+                },
+            ],
+            auth: vec![],
+            limits: Default::default(),
+            log: Default::default(),
+        };
+        let (tls, reloads) = build_tls_config(&cfg)
+            .await
+            .expect("startup must not fail on an expired zone (#203)");
+        assert_eq!(reloads.len(), 2, "both zones loaded and watched");
+        drop(tls);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -756,7 +836,7 @@ mod tests {
         let cert_pem = std::fs::read(&cert_a).unwrap();
         let key_pem = std::fs::read(&key_b).unwrap();
         assert!(
-            load_certified_key(&cert_pem, &key_pem, "a.pem", "b.key", "a.test").is_err(),
+            load_certified_key(&cert_pem, &key_pem, "a.pem", "b.key").is_err(),
             "mismatched pair must not load"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -851,7 +931,6 @@ mod tests {
             loaded_content.1.as_deref().unwrap(),
             &cert_file,
             &key_file,
-            "a.test",
         )
         .unwrap();
         let slot = Arc::new(RwLock::new(loaded.clone()));
