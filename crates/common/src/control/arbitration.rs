@@ -254,7 +254,11 @@ impl Arbitrator {
                     return vec![];
                 }
                 let arb = self.remove_arbitration(&key);
-                if now <= arb.deadline {
+                // #180: prefer the reader's arrival record over the later
+                // driver-processing timestamp. `now` remains a fallback for
+                // direct/synthetic events without a reader record.
+                let arrived_at = arb.pong_arrival.unwrap_or(now);
+                if arrived_at <= arb.deadline {
                     vec![ArbAction::SupersedeContender {
                         contender: arb.contender,
                     }]
@@ -459,6 +463,38 @@ mod tests {
                 incumbent: 1,
                 contender: 2,
             }]
+        );
+    }
+
+    #[test]
+    fn driver_pong_uses_reader_arrival_not_later_processing_time() {
+        // #180: t1 is before the deadline, t2 after it. The driver-processed
+        // Pong must not discard the reader's timely arrival proof.
+        let mut a = Arbitrator::new(&cfg());
+        let now = t0();
+        let actions = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        });
+        let nonce = probe_nonce(&actions);
+        a.handle(ArbEvent::PongArrived {
+            conn: 1,
+            nonce,
+            at: now + Duration::from_secs(5), // t1 < deadline (15 s)
+        });
+
+        let actions = a.handle(ArbEvent::Pong {
+            key: key(),
+            conn: 1,
+            nonce,
+            now: now + Duration::from_secs(20), // t2 > deadline
+        });
+        assert_eq!(
+            actions,
+            vec![ArbAction::SupersedeContender { contender: 2 }]
         );
     }
 
@@ -918,6 +954,35 @@ mod tests {
             actions,
             vec![ArbAction::SupersedeContender { contender: 2 }],
             "timely arrival must beat the cross-driver tick"
+        );
+    }
+
+    #[test]
+    fn timely_arrival_survives_a_very_late_tick() {
+        // #180: the old global retention pass deleted this record before
+        // the expiry check once it was older than 2×liveness (30 s).
+        let mut a = Arbitrator::new(&cfg());
+        let now = t0();
+        let actions = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        });
+        let nonce = probe_nonce(&actions);
+        a.handle(ArbEvent::PongArrived {
+            conn: 1,
+            nonce,
+            at: now + Duration::from_secs(5),
+        });
+
+        let actions = a.handle(ArbEvent::Tick {
+            now: now + Duration::from_secs(40),
+        });
+        assert_eq!(
+            actions,
+            vec![ArbAction::SupersedeContender { contender: 2 }]
         );
     }
 
