@@ -344,45 +344,44 @@ pub fn length_delimited_fields(buf: &[u8], field_number: u32) -> Vec<&[u8]> {
 /// Count length-delimited occurrences of `field_number` in `buf`, bailing
 /// early with `None` once the count exceeds `cap` (#104: bounds the work an
 /// adversarial snapshot can force *before* decoding — this runs on raw,
-/// not yet prost-validated bytes, so all arithmetic is checked). Malformed
-/// trailing bytes stop the walk; the decoder reports them later.
+/// not yet prost-validated bytes, so all arithmetic is checked).
+///
+/// #179: the walk is FAIL-CLOSED. Malformed input, field zero, keys prost
+/// would reject, groups, and invalid wire types all return `None`. Stopping
+/// at a group and returning the count so far let prost skip the group and
+/// decode an unbounded number of routes following it.
 pub fn count_fields_capped(buf: &[u8], field_number: u32, cap: usize) -> Option<usize> {
     let mut count = 0usize;
     let mut pos = 0usize;
     while pos < buf.len() {
-        let Some((key, p)) = read_varint(buf, pos) else {
-            break;
-        };
+        let (key, p) = read_varint(buf, pos)?;
         pos = p;
+        if key > u64::from(u32::MAX) || key >> 3 == 0 {
+            return None;
+        }
         let field = (key >> 3) as u32;
         match key & 7 {
             0 => {
-                let Some((_, p)) = read_varint(buf, pos) else {
-                    break;
-                };
+                let (_, p) = read_varint(buf, pos)?;
                 pos = p;
             }
             1 => {
-                let Some(end) = pos.checked_add(8) else { break };
+                let end = pos.checked_add(8)?;
                 if end > buf.len() {
-                    break;
+                    return None;
                 }
                 pos = end;
             }
             2 => {
-                let Some((len, p)) = read_varint(buf, pos) else {
-                    break;
-                };
+                let (len, p) = read_varint(buf, pos)?;
                 pos = p;
-                let Ok(len) = usize::try_from(len) else { break };
-                let Some(end) = pos.checked_add(len) else {
-                    break;
-                };
+                let len = usize::try_from(len).ok()?;
+                let end = pos.checked_add(len)?;
                 if end > buf.len() {
-                    break;
+                    return None;
                 }
                 if field == field_number {
-                    count += 1;
+                    count = count.checked_add(1)?;
                     if count > cap {
                         return None;
                     }
@@ -390,13 +389,13 @@ pub fn count_fields_capped(buf: &[u8], field_number: u32, cap: usize) -> Option<
                 pos = end;
             }
             5 => {
-                let Some(end) = pos.checked_add(4) else { break };
+                let end = pos.checked_add(4)?;
                 if end > buf.len() {
-                    break;
+                    return None;
                 }
                 pos = end;
             }
-            _ => break,
+            _ => return None,
         }
     }
     Some(count)
@@ -671,7 +670,7 @@ mod tests {
         ];
         assert!(!wire_clean(&huge_len));
         assert!(length_delimited_fields(&huge_len, 1).is_empty());
-        assert_eq!(count_fields_capped(&huge_len, 1, 10), Some(0));
+        assert_eq!(count_fields_capped(&huge_len, 1, 10), None);
 
         // Fixed64/fixed32 running past the end must not wrap either.
         let short_fixed64 = vec![0x09, 0x00, 0x00];
@@ -688,12 +687,34 @@ mod tests {
         assert_eq!(count_fields_capped(&snap, 1, 2), None, "bails over cap");
         assert_eq!(count_fields_capped(&snap, 2, 10), Some(0), "other field");
         assert_eq!(count_fields_capped(&[], 1, 10), Some(0));
-        // Malformed trailing bytes stop the walk without panicking.
-        assert_eq!(count_fields_capped(&[0x0a, 0x00, 0xff], 1, 10), Some(1));
+        // #179: malformed trailing bytes fail closed before decoding.
+        assert_eq!(count_fields_capped(&[0x0a, 0x00, 0xff], 1, 10), None);
         // Overflow-safe: a huge length varint must not wrap the arithmetic.
         let huge = vec![
             0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
         ];
-        assert_eq!(count_fields_capped(&huge, 1, 10), Some(0));
+        assert_eq!(count_fields_capped(&huge, 1, 10), None);
+    }
+
+    #[test]
+    fn count_fields_capped_fails_closed_on_groups_and_invalid_keys() {
+        // #179: an unknown empty group (field 15, start/end) used to stop
+        // the raw walk with Some(0). prost skips the group and then decodes
+        // every route following it, bypassing the pre-decode cap.
+        let mut grouped = vec![0x7b, 0x7c];
+        grouped.extend([0x0a, 0x00].repeat(300));
+        assert_eq!(count_fields_capped(&grouped, 1, 256), None);
+        assert!(!wire_clean(&grouped));
+
+        // Groups after valid fields fail closed too; no partial count escapes.
+        let mut trailing_group = [0x0a, 0x00].repeat(3);
+        trailing_group.extend([0x7b, 0x7c]);
+        assert_eq!(count_fields_capped(&trailing_group, 1, 256), None);
+
+        // Field zero and reserved wire types 6/7 are rejected, as is an
+        // unmatched end-group marker.
+        for invalid in [&[0x00][..], &[0x0e][..], &[0x0f][..], &[0x7c][..]] {
+            assert_eq!(count_fields_capped(invalid, 1, 256), None);
+        }
     }
 }

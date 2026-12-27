@@ -954,6 +954,47 @@ fn snapshot_ack_cap_counts_accepted_and_rejected_collectively() {
 }
 
 #[test]
+fn snapshot_group_prefix_cannot_bypass_hard_cap() {
+    // #179: the raw walker used to stop at this unknown empty group and
+    // return Some(0); prost skipped it and decoded all 300 following routes.
+    let (mut m, now) = server_ready();
+    let mut payload = vec![0x7b, 0x7c]; // field 15, empty group
+    payload.extend([0x0a, 0x00].repeat(300));
+    let actions = m.handle(Event::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    assert!(m.is_closed());
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Close(CloseReason::ProtocolError(e)) if e.contains("hard route cap")
+    )));
+}
+
+#[test]
+fn snapshot_ack_group_prefix_cannot_bypass_hard_cap() {
+    // #179: same bypass on the client's valid-direction SnapshotAck path.
+    let now = t0();
+    let (mut c, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    c.handle(frame(now, 1, &hello_ack(0))); // → Established
+    let mut payload = vec![0x7b, 0x7c]; // field 15, empty group
+    payload.extend([0x12, 0x00].repeat(300)); // rejected routes, tag 2
+    let actions = c.handle(Event::Frame {
+        now,
+        msg_type: msg_type::SNAPSHOT_ACK,
+        seq: 2,
+        payload,
+    });
+    assert!(c.is_closed());
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Close(CloseReason::ProtocolError(e)) if e.contains("hard route cap")
+    )));
+}
+
+#[test]
 fn wrong_direction_types_are_rejected_by_header_before_decode() {
     // #164: known wrong-direction types close on the header alone —
     // same external behavior as the role/state match, no allocation.
