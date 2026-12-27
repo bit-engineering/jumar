@@ -312,16 +312,19 @@ closes without correlation.
   (`*.example.com` covers `toolb.example.com` but neither the apex nor
   deeper subdomains). They apply to host routes on any host-routed port.
 - Route validation happens **per RouteSnapshot** (was: per handshake),
-  in order (#66): `no_listener` (port not in `[[listeners]]`),
+  in order (#66, #189): `invalid_hostname`, `not_authorized` (hostname
+  outside `allowed_hostnames`, or port-only route's port outside
+  `allowed_tcp_ports`) — **grants are checked before any listener-table
+  lookup**, so an unauthorized probe gets the same `not_authorized`
+  regardless of whether the port exists, its mode, or its admission
+  policy (listener configuration is only disclosed for granted routes,
+  #189) — then `no_listener` (port not in `[[listeners]]`),
   `mode_<mode>` (fail fast on keys that could never match: a hostname
   route on a passthrough port, a port-only route on a host-routed port),
-  `invalid_hostname`, `not_authorized` (hostname outside
-  `allowed_hostnames`, or port-only route's port outside
-  `allowed_tcp_ports`), `conflict` (key owned by a different owner —
-  different principal or label), `too_many_routes` (beyond
-  `limits.max_routes_per_snapshot`, #70), `port_not_routable` (the
-  port's admission is `control_only` — such routes can never serve
-  visitors, #174). Identity-level problems
+  `port_not_routable` (the port's admission is `control_only` — such
+  routes can never serve visitors, #174), `conflict` (key owned by a
+  different owner — different principal or label), `too_many_routes`
+  (beyond `limits.max_routes_per_snapshot`, #70). Identity-level problems
   (unknown content, invalid port, missing identity) are rejected with
   `IDENTITY_UNSUPPORTED` before policy checks. Rejections are per-route
   in the `SnapshotAck`; the accepted subset applies. Additionally, a

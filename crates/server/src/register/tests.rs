@@ -125,14 +125,17 @@ fn validate_rejection_reasons_and_codes() {
             ErrorCode::IdentityUnsupported,
             "no_listener",
         ),
-        // hostname route on a passthrough port
+        // hostname route on a passthrough port (granted hostname, so the
+        // mode is disclosed #189)
         (
             key("a.example.com", 25),
             ErrorCode::IdentityUnsupported,
             "mode_passthrough",
         ),
-        // port-only route on a host-routed port
-        (key("", 443), ErrorCode::IdentityUnsupported, "mode_sni"),
+        // #189: a port-only route on a host-routed port the principal is
+        // NOT granted for TCP reveals nothing about the listener — it is
+        // a plain authorization failure (was: mode_sni).
+        (key("", 443), ErrorCode::GrantMissing, "not_authorized"),
         // invalid hostname
         (
             key("bad host!", 443),
@@ -157,6 +160,63 @@ fn validate_rejection_reasons_and_codes() {
         assert_eq!(rejected[0].detail, detail, "{k:?}");
         assert_eq!(rejected[0].key, k.normalized(), "{k:?}");
     }
+}
+
+#[test]
+fn validate_unauthorized_probes_get_uniform_not_authorized() {
+    // #189 ordering regression: a probe outside the principal's grants
+    // must return the SAME rejection regardless of whether the port
+    // exists, its listener mode, or its admission policy — otherwise any
+    // token holder could enumerate the server's listener table.
+    let mut p = policy();
+    p.control_only_ports = HashSet::from([8443]);
+    let routes = HashMap::new();
+    let o = owner("p", "a");
+    // Unauthorized hostname on: unconfigured port, passthrough port,
+    // SNI port, control_only port.
+    for k in [
+        key("evil.other.com", 9999),
+        key("evil.other.com", 25),
+        key("evil.other.com", 443),
+        key("evil.other.com", 8443),
+    ] {
+        let (accepted, rejected) = validate_snapshot(&p, &o, std::slice::from_ref(&k), &routes);
+        assert!(accepted.is_empty(), "{k:?} must not be accepted");
+        assert_eq!(rejected.len(), 1, "{k:?}");
+        assert_eq!(rejected[0].code, ErrorCode::GrantMissing, "{k:?}");
+        assert_eq!(rejected[0].detail, "not_authorized", "{k:?}");
+    }
+    // Port-only routes on ports outside allowed_tcp_ports: unconfigured,
+    // SNI, other-passthrough, control_only — all indistinguishable.
+    for k in [key("", 9999), key("", 443), key("", 2525), key("", 8443)] {
+        let (accepted, rejected) = validate_snapshot(&p, &o, std::slice::from_ref(&k), &routes);
+        assert!(accepted.is_empty(), "{k:?} must not be accepted");
+        assert_eq!(rejected.len(), 1, "{k:?}");
+        assert_eq!(rejected[0].code, ErrorCode::GrantMissing, "{k:?}");
+        assert_eq!(rejected[0].detail, "not_authorized", "{k:?}");
+    }
+}
+
+#[test]
+fn validate_listener_details_only_for_granted_routes() {
+    // #189: once the grants pass, the precise listener reasons are
+    // still returned (operators and legit clients keep the granularity).
+    let mut p = policy();
+    p.allowed_tcp_ports = vec![25, 443];
+    let routes = HashMap::new();
+    let o = owner("p", "a");
+    // Port-only route on a granted host-routed port → mode_sni.
+    let (_a, rejected) = validate_snapshot(&p, &o, &[key("", 443)], &routes);
+    assert_eq!(rejected[0].code, ErrorCode::IdentityUnsupported);
+    assert_eq!(rejected[0].detail, "mode_sni");
+    // Granted hostname on an unconfigured port → no_listener.
+    let (_a, rejected) = validate_snapshot(&p, &o, &[key("a.example.com", 9999)], &routes);
+    assert_eq!(rejected[0].detail, "no_listener");
+    // Granted hostname on a control_only port → port_not_routable.
+    p.control_only_ports = HashSet::from([443]);
+    let (_a, rejected) = validate_snapshot(&p, &o, &[key("a.example.com", 443)], &routes);
+    assert_eq!(rejected[0].code, ErrorCode::PortNotRoutable);
+    assert_eq!(rejected[0].detail, "port_not_routable");
 }
 
 #[test]

@@ -44,12 +44,17 @@ pub struct RoutePolicy {
 /// keys (normalized) and per-route rejections with an ErrorCode plus the
 /// precise detail string (keeps the granularity the v3 header reasons had).
 ///
-/// Fail-fast on keys that could never match a visitor (#66): a hostname
-/// route on a passthrough port, a port-only route on a host-routed port,
-/// any route on an unconfigured port, #174: any route on a control_only
-/// port. Conflicts are checked against the
-/// CURRENT routing table — routes owned by a different owner conflict;
-/// the owner's own previous routes are replaced, not conflicted.
+/// Check order (#189): identity validity and the principal's GRANTS come
+/// BEFORE any listener-table lookup, so an unauthorized probe receives the
+/// same `not_authorized` no matter whether the port exists, which mode it
+/// has, or whether it is control_only — listener existence, mode and
+/// admission policy are only disclosed for routes the principal is
+/// actually granted. After the grants, fail-fast on keys that could never
+/// match a visitor (#66): a hostname route on a passthrough port, a
+/// port-only route on a host-routed port, any route on an unconfigured
+/// port, #174: any route on a control_only port. Conflicts are checked
+/// against the CURRENT routing table — routes owned by a different owner
+/// conflict; the owner's own previous routes are replaced, not conflicted.
 pub fn validate_snapshot(
     policy: &RoutePolicy,
     owner: &Arc<Owner>,
@@ -59,6 +64,9 @@ pub fn validate_snapshot(
     let mut accepted: Vec<RouteKey> = Vec::new();
     let mut rejected: Vec<RejectedRoute> = Vec::new();
     for key in requested {
+        // One canonical form per key: hostnames are normalized (case,
+        // trailing dot) before validity, grants and conflict checks.
+        let key = key.normalized();
         let reject = |code: ErrorCode, detail: &str, rejected: &mut Vec<RejectedRoute>| {
             rejected.push(RejectedRoute {
                 key: key.clone(),
@@ -66,7 +74,31 @@ pub fn validate_snapshot(
                 detail: detail.to_string(),
             });
         };
-        // Fail fast on keys that could never match a visitor (#66).
+        // #189: grants before listener disclosure (see fn doc).
+        match &key.hostname {
+            Some(host) => {
+                if !is_valid_hostname(host) {
+                    reject(
+                        ErrorCode::IdentityUnsupported,
+                        "invalid_hostname",
+                        &mut rejected,
+                    );
+                    continue;
+                }
+                if !is_authorized(&policy.allowed_hostnames, host) {
+                    reject(ErrorCode::GrantMissing, "not_authorized", &mut rejected);
+                    continue;
+                }
+            }
+            None => {
+                if !policy.allowed_tcp_ports.contains(&key.port) {
+                    reject(ErrorCode::GrantMissing, "not_authorized", &mut rejected);
+                    continue;
+                }
+            }
+        }
+        // Fail fast on keys that could never match a visitor (#66) —
+        // only reached for routes the principal is granted (#189).
         match policy.listener_modes.get(&key.port) {
             None => {
                 reject(ErrorCode::IdentityUnsupported, "no_listener", &mut rejected);
@@ -96,31 +128,6 @@ pub fn validate_snapshot(
                 &mut rejected,
             );
             continue;
-        }
-        // One canonical form per key: hostnames are normalized (case,
-        // trailing dot) before validity, grants and conflict checks.
-        let key = key.normalized();
-        match &key.hostname {
-            Some(host) => {
-                if !is_valid_hostname(host) {
-                    reject(
-                        ErrorCode::IdentityUnsupported,
-                        "invalid_hostname",
-                        &mut rejected,
-                    );
-                    continue;
-                }
-                if !is_authorized(&policy.allowed_hostnames, host) {
-                    reject(ErrorCode::GrantMissing, "not_authorized", &mut rejected);
-                    continue;
-                }
-            }
-            None => {
-                if !policy.allowed_tcp_ports.contains(&key.port) {
-                    reject(ErrorCode::GrantMissing, "not_authorized", &mut rejected);
-                    continue;
-                }
-            }
         }
         if routes
             .get(&key)
