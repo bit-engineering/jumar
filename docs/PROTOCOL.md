@@ -382,7 +382,12 @@ caps streams it opens, and the client's `max_inbound_streams` config
 knob (default 256, #107/#137) caps streams it accepts — the effective
 end-to-end limit is **min** of the two. When the client-side cap is hit
 the client drops the excess stream silently (log-counter limited); the
-server cannot answer 503 for a stream it already opened.
+server cannot answer 503 for a stream it already opened. The client
+additionally rate-limits inbound stream opens (`max_inbound_streams_per_sec`,
+default 500/s, burst = `max_inbound_streams`, 0 = off, #167/#196) —
+protection against a compromised server churning tasks, backend dials
+and logs; the default is sized so honest visitor churn (the server's
+per-source connection rate is 20/s) cannot starve legitimate visitors.
 
 ### Visitor metadata (PROXY protocol, client-side opt-in)
 

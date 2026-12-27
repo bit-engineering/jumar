@@ -372,13 +372,17 @@ pub struct ClientConfig {
     /// this knob) — documented in PROTOCOL.md.
     #[serde(default = "default_max_inbound_streams")]
     pub max_inbound_streams: usize,
-    /// #167: sustained rate limit for inbound (data-plane) stream opens
-    /// — token bucket refill in streams/second; the burst allowance
-    /// equals max_inbound_streams. Bounds what a malicious server can
-    /// churn (tasks, backend dials, logs) — the concurrency cap alone
-    /// does not bound the RATE. Exceeding drops the stream with a
-    /// rate-limited warn (not a connection kill). 0 disables.
-    /// Default 50/s.
+    /// #167/#196: sustained rate limit for inbound (data-plane) stream
+    /// opens — token bucket refill in streams/second; the burst
+    /// allowance equals max_inbound_streams. Bounds what a MALICIOUS
+    /// SERVER can churn (tasks, backend dials, logs) — the concurrency
+    /// cap alone does not bound the RATE. Exceeding drops the stream
+    /// with a rate-limited warn (not a connection kill). 0 disables.
+    /// Default 500/s: sized so honest visitor churn cannot starve
+    /// legitimate visitors (the server's own per-source connection rate
+    /// is 20/s, so a few source addresses could otherwise keep the
+    /// bucket empty and drop legit streams, #196) while still bounding
+    /// a compromised server's churn.
     #[serde(default = "default_max_inbound_streams_per_sec")]
     pub max_inbound_streams_per_sec: u64,
     /// Logging format and level (#4). Optional — human/info by default.
@@ -436,9 +440,11 @@ fn default_max_inbound_streams() -> usize {
     DEFAULT_MAX_INBOUND_STREAMS
 }
 
-/// #167: default sustained inbound stream-open rate (see the knob doc).
+/// #167/#196: default sustained inbound stream-open rate (see the knob
+/// doc) — 500/s, sized against honest visitor churn, not just a
+/// compromised server.
 fn default_max_inbound_streams_per_sec() -> u64 {
-    50
+    500
 }
 
 impl ClientConfig {

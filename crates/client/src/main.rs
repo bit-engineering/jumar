@@ -400,7 +400,7 @@ mod tests {
             liveness_timeout_secs: 30,
             stream_idle_timeout_secs: 300,
             max_inbound_streams: 256,
-            max_inbound_streams_per_sec: 50,
+            max_inbound_streams_per_sec: 500,
             log: Default::default(),
             routes: vec![],
         }
@@ -525,10 +525,10 @@ mod tests {
 
     #[test]
     fn max_inbound_streams_per_sec_defaults_and_parses() {
-        // #167: absent → 50; explicit values (incl. 0 = off) parse.
+        // #167/#196: absent → 500; explicit values (incl. 0 = off) parse.
         let minimal = "server_addr = \"jumar.example.com\"\nclient_id = \"c\"\ntoken = \"0123456789abcdef0123456789abcdef\"\nroutes = []";
         let cfg: ClientConfig = jumar_common::startup::load_config_str(minimal, "test").unwrap();
-        assert_eq!(cfg.max_inbound_streams_per_sec, 50);
+        assert_eq!(cfg.max_inbound_streams_per_sec, 500);
         let cfg: ClientConfig = jumar_common::startup::load_config_str(
             &format!("{minimal}\nmax_inbound_streams_per_sec = 0"),
             "test",

@@ -115,7 +115,7 @@ mod tests {
             liveness_timeout_secs: 15,
             stream_idle_timeout_secs: 300,
             max_inbound_streams: crate::DEFAULT_MAX_INBOUND_STREAMS,
-            max_inbound_streams_per_sec: 50,
+            max_inbound_streams_per_sec: 500,
             log: crate::logging::LogConfig::default(),
             routes: vec![RouteConfig {
                 edge: crate::parse_edge("app.example.com").unwrap(),
