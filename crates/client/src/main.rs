@@ -17,7 +17,7 @@ use jumar_common::logging::{info, warn};
 use std::sync::Arc;
 use std::time::Duration;
 
-use jumar_common::ClientConfig;
+use jumar_common::{ClientConfig, RouteConfig};
 
 use connection::{run_connection, ConnCommand};
 
@@ -80,6 +80,37 @@ fn reload_impact(notice: &reload::ReloadNotice, config: &ClientConfig) -> Reload
             || new.stream_idle_timeout_secs != config.stream_idle_timeout_secs,
         logging_changed: new.log != config.log,
     }
+}
+
+/// #172/#194: classify a reload AND warn when it changes logging
+/// (level/format are installed once at startup — a live reload cannot
+/// apply them, so the operator must be told a restart is required).
+/// Used by EVERY config-assignment path so no path misreports a
+/// logging-only change as an applied routes reload or drops it
+/// silently.
+fn classify_reload(notice: &reload::ReloadNotice, config: &ClientConfig) -> ReloadImpact {
+    let impact = reload_impact(notice, config);
+    if impact.logging_changed {
+        warn!(
+            "logging config changed — restart required to apply (level/format are installed once at startup, #172)"
+        );
+    }
+    impact
+}
+
+/// #194: apply a reload notice while NO connection task exists (the
+/// no-task pickup and the backoff interruption) — the next dial uses
+/// the new config directly, so only classification and the logging
+/// warning matter. Returns the impact for the caller's log message.
+fn pickup_reload(
+    notice: &reload::ReloadNotice,
+    config: &mut ClientConfig,
+    routes: &mut Arc<Vec<RouteConfig>>,
+) -> ReloadImpact {
+    let impact = classify_reload(notice, config);
+    *config = notice.config.clone();
+    *routes = Arc::new(config.routes.clone());
+    impact
 }
 
 #[tokio::main]
@@ -213,8 +244,10 @@ async fn main() {
                     // clear a newer unconsumed change.
                     let _ = ack_tx.try_send(notice.ca_generation);
                 }
-                config = notice.config;
-                routes = Arc::new(config.routes.clone());
+                // #194: classify + warn consistently with the connected
+                // path — a logging-only change must not pass silently
+                // here either.
+                let _ = pickup_reload(&notice, &mut config, &mut routes);
                 backoff = MIN_BACKOFF;
             }
             let (tx, rx) = tokio::sync::mpsc::channel(8);
@@ -263,15 +296,17 @@ async fn main() {
                                         // #156: echo the generation.
                                         let _ = ack_tx.try_send(notice.ca_generation);
                                     }
-                                    let identity = is_identity_change(&notice, &config);
-                                    config = notice.config;
-                                    routes = Arc::new(config.routes.clone());
-                                    if identity {
+                                    // #194: same classification as the
+                                    // connected path — a logging-only
+                                    // change must not be reported as an
+                                    // applied routes reload.
+                                    let impact = pickup_reload(&notice, &mut config, &mut routes);
+                                    if impact.identity_changed {
                                         info!("identity config reloaded during backoff — reconnecting immediately (#120)");
                                         interrupted = true;
                                         break;
                                     }
-                                    info!("routes reloaded during backoff — applied, backoff continues (#120)");
+                                    info!("config reloaded during backoff — applied, backoff continues (#120)");
                                 }
                                 Err(_) => {
                                     // Watcher gone: sleep out the remainder.
@@ -295,18 +330,10 @@ async fn main() {
                         // #156: echo the generation.
                         let _ = ack_tx.try_send(notice.ca_generation);
                     }
-                    // #121/#151: classify the reload before the config
-                    // assignment below.
-                    let impact = reload_impact(&notice, &config);
-                    // #172: level/format are installed once at startup —
-                    // say explicitly that a restart is required instead
-                    // of reporting a successful reload that never
-                    // applies the change.
-                    if impact.logging_changed {
-                        warn!(
-                            "logging config changed — restart required to apply (level/format are installed once at startup, #172)"
-                        );
-                    }
+                    // #121/#151/#194: classify the reload before the
+                    // config assignment below (the shared helper also
+                    // warns about logging changes, #172).
+                    let impact = classify_reload(&notice, &config);
                     config = notice.config;
                     routes = Arc::new(config.routes.clone());
                     if impact.reconnect() {
@@ -390,6 +417,47 @@ mod tests {
         assert!(!impact.reconnect());
         assert!(!impact.timing_changed);
         assert!(!impact.logging_changed);
+    }
+
+    fn route(host: &str, backend: &str) -> RouteConfig {
+        RouteConfig {
+            edge: jumar_common::RouteKey {
+                port: 443,
+                hostname: Some(host.to_string()),
+            },
+            backend: backend.to_string(),
+            proxy_protocol: Default::default(),
+        }
+    }
+
+    #[test]
+    fn pickup_reload_logging_only_change_is_classified_and_applied() {
+        // #194: the no-task/backoff pickup must classify a logging-only
+        // change exactly like the connected path (warn: restart
+        // required) instead of silently applying it.
+        let mut cfg = base_config();
+        let mut routes = Arc::new(cfg.routes.clone());
+        let mut new = base_config();
+        new.log.level = jumar_common::logging::LogLevel::Debug;
+        let impact = pickup_reload(&notice(new), &mut cfg, &mut routes);
+        assert!(impact.logging_changed, "logging change must be classified");
+        assert!(!impact.reconnect());
+        assert_eq!(cfg.log.level, jumar_common::logging::LogLevel::Debug);
+    }
+
+    #[test]
+    fn pickup_reload_routes_only_change_is_not_a_logging_change() {
+        // #194: a routes-only change through the no-task/backoff pickup
+        // must NOT raise the logging warning and must update the routes.
+        let mut cfg = base_config();
+        let mut routes = Arc::new(cfg.routes.clone());
+        let mut new = base_config();
+        new.routes = vec![route("app.example.com", "127.0.0.1:3000")];
+        let impact = pickup_reload(&notice(new), &mut cfg, &mut routes);
+        assert!(!impact.logging_changed);
+        assert!(!impact.reconnect());
+        assert_eq!(routes.len(), 1);
+        assert_eq!(cfg.routes.len(), 1);
     }
 
     #[test]
