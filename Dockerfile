@@ -51,7 +51,7 @@
 # #81: pinned by digest (multi-arch index) so builds are reproducible.
 # The pin does NOT follow tag updates — bump the digest deliberately
 # when moving to a newer ubuntu:24.04 point release.
-FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 ARG BINARY=jumar-server
 COPY out/${BINARY} /usr/local/bin/jumar
 # #202: actions/download-artifact does not preserve the executable bit
