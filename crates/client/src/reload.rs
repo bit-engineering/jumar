@@ -63,24 +63,27 @@ enum WatchOutcome {
     Invalid(String),
 }
 
-/// #193/#205: read the config file with a bounded wait and a
-/// race-free non-regular-file rejection — the whole operation (open +
-/// fstat + read) runs inside one deadline, and the type check is an
-/// fstat on the opened descriptor after a nonblocking open, so a FIFO
-/// swapped in at the config path can neither block the open nor pass
-/// the check (see `jumar_common::fsutil`).
+/// #193/#205/#206: read the config file with a bounded wait, a
+/// race-free non-regular-file rejection and a byte cap — the whole
+/// operation (open + fstat + capped read) runs inside one deadline, and
+/// the type check is an fstat on the opened descriptor after a
+/// nonblocking open, so a FIFO swapped in at the config path can
+/// neither block the open nor pass the check (see
+/// `jumar_common::fsutil`). Over-cap reads fail like any other read
+/// failure (fail-closed, #173).
 async fn read_config_bytes(path: &Path) -> Option<Vec<u8>> {
-    // Config reads are uncapped here (#206 adds the byte cap); the
-    // fsutil helper provides the deadline and the TOCTOU-safe open.
-    jumar_common::fsutil::read_file_capped_async(&path.to_string_lossy(), u64::MAX)
-        .await
-        .ok()
+    jumar_common::fsutil::read_file_capped_async(
+        &path.to_string_lossy(),
+        jumar_common::fsutil::MAX_CONFIG_BYTES,
+    )
+    .await
+    .ok()
 }
 
 async fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
-    // #193: bounded async read — a stalled filesystem must not park the
-    // watcher task, and non-regular files are rejected before open
-    // (opening a FIFO blocks until a writer appears).
+    // #193/#205/#206: bounded, capped async read — a stalled filesystem
+    // must not park the watcher task, non-regular files are rejected via
+    // fstat on the opened descriptor, and over-cap files fail closed.
     let content = read_config_bytes(path).await;
     if content.is_none() {
         // #173: a read failure is NOT "unchanged" — report the first one
@@ -708,6 +711,40 @@ backend = "127.0.0.1:3000"
         ));
         // Reappearing with NEW content still reloads (last_ok untouched
         // by the read failure).
+        std::fs::write(&path, VALID.replace("stack-a", "stack-b")).unwrap();
+        match poll_config(&path, &mut state).await {
+            WatchOutcome::Reload(cfg) => assert_eq!(cfg.client_id, "stack-b"),
+            other => panic!("expected Reload, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn over_cap_config_fails_closed_like_a_read_error() {
+        // #206: a config above MAX_CONFIG_BYTES is unreadable — the
+        // watcher reports Invalid (latched, like #173 read failures)
+        // and keeps last_ok untouched, so a later valid file still
+        // reloads.
+        let path = temp_file("overcap", VALID);
+        let big = vec![b'x'; jumar_common::fsutil::MAX_CONFIG_BYTES as usize + 1];
+        std::fs::write(&path, &big).unwrap();
+        let mut state = WatchState {
+            last_ok: Some(VALID.as_bytes().to_vec()),
+            last_failed: None,
+            read_error_latched: false,
+        };
+        assert!(matches!(
+            poll_config(&path, &mut state).await,
+            WatchOutcome::Invalid(_)
+        ));
+        assert!(state.read_error_latched);
+        assert_eq!(state.last_ok.as_deref(), Some(VALID.as_bytes()));
+        // A persistent over-cap file is not re-reported every poll.
+        assert!(matches!(
+            poll_config(&path, &mut state).await,
+            WatchOutcome::Unchanged
+        ));
+        // A valid file afterwards still reloads.
         std::fs::write(&path, VALID.replace("stack-a", "stack-b")).unwrap();
         match poll_config(&path, &mut state).await {
             WatchOutcome::Reload(cfg) => assert_eq!(cfg.client_id, "stack-b"),

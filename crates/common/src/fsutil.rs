@@ -26,6 +26,12 @@ use std::time::Duration;
 /// Cap for PEM / trust-root files (1 MiB, mirrors the server's #161 cap).
 pub const MAX_PEM_BYTES: u64 = 1 << 20;
 
+/// #206: cap for client config files (1 MiB, mirrors MAX_PEM_BYTES) —
+/// a huge or sparse file at the config path must not be read whole into
+/// memory at startup or on a reload poll. Over-cap reads fail like any
+/// other read failure (reload: fail-closed, same as #173 read errors).
+pub const MAX_CONFIG_BYTES: u64 = 1 << 20;
+
 /// #193: bound for every watcher/dial file read — a stalled filesystem
 /// must not park the async task awaiting the read indefinitely.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);

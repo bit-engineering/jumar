@@ -135,11 +135,25 @@ async fn main() {
     // bytes seed the reload watcher's baseline, so a write racing the
     // watcher startup is detected as a change instead of being latched
     // as "already applied" (the #140 pattern, applied at initialization).
-    let raw_config = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-        // #76: pre-init — no logging subscriber yet, error! would be dropped.
-        eprintln!("cannot read config {path}: {e}");
-        std::process::exit(1);
-    });
+    // #205/#206: async capped read — a huge/sparse file at the config
+    // path must not be read whole into memory at startup either.
+    let raw_config = match jumar_common::fsutil::read_file_capped_async(
+        &path,
+        jumar_common::fsutil::MAX_CONFIG_BYTES,
+    )
+    .await
+    {
+        Ok(bytes) => String::from_utf8(bytes).unwrap_or_else(|e| {
+            // #76: pre-init — no logging subscriber yet, error! would be dropped.
+            eprintln!("config {path} is not valid UTF-8: {e}");
+            std::process::exit(1);
+        }),
+        Err(e) => {
+            // #76: pre-init — no logging subscriber yet, error! would be dropped.
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
     let mut config: ClientConfig = jumar_common::startup::load_config_str(&raw_config, &path)
         .unwrap_or_else(|e| {
             // #76: pre-init — no logging subscriber yet, error! would be dropped.
