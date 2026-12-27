@@ -26,6 +26,15 @@
 #   binds, so it gets no capability. tests/image-smoke.sh verifies
 #   high-port, low-port and cap-dropped-low-port (must fail) on every
 #   release arch.
+# - HARDENED CONTAINERS (#210): the file capability requires the default
+#   bounding set and NO `no-new-privileges`. With `security_opt:
+#   no-new-privileges:true` the kernel does not grant file capabilities
+#   (binding :443 fails); with `cap_drop: [ALL]` the binary does not even
+#   start (the file cap is not in the bounding set, exec fails with
+#   EPERM). Hardened deployments should drop the capability entirely and
+#   use `sysctls: net.ipv4.ip_unprivileged_port_start=0` (compose) /
+#   `--sysctl net.ipv4.ip_unprivileged_port_start=0` (docker run), which
+#   needs no capability at all.
 # - Bind-mounted config/certificate files must be readable by uid 65534
 #   (world-readable, or chown 65534:65534) — root-owned 0600 files are
 #   not. Config is passed as the first argument.

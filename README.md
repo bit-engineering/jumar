@@ -128,7 +128,15 @@ curl https://app.example.com/    # "Welcome to nginx" from the demo web server
   so binding :443 works out of the box (no `--cap-add` needed — that
   alone would not work for a non-root user). Operators can remove the
   capability with `--cap-drop NET_BIND_SERVICE`; low ports then need
-  `--sysctl net.ipv4.ip_unprivileged_port_start=0`. Mounted config and
+  `--sysctl net.ipv4.ip_unprivileged_port_start=0`. Hardened containers
+  note (#210): the file capability requires the default bounding set and
+  no `no-new-privileges` — with `security_opt: no-new-privileges:true`
+  the kernel does not grant file capabilities (binding :443 fails), and
+  with `cap_drop: [ALL]` the binary does not even start. Hardened
+  deployments should instead use `sysctls:
+  net.ipv4.ip_unprivileged_port_start=0` (compose) / `--sysctl
+  net.ipv4.ip_unprivileged_port_start=0` (docker run), which needs no
+  capability at all. Mounted config and
   certificate files must be readable by that uid — root-owned 0600 files
   are not (world-readable copies or `chown 65534:65534`; note that a
   default `/etc/letsencrypt` is root-only, so emit world-readable PEM
