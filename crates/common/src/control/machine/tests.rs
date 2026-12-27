@@ -1471,6 +1471,74 @@ fn duplicate_identity_occurrences_are_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// #204: nested groups must not bypass the identity checks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nested_groups_cannot_bypass_identity_checks() {
+    // A group inside the Route bytes used to break the raw walk early
+    // (partial results), so prost decoded past it and the
+    // duplicate/unknown-content checks never ran. The walk is now
+    // fail-closed: group-carrying routes are rejected as malformed_route.
+    let (mut m, now) = server_ready();
+    let good = proto::Identity {
+        listen_match: "a.example.com".into(),
+        listen_port: 443,
+    }
+    .encode_to_vec();
+    // Unknown content (field 15) hidden in a second identity occurrence.
+    let mut sneaky = proto::Identity {
+        listen_match: String::new(),
+        listen_port: 0,
+    }
+    .encode_to_vec();
+    sneaky.extend_from_slice(&varint(15 << 3));
+    sneaky.push(1);
+
+    // Route 1: empty group (field 2, wire 3+4) BEFORE the identity.
+    let mut r1 = vec![0x13, 0x14];
+    r1.extend_from_slice(&ld_field(1, &good));
+    // Route 2: identity, then a group, then a second identity carrying
+    // unknown content — the group used to hide the duplicate.
+    let mut r2 = ld_field(1, &good);
+    r2.extend_from_slice(&[0x13, 0x14]);
+    r2.extend_from_slice(&ld_field(1, &sneaky));
+    // Route 3: clean, must still be accepted (per-route rejection).
+    let r3 = ld_field(1, &good);
+
+    let payload = snapshot_payload(vec![r1, r2, r3]);
+    let actions = m.handle(Event::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    match actions.as_slice() {
+        [Action::SnapshotReceived {
+            routes, malformed, ..
+        }] => {
+            assert_eq!(
+                routes,
+                &vec![key("a.example.com", 443)],
+                "only the clean route is accepted"
+            );
+            assert_eq!(malformed.len(), 2);
+            assert!(
+                malformed.iter().all(|r| r.detail == "malformed_route"),
+                "group-carrying routes are rejected as malformed: {malformed:?}"
+            );
+            assert!(
+                malformed
+                    .iter()
+                    .all(|r| r.code == ErrorCode::IdentityUnsupported),
+                "{malformed:?}"
+            );
+        }
+        other => panic!("expected SnapshotReceived, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // #123: invalid-port echo must not truncate into a wrong port
 // ---------------------------------------------------------------------------
 

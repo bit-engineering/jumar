@@ -279,47 +279,43 @@ pub fn wire_clean(mut buf: &[u8]) -> bool {
 }
 
 /// Raw bytes of every occurrence of a length-delimited field in `buf`.
-/// Stops at the first malformed field. All arithmetic is checked (#122):
-/// safe on arbitrary input by construction, not only behind a
-/// `wire_clean` gate.
-pub fn length_delimited_fields(buf: &[u8], field_number: u32) -> Vec<&[u8]> {
+///
+/// #179/#204: FAIL-CLOSED like `count_fields_capped` — malformed input,
+/// field zero, oversized keys, groups and invalid wire types all return
+/// `None`. Returning partial results let a group inside a Route hide
+/// Identity occurrences from the duplicate/unknown-content checks while
+/// prost skipped the group and decoded them (#204). All arithmetic is
+/// checked: safe on arbitrary input by construction. `Some` means the
+/// WHOLE buffer walked cleanly, so every occurrence was collected.
+pub fn length_delimited_fields(buf: &[u8], field_number: u32) -> Option<Vec<&[u8]>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < buf.len() {
-        let Some((key, p)) = read_varint(buf, pos) else {
-            break;
-        };
+        let (key, p) = read_varint(buf, pos)?;
         pos = p;
+        if key > u64::from(u32::MAX) || key >> 3 == 0 {
+            return None;
+        }
         let field = (key >> 3) as u32;
         match key & 7 {
             0 => {
-                let Some((_, p)) = read_varint(buf, pos) else {
-                    break;
-                };
+                let (_, p) = read_varint(buf, pos)?;
                 pos = p;
             }
             1 => {
-                let Some(end) = pos.checked_add(8) else {
-                    break;
-                };
+                let end = pos.checked_add(8)?;
                 if end > buf.len() {
-                    break;
+                    return None;
                 }
                 pos = end;
             }
             2 => {
-                let Some((len, p)) = read_varint(buf, pos) else {
-                    break;
-                };
+                let (len, p) = read_varint(buf, pos)?;
                 pos = p;
-                let Ok(len) = usize::try_from(len) else {
-                    break;
-                };
-                let Some(end) = pos.checked_add(len) else {
-                    break;
-                };
+                let len = usize::try_from(len).ok()?;
+                let end = pos.checked_add(len)?;
                 if end > buf.len() {
-                    break;
+                    return None;
                 }
                 if field == field_number {
                     out.push(&buf[pos..end]);
@@ -327,18 +323,16 @@ pub fn length_delimited_fields(buf: &[u8], field_number: u32) -> Vec<&[u8]> {
                 pos = end;
             }
             5 => {
-                let Some(end) = pos.checked_add(4) else {
-                    break;
-                };
+                let end = pos.checked_add(4)?;
                 if end > buf.len() {
-                    break;
+                    return None;
                 }
                 pos = end;
             }
-            _ => break,
+            _ => return None,
         }
     }
-    out
+    Some(out)
 }
 
 /// Count length-delimited occurrences of `field_number` in `buf`, bailing
@@ -583,17 +577,50 @@ mod tests {
         }
         .encode_to_vec();
         assert!(wire_clean(&snap));
-        let routes = length_delimited_fields(&snap, 1);
+        let routes = length_delimited_fields(&snap, 1).expect("clean snapshot walks clean");
         assert_eq!(routes.len(), 2);
         let identities: Vec<_> = routes
             .iter()
-            .map(|r| length_delimited_fields(r, 1)[0])
+            .map(|r| length_delimited_fields(r, 1).expect("clean route")[0])
             .collect();
         assert_eq!(identities.len(), 2);
         // Each raw identity decodes as Identity.
         let id0 = Identity::decode(identities[0]).unwrap();
         assert_eq!(id0.listen_match, "a.example.com");
         assert_eq!(id0.listen_port, 443);
+    }
+
+    #[test]
+    fn length_delimited_fields_fails_closed() {
+        // #179/#204: groups, field zero, truncated and invalid wire types
+        // must yield None — partial results let prost decode past them.
+        // field 1, wire type 2, len 3, "abc".
+        let good: &[u8] = &[0x0a, 0x03, b'a', b'b', b'c'];
+        assert_eq!(
+            length_delimited_fields(good, 1).as_deref(),
+            Some(&[&b"abc"[..]][..])
+        );
+
+        // Empty group (start+end) before a valid field.
+        let mut grouped = vec![0x0b, 0x0c]; // field 1, wire 3 / wire 4
+        grouped.extend_from_slice(good);
+        assert_eq!(length_delimited_fields(&grouped, 1), None);
+
+        // Field zero.
+        assert_eq!(length_delimited_fields(&[0x00, 0x01], 1), None);
+
+        // Truncated length-delimited field.
+        let mut truncated = good.to_vec();
+        truncated.truncate(truncated.len() - 1);
+        assert_eq!(length_delimited_fields(&truncated, 1), None);
+
+        // Invalid wire type 6.
+        assert_eq!(length_delimited_fields(&[0x0e, 0x00], 1), None);
+
+        // Oversized key: varint-encoded u64::MAX (> u32::MAX).
+        let mut big = vec![0xff; 9];
+        big.push(0x01);
+        assert_eq!(length_delimited_fields(&big, 1), None);
     }
 
     #[test]
@@ -655,7 +682,7 @@ mod tests {
             0x08, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02,
         ];
         assert!(!wire_clean(&overflow_value));
-        assert!(length_delimited_fields(&overflow_value, 1).is_empty());
+        assert_eq!(length_delimited_fields(&overflow_value, 1), None);
 
         // A full-range varint (u64::MAX: 9× 0xff + 0x01) IS valid.
         let max_varint = vec![
@@ -669,13 +696,13 @@ mod tests {
             0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
         ];
         assert!(!wire_clean(&huge_len));
-        assert!(length_delimited_fields(&huge_len, 1).is_empty());
+        assert_eq!(length_delimited_fields(&huge_len, 1), None);
         assert_eq!(count_fields_capped(&huge_len, 1, 10), None);
 
         // Fixed64/fixed32 running past the end must not wrap either.
         let short_fixed64 = vec![0x09, 0x00, 0x00];
         assert!(!wire_clean(&short_fixed64));
-        assert!(length_delimited_fields(&short_fixed64, 1).is_empty());
+        assert_eq!(length_delimited_fields(&short_fixed64, 1), None);
     }
 
     #[test]

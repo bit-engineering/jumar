@@ -806,8 +806,12 @@ impl Machine {
         let mut routes = Vec::new();
         let mut malformed = Vec::new();
         // RouteSnapshot.routes is field 1 (repeated Route); Route.identity
-        // is field 1.
-        for raw_route in frame::length_delimited_fields(payload, 1) {
+        // is field 1. The outer walk is fail-closed (#204) — wire_clean
+        // above already gates it, this is defense in depth.
+        let Some(raw_routes) = frame::length_delimited_fields(payload, 1) else {
+            return Err("malformed RouteSnapshot wire format".into());
+        };
+        for raw_route in raw_routes {
             let echo_key = |identity: Option<&proto::Identity>| RouteKey {
                 // #123: never truncate an out-of-range port into a wrong
                 // echo value — echo 0 (clearly invalid) when it does not
@@ -823,7 +827,6 @@ impl Machine {
                     }
                 }),
             };
-            let identity_raw = frame::length_delimited_fields(raw_route, 1);
             let decoded = proto::Route::decode(raw_route);
             let identity = decoded.as_ref().ok().and_then(|r| r.identity.as_ref());
             let key = echo_key(identity);
@@ -833,6 +836,13 @@ impl Machine {
                     code: ErrorCode::IdentityUnsupported,
                     detail: detail.to_string(),
                 });
+            };
+            // #204: the nested walk is fail-closed too — a group or
+            // malformed field inside the Route bytes must not yield
+            // partial Identity results that prost then decodes past.
+            let Some(identity_raw) = frame::length_delimited_fields(raw_route, 1) else {
+                reject("malformed_route", &mut malformed);
+                continue;
             };
             let Ok(route) = decoded else {
                 reject("malformed_route", &mut malformed);
