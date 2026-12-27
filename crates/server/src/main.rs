@@ -545,11 +545,12 @@ impl ControlDriver {
         // deferred contender must be registerable on arbitration win and
         // must report its death to the arbitrator on teardown.
         self.hello_owner = Some(owner.clone());
-        // Lock order everywhere: conns → routes, then generations.
+        // Lock order: conns → arbitrator for Hello insertion/registration
+        // gates; conns → routes → generations for domain writes. Arbitrator
+        // guards are released before route actions or ClaimFinished.
         let mut conns = self.shared.conns.lock().await;
         if let Some(existing) = conns.get(&owner) {
             let incumbent = existing.conn_id;
-            drop(conns);
             info!(
                 "control {}: duplicate Hello for owner {}/{} — arbitration vs conn {incumbent}",
                 self.peer,
@@ -557,6 +558,11 @@ impl ControlDriver {
                 sanitize_log_field(&owner.label, 128)
             );
             let now = Instant::now();
+            // #186: keep conns held through DuplicateHello insertion. Dropping
+            // it here let a third connection register before the arbitration
+            // existed, leaving this driver with a stale incumbent id. The
+            // arbitrator guard is released before route_arb_actions re-locks
+            // conns for probe revalidation.
             let actions = self
                 .shared
                 .arbitrator
@@ -569,7 +575,31 @@ impl ControlDriver {
                     hello_seq: seq,
                     now,
                 });
+            drop(conns);
             self.route_arb_actions(actions).await;
+            return;
+        }
+        // #186: no conns entry does NOT necessarily mean the key is free —
+        // cleanup may have unregistered the incumbent while a contender's
+        // claim is still pending. Check while holding conns so a new
+        // arbitration cannot be inserted between this check and registration.
+        // ClaimFinished is always reported after dropping conns, preserving
+        // the conns → arbitrator lock order used here.
+        if !self
+            .shared
+            .arbitrator
+            .lock()
+            .await
+            .registration_allowed(&owner.key())
+        {
+            drop(conns);
+            self.pending.push_back(machine::Event::HelloDecision {
+                seq,
+                decision: machine::HelloDecision::Reject {
+                    code: ErrorCode::OwnerConflict,
+                    detail: "arbitration or claim already in progress for this owner".into(),
+                },
+            });
             return;
         }
         let mut generations = self.shared.generations.lock().await;
@@ -657,7 +687,7 @@ impl ControlDriver {
             // the signal cannot be lost.
             entry.handle.shutdown.notify_one();
         }
-        match result {
+        let claimed = match result {
             Ok(g) => {
                 self.owner = Some(owner.clone());
                 self.generation = g;
@@ -681,7 +711,19 @@ impl ControlDriver {
                 );
                 false
             }
-        }
+        };
+        // #186: conns/routes/generations are already released. Only now may
+        // a no-incumbent Hello pass the registration gate.
+        let _ = self
+            .shared
+            .arbitrator
+            .lock()
+            .await
+            .handle(ArbEvent::ClaimFinished {
+                key: owner.key(),
+                conn: self.conn_id,
+            });
+        claimed
     }
 
     /// Validate + apply a received snapshot (WYSIWYG desired-state
@@ -852,7 +894,7 @@ impl ControlDriver {
                     .await;
                 }
                 ArbAction::ContenderWon {
-                    key: _,
+                    key,
                     incumbent,
                     contender,
                 } => {
@@ -868,8 +910,21 @@ impl ControlDriver {
                     // gone, the incumbent keeps its registration (the
                     // purge now happens only with a successful claim).
                     let tx = self.shared.drivers.lock().await.get(&contender).cloned();
-                    if let Some(tx) = tx {
-                        let _ = tx.send(DriverMsg::ArbitrationWon { incumbent });
+                    let delivered = tx
+                        .map(|tx| tx.send(DriverMsg::ArbitrationWon { incumbent }).is_ok())
+                        .unwrap_or(false);
+                    if !delivered {
+                        // #186: a winner that cannot receive the claim must
+                        // not leave the owner key reserved forever.
+                        let _ =
+                            self.shared
+                                .arbitrator
+                                .lock()
+                                .await
+                                .handle(ArbEvent::ClaimFinished {
+                                    key,
+                                    conn: contender,
+                                });
                     }
                 }
                 ArbAction::RejectThird {
@@ -1269,13 +1324,12 @@ async fn drive_control_v4(
         driver.route_arb_actions(actions).await;
     }
 
-    // #109: bound the generations map — prune the entry when no live
-    // connection and no in-progress arbitration can reference the owner
-    // key (label-cycling growth). Runs after the Closed event above so a
-    // dying contender's arbitration has already been aborted. The
-    // arbitrator lock is dropped before conns → generations is taken
-    // (the arbitrator is never held together with conns elsewhere).
-    if let Some(owner) = driver.owner.clone() {
+    // #109/#186: bound the generations map — prune the entry when no live
+    // connection and no arbitration/claim can reference the owner key. Use
+    // hello_owner (set on BOTH Hello paths), so a deferred winner that dies
+    // before registration also prunes after releasing its claim reservation.
+    // The arbitrator guard is dropped before conns → generations is taken.
+    if let Some(owner) = driver.hello_owner.clone() {
         let arbitration_in_progress = shared.arbitrator.lock().await.in_progress(&owner.key());
         let conns = shared.conns.lock().await;
         let mut generations = shared.generations.lock().await;

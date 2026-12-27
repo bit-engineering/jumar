@@ -11,9 +11,10 @@
 //!   takeover attempts — strictly better than v3's same-key eviction).
 //! - Silence past the deadline (or a demonstrable close) → the incumbent is
 //!   purged and the contender gets the final HelloAck{wait:0}.
-//! - A third connection mid-arbitration is rejected (serialized per key).
+//! - A third connection during arbitration or the winner's pending claim is
+//!   rejected (serialized per key, #186).
 //! - A contender that dies mid-arbitration aborts it; the incumbent keeps
-//!   everything.
+//!   everything. A winner that dies before claiming releases the reservation.
 //!
 //! Sans-I/O like the machine: `handle(ArbEvent) -> Vec<ArbAction>`, all
 //! times arrive with events. The adapter routes actions to the named
@@ -59,6 +60,10 @@ pub enum ArbEvent {
     /// A connection of this owner key closed (any reason: TCP close,
     /// liveness deadline, protocol error).
     Closed { key: OwnerKey, conn: ConnId },
+    /// #186: the winner finished its atomic purge+claim (or failed). The
+    /// owner key stays reserved between ContenderWon and this event so a
+    /// third Hello cannot register in the cleanup/claim window.
+    ClaimFinished { key: OwnerKey, conn: ConnId },
     /// #163: a Pong frame ARRIVED on a connection — recorded by the
     /// reader at read time so a timely Pong cannot lose to another
     /// driver's post-deadline tick while still queued in the incumbent's
@@ -127,7 +132,8 @@ pub enum ArbAction {
         incumbent: ConnId,
         contender: ConnId,
     },
-    /// A third connection mid-arbitration: reject it (serialized per key).
+    /// A third connection during arbitration or a pending winner claim:
+    /// reject it (serialized per key, #186).
     RejectThird {
         contender: ConnId,
         /// The contender's Hello seq (Result correlation).
@@ -155,6 +161,9 @@ struct Arbitration {
     /// #181: actual write start; valid Pong proof must not predate it.
     probe_started_at: Option<Instant>,
     probe_nonce: u64,
+    /// #186: ContenderWon was emitted; keep the owner key reserved until
+    /// the winner claims it or dies. Tick/Pong/probe events are inert here.
+    awaiting_claim: bool,
     /// #182: reader-recorded arrival for THIS probe only. Keeping the
     /// timestamp here bounds arrival state by active arbitrations and
     /// gives unmatched/pre-probe Pongs nowhere to accumulate.
@@ -198,6 +207,32 @@ impl Arbitrator {
     /// arbitration.
     pub fn in_progress(&self, key: &OwnerKey) -> bool {
         self.in_progress.contains_key(key)
+    }
+
+    /// #186: may a connection register this owner when `conns` has no
+    /// entry? False during probing AND between ContenderWon and the
+    /// winner's claim finishing, closing the cleanup/registration window.
+    pub fn registration_allowed(&self, key: &OwnerKey) -> bool {
+        !self.in_progress.contains_key(key)
+    }
+
+    /// Mark a won arbitration as awaiting its winner's atomic claim. The
+    /// map entry remains as a registration barrier; only the probe index is
+    /// retired immediately. Repeated events cannot emit a second win.
+    fn contender_won(&mut self, key: &OwnerKey) -> Vec<ArbAction> {
+        let Some(arb) = self.in_progress.get_mut(key) else {
+            return vec![];
+        };
+        if arb.awaiting_claim {
+            return vec![];
+        }
+        arb.awaiting_claim = true;
+        self.active_probes.remove(&(arb.incumbent, arb.probe_nonce));
+        vec![ArbAction::ContenderWon {
+            key: key.clone(),
+            incumbent: arb.incumbent,
+            contender: arb.contender,
+        }]
     }
 
     /// Remove an arbitration and its active-probe index entry together.
@@ -262,6 +297,7 @@ impl Arbitrator {
                         deadline: None,
                         probe_started_at: None,
                         probe_nonce: nonce,
+                        awaiting_claim: false,
                         pong_arrival: None,
                     },
                 );
@@ -296,7 +332,7 @@ impl Arbitrator {
                 let Some(arb) = self.in_progress.get(&key) else {
                     return vec![];
                 };
-                if conn != arb.incumbent || nonce != arb.probe_nonce {
+                if arb.awaiting_claim || conn != arb.incumbent || nonce != arb.probe_nonce {
                     return vec![];
                 }
                 // #181: a Pong cannot resolve an arbitration before the
@@ -312,18 +348,15 @@ impl Arbitrator {
                     // Pre-transmission nonce spraying is not liveness proof.
                     return vec![];
                 }
-                let arb = self.remove_arbitration(&key);
                 if arrived_at <= deadline {
+                    let arb = self.remove_arbitration(&key);
                     vec![ArbAction::SupersedeContender {
                         contender: arb.contender,
                     }]
                 } else {
-                    // Late Pong: the deadline already decided.
-                    vec![ArbAction::ContenderWon {
-                        key,
-                        incumbent: arb.incumbent,
-                        contender: arb.contender,
-                    }]
+                    // Late Pong: the deadline already decided. Keep the key
+                    // reserved until the winner's claim finishes (#186).
+                    self.contender_won(&key)
                 }
             }
             // #163/#180/#182/#181: record only an arrival for an ACTIVE,
@@ -351,7 +384,8 @@ impl Arbitrator {
                 let Some(arb) = self.in_progress.get(&key) else {
                     return vec![];
                 };
-                if arb.incumbent != conn
+                if arb.awaiting_claim
+                    || arb.incumbent != conn
                     || arb.probe_nonce != nonce
                     || arb.probe_started_at.is_some()
                 {
@@ -384,7 +418,8 @@ impl Arbitrator {
             } => {
                 let timeout = self.liveness_timeout;
                 if let Some(arb) = self.in_progress.get_mut(&key) {
-                    if arb.incumbent == conn
+                    if !arb.awaiting_claim
+                        && arb.incumbent == conn
                         && arb.probe_nonce == nonce
                         && arb.probe_started_at.is_some()
                     {
@@ -397,6 +432,15 @@ impl Arbitrator {
                 let Some(arb) = self.in_progress.get(&key) else {
                     return vec![];
                 };
+                if arb.awaiting_claim {
+                    // The incumbent is already gone. Only the winner's death
+                    // releases the reservation; a duplicate incumbent close
+                    // or an unrelated third connection must not do so.
+                    if conn == arb.contender {
+                        self.remove_arbitration(&key);
+                    }
+                    return vec![];
+                }
                 if conn == arb.contender {
                     let arb = self.remove_arbitration(&key);
                     vec![ArbAction::Aborted {
@@ -406,15 +450,19 @@ impl Arbitrator {
                     }]
                 } else if conn == arb.incumbent {
                     // Demonstrable death — no need to wait out the probe.
-                    let arb = self.remove_arbitration(&key);
-                    vec![ArbAction::ContenderWon {
-                        key,
-                        incumbent: arb.incumbent,
-                        contender: arb.contender,
-                    }]
+                    self.contender_won(&key)
                 } else {
                     vec![]
                 }
+            }
+            ArbEvent::ClaimFinished { key, conn } => {
+                let Some(arb) = self.in_progress.get(&key) else {
+                    return vec![];
+                };
+                if arb.awaiting_claim && arb.contender == conn {
+                    self.remove_arbitration(&key);
+                }
+                vec![]
             }
             ArbEvent::Tick { now } => {
                 // #163: cooldown records past their window no longer bind.
@@ -426,22 +474,28 @@ impl Arbitrator {
                 let expired: Vec<OwnerKey> = self
                     .in_progress
                     .iter()
-                    .filter(|(_, a)| match a.deadline {
-                        Some(deadline) => now > deadline,
-                        None => {
-                            // #181: a probe that never started writing gets
-                            // a bounded, fail-safe contender rejection. Once
-                            // writing started, the bounded write/close path
-                            // owns the outcome instead of this queue timeout.
-                            a.probe_started_at.is_none() && now > a.created_at + timeout
-                        }
+                    .filter(|(_, a)| {
+                        !a.awaiting_claim
+                            && match a.deadline {
+                                Some(deadline) => now > deadline,
+                                None => {
+                                    // #181: a probe that never started writing
+                                    // gets a bounded, fail-safe contender
+                                    // rejection. Once writing started, the
+                                    // bounded write/close path owns the outcome.
+                                    a.probe_started_at.is_none() && now > a.created_at + timeout
+                                }
+                            }
                     })
                     .map(|(k, _)| k.clone())
                     .collect();
                 let mut actions = Vec::new();
                 for key in expired {
-                    let arb = self.remove_arbitration(&key);
+                    let Some(arb) = self.in_progress.get(&key) else {
+                        continue;
+                    };
                     let Some(deadline) = arb.deadline else {
+                        let arb = self.remove_arbitration(&key);
                         actions.push(ArbAction::ProbeDeliveryTimeout {
                             contender: arb.contender,
                             incumbent: arb.incumbent,
@@ -457,15 +511,12 @@ impl Arbitrator {
                         _ => false,
                     };
                     if timely_pong {
+                        let arb = self.remove_arbitration(&key);
                         actions.push(ArbAction::SupersedeContender {
                             contender: arb.contender,
                         });
                     } else {
-                        actions.push(ArbAction::ContenderWon {
-                            key,
-                            incumbent: arb.incumbent,
-                            contender: arb.contender,
-                        });
+                        actions.extend(self.contender_won(&key));
                     }
                 }
                 actions
@@ -785,20 +836,85 @@ mod tests {
             hello_seq: 1,
             now,
         });
-        // Incumbent closes first: the contender-wins action…
+        // Incumbent closes first: the contender-wins action reserves the key
+        // until the winner claims it (#186).
         let first = a.handle(ArbEvent::Closed {
             key: key(),
             conn: 1,
         });
         assert_eq!(first.len(), 1);
-        // …then the contender closes: the arbitration is already gone, so
-        // this is a no-op (the adapter drops actions for dead connections).
+        assert!(!a.registration_allowed(&key()));
+        // The contender then closes before claiming: its death releases the
+        // reservation without another action, leaving the key free.
         assert!(a
             .handle(ArbEvent::Closed {
                 key: key(),
                 conn: 2,
             })
             .is_empty());
+        assert!(a.registration_allowed(&key()));
+    }
+
+    #[test]
+    fn third_connection_cannot_register_until_winner_claim_finishes() {
+        // #186: incumbent 1 dies, contender 2 wins, and third connection 3
+        // arrives after unregistration but before 2's atomic claim.
+        let mut a = Arbitrator::new(&cfg());
+        let now = t0();
+        let initial = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        });
+        let nonce = probe_nonce(&initial);
+        mark_probe_sent(&mut a, key(), 1, nonce, now);
+        let actions = a.handle(ArbEvent::Tick {
+            now: now + Duration::from_secs(16),
+        });
+        assert!(matches!(
+            actions.as_slice(),
+            [ArbAction::ContenderWon { contender: 2, .. }]
+        ));
+        assert!(!a.registration_allowed(&key()));
+        assert!(a.in_progress(&key()));
+        assert!(a.active_probes.is_empty());
+
+        // Expiry and late events are inert while the claim is pending.
+        assert!(a
+            .handle(ArbEvent::Tick {
+                now: now + Duration::from_secs(20),
+            })
+            .is_empty());
+        let actions = a.handle(ArbEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 3,
+            hello_seq: 1,
+            now: now + Duration::from_secs(20),
+        });
+        assert!(matches!(
+            actions.as_slice(),
+            [ArbAction::RejectThird { contender: 3, .. }]
+        ));
+
+        // Only conn 2 may finish its own claim.
+        assert!(a
+            .handle(ArbEvent::ClaimFinished {
+                key: key(),
+                conn: 3,
+            })
+            .is_empty());
+        assert!(!a.registration_allowed(&key()));
+        assert!(a
+            .handle(ArbEvent::ClaimFinished {
+                key: key(),
+                conn: 2,
+            })
+            .is_empty());
+        assert!(a.registration_allowed(&key()));
+        assert!(!a.in_progress(&key()));
     }
 
     #[test]

@@ -232,9 +232,10 @@ closes without correlation.
     `HelloAck{wait:0}` and snapshots. The routing gap between purge and
     re-registration is accepted (the purged connection's routes were
     non-functional anyway).
-  - a third connection mid-arbitration is rejected (`OWNER_CONFLICT`);
-    a contender that dies mid-arbitration aborts it (incumbent keeps
-    everything).
+  - a third connection during arbitration **or the winner's pending claim**
+    is rejected (`OWNER_CONFLICT`); a contender that dies mid-arbitration
+    aborts it (incumbent keeps everything), and a winner that dies before
+    claiming releases the owner-key reservation (#186).
 
   The probe's response window starts when its Ping write **completes**, not
   when the Hello or probe event is queued (#181). If the probe has not
