@@ -165,18 +165,23 @@ fn peer_string(peer_addr: SocketAddr) -> String {
     SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port()).to_string()
 }
 
-/// Write an edge error response and close gracefully (#83). The edge reads
-/// no visitor bytes on data routes, so the request may still be unread in
-/// the receive buffer — dropping the socket right after the write would
-/// turn the close into a TCP RST and the visitor would never see the
-/// response. Send close_notify, then drain the read side briefly (ends
-/// early when the visitor closes after `Connection: close`) before
-/// dropping.
+/// Write an edge error response and close gracefully (#83/#188). The edge
+/// reads no visitor bytes on data routes, so the request may still be
+/// unread — dropping immediately could turn the close into a TCP RST.
+/// ONE deadline covers write, close_notify, and drain: a zero-window peer
+/// must not park the visitor task and its permits in any of those phases.
 async fn respond_and_close(tls: &mut tokio_rustls::server::TlsStream<TcpStream>, resp: &[u8]) {
-    let _ = tls.write_all(resp).await;
-    let _ = tls.shutdown().await;
-    let mut sink = [0u8; 1024];
-    let drain = async {
+    respond_and_close_io(tls, resp, Duration::from_secs(2)).await;
+}
+
+async fn respond_and_close_io<W>(tls: &mut W, resp: &[u8], timeout: Duration)
+where
+    W: AsyncRead + AsyncWrite + Unpin,
+{
+    let response = async {
+        let _ = tls.write_all(resp).await;
+        let _ = tls.shutdown().await;
+        let mut sink = [0u8; 1024];
         loop {
             match tls.read(&mut sink).await {
                 Ok(0) | Err(_) => break,
@@ -184,7 +189,7 @@ async fn respond_and_close(tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
             }
         }
     };
-    let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+    let _ = tokio::time::timeout(timeout, response).await;
 }
 
 /// sni-mode listener (#62, #83): TLS terminated at the edge, routed by the
@@ -428,6 +433,26 @@ mod tests {
             .await
             .expect_err("no permit must fail");
         assert!(matches!(err, OpenError::Limit), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn response_deadline_releases_permit_on_backpressure() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let (mut writer, _reader) = tokio::io::duplex(64);
+        writer.write_all(&[0u8; 64]).await.unwrap(); // peer never reads
+
+        let task = tokio::spawn(async move {
+            let _permit = permit;
+            respond_and_close_io(&mut writer, b"x", Duration::from_millis(50)).await;
+        });
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("backpressured response must hit its deadline")
+            .expect("response task joined");
+        let _reacquired = semaphore
+            .try_acquire()
+            .expect("response task must release its permit");
     }
 
     #[tokio::test]
