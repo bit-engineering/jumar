@@ -61,8 +61,26 @@ enum WatchOutcome {
     Invalid(String),
 }
 
-fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
-    let content = std::fs::read(path).ok();
+/// #193: read the config file with a bounded wait and a non-regular-file
+/// rejection — sync `std::fs::read` in the async watcher task could be
+/// parked indefinitely by a FIFO at the config path (open blocks until a
+/// writer appears) or a stalled filesystem.
+async fn read_config_bytes(path: &Path) -> Option<Vec<u8>> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    tokio::time::timeout(jumar_common::fsutil::READ_TIMEOUT, tokio::fs::read(path))
+        .await
+        .ok()?
+        .ok()
+}
+
+async fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
+    // #193: bounded async read — a stalled filesystem must not park the
+    // watcher task, and non-regular files are rejected before open
+    // (opening a FIFO blocks until a writer appears).
+    let content = read_config_bytes(path).await;
     if content.is_none() {
         // #173: a read failure is NOT "unchanged" — report the first one
         // (latched; a persistent failure is not logged every poll) and
@@ -115,7 +133,10 @@ fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
 /// including the file becoming unreadable/deleted, which is a
 /// revocation and must tear the connection down. Content comparison
 /// (not mtime) also catches timestamp-preserving replaces.
-fn check_ca_content(current: &ClientConfig, baseline: &mut Option<Vec<u8>>) -> bool {
+///
+/// #193: the read is the bounded async variant — a blocked read must
+/// not stop subsequent revocation polls.
+async fn check_ca_content(current: &ClientConfig, baseline: &mut Option<Vec<u8>>) -> bool {
     let Some(path) = current.ca_cert.as_deref() else {
         return false;
     };
@@ -123,7 +144,9 @@ fn check_ca_content(current: &ClientConfig, baseline: &mut Option<Vec<u8>>) -> b
     // at the CA path must not be read whole on every poll; over-cap reads
     // as unreadable, i.e. a content change → teardown (fail-closed).
     let now =
-        jumar_common::fsutil::read_file_capped(path, jumar_common::fsutil::MAX_PEM_BYTES).ok();
+        jumar_common::fsutil::read_file_capped_async(path, jumar_common::fsutil::MAX_PEM_BYTES)
+            .await
+            .ok();
     if now != *baseline {
         *baseline = now;
         true
@@ -176,13 +199,13 @@ impl CaChangeState {
 /// first and reported `false`, losing a revocation that landed in the
 /// same poll as a config edit) and ORs the result into the sticky pending
 /// state so a later `false` notice cannot overwrite an unconsumed `true`.
-fn handle_reload(
+async fn handle_reload(
     cfg: ClientConfig,
     current: &mut ClientConfig,
     ca_baseline: &mut Option<Vec<u8>>,
     ca: &mut CaChangeState,
 ) -> ReloadNotice {
-    let ca_changed = check_ca_content(&cfg, ca_baseline);
+    let ca_changed = check_ca_content(&cfg, ca_baseline).await;
     if ca_changed {
         ca.notice();
     }
@@ -237,14 +260,14 @@ pub fn spawn_config_watcher(
                 ca.ack(gen);
             }
             tokio::time::sleep(CONFIG_POLL_INTERVAL).await;
-            match poll_config(&path, &mut state) {
+            match poll_config(&path, &mut state).await {
                 WatchOutcome::Unchanged => {}
                 WatchOutcome::Reload(cfg) => {
                     info!("config file changed, reloading (#6)");
                     // #132: see handle_reload — the CA change is computed
                     // before the baseline is retaken, and the sticky state
                     // protects an unconsumed `true` from being overwritten.
-                    let notice = handle_reload(cfg, &mut current, &mut ca_baseline, &mut ca);
+                    let notice = handle_reload(cfg, &mut current, &mut ca_baseline, &mut ca).await;
                     // Sending fails only if the main loop is gone.
                     let _ = tx.send(notice);
                 }
@@ -254,7 +277,7 @@ pub fn spawn_config_watcher(
             }
             // #111: CA content check. After a config reload the baseline
             // was just retaken, so this is a no-op then.
-            if check_ca_content(&current, &mut ca_baseline) {
+            if check_ca_content(&current, &mut ca_baseline).await {
                 info!("CA file content changed at the same path — identity change (#111)");
                 let gen = ca.notice();
                 let _ = tx.send(ReloadNotice {
@@ -287,8 +310,8 @@ backend = "127.0.0.1:3000"
         path
     }
 
-    #[test]
-    fn watcher_seeded_with_main_bytes_detects_racing_write() {
+    #[tokio::test]
+    async fn watcher_seeded_with_main_bytes_detects_racing_write() {
         // #152: main loaded A; the file was replaced with B before the
         // watcher started. Seeded with main's bytes (A), the first poll
         // must report a Reload — previously the watcher re-read the file
@@ -302,15 +325,15 @@ backend = "127.0.0.1:3000"
             last_failed: None,
             read_error_latched: false,
         };
-        match poll_config(&path, &mut state) {
+        match poll_config(&path, &mut state).await {
             WatchOutcome::Reload(cfg) => assert_eq!(cfg.client_id, "stack-b"),
             other => panic!("expected Reload, got {other:?}"),
         }
         let _ = std::fs::remove_file(&path);
     }
 
-    #[test]
-    fn valid_change_reloads() {
+    #[tokio::test]
+    async fn valid_change_reloads() {
         let path = temp_file("valid", VALID);
         let mut state = WatchState {
             last_ok: std::fs::read(&path).ok(),
@@ -318,26 +341,26 @@ backend = "127.0.0.1:3000"
             read_error_latched: false,
         };
         assert!(matches!(
-            poll_config(&path, &mut state),
+            poll_config(&path, &mut state).await,
             WatchOutcome::Unchanged
         ));
         // A changed file with a valid config reloads — detected by
         // content, no mtime separation needed (#119).
         std::fs::write(&path, VALID.replace("stack-a", "stack-b")).unwrap();
-        match poll_config(&path, &mut state) {
+        match poll_config(&path, &mut state).await {
             WatchOutcome::Reload(cfg) => assert_eq!(cfg.client_id, "stack-b"),
             _ => panic!("expected Reload"),
         }
         // No further change: no repeat.
         assert!(matches!(
-            poll_config(&path, &mut state),
+            poll_config(&path, &mut state).await,
             WatchOutcome::Unchanged
         ));
         let _ = std::fs::remove_file(&path);
     }
 
-    #[test]
-    fn identical_content_rewrite_is_not_a_reload() {
+    #[tokio::test]
+    async fn identical_content_rewrite_is_not_a_reload() {
         // #119: comparison is by CONTENT — rewriting the same bytes (new
         // mtime) must NOT trigger a reload. This is the inverse of the
         // timestamp-preserving-replace scenario and proves the comparison
@@ -350,14 +373,14 @@ backend = "127.0.0.1:3000"
         };
         std::fs::write(&path, VALID).unwrap();
         assert!(matches!(
-            poll_config(&path, &mut state),
+            poll_config(&path, &mut state).await,
             WatchOutcome::Unchanged
         ));
         let _ = std::fs::remove_file(&path);
     }
 
-    #[test]
-    fn invalid_change_keeps_old_and_is_not_repeated() {
+    #[tokio::test]
+    async fn invalid_change_keeps_old_and_is_not_repeated() {
         let path = temp_file("invalid", VALID);
         let mut state = WatchState {
             last_ok: std::fs::read(&path).ok(),
@@ -367,26 +390,26 @@ backend = "127.0.0.1:3000"
         // A broken edit: logged once, previous config keeps running.
         std::fs::write(&path, "this is not toml [[[").unwrap();
         assert!(matches!(
-            poll_config(&path, &mut state),
+            poll_config(&path, &mut state).await,
             WatchOutcome::Invalid(_)
         ));
         // Same broken content: not logged again every poll.
         assert!(matches!(
-            poll_config(&path, &mut state),
+            poll_config(&path, &mut state).await,
             WatchOutcome::Unchanged
         ));
         // The writer finishes with a DIFFERENT valid file (new content):
         // retried and accepted — a multi-step save must not stick.
         std::fs::write(&path, VALID.replace("stack-a", "stack-b")).unwrap();
-        match poll_config(&path, &mut state) {
+        match poll_config(&path, &mut state).await {
             WatchOutcome::Reload(cfg) => assert_eq!(cfg.client_id, "stack-b"),
             other => panic!("expected Reload, got {other:?}"),
         }
         let _ = std::fs::remove_file(&path);
     }
 
-    #[test]
-    fn restore_of_running_content_after_failure_is_not_a_reload() {
+    #[tokio::test]
+    async fn restore_of_running_content_after_failure_is_not_a_reload() {
         // #119 semantics: after a failed edit, restoring the content that
         // is ALREADY running (last_ok) needs no reload — the file matches
         // the live config again.
@@ -398,19 +421,19 @@ backend = "127.0.0.1:3000"
         };
         std::fs::write(&path, "broken [[[").unwrap();
         assert!(matches!(
-            poll_config(&path, &mut state),
+            poll_config(&path, &mut state).await,
             WatchOutcome::Invalid(_)
         ));
         std::fs::write(&path, VALID).unwrap();
         assert!(matches!(
-            poll_config(&path, &mut state),
+            poll_config(&path, &mut state).await,
             WatchOutcome::Unchanged
         ));
         let _ = std::fs::remove_file(&path);
     }
 
-    #[test]
-    fn semantically_invalid_config_is_rejected() {
+    #[tokio::test]
+    async fn semantically_invalid_config_is_rejected() {
         // Parses as TOML but fails validation (empty token).
         let path = temp_file(
             "seminvalid",
@@ -422,14 +445,14 @@ backend = "127.0.0.1:3000"
             read_error_latched: false,
         };
         assert!(matches!(
-            poll_config(&path, &mut state),
+            poll_config(&path, &mut state).await,
             WatchOutcome::Invalid(_)
         ));
         let _ = std::fs::remove_file(&path);
     }
 
-    #[test]
-    fn semaphore_overflow_reload_preserves_previous_and_recovers() {
+    #[tokio::test]
+    async fn semaphore_overflow_reload_preserves_previous_and_recovers() {
         let path = temp_file("semaphore185", VALID);
         let previous = std::fs::read(&path).unwrap();
         let mut state = WatchState {
@@ -443,7 +466,7 @@ backend = "127.0.0.1:3000"
             &format!("max_inbound_streams = {overflow}\n\n[[routes]]"),
         );
         std::fs::write(&path, invalid).unwrap();
-        match poll_config(&path, &mut state) {
+        match poll_config(&path, &mut state).await {
             WatchOutcome::Invalid(error) => {
                 assert!(error.contains("max_inbound_streams"), "{error}");
                 assert!(error.contains("Tokio semaphore maximum"), "{error}");
@@ -454,15 +477,15 @@ backend = "127.0.0.1:3000"
 
         // A later valid edit is not blocked by the rejected content.
         std::fs::write(&path, VALID.replace("stack-a", "stack-b")).unwrap();
-        match poll_config(&path, &mut state) {
+        match poll_config(&path, &mut state).await {
             WatchOutcome::Reload(cfg) => assert_eq!(cfg.client_id, "stack-b"),
             other => panic!("expected recovered Reload, got {other:?}"),
         }
         let _ = std::fs::remove_file(&path);
     }
 
-    #[test]
-    fn ca_revocation_in_same_poll_as_reload_is_not_lost() {
+    #[tokio::test]
+    async fn ca_revocation_in_same_poll_as_reload_is_not_lost() {
         // #132 regression: the Reload branch must compute the CA content
         // change BEFORE retaking the baseline. The old code retook the
         // baseline from the new file first and reported `false`, so a
@@ -479,7 +502,7 @@ backend = "127.0.0.1:3000"
 
         // Operator revokes the CA and edits the config within one poll.
         std::fs::write(&ca, "CA-V2").unwrap();
-        let notice = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state);
+        let notice = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state).await;
         assert!(
             notice.ca_content_changed,
             "same-poll revocation must surface as an identity change"
@@ -490,14 +513,14 @@ backend = "127.0.0.1:3000"
         // Sticky until main acks: a later routes-only reload still carries
         // `true` — an unconsumed true notice cannot be overwritten by a
         // later false one on the watch channel.
-        let notice2 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state);
+        let notice2 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state).await;
         assert!(notice2.ca_content_changed);
         assert_eq!(notice2.ca_generation, 1);
 
         // After main acknowledges consumption, the flag clears and later
         // reloads are plain routes-only notices again.
         ca_state.ack(notice.ca_generation);
-        let notice3 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state);
+        let notice3 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state).await;
         assert!(!notice3.ca_content_changed);
         assert_eq!(notice3.ca_generation, 0);
 
@@ -505,8 +528,8 @@ backend = "127.0.0.1:3000"
         let _ = std::fs::remove_file(&cfg_path);
     }
 
-    #[test]
-    fn stale_ack_does_not_clear_a_newer_pending_change() {
+    #[tokio::test]
+    async fn stale_ack_does_not_clear_a_newer_pending_change() {
         // #156 regression: an ack for generation 1 arriving AFTER
         // generation 2 was emitted (but not yet consumed by main) must
         // not clear the pending state — otherwise a later config-only
@@ -523,7 +546,7 @@ backend = "127.0.0.1:3000"
 
         // Change 1: emitted and consumed (acked).
         std::fs::write(&ca, "CA-V2").unwrap();
-        let n1 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state);
+        let n1 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state).await;
         assert!(n1.ca_content_changed);
         assert_eq!(n1.ca_generation, 1);
         ca_state.ack(n1.ca_generation);
@@ -531,7 +554,7 @@ backend = "127.0.0.1:3000"
 
         // Change 2: emitted, NOT yet consumed by main.
         std::fs::write(&ca, "CA-V3").unwrap();
-        let n2 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state);
+        let n2 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state).await;
         assert!(n2.ca_content_changed);
         assert_eq!(n2.ca_generation, 2);
 
@@ -544,22 +567,22 @@ backend = "127.0.0.1:3000"
         );
 
         // A later config-only reload still carries the pending change…
-        let n3 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state);
+        let n3 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state).await;
         assert!(n3.ca_content_changed);
         assert_eq!(n3.ca_generation, 2);
 
         // …until main acks generation 2 itself.
         ca_state.ack(2);
         assert!(!ca_state.is_pending());
-        let n4 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state);
+        let n4 = handle_reload(cfg.clone(), &mut current, &mut baseline, &mut ca_state).await;
         assert!(!n4.ca_content_changed);
 
         let _ = std::fs::remove_file(&ca);
         let _ = std::fs::remove_file(&cfg_path);
     }
 
-    #[test]
-    fn ca_content_change_at_same_path_is_detected() {
+    #[tokio::test]
+    async fn ca_content_change_at_same_path_is_detected() {
         // #111: replacing the CA file at the same path (revocation
         // response) must be detected by CONTENT, not path or mtime.
         let ca = temp_file("ca", "CA-CONTENT-V1");
@@ -569,27 +592,27 @@ backend = "127.0.0.1:3000"
         cfg.ca_cert = Some(ca.to_string_lossy().into_owned());
         let mut baseline = std::fs::read(&ca).ok();
         // Unchanged content → no change.
-        assert!(!check_ca_content(&cfg, &mut baseline));
+        assert!(!check_ca_content(&cfg, &mut baseline).await);
         // Same-path replace with new content (mtime preserved or not —
         // content comparison catches both) → detected.
         std::fs::write(&ca, "CA-CONTENT-V2").unwrap();
-        assert!(check_ca_content(&cfg, &mut baseline));
+        assert!(check_ca_content(&cfg, &mut baseline).await);
         // Baseline updated: no repeat.
-        assert!(!check_ca_content(&cfg, &mut baseline));
+        assert!(!check_ca_content(&cfg, &mut baseline).await);
         // Deletion (trust removed) is also a change.
         std::fs::remove_file(&ca).unwrap();
-        assert!(check_ca_content(&cfg, &mut baseline));
+        assert!(check_ca_content(&cfg, &mut baseline).await);
         // No CA configured → never a change.
         let mut no_ca: ClientConfig =
             jumar_common::startup::load_config(cfg_path.to_str().unwrap()).unwrap();
         no_ca.ca_cert = None;
         let mut empty: Option<Vec<u8>> = None;
-        assert!(!check_ca_content(&no_ca, &mut empty));
+        assert!(!check_ca_content(&no_ca, &mut empty).await);
         let _ = std::fs::remove_file(&cfg_path);
     }
 
-    #[test]
-    fn unreadable_config_is_reported_once_not_silently_unchanged() {
+    #[tokio::test]
+    async fn unreadable_config_is_reported_once_not_silently_unchanged() {
         // #173: after a successful load, an unreadable/deleted config
         // must surface as Invalid (warned) — previously content None ==
         // last_failed None classified it as Unchanged forever, so an
@@ -601,37 +624,37 @@ backend = "127.0.0.1:3000"
             read_error_latched: false,
         };
         assert!(matches!(
-            poll_config(&path, &mut state),
+            poll_config(&path, &mut state).await,
             WatchOutcome::Unchanged
         ));
         // The file becomes unreadable (deleted): the first poll reports
         // the read failure...
         std::fs::remove_file(&path).unwrap();
-        match poll_config(&path, &mut state) {
+        match poll_config(&path, &mut state).await {
             WatchOutcome::Invalid(e) => assert!(e.contains("cannot read config")),
             other => panic!("expected Invalid, got {other:?}"),
         }
         // ...and a persistent failure is not re-logged every poll.
         assert!(matches!(
-            poll_config(&path, &mut state),
+            poll_config(&path, &mut state).await,
             WatchOutcome::Unchanged
         ));
         // The file reappears with the SAME content: no reload, and the
         // latch resets so a future failure is reported again.
         std::fs::write(&path, VALID).unwrap();
         assert!(matches!(
-            poll_config(&path, &mut state),
+            poll_config(&path, &mut state).await,
             WatchOutcome::Unchanged
         ));
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(
-            poll_config(&path, &mut state),
+            poll_config(&path, &mut state).await,
             WatchOutcome::Invalid(_)
         ));
         // Reappearing with NEW content still reloads (last_ok untouched
         // by the read failure).
         std::fs::write(&path, VALID.replace("stack-a", "stack-b")).unwrap();
-        match poll_config(&path, &mut state) {
+        match poll_config(&path, &mut state).await {
             WatchOutcome::Reload(cfg) => assert_eq!(cfg.client_id, "stack-b"),
             other => panic!("expected Reload, got {other:?}"),
         }

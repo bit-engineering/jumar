@@ -57,14 +57,18 @@ enum CtrlMsg {
     ProtocolError(String),
 }
 
-fn tls_connector(ca_cert: &Option<String>) -> Result<tokio_rustls::TlsConnector, String> {
+async fn tls_connector(ca_cert: &Option<String>) -> Result<tokio_rustls::TlsConnector, String> {
     let mut roots =
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(path) = ca_cert {
         // #171: capped read (mirrors the server's #161) — a huge/sparse
         // file at the CA path must not be read whole on every dial.
+        // #193: bounded async read — a FIFO at the CA path (open blocks
+        // until a writer appears) or a stalled filesystem must not park
+        // the dial task.
         let pem =
-            jumar_common::fsutil::read_file_capped(path, jumar_common::fsutil::MAX_PEM_BYTES)?;
+            jumar_common::fsutil::read_file_capped_async(path, jumar_common::fsutil::MAX_PEM_BYTES)
+                .await?;
         // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile (#42).
         let certs: Vec<_> = CertificateDer::pem_slice_iter(&pem)
             .collect::<Result<_, _>>()
@@ -181,7 +185,7 @@ pub async fn run_connection(
         .with_time(Duration::from_secs(60))
         .with_interval(Duration::from_secs(15));
     let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
-    let connector = match tls_connector(&config.ca_cert) {
+    let connector = match tls_connector(&config.ca_cert).await {
         Ok(c) => c,
         Err(e) => {
             warn!("tls setup for {host}:{port} failed: {e}");
