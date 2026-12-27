@@ -382,7 +382,13 @@ caps streams it opens, and the client's `max_inbound_streams` config
 knob (default 256, #107/#137) caps streams it accepts — the effective
 end-to-end limit is **min** of the two. When the client-side cap is hit
 the client drops the excess stream silently (log-counter limited); the
-server cannot answer 503 for a stream it already opened. The client
+server cannot answer 503 for a stream it already opened. Since #201 the
+server additionally enforces a per-source stream budget within each
+client connection (`limits.max_streams_per_ip_per_client`, default 16,
+0 = off; keyed like the other per-IP limits — canonical IP, IPv6 by
+/64): one source holds at most 16 of the pool's slots, so a few
+addresses holding idle (passthrough) streams can no longer starve all
+of a client's routes (round-5 M1). The client
 additionally rate-limits inbound stream opens (`max_inbound_streams_per_sec`,
 default 500/s, burst = `max_inbound_streams`, 0 = off, #167/#196) —
 protection against a compromised server churning tasks, backend dials

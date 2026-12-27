@@ -179,6 +179,15 @@ pub struct LimitsConfig {
     pub max_connections_per_ip: usize,
     /// Max concurrent streams per client control connection.
     pub max_streams_per_client: usize,
+    /// #201: max concurrent streams per source IP WITHIN one client
+    /// connection. The per-client pool above is shared by all of the
+    /// client's routes; without this cap a few addresses holding idle
+    /// (passthrough) streams fill the pool and starve every other route
+    /// of that client. Keyed like the other per-IP limits (canonical
+    /// IP, IPv6 by /64). Default 16 — one source holds at most 16 of
+    /// the 256 default slots, so filling the pool needs ~16 distinct
+    /// /64s instead of 4. 0 disables.
+    pub max_streams_per_ip_per_client: usize,
     /// Control handshakes allowed per source IP per minute (token bucket).
     pub control_rate_per_min: u32,
     /// New edge connections allowed per source IP per second (token bucket).
@@ -247,6 +256,7 @@ impl Default for LimitsConfig {
             tls_handshake_timeout_secs: 10,
             max_connections_per_ip: 64,
             max_streams_per_client: 256,
+            max_streams_per_ip_per_client: 16,
             control_rate_per_min: 30,
             conn_rate_per_sec: 20,
             auth_fail_threshold: 5,

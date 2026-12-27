@@ -53,6 +53,7 @@ fn dest() -> ClientDest {
     ClientDest {
         open: mpsc::channel(1).0,
         streams: Arc::new(Semaphore::new(4)),
+        ip_streams: Arc::new(crate::limits::IpStreamBudget::new(0)),
         visitor_shutdown: tokio::sync::watch::channel(false).0,
     }
 }

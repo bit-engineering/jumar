@@ -266,6 +266,21 @@ pub async fn handle_sni(
                     return;
                 }
             };
+            // #201: per-source stream budget within this client — one
+            // address cannot fill the shared per-client pool and starve
+            // the client's other routes. Held for the stream lifetime.
+            let _ip_permit = match dest.ip_streams.acquire(peer_addr.ip()) {
+                Some(p) => p,
+                None => {
+                    shared.edge_log.record_with_detail(
+                        EdgeRejectReason::StreamLimitPerIp,
+                        peer_addr.ip(),
+                        &host,
+                    );
+                    respond_and_close(&mut tls, RESP_503).await;
+                    return;
+                }
+            };
             let (_permit, mut stream) =
                 match open_stream(&dest, shared.limits.liveness_timeout()).await {
                     Ok(s) => s,
@@ -345,6 +360,17 @@ pub async fn handle_passthrough(
             .record(EdgeRejectReason::NoRoute, peer_addr.ip());
         return;
     };
+    // #201: per-source stream budget within this client (see the sni
+    // path). Bare close on refusal — passthrough never writes HTTP (#157).
+    let _ip_permit = match dest.ip_streams.acquire(peer_addr.ip()) {
+        Some(p) => p,
+        None => {
+            shared
+                .edge_log
+                .record(EdgeRejectReason::StreamLimitPerIp, peer_addr.ip());
+            return;
+        }
+    };
     let (_permit, mut stream) = match open_stream(&dest, shared.limits.liveness_timeout()).await {
         Ok(s) => s,
         // #157: bare close on the stream limit — passthrough never
@@ -409,6 +435,7 @@ mod tests {
         let dest = ClientDest {
             open: tx,
             streams: Arc::new(tokio::sync::Semaphore::new(4)),
+            ip_streams: Arc::new(crate::limits::IpStreamBudget::new(0)),
             visitor_shutdown: watch::channel(false).0,
         };
         let err = open_stream(&dest, Duration::from_millis(50))
@@ -427,6 +454,7 @@ mod tests {
         let dest = ClientDest {
             open: tx,
             streams: Arc::new(tokio::sync::Semaphore::new(0)),
+            ip_streams: Arc::new(crate::limits::IpStreamBudget::new(0)),
             visitor_shutdown: watch::channel(false).0,
         };
         let err = open_stream(&dest, Duration::from_millis(50))

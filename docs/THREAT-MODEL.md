@@ -83,7 +83,11 @@ are accepted design decisions (so they are not re-reported as findings).
   keep separate buckets), a global semaphore capping concurrently live
   edge connections (`limits.max_data_connections`, default 4096 — beyond
   it new connections are dropped; acquired at accept, so it also bounds
-  TLS-handshake holders, #125), per-client stream limit, auth-failure
+  TLS-handshake holders, #125), per-client stream limit plus a
+  per-source stream budget within each client (#201: one address holds
+  at most `max_streams_per_ip_per_client`, default 16, of the shared
+  pool — a few addresses holding idle passthrough streams can no longer
+  starve all of a client's routes), auth-failure
   throttling (401 → 429; a successful auth resets the counter so
   legitimate clients behind the same IP are never locked out).
   Accepted residual (#90, decision A): a holder of any valid token can

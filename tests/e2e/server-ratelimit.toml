@@ -28,6 +28,10 @@ header_timeout_secs = 10
 tls_handshake_timeout_secs = 10
 max_connections_per_ip = 1000 # effectively off (tested on server-limits)
 max_streams_per_client = 256
+# #201: per-source stream budget — tested in run-limits.sh section I
+# (client-ipcap registers slow.apps.jumar.test here; the pool of 256 has
+# room, so a refusal proves the PER-SOURCE cap, not the pool).
+max_streams_per_ip_per_client = 2
 control_rate_per_min = 6 # 0.1/s, burst 5
 conn_rate_per_sec = 2    # burst 20
 auth_fail_threshold = 1000 # effectively off (tested on server-limits)

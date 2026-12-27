@@ -1,8 +1,9 @@
 #!/bin/sh
-# Edge-limits e2e test (issues #13, #3, #5): brings up two jumar servers
-# with aggressive limits (docker-compose.limits.yml, self-contained) and
-# asserts slowloris deadlines, per-IP connection limits, per-client stream
-# limits, auth-failure throttling, and token-bucket rate limits.
+# Edge-limits e2e test (issues #13, #3, #5, #201): brings up two jumar
+# servers with aggressive limits (docker-compose.limits.yml, self-contained)
+# and asserts slowloris deadlines, per-IP connection limits, per-source
+# and per-client stream limits, auth-failure throttling, and token-bucket
+# rate limits.
 # Run standalone: sh run-limits.sh  (do not run concurrently with run.sh)
 set -u
 cd "$(dirname "$0")"
@@ -53,14 +54,17 @@ echo "== building and starting limits topology =="
 $COMPOSE down >/dev/null 2>&1
 $COMPOSE up -d --build || { echo "compose up failed"; exit 1; }
 
-echo "== waiting for client-limits to register =="
+echo "== waiting for client-limits and client-ipcap to register =="
 up=0
 i=0
 while [ $i -lt 60 ]; do
-    if $COMPOSE logs client-limits 2>/dev/null | grep -q 'registered: slow.apps.jumar.test'; then up=1; break; fi
+    if $COMPOSE logs client-limits 2>/dev/null | grep -q 'registered: slow.apps.jumar.test' \
+        && $COMPOSE logs client-ipcap 2>/dev/null | grep -q 'registered: slow.apps.jumar.test'; then
+        up=1; break
+    fi
     i=$((i+1)); sleep 1
 done
-[ $up -eq 1 ] && ok "limits topology up, client-limits route registered" || { bad "client-limits did not register"; echo "== result: $PASS passed, $FAIL failed =="; exit 1; }
+[ $up -eq 1 ] && ok "limits topology up, both client routes registered" || { bad "clients did not register"; echo "== result: $PASS passed, $FAIL failed =="; exit 1; }
 
 LIM=18445   # server-limits: connection/stream/deadline/auth-failure limits
 RAT=18446   # server-ratelimit: token-bucket rate limits
@@ -125,7 +129,10 @@ case "$sixth" in
 esac
 
 # D. Per-client stream limit (max 2): three concurrent requests to the slow
-# backend (5s each) — two succeed, one gets 503.
+# backend (5s each) — two succeed, one gets 503. (The per-source budget
+# #201 is tested on server-ratelimit, section I: from one gateway source
+# IP the per-IP cap always binds before the pool, so both caps cannot be
+# isolated on one server.)
 rm -f /tmp/jumar-lim-*.out /tmp/jumar-lim-*.code
 for i in 1 2 3; do
     curl -s --max-time 15 --cacert "$CA" --resolve "slow.apps.jumar.test:$LIM:127.0.0.1" \
@@ -230,6 +237,26 @@ sleep 4 # past the server's control-stream deadline for the bare upgrade
     && ok "route still served after the Hello-less upgrade (#91)" \
     || bad "route broken after Hello-less upgrade"
 rm -f /tmp/jumar-drain.out
+
+# I. Per-source stream budget (#201, round-5 M1): three concurrent requests
+# from the one gateway source IP to client-ipcap's route on server-ratelimit
+# — the per-source cap is 2 while the client pool is 256, so the third is
+# refused by the PER-SOURCE cap: one source cannot fill the pool and starve
+# the client's other routes. (Runs last: it consumes connection-rate burst
+# on server-ratelimit, which sections F/G measure.)
+rm -f /tmp/jumar-lim-*.out /tmp/jumar-lim-*.code
+for i in 1 2 3; do
+    curl -s --max-time 15 --cacert "$CA" --resolve "slow.apps.jumar.test:$RAT:127.0.0.1" \
+        -o "/tmp/jumar-lim-$i.out" -w '%{http_code}' "https://slow.apps.jumar.test:$RAT/" \
+        > "/tmp/jumar-lim-$i.code" 2>/dev/null &
+done
+wait
+ok_count=$(grep -l 'slow ok' /tmp/jumar-lim-*.out 2>/dev/null | wc -l)
+code_503=$(grep -l 503 /tmp/jumar-lim-*.code 2>/dev/null | wc -l)
+[ "$ok_count" -eq 2 ] && [ "$code_503" -eq 1 ] \
+    && ok "per-source stream budget: 2 of 3 concurrent from one source served, 1 got 503 (#201)" \
+    || bad "per-source stream budget: ok=$ok_count 503=$code_503 (codes: $(cat /tmp/jumar-lim-*.code 2>/dev/null | tr '\n' ' '))"
+rm -f /tmp/jumar-lim-*.out /tmp/jumar-lim-*.code
 
 echo
 echo "== result: $PASS passed, $FAIL failed =="

@@ -52,6 +52,89 @@ pub(crate) fn limit_key(ip: IpAddr) -> IpAddr {
 }
 
 // ---------------------------------------------------------------------------
+// Per-source stream budget within one client connection (#201)
+// ---------------------------------------------------------------------------
+
+/// #201: per-source-IP stream budget WITHIN one client connection. The
+/// per-client stream pool (`max_streams_per_client`) is shared by ALL of
+/// the client's routes — without a per-source cap, a few addresses
+/// holding idle (passthrough) streams fill the pool and starve every
+/// other route of that client (round-5 external review M1: 4 IPs × 64
+/// connections took down a whole mail client via its SMTP port).
+///
+/// Keyed like every other per-IP limit (`limit_key`: canonicalize first,
+/// IPv6 by /64 #20). The count map only holds sources with live streams
+/// and entries are removed when the count returns to zero, so address
+/// rotation cannot grow it without bound. `limit == 0` disables the
+/// budget (every acquire succeeds, nothing is counted).
+pub struct IpStreamBudget {
+    limit: usize,
+    counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+/// A held per-source stream slot; releases on drop.
+pub struct IpStreamPermit {
+    budget: Arc<IpStreamBudget>,
+    key: IpAddr,
+    armed: bool,
+}
+
+impl IpStreamBudget {
+    pub fn new(limit: usize) -> Self {
+        IpStreamBudget {
+            limit,
+            counts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Acquire one stream slot for `ip`. Returns None when this source
+    /// already holds `limit` streams on this client connection.
+    pub fn acquire(self: &Arc<Self>, ip: IpAddr) -> Option<IpStreamPermit> {
+        if self.limit == 0 {
+            return Some(IpStreamPermit {
+                budget: Arc::clone(self),
+                key: ip,
+                armed: false,
+            });
+        }
+        let key = limit_key(ip);
+        let mut counts = self.counts.lock();
+        let count = counts.entry(key).or_insert(0);
+        if *count >= self.limit {
+            return None;
+        }
+        *count += 1;
+        drop(counts);
+        Some(IpStreamPermit {
+            budget: Arc::clone(self),
+            key,
+            armed: true,
+        })
+    }
+
+    /// Current number of tracked sources (test/inspection helper).
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.counts.lock().len()
+    }
+}
+
+impl Drop for IpStreamPermit {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut counts = self.budget.counts.lock();
+        if let Some(count) = counts.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.key);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Edge limiters (issues #13, #3, #5)
 // ---------------------------------------------------------------------------
 
@@ -483,5 +566,67 @@ mod tests {
         );
         drop(held);
         drop(v6_held);
+    }
+
+    #[test]
+    fn ip_stream_budget_caps_per_source_and_releases_on_drop() {
+        // #201: one source holds at most `limit` streams on a client
+        // connection; dropping permits frees slots again.
+        let budget = Arc::new(IpStreamBudget::new(2));
+        let a = ip(1);
+        let p1 = budget.acquire(a).unwrap();
+        let p2 = budget.acquire(a).unwrap();
+        assert!(
+            budget.acquire(a).is_none(),
+            "third stream from one source refused"
+        );
+        // A different source is unaffected.
+        let q = budget.acquire(ip(2)).unwrap();
+        // IPv6: the whole /64 shares one budget...
+        let v6a = budget.acquire(v6(1)).unwrap();
+        let v6b = budget.acquire(v6(1)).unwrap();
+        assert!(
+            budget.acquire(v6(200)).is_none(),
+            "same /64 shares the budget"
+        );
+        // ...but a different /64 has its own.
+        let other64: IpAddr = "2001:db9::1".parse().unwrap();
+        let o = budget.acquire(other64).unwrap();
+        assert_eq!(budget.tracked(), 4, "four sources tracked");
+        // Release on drop: slots free up again.
+        drop(p1);
+        let p3 = budget.acquire(a).unwrap();
+        assert!(budget.acquire(a).is_none(), "slot taken again");
+        // All permits dropped → every entry removed; rotation cannot
+        // grow the map without bound.
+        drop(p2);
+        drop(p3);
+        drop(q);
+        drop(v6a);
+        drop(v6b);
+        drop(o);
+        assert_eq!(budget.tracked(), 0, "zero-count entries are removed");
+    }
+
+    #[test]
+    fn ip_stream_budget_zero_disables() {
+        // #201: limit 0 = off — every acquire succeeds, nothing counted.
+        let budget = Arc::new(IpStreamBudget::new(0));
+        let held: Vec<_> = (0..100).map(|_| budget.acquire(ip(1)).unwrap()).collect();
+        assert_eq!(held.len(), 100);
+        assert_eq!(budget.tracked(), 0, "disabled budget tracks nothing");
+    }
+
+    #[test]
+    fn ip_stream_budget_canonicalizes_mapped_addresses() {
+        // #201: ::ffff:a.b.c.d and a.b.c.d share one budget (#20 keying).
+        let budget = Arc::new(IpStreamBudget::new(1));
+        let v4: IpAddr = "203.0.113.7".parse().unwrap();
+        let mapped: IpAddr = "::ffff:203.0.113.7".parse().unwrap();
+        let _p = budget.acquire(v4).unwrap();
+        assert!(
+            budget.acquire(mapped).is_none(),
+            "mapped and plain IPv4 share the budget"
+        );
     }
 }

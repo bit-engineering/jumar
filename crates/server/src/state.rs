@@ -82,6 +82,10 @@ pub enum Dest {
 pub struct ClientDest {
     pub open: mpsc::Sender<OpenRequest>,
     pub streams: Arc<Semaphore>,
+    /// #201: per-visitor-IP stream budget within this client connection
+    /// — one source cannot fill the shared per-client stream pool and
+    /// starve the client's other routes.
+    pub ip_streams: Arc<crate::limits::IpStreamBudget>,
     /// #187: terminal watch value set during this control connection's
     /// cleanup. Visitor pipes select on it so idle-timeout=0 cannot leave
     /// tasks/permits parked after the owning client disappears. Unlike

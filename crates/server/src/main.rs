@@ -1105,6 +1105,12 @@ async fn drive_control_v4(
     let (out_tx, mut out_rx) = mpsc::channel::<OpenRequest>(64);
     // #13: bounds concurrent request streams on this connection.
     let streams = Arc::new(Semaphore::new(shared.limits.max_streams_per_client));
+    // #201: per-source stream budget within this connection — a few
+    // addresses holding idle streams cannot starve the client's other
+    // routes (round-5 M1).
+    let ip_streams = Arc::new(limits::IpStreamBudget::new(
+        shared.limits.max_streams_per_ip_per_client,
+    ));
     // #105: reader events (floodable, payload-bearing) go through a BOUNDED
     // channel — a flooding peer backs up against TCP instead of growing
     // memory without bound. Arbitration feedback (tiny, and since #163
@@ -1138,6 +1144,7 @@ async fn drive_control_v4(
         dest: ClientDest {
             open: out_tx,
             streams: streams.clone(),
+            ip_streams: ip_streams.clone(),
             visitor_shutdown: visitor_shutdown.clone(),
         },
         shutdown: Arc::new(Notify::new()),
