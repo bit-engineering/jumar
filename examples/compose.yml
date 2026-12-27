@@ -40,7 +40,7 @@ services:
   client:
     # #90: pinned to a release tag so example deploys are reproducible
     # (`latest` moves on every release) — bump this tag at each release.
-    image: ghcr.io/bit-engineering/jumar/jumar-client:v0.3.2
+    image: ghcr.io/bit-engineering/jumar/jumar-client:v0.4.0
     # #81: the image runs as uid/gid 65534 (non-root). configs: mounts are
     # world-readable (0444) by default, so the client can read its config;
     # a bind-mounted config file must be readable by that uid instead.
