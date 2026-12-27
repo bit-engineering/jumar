@@ -113,7 +113,13 @@ are accepted design decisions (so they are not re-reported as findings).
   backstop takes ~128 source IPs (/64s) at the default per-IP cap of 8
   (vs ~16 /64s when the control permit was acquired at accept, #149) —
   restrict the port to client IPs by firewall where possible for full
-  protection.
+  protection. **Accepted residual for 0.4.0 (#197):** the per-source
+  keying is per /64, and one common home/hoster /56 allocation contains
+  256 /64s — a single /56 can therefore fill the 1024 backstop alone.
+  This is an availability residual only (no authenticated-slot bypass);
+  a hierarchical aggregate limit per /56 or /48 and/or shorter
+  control-port handshake deadlines are deferred to 0.5. Until then,
+  firewall-restrict the control port to client IPs where possible.
 - Authenticated memory growth is bounded (#70): client labels are capped
   at 128 bytes (checked at `Hello`); each connection's owner is stored
   ONCE and shared by its route entries via `Arc` (no per-route string
