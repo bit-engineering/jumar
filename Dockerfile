@@ -45,6 +45,11 @@
 FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
 ARG BINARY=jumar-server
 COPY out/${BINARY} /usr/local/bin/jumar
+# #202: actions/download-artifact does not preserve the executable bit
+# (all images published since the #85 release split had a 0644 binary
+# that nothing could exec). Guarantee the mode here, independent of how
+# the binary arrived.
+RUN chmod 0755 /usr/local/bin/jumar
 # #198: file capability for the SERVER only (the client never binds) —
 # see the header. Purged in the same layer; the security.capability
 # xattr persists on the binary (verified by tests/image-smoke.sh).

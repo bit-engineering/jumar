@@ -160,6 +160,13 @@ jobs:
           name: binaries-${{ matrix.arch }}
           path: out
 
+      # #202: download-artifact drops the executable bit — restore it
+      # before the binaries are COPYed into images or attached as release
+      # assets (self-update would otherwise ship a binary that cannot be
+      # executed). The image smoke test below is the regression guard.
+      - name: Restore executable bits on downloaded binaries (#202)
+        run: chmod 0755 out/jumar-*
+
       - name: Build image (this arch, before any login — #85)
         run: |
           for BIN in jumar-server jumar-client; do
