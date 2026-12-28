@@ -9,7 +9,7 @@
 | Develop or refactor the code | [ARCHITECTURE.md](ARCHITECTURE.md) → [CODING-STYLE.md](CODING-STYLE.md) → [PROTOCOL.md](PROTOCOL.md) → [DEPENDENCIES.md](DEPENDENCIES.md) → `diagrams/` |
 | Test the code | [TESTING.md](TESTING.md) |
 | Release / maintain | [RELEASE.md](RELEASE.md) → [DEPENDENCIES.md](DEPENDENCIES.md) |
-| Understand the threat model | [THREAT-MODEL.md](THREAT-MODEL.md) |
+| Understand the threat model | [THREAT-MODEL.md](THREAT-MODEL.md) → [LIMITS.md](LIMITS.md) (knob catalog) |
 
 Every document carries an **audience header line** at the top. The organization rules (flat files, size limit, splitting, living document) are defined in [CODING-STYLE.md](CODING-STYLE.md), "Documentation rules".
 
@@ -25,4 +25,5 @@ Every document carries an **audience header line** at the top. The organization 
 - [ROADMAP.md](ROADMAP.md) — direction and planned slices (everyone)
 - [TESTING.md](TESTING.md) — test suites & rules (everyone running tests)
 - [THREAT-MODEL.md](THREAT-MODEL.md) — assets, attackers, accepted residuals (operators & developers)
+- [LIMITS.md](LIMITS.md) — limit & knob catalog (operators tuning capacity)
 - `diagrams/` — architecture diagrams (source: `diagrams.json` + `generate.py`)
