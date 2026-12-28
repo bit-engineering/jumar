@@ -9,6 +9,7 @@
 //! only; identity and routes move into the protobuf control stream, #91)
 //! on its configured port; passthrough listeners pipe raw TCP end-to-end.
 
+mod admission;
 mod config;
 mod edge;
 mod edge_log;
@@ -30,6 +31,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Mutex, Notify, Semaphore};
 
+use admission::Phase;
 use config::validate_config;
 use edge_log::{EdgeLog, EdgeRejectReason, FLUSH_INTERVAL};
 use http::{header, send_401, send_simple, RESP_400, RESP_431};
@@ -71,15 +73,10 @@ async fn handle_control(
     mut tls: tokio_rustls::server::TlsStream<TcpStream>,
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
-    // #147/#149/#169: the edge permit acquired at accept per the
-    // listener's admission policy. Every variant is released only after
-    // auth succeeded and the real control permit is secured (the
-    // post-auth swap below), so pre-auth handshakes stay globally bounded
-    // and unauthenticated peers can never spend authenticated control
-    // slots: a Data permit bounds pre-auth work by the data cap; a
-    // ControlHandshake permit holds the handshake-phase guards (per-IP
-    // cap + global backstop) of a control_only listener.
-    permit: edge::EdgePermit,
+    // #176 step 1: the connection's phase budget, acquired at accept in
+    // the admission module. PreAuth on entry; the post-auth swap below
+    // moves it to Authed — every permit/guard transition lives there.
+    phase: Phase,
 ) {
     // #16: canonicalize (::ffff:a.b.c.d → a.b.c.d) so IPv4 visitors on a
     // dual-stack listener appear as plain IPv4 — in logs.
@@ -195,20 +192,12 @@ async fn handle_control(
     // Auth succeeded: reset the failure counter for this source IP.
     shared.auth_failures.reset(ip);
 
-    // #129/#154: per-principal cap on live control connections — pre-Hello
-    // connections count too, so one token cannot park the global slots
-    // with connections that never send a Hello (the Hello deadline
-    // bounds each one's lifetime; this cap bounds their number). Since
-    // #154 this is its own knob, decoupled from max_owners_per_principal.
-    let Some(_principal_guard) = shared.try_acquire_principal_conn(
-        &principal.id,
-        shared.limits.max_control_connections_per_principal,
-    ) else {
-        // #154/#183: aggregate the rejection; the fixed reason names the
-        // principal-cap policy without logging every authenticated attempt.
-        shared
-            .edge_log
-            .record(EdgeRejectReason::PrincipalConnectionLimit, ip);
+    // #176 step 1: the per-principal cap, the global control backstop and
+    // the POST-AUTH SWAP all live in the admission module — the control
+    // permit is secured FIRST, then the pre-auth permit is released, so
+    // the connection never holds neither. Both rejections answer the same
+    // 429; the specific reason is recorded inside admission::authed.
+    let Ok(phase) = admission::authed(&shared, &principal.id, ip, phase) else {
         send_simple(
             &mut tls,
             "429 Too Many Requests",
@@ -218,40 +207,9 @@ async fn handle_control(
         .await;
         return;
     };
-
-    // #70: global backstop on live control connections, across all
-    // principals. Fail fast rather than queue behind the cap. The permit
-    // is held for the whole connection (binding lives across the driver
-    // await below).
-    // #147/#149/#169: POST-AUTH SWAP — the control permit is secured
-    // FIRST, then the pre-auth permit is released, so the connection
-    // never holds neither. On data_capped listeners the data permit moves
-    // in here and is released only NOW (pre-auth handshakes stayed
-    // bounded by the data cap until this point); on control_only
-    // listeners the handshake-phase guards (per-IP cap + global
-    // backstop, #169) are released here — unauthenticated peers could
-    // never spend authenticated control slots.
-    let control_permit = shared.control_semaphore.clone().try_acquire_owned();
-    match permit {
-        edge::EdgePermit::Data(p) => drop(p),
-        edge::EdgePermit::ControlHandshake { per_ip, global } => {
-            drop(per_ip);
-            drop(global);
-        }
-    }
-    let Ok(_conn_permit) = control_permit else {
-        shared
-            .edge_log
-            .record(EdgeRejectReason::ControlConnectionLimit, ip);
-        send_simple(
-            &mut tls,
-            "429 Too Many Requests",
-            "Retry-After: 60\r\n",
-            write_timeout,
-        )
-        .await;
-        return;
-    };
+    // The Authed budget (conn guard + principal guard + control permit)
+    // is held across the 101 write and the whole driver await below.
+    let _authed = phase;
 
     // 101: echo the negotiated version so the client can verify it. No
     // route results here anymore — registration moved into the control
@@ -1668,56 +1626,18 @@ async fn accept_loop(
                 let ip = peer_addr.ip();
                 // #3: connection-rate limit per source IP — before TLS, the
                 // most expensive part. Excess connections are dropped.
+                // (Stateless check; ALL permit/guard acquisition lives in
+                // the admission module, #176 step 1.)
                 if !shared.conn_rate.allow(ip) {
                     shared.edge_log.record(EdgeRejectReason::ConnectionRate, ip);
                     continue;
                 }
-                // #13: concurrent connection limit per source IP. The guard
-                // lives as long as the connection task.
-                let Some(guard) = shared.conn_limiter.try_acquire(ip) else {
-                    shared
-                        .edge_log
-                        .record(EdgeRejectReason::ConnectionLimit, ip);
+                // #125/#147/#149/#169: global caps decided once at accept
+                // from the listener's admission policy — per-IP conn guard
+                // plus the policy permit, acquired in ONE place.
+                let Ok(phase) = admission::accept(&shared, ip, admission, &handshake_limiter)
+                else {
                     continue;
-                };
-                // #125/#147/#149/#169: global cap on live edge connections,
-                // decided once at accept from the listener's admission
-                // policy — visitors from many source IPs (or IPv6 /64s)
-                // must not accumulate tasks/sockets without bound.
-                // Data-capped listeners acquire the data permit, which
-                // also bounds pre-auth control handshakes (#147).
-                // Control_only listeners acquire handshake-phase guards
-                // instead — a per-IP handshake cap plus the global
-                // handshake backstop (#169) — and the real control permit
-                // is taken only post-auth in handle_control, so
-                // unauthenticated peers can never spend authenticated
-                // control slots.
-                let permit = match admission {
-                    AdmissionPolicy::DataCapped => {
-                        let Ok(p) = shared.data_semaphore.clone().try_acquire_owned() else {
-                            shared
-                                .edge_log
-                                .record(EdgeRejectReason::DataConnectionLimit, ip);
-                            continue;
-                        };
-                        edge::EdgePermit::Data(p)
-                    }
-                    AdmissionPolicy::ControlOnly => {
-                        let Some(per_ip) = handshake_limiter.try_acquire(ip) else {
-                            shared
-                                .edge_log
-                                .record(EdgeRejectReason::HandshakePerIpLimit, ip);
-                            continue;
-                        };
-                        let Ok(global) = shared.handshake_semaphore.clone().try_acquire_owned()
-                        else {
-                            shared
-                                .edge_log
-                                .record(EdgeRejectReason::HandshakeGlobalLimit, ip);
-                            continue;
-                        };
-                        edge::EdgePermit::ControlHandshake { per_ip, global }
-                    }
                 };
                 // TCP keepalive so silently dead control/data connections
                 // are noticed (issue #8). Best effort.
@@ -1729,23 +1649,19 @@ async fn accept_loop(
                 let shared = shared.clone();
                 let handshake_timeout = shared.limits.tls_handshake_timeout();
                 tokio::spawn(async move {
-                    let _guard = guard;
                     if mode == ListenerMode::Passthrough {
                         // Passthrough never dispatches to the control route
-                        // (the control key carries a hostname), so the data
-                        // permit is held for the whole connection here.
-                        // Config validation rejects control_only on
-                        // passthrough listeners; defend anyway.
-                        match permit {
-                            edge::EdgePermit::Data(p) => {
-                                let _data_permit = p;
-                                edge::handle_passthrough(stream, shared, peer_addr, port).await;
+                        // (the control key carries a hostname). The accept
+                        // budget moves into the visitor phase; a
+                        // ControlHandshake permit here means control_only
+                        // on a passthrough listener — config validation
+                        // rejects it, defend anyway (#169).
+                        match admission::visitor(phase, &shared, ip, None) {
+                            Ok(phase) => {
+                                edge::handle_passthrough(stream, shared, peer_addr, port, phase)
+                                    .await
                             }
-                            edge::EdgePermit::ControlHandshake { .. } => {
-                                shared
-                                    .edge_log
-                                    .record(EdgeRejectReason::ControlOnlyMisconfiguration, ip);
-                            }
+                            Err(()) => return,
                         }
                         return;
                     }
@@ -1781,11 +1697,12 @@ async fn accept_loop(
                     };
                     // #83: single TLS-terminating mode — SNI routing, no
                     // visitor HTTP parsing on data routes.
-                    // #147/#149: the permit moves into handle_sni, which
-                    // passes it to handle_control on the control dispatch
-                    // (released there only post-auth) or holds it for the
-                    // whole stream lifetime on visitor routes.
-                    edge::handle_sni(tls, shared, peer_addr, port, permit).await;
+                    // #147/#149: the phase budget moves into handle_sni,
+                    // which passes it to handle_control on the control
+                    // dispatch (PreAuth; the pre-auth permit is released
+                    // only post-auth) or into the visitor phase on visitor
+                    // routes.
+                    edge::handle_sni(tls, shared, peer_addr, port, phase).await;
                 });
             }
             Err(e) => {

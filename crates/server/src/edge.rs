@@ -22,33 +22,13 @@ use jumar_common::control::proto::StreamOpenV4;
 use jumar_common::{is_valid_hostname, normalize_hostname, RouteKey};
 use prost::Message as _;
 
+use crate::admission::{self, Phase};
 use crate::edge_log::EdgeRejectReason;
 use crate::http::{RESP_502, RESP_503};
 use crate::state::{ClientDest, Dest, Shared};
 
-/// The global edge permit a connection holds from accept (#147/#149/#169).
-/// Decided once, at accept, from the listener's admission policy — each
-/// connection holds exactly one permit, with a single post-auth handover
-/// point in the control handler where the pre-auth permit is released
-/// and the real control permit is secured.
-pub enum EdgePermit {
-    /// Acquired at accept on `data_capped` listeners; bounds every
-    /// connection including pre-auth control handshakes (#147). Released
-    /// only after the control permit is secured post-auth, or held for
-    /// the whole stream lifetime on visitor routes.
-    Data(OwnedSemaphorePermit),
-    /// #169: pre-auth handshake-phase guards on `control_only` listeners
-    /// — the per-IP handshake guard (listener knob
-    /// `max_handshakes_per_ip`) plus the global handshake backstop permit
-    /// (`limits.max_control_handshakes`). Both are released at the
-    /// post-auth swap in the control handler, where the real control
-    /// permit is acquired: unauthenticated peers hold only their own
-    /// IP's handshake slots, never authenticated control slots.
-    ControlHandshake {
-        per_ip: crate::limits::ConnGuard,
-        global: OwnedSemaphorePermit,
-    },
-}
+// Permit/guard types and ALL acquisition live in the admission module
+// (#176 step 1); this file keeps routing, stream establishment and pipes.
 
 /// Why a client stream could not be opened (#13).
 #[derive(Debug)]
@@ -73,11 +53,8 @@ async fn open_stream(
     dest: &ClientDest,
     timeout: Duration,
 ) -> Result<(OwnedSemaphorePermit, Compat<yamux::Stream>), OpenError> {
-    let permit = dest
-        .streams
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| OpenError::Limit)?;
+    // #176 step 1: permit acquisition lives in the admission module.
+    let permit = admission::stream_permit(dest).map_err(|_| OpenError::Limit)?;
     let (resp_tx, resp_rx) = oneshot::channel();
     let open = async {
         dest.open.send(resp_tx).await.map_err(|_| OpenError::Gone)?;
@@ -207,11 +184,9 @@ pub async fn handle_sni(
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
     port: u16,
-    // #147/#149: the global edge permit, acquired at accept per the
-    // listener's admission policy. Passed through to the control handler
-    // (which releases a Data permit only post-auth) or held for the
-    // whole stream lifetime on visitor routes.
-    permit: EdgePermit,
+    // #176 step 1: the connection's phase budget from the admission
+    // module (Accepted on entry).
+    phase: Phase,
 ) {
     let peer = peer_string(peer_addr);
 
@@ -243,45 +218,31 @@ pub async fn handle_sni(
         Some(Dest::Control) => {
             // Reachable only on the control route's configured port (#83:
             // dispatch by SNI, not by Host header).
-            // #147: NO permit release at dispatch — the permit moves into
-            // handle_control, which releases a Data permit only after
-            // auth succeeded and the control permit is secured, so
-            // pre-auth handshakes stay globally bounded.
-            crate::handle_control(tls, shared, peer_addr, permit).await;
+            // #147: NO permit release at dispatch — the budget moves into
+            // handle_control (PreAuth phase), which releases the pre-auth
+            // permit only after auth succeeded and the control permit is
+            // secured, so pre-auth handshakes stay globally bounded.
+            let Phase::Accepted(budget) = phase else {
+                return;
+            };
+            crate::handle_control(tls, shared, peer_addr, Phase::PreAuth(budget)).await;
         }
         Some(Dest::Client(dest)) => {
-            // Visitor data connection: a Data permit stays held for the
-            // whole stream lifetime. A ControlHandshake permit here means
-            // a client route was registered on a control_only listener —
-            // an operator misconfiguration; refuse it loudly rather than
-            // letting visitors consume control slots.
-            let _data_permit = match permit {
-                EdgePermit::Data(p) => p,
-                EdgePermit::ControlHandshake { .. } => {
-                    shared.edge_log.record_with_detail(
-                        EdgeRejectReason::ControlOnlyMisconfiguration,
-                        peer_addr.ip(),
-                        &host,
-                    );
-                    return;
-                }
+            // #176 step 1: visitor phase construction (incl. the
+            // control_only misconfiguration check) lives in admission.
+            let Ok(phase) = admission::visitor(phase, &shared, peer_addr.ip(), Some(&host)) else {
+                return;
             };
             // #201: per-source stream budget within this client — one
             // address cannot fill the shared per-client pool and starve
             // the client's other routes. Held for the stream lifetime.
-            let _ip_permit = match dest.ip_streams.acquire(peer_addr.ip()) {
-                Some(p) => p,
-                None => {
-                    shared.edge_log.record_with_detail(
-                        EdgeRejectReason::StreamLimitPerIp,
-                        peer_addr.ip(),
-                        &host,
-                    );
-                    respond_and_close(&mut tls, RESP_503).await;
-                    return;
-                }
+            let Ok(ip_permit) =
+                admission::ip_stream_permit(&dest, peer_addr.ip(), Some(&host), &shared)
+            else {
+                respond_and_close(&mut tls, RESP_503).await;
+                return;
             };
-            let (_permit, mut stream) =
+            let (stream_permit, mut stream) =
                 match open_stream(&dest, shared.limits.liveness_timeout()).await {
                     Ok(s) => s,
                     Err(OpenError::Limit) => {
@@ -326,6 +287,9 @@ pub async fn handle_sni(
                 );
                 return;
             }
+            // #176: the Streaming phase holds visitor + ip-stream +
+            // stream permits across the pipe.
+            let _phase = admission::streaming(phase, ip_permit, stream_permit);
             // Pipe raw from the first byte — the edge read nothing (#83).
             // Idle timeout (#22, default 300 s since #72; 0 opts out).
             let _ = pipe_with_owner_shutdown(
@@ -347,6 +311,8 @@ pub async fn handle_passthrough(
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
     port: u16,
+    // #176 step 1: the visitor phase budget from the admission module.
+    phase: Phase,
 ) {
     let peer = peer_string(peer_addr);
     let key = RouteKey {
@@ -362,43 +328,39 @@ pub async fn handle_passthrough(
     };
     // #201: per-source stream budget within this client (see the sni
     // path). Bare close on refusal — passthrough never writes HTTP (#157).
-    let _ip_permit = match dest.ip_streams.acquire(peer_addr.ip()) {
-        Some(p) => p,
-        None => {
-            shared
-                .edge_log
-                .record(EdgeRejectReason::StreamLimitPerIp, peer_addr.ip());
-            return;
-        }
+    // #176: acquisition lives in the admission module.
+    let Ok(ip_permit) = admission::ip_stream_permit(&dest, peer_addr.ip(), None, &shared) else {
+        return;
     };
-    let (_permit, mut stream) = match open_stream(&dest, shared.limits.liveness_timeout()).await {
-        Ok(s) => s,
-        // #157: bare close on the stream limit — passthrough never
-        // interprets the visitor's protocol, so HTTP bytes must never be
-        // written into a raw-TCP connection (an SMTP server would see
-        // "HTTP/1.1 503…" instead of a 4xx, an SSH client protocol
-        // garbage). This reverts the #137 choice (round-2 decision,
-        // overridden in the round-3 review); the HTTP 503 remains on
-        // the sni path where visitors actually speak HTTP.
-        Err(OpenError::Limit) => {
-            shared
-                .edge_log
-                .record(EdgeRejectReason::StreamLimit, peer_addr.ip());
-            return;
-        }
-        Err(OpenError::Gone) => {
-            shared
-                .edge_log
-                .record(EdgeRejectReason::StreamOpenFailed, peer_addr.ip());
-            return;
-        }
-        Err(OpenError::Timeout) => {
-            shared
-                .edge_log
-                .record(EdgeRejectReason::StreamOpenTimeout, peer_addr.ip());
-            return;
-        }
-    };
+    let (stream_permit, mut stream) =
+        match open_stream(&dest, shared.limits.liveness_timeout()).await {
+            Ok(s) => s,
+            // #157: bare close on the stream limit — passthrough never
+            // interprets the visitor's protocol, so HTTP bytes must never be
+            // written into a raw-TCP connection (an SMTP server would see
+            // "HTTP/1.1 503…" instead of a 4xx, an SSH client protocol
+            // garbage). This reverts the #137 choice (round-2 decision,
+            // overridden in the round-3 review); the HTTP 503 remains on
+            // the sni path where visitors actually speak HTTP.
+            Err(OpenError::Limit) => {
+                shared
+                    .edge_log
+                    .record(EdgeRejectReason::StreamLimit, peer_addr.ip());
+                return;
+            }
+            Err(OpenError::Gone) => {
+                shared
+                    .edge_log
+                    .record(EdgeRejectReason::StreamOpenFailed, peer_addr.ip());
+                return;
+            }
+            Err(OpenError::Timeout) => {
+                shared
+                    .edge_log
+                    .record(EdgeRejectReason::StreamOpenTimeout, peer_addr.ip());
+                return;
+            }
+        };
     // tls_terminated: false — the visitor's TLS (if any) is end-to-end.
     if send_open_frame(&mut stream, port, None, &peer, false)
         .await
@@ -409,6 +371,8 @@ pub async fn handle_passthrough(
             .record(EdgeRejectReason::SendOpenFrameFailed, peer_addr.ip());
         return;
     }
+    // #176: the Streaming phase holds the budgets across the pipe.
+    let _phase = admission::streaming(phase, ip_permit, stream_permit);
     let _ = pipe_with_owner_shutdown(
         &mut visitor,
         &mut stream,
