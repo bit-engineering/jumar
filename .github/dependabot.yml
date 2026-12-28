@@ -15,3 +15,7 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # glibc floor: #90 deliberately lowered it (ubuntu-22.04 release builds);
+      # a newer base image would raise the floor of the published images again (#213).
+      - dependency-name: "ubuntu"
