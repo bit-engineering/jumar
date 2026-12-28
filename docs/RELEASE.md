@@ -22,8 +22,9 @@ For `dev` this holds automatically if every bug-fix release did its propagation 
 
 1. **Version bump** on the release branch: root `Cargo.toml` (workspace version = release version; pre-1.0 `0.a.b`, `a` = breaking line, patch bump for bug-fixes) and the client image tag in `examples/compose.yml` — verify the example deployment (a 0.3.x client cannot talk to a 0.4 server, protocol v4 flag day, #200).
 2. **Full checks on the release branch:** green CI + both e2e suites locally per [TESTING.md](TESTING.md).
-3. **Tag the release branch head** (`v*`) and push the tag. `ci.yml` runs on the tag SHA; `release.yml` runs **gate** (green test/audit/e2e check runs from the github-actions app for the tag SHA) → **publish** (binaries + `.sha256`, images with `tests/image-smoke.sh` per native arch — a smoke failure blocks the release). Self-update downloads binaries + `.sha256` from the same release (signing tracked in #68).
-4. **Only after publish is green: fast-forward `main` to the tagged commit** (`git merge --ff-only <tag>`) and push main. Main triggers **no workflows** — it is a pure pointer to the released state; the identical SHA was already CI-green on the release branch and gate-checked on the tag (ci.yml/release.yml ignore main pushes). If FF is impossible (main moved meanwhile): abort, merge main into the release branch, re-run the checks, re-tag. Never force-push.
+3. **Documentation review (docs vs code) — right before tagging:** read every user-facing doc on the release branch (`README.md`, `CHANGELOG.md`, `SECURITY.md`, `docs/*.md`, `examples/`, Dockerfile comments) and check every factual claim — config keys, defaults, limits, timeouts, commands, ports, paths, version numbers — against the code **on the same branch**. Fix any misinformation as docs-only commits on the release branch BEFORE tagging: the tag (and therefore `main`) serves these docs to users, so it must name a state whose docs are accurate. (The 0.4.0 CHANGELOG header fix showed how stale docs slip through when this step is skipped.)
+4. **Tag the release branch head** (`v*`) and push the tag. `ci.yml` runs on the tag SHA; `release.yml` runs **gate** (green test/audit/e2e check runs from the github-actions app for the tag SHA) → **publish** (binaries + `.sha256`, images with `tests/image-smoke.sh` per native arch — a smoke failure blocks the release). Self-update downloads binaries + `.sha256` from the same release (signing tracked in #68).
+5. **Only after publish is green: fast-forward `main` to the tagged commit** (`git merge --ff-only <tag>`) and push main. Main triggers **no workflows** — it is a pure pointer to the released state; the identical SHA was already CI-green on the release branch and gate-checked on the tag (ci.yml/release.yml ignore main pushes). If FF is impossible (main moved meanwhile): abort, merge main into the release branch, re-run the checks, re-tag. Never force-push.
 
 ### Cleanup (the only difference between release types)
 
@@ -33,7 +34,7 @@ For `dev` this holds automatically if every bug-fix release did its propagation 
 ## Why this order
 
 - The tag always names exactly what main serves (main moves ff-only to the tag).
-- Main never moves to an unpublished or unverified state: anything failing before step 4 leaves main untouched — delete the tag, fix, retry.
+- Main never moves to an unpublished or unverified state: anything failing before step 5 leaves main untouched — delete the tag, fix, retry.
 - No rebase, no force-push anywhere. Merge strategy: see [CODING-STYLE.md](CODING-STYLE.md), "Branches".
 
 ## Manual image publishes (workflow_dispatch)
