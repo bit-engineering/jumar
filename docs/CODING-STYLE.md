@@ -42,7 +42,7 @@ Long changelog-style comment blocks (`#nnn` histories) helped during the audit r
 
 - **One issue per finding; assign a milestone.** Audit-round findings follow the global `audit-and-fix` skill's labeling scheme: category label exactly `audit`, native Priority field from severity, Effort at filing or after the decision, `decision` label once a decision is posted. Non-audit issues keep the usual labels (security / bug / documentation / enhancement / refactoring).
 - **Design decisions: discuss one at a time in plain chat, then post the decision as an issue comment immediately.**
-- **Close an issue only after push + green CI on the head**; comment naming the commit; verify the closed state via API.
+- **Close an issue only after push + green CI on the head**; comment naming the commit; verify the closed state via API. **Exception: docs-only changes** (no code touched, previous head green) may close with CI still running — note the exception in the closing comment.
 - **Full security audit cycle: use the global `audit-and-fix` skill** (`/audit-and-fix`).
 - **Attack surface and accepted residuals are defined in [THREAT-MODEL.md](THREAT-MODEL.md)** — binding for security work; do not re-report accepted residuals as findings.
 
