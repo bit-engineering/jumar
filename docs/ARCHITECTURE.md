@@ -1,5 +1,7 @@
 # Architecture
 
+> **Audience:** developers and coding agents working on the codebase.
+
 ## Components
 
 **jumar server (edge)** — runs on a host with a public IP (or inside a VPN):

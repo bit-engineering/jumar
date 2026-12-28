@@ -1,5 +1,7 @@
 # Threat model
 
+> **Audience:** operators accepting residuals and developers preserving invariants.
+
 Short overview of what jumar protects, against whom, and which limitations
 are accepted design decisions (so they are not re-reported as findings).
 

@@ -1,5 +1,7 @@
 # Roadmap
 
+> **Audience:** everyone — project direction and planned work.
+
 Guiding principles: KISS and YAGNI. Each slice must be independently useful before the next one starts.
 
 ## MVP slices

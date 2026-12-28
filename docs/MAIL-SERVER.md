@@ -1,5 +1,7 @@
 # Hosting a mail server behind jumar
 
+> **Audience:** operators running a mail server behind jumar (example deployment).
+
 Supported since **0.3** (raw-TCP listeners and per-port route keys,
 #51/#61–#63/#66). The examples use **Stalwart** on the client site and
 **OpenSMTPD** on the edge for outbound relay — any MTA works the same

@@ -1,5 +1,7 @@
 # Registration & tunneling protocol
 
+> **Audience:** developers implementing the wire protocol and operators debugging it.
+
 Status: implemented (wire **v4**, 0.4.0, #91/#100); e2e-covered in
 `tests/e2e/run.sh`. Wire v4 replaced v1–v3 in 0.4.0 (flag day, #91
 amendment §7) — pre-v4 wire code is removed; a v4 server answers

@@ -2,6 +2,8 @@
 
 Release: [![CI](https://github.com/bit-engineering/jumar/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/bit-engineering/jumar/actions/workflows/ci.yml?query=branch%3Amain) · Development: [![CI](https://github.com/bit-engineering/jumar/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/bit-engineering/jumar/actions/workflows/ci.yml?query=branch%3Adev) · [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+> **Audience:** operators installing and running jumar (server and client). Developers: see [docs/README.md](docs/README.md).
+
 > **Branch policy:** day-to-day development happens on the [`dev`](https://github.com/bit-engineering/jumar/tree/dev) branch — `main` moves only at releases and always shows the latest release state.
 
 jumar is a self-hosted reverse tunnel that exposes any web service, running anywhere, via your own trusted edge server — without broadcasting its existence.
