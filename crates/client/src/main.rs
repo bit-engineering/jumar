@@ -38,6 +38,7 @@ fn is_identity_change(notice: &reload::ReloadNotice, config: &ClientConfig) -> b
         || new_config.token != config.token
         || new_config.client_id != config.client_id
         || new_config.ca_cert != config.ca_cert
+        || new_config.ca_cert_only != config.ca_cert_only
         || notice.ca_content_changed
 }
 
@@ -444,6 +445,7 @@ mod tests {
             client_id: "test-client".to_string(),
             token: "0123456789abcdef0123456789abcdef".to_string(),
             ca_cert: None,
+            ca_cert_only: false,
             backend_connect_timeout_secs: 5,
             liveness_timeout_secs: 30,
             stream_idle_timeout_secs: 300,

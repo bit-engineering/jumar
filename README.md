@@ -13,7 +13,7 @@ jumar is a self-hosted reverse tunnel that exposes any web service, running anyw
 ## Features
 
 - **Clients behind NAT dial out** — no inbound ports or port forwarding on the client side; a stack can be restored anywhere and re-attaches itself.
-- **One wildcard certificate at the edge** — terminated there, selected by SNI; clients trust the public CA roots plus an optional private CA (`ca_cert`); STARTTLS certificates live at the backend, and no per-service Certificate Transparency entries.
+- **One wildcard certificate at the edge** — terminated there, selected by SNI; clients trust the public CA roots plus an optional private CA (`ca_cert`, optionally `ca_cert_only` to trust only that CA, #212); STARTTLS certificates live at the backend, and no per-service Certificate Transparency entries.
 - **Hostnames registered at runtime** — adding a service means starting its stack; no server config or DNS changes (one wildcard DNS record covers every single-level subdomain; deeper names need their own records and grants).
 - **Raw TCP on dedicated ports** — passthrough listeners (TLS end-to-end) or SNI-routed implicit-TLS listeners, with per-port (`allowed_tcp_ports`) or per-hostname grants and PROXY protocol for real visitor IPs (the main raw-TCP use case: mail servers).
 - **Per-client authorization** — each client authenticates with a bearer token that grants specific hostnames; duplicate connections are resolved by probe-first arbitration, not last-one-wins (#91).

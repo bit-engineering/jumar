@@ -3,6 +3,9 @@ server_addr = "edge.jumar.test:8443"
 client_id = "stack-b"
 token = "e2e-secret-b-0123456789abcdef0123456789"
 ca_cert = "certs/ca.pem"
+# #212: trust ONLY the e2e CA (public roots dropped) — exercises the
+# ca_cert_only path end-to-end.
+ca_cert_only = true
 
 [[routes]]
 edge = "nas.vpn.jumar.test:8443"

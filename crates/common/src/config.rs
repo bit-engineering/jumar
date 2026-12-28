@@ -73,6 +73,11 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
             config.token.len()
         ));
     }
+    // #212: ca_cert_only without ca_cert would trust nothing at all —
+    // every dial would fail. Fail fast at startup instead.
+    if config.ca_cert_only && config.ca_cert.is_none() {
+        return Err("ca_cert_only requires ca_cert (#212)".to_string());
+    }
     if config.routes.is_empty() {
         return Err("at least one [[routes]] entry is required".to_string());
     }
@@ -146,6 +151,7 @@ mod tests {
             client_id: "stack-a".to_string(),
             token: "0123456789abcdef0123456789abcdef".to_string(),
             ca_cert: None,
+            ca_cert_only: false,
             backend_connect_timeout_secs: 10,
             liveness_timeout_secs: 15,
             stream_idle_timeout_secs: 300,
@@ -238,6 +244,19 @@ mod tests {
         assert!(validate_client_config(&c)
             .unwrap_err()
             .contains("too short"));
+    }
+
+    #[test]
+    fn rejects_ca_cert_only_without_ca_cert() {
+        // #212: ca_cert_only without ca_cert would trust nothing at all.
+        let mut c = valid();
+        c.ca_cert_only = true;
+        assert!(validate_client_config(&c)
+            .unwrap_err()
+            .contains("ca_cert_only requires ca_cert"));
+        // With a CA set it validates.
+        c.ca_cert = Some("certs/ca.pem".to_string());
+        assert!(validate_client_config(&c).is_ok());
     }
 
     #[test]

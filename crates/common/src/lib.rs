@@ -397,6 +397,14 @@ pub struct ClientConfig {
     /// Optional extra root CA PEM to trust the server's certificate
     /// (needed for private/test CAs; public CAs use the built-in roots).
     pub ca_cert: Option<String>,
+    /// Trust ONLY the configured `ca_cert` CA, dropping the built-in
+    /// public roots (#212). Requires `ca_cert`. Meaningful for private
+    /// CAs (incl. the demo quickstart); no effect on public-CA
+    /// deployments, whose CA is already a public root. This restricts
+    /// trust to the CA — it does not pin the server key, so cert
+    /// renewal keeps working.
+    #[serde(default)]
+    pub ca_cert_only: bool,
     /// Timeout for connecting to a local backend (#22). Must be > 0.
     #[serde(default = "default_backend_connect_timeout_secs")]
     pub backend_connect_timeout_secs: u64,

@@ -28,10 +28,15 @@ are accepted design decisions (so they are not re-reported as findings).
 ## Protections
 
 - TLS on the server↔client leg everywhere (clients verify the server
-  against webpki roots plus an optional private CA). On the
+  against webpki roots plus an optional private CA; `ca_cert_only`
+  restricts trust to that CA alone, #212). On the
   visitor↔edge leg, TLS only in sni mode (the edge terminates wildcard
   certs) or when the application itself does end-to-end TLS —
   passthrough listeners pipe raw TCP with no edge termination (#145).
+  Accepted residual: with a PUBLIC CA, a misissued or DNS-hijacked cert
+  for the server name is still trusted (no key pinning — renewal would
+  break pins, #212 decision); mitigate with Certificate Transparency
+  monitoring (future docs/HARDENING.md, #223).
 - Tokens are never logged from CONFIG handling: parse errors are
   sanitized to message + line number without the source line, so a
   typo on a `token = "..."` line cannot echo the token (#75).

@@ -57,9 +57,21 @@ enum CtrlMsg {
     ProtocolError(String),
 }
 
-async fn tls_connector(ca_cert: &Option<String>) -> Result<tokio_rustls::TlsConnector, String> {
-    let mut roots =
-        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+async fn tls_connector(
+    ca_cert: &Option<String>,
+    ca_cert_only: bool,
+) -> Result<tokio_rustls::TlsConnector, String> {
+    // #212: ca_cert_only drops the built-in public roots — trust is
+    // restricted to the configured CA. Fail closed if it is set without
+    // a CA (validation rejects this at startup; defense in depth here).
+    if ca_cert_only && ca_cert.is_none() {
+        return Err("ca_cert_only requires ca_cert (#212)".to_string());
+    }
+    let mut roots = if ca_cert_only {
+        rustls::RootCertStore::empty()
+    } else {
+        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+    };
     if let Some(path) = ca_cert {
         // #171: capped read (mirrors the server's #161) — a huge/sparse
         // file at the CA path must not be read whole on every dial.
@@ -185,7 +197,7 @@ pub async fn run_connection(
         .with_time(Duration::from_secs(60))
         .with_interval(Duration::from_secs(15));
     let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
-    let connector = match tls_connector(&config.ca_cert).await {
+    let connector = match tls_connector(&config.ca_cert, config.ca_cert_only).await {
         Ok(c) => c,
         Err(e) => {
             warn!("tls setup for {host}:{port} failed: {e}");
@@ -716,4 +728,27 @@ async fn process(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ca_cert_only_without_ca_fails_closed() {
+        // #212: defense in depth — validation rejects this at startup,
+        // the connector refuses it too (trusting nothing would break
+        // every dial silently).
+        let err = match tls_connector(&None, true).await {
+            Err(e) => e,
+            Ok(_) => panic!("ca_cert_only without ca_cert must fail"),
+        };
+        assert!(err.contains("ca_cert_only requires ca_cert"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn default_path_builds_public_roots() {
+        // No CA, no ca_cert_only: the built-in public roots path.
+        assert!(tls_connector(&None, false).await.is_ok());
+    }
 }

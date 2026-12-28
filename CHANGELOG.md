@@ -65,6 +65,11 @@ only at visitor dispatch (post-SNI), and knob derivation.
   Exactly one of the two must be set; client configs still hold the
   plaintext (the client needs the secret for the Bearer credential).
   Opt-in hardening against config leaks; no migration required.
+- **Client config: `ca_cert_only` (#212).** Trust ONLY the configured
+  `ca_cert` CA, dropping the built-in public roots — meaningful for
+  private-CA deployments (incl. the demo quickstart); no effect on
+  public-CA deployments. Requires `ca_cert`; fails closed otherwise.
+  Does not pin the server key, so cert renewal keeps working.
 - **Admission centralization (#176 step 1).** All permit/guard
   acquisition and phase transitions live in one server module
   (`admission.rs`) with named invariant tests; no behavior change by
