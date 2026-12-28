@@ -4,7 +4,10 @@ name: Release
 # - version tags (v*): binaries + checksums attached to the GitHub
 #   release, multi-arch images tagged vX.Y.Z and latest
 # - dev pushes: images tagged dev for pre-release testing
-# - main pushes: images tagged main (main moves only at releases)
+# - main pushes: NOTHING — main triggers no workflow (it only moves
+#   FF-only to an already-green, tag-published SHA; docs/RELEASE.md).
+#   The former `:main` image tag is retired; `:latest` (tag pushes
+#   only) tracks the released state.
 #
 # #85: split into build (NO write tokens — it compiles repo-controlled
 # code, build scripts execute) and publish (the only job holding write
@@ -17,7 +20,7 @@ name: Release
 
 on:
   push:
-    branches: [main, dev]
+    branches: [dev]
     tags: ['v*']
 
 # Permissions are scoped per job (#79, #85).
@@ -81,7 +84,7 @@ jobs:
 
   gate:
     # #85: tag publishes only when CI (test/audit/e2e) has concluded
-    # successfully for the same SHA. Skipped for branch pushes (dev/main
+    # successfully for the same SHA. Skipped for branch pushes (dev
     # images are pre-release testing artifacts); a skipped needed job does
     # not block publish.
     if: startsWith(github.ref, 'refs/tags/')
@@ -131,7 +134,7 @@ jobs:
     needs: [build, gate]
     # #85 follow-up: a skipped needed job (gate on branch pushes) would
     # skip this job by default — state the condition explicitly so branch
-    # pushes still publish dev/main images, while a failed build or a
+    # pushes still publish dev images, while a failed build or a
     # red-CI gate still blocks publishing.
     if: ${{ always() && needs.build.result == 'success' && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
     strategy:

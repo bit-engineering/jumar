@@ -23,7 +23,7 @@ For `dev` this holds automatically if every bug-fix release did its propagation 
 1. **Version bump** on the release branch: root `Cargo.toml` (workspace version = release version; pre-1.0 `0.a.b`, `a` = breaking line, patch bump for bug-fixes) and the client image tag in `examples/compose.yml` — verify the example deployment (a 0.3.x client cannot talk to a 0.4 server, protocol v4 flag day, #200).
 2. **Full checks on the release branch:** green CI + both e2e suites locally per [TESTING.md](TESTING.md).
 3. **Tag the release branch head** (`v*`) and push the tag. `ci.yml` runs on the tag SHA; `release.yml` runs **gate** (green test/audit/e2e check runs from the github-actions app for the tag SHA) → **publish** (binaries + `.sha256`, images with `tests/image-smoke.sh` per native arch — a smoke failure blocks the release). Self-update downloads binaries + `.sha256` from the same release (signing tracked in #68).
-4. **Only after publish is green: fast-forward `main` to the tagged commit** (`git merge --ff-only <tag>`) and push main. If FF is impossible (main moved meanwhile): abort, merge main into the release branch, re-run the checks, re-tag. Never force-push.
+4. **Only after publish is green: fast-forward `main` to the tagged commit** (`git merge --ff-only <tag>`) and push main. Main triggers **no workflows** — it is a pure pointer to the released state; the identical SHA was already CI-green on the release branch and gate-checked on the tag (ci.yml/release.yml ignore main pushes). If FF is impossible (main moved meanwhile): abort, merge main into the release branch, re-run the checks, re-tag. Never force-push.
 
 ### Cleanup (the only difference between release types)
 
@@ -52,9 +52,13 @@ CHANGELOG) must not see wrong information about what is released. Therefore:
   binary-affecting change on `main` still requires the full release
   procedure above (bug-fix branch from main → checks → tag → publish →
   ff-only main move).
+- **Main triggers no workflows at all** (ci.yml and release.yml ignore
+  main pushes, decided together with this exception): a docs-only main
+  commit builds and publishes nothing — the exception is safe by
+  construction, not by discipline. The former `:main` Docker image tag
+  is retired; `:latest` (tag publishes only) tracks the released state.
 - After such a commit, **merge `main` back into `dev`** (merge commit;
   resolve CHANGELOG conflicts in favor of `dev`, which carries the
   unreleased section) so the precondition check keeps holding.
 - The tag still names the binary; `main` may additionally carry
-docs-only commits on top of it. CI on such a main commit is docs-only —
-no release workflow runs (no tag).
+docs-only commits on top of it.

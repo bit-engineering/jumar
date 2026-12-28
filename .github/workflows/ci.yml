@@ -2,7 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main, dev]
+    # All non-main branches + version tags + PRs. Main itself triggers no
+    # CI: it only ever moves FF-only to a commit that was already green
+    # here on its origin branch and tag-published (identical SHA — see
+    # docs/RELEASE.md), so re-testing it would gain nothing. Docs-only
+    # misinformation fixes on main (RELEASE.md exception) therefore
+    # trigger nothing at all.
+    branches-ignore: [main]
     tags: ['v*']
   pull_request:
 

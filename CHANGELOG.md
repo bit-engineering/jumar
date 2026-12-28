@@ -62,6 +62,13 @@ only at visitor dispatch (post-SNI), and knob derivation.
   acquisition and phase transitions live in one server module
   (`admission.rs`) with named invariant tests; no behavior change by
   itself.
+- **CI/publishing model.** `main` triggers no workflows at all (it only
+  moves FF-only to an already-green, tag-published SHA — docs/RELEASE.md);
+  CI now runs on all non-main branches, tags and PRs. The `:main` Docker
+  image tag is retired (it was published ungated on main pushes);
+  `:latest` — published on version tags only — tracks the released
+  state. Anyone pulling `:main` manually should switch to `:latest` or a
+  pinned `vX.Y.Z` tag.
 
 ## [0.4.0] — 2026-12-27
 
