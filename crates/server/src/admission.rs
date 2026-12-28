@@ -1,16 +1,25 @@
 //! ONE home for every permit and guard a connection holds
-//! (#176 step 1: centralize, no behavior change).
+//! (#176 step 1: centralize; step 3: post-SNI data permit).
 //!
 //! Rule: everything that RETURNS a permit/guard is acquired here —
 //! semaphore permits, per-IP connection/handshake/stream guards, the
 //! per-principal connection guard. Stateless checks (rate limiters,
-//! failure counters) stay at their call sites until the hierarchical
-//! limiter lands (step 2); budget creation (the per-connection stream
-//! semaphore in drive_control_v4) stays with the driver until knob
-//! derivation (step 4).
+//! failure counters) stay at their call sites; budget creation (the
+//! per-connection stream semaphore in drive_control_v4) stays with the
+//! driver until knob derivation (step 4).
 //!
 //! The phase enum makes the connection's current budget explicit; every
 //! transition is a function in this module, reviewable in one place.
+//!
+//! Budget lifecycle (#176 step 3): every accepted connection holds the
+//! per-IP conn guard plus HANDSHAKE-phase guards (per-IP handshake cap +
+//! global backstop) until dispatch — before TLS/SNI nothing distinguishes
+//! visitors from clients, so the data permit is never spent at accept
+//! (#130). Visitor dispatch swaps the handshake guards for the data
+//! permit, acquired only now, post-SNI; control dispatch keeps the
+//! handshake guards until the post-auth swap secures the control permit.
+//! Every swap secures the new budget FIRST, so a connection never holds
+//! neither old nor new.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -23,27 +32,18 @@ use crate::edge_log::EdgeRejectReason;
 use crate::limits::{ConnGuard, ConnLimiter, IpStreamPermit};
 use crate::state::{ClientDest, PrincipalConnGuard, Shared};
 
-/// The pre-auth edge permit, decided once at accept from the listener's
-/// admission policy (moved from edge.rs; #147/#149/#169).
+/// The pre-dispatch budget every accepted connection holds (#176 step 3):
+/// the per-IP handshake guard (listener knob `max_handshakes_per_ip`)
+/// plus the global handshake backstop permit
+/// (`limits.max_control_handshakes`). Released at the transition out of
+/// the pre-dispatch phase — the visitor swap (data permit secured first)
+/// or the post-auth swap (control permit secured first).
 // Variant fields are held for their Drop side effect (permit release),
 // never read — that is the point of the RAII budgets.
 #[allow(dead_code)]
-pub enum EdgePermit {
-    /// Acquired at accept on `data_capped` listeners; bounds every
-    /// connection including pre-auth control handshakes (#147). Released
-    /// only after the control permit is secured post-auth, or held for
-    /// the whole connection lifetime on visitor routes.
-    Data(OwnedSemaphorePermit),
-    /// #169: pre-auth handshake-phase guards on `control_only` listeners
-    /// — the per-IP handshake guard (listener knob
-    /// `max_handshakes_per_ip`) plus the global handshake backstop permit
-    /// (`limits.max_control_handshakes`). Both are released at the
-    /// post-auth swap in `authed`: unauthenticated peers hold only their
-    /// own IP's handshake slots, never authenticated control slots.
-    ControlHandshake {
-        per_ip: ConnGuard,
-        global: OwnedSemaphorePermit,
-    },
+pub struct HandshakeBudget {
+    _per_ip: ConnGuard,
+    _global: OwnedSemaphorePermit,
 }
 
 /// What a connection holds at each phase (#176, discussion 3: one
@@ -52,15 +52,15 @@ pub enum EdgePermit {
 // never read — that is the point of the RAII budgets.
 #[allow(dead_code)]
 pub enum Phase {
-    /// TCP accepted: per-IP connection guard + the policy permit.
+    /// TCP accepted: per-IP conn guard + handshake-phase guards.
     Accepted(AcceptBudget),
     /// Control route dispatched, authentication pending: same budget.
     PreAuth(AcceptBudget),
     /// Authenticated control connection: conn guard + principal guard +
-    /// control permit (pre-auth permit released at the swap).
+    /// control permit (handshake guards released at the swap).
     Authed(AuthedBudget),
-    /// Visitor connection routed to a client: accept budget (conn guard
-    /// + data permit) held for the connection lifetime.
+    /// Visitor connection routed to a client: conn guard + data permit
+    /// (swapped in at dispatch, post-SNI — #176 step 3).
     Visitor(VisitorBudget),
     /// Visitor stream established: visitor budget + per-IP stream guard
     /// + per-stream permit, held for the pipe lifetime.
@@ -69,7 +69,11 @@ pub enum Phase {
 
 pub struct AcceptBudget {
     _conn: ConnGuard,
-    permit: EdgePermit,
+    handshake: HandshakeBudget,
+    /// Listener policy, needed at dispatch: visitor routes are refused
+    /// on control_only listeners (defense in depth — config and snapshot
+    /// validation already prevent routes there, #174).
+    policy: AdmissionPolicy,
 }
 
 pub struct AuthedBudget {
@@ -79,7 +83,8 @@ pub struct AuthedBudget {
 }
 
 pub struct VisitorBudget {
-    _accept: AcceptBudget,
+    _conn: ConnGuard,
+    _data: OwnedSemaphorePermit,
 }
 
 pub struct StreamBudget {
@@ -88,9 +93,9 @@ pub struct StreamBudget {
     _stream: OwnedSemaphorePermit,
 }
 
-/// Accept phase: per-IP connection guard + the policy permit
-/// (#125/#147/#149/#169). Records the matching edge-log reason on every
-/// rejection. Rate checks stay at the call site (stateless, step 2).
+/// Accept phase: per-IP connection guard + handshake-phase guards
+/// (#13/#125/#169, #176 step 3). Records the matching edge-log reason on
+/// every rejection. Rate checks stay at the call site (stateless).
 pub fn accept(
     shared: &Arc<Shared>,
     ip: IpAddr,
@@ -105,49 +110,42 @@ pub fn accept(
             .record(EdgeRejectReason::ConnectionLimit, ip);
         return Err(());
     };
-    let permit = match policy {
-        AdmissionPolicy::DataCapped => {
-            // Data-capped listeners acquire the data permit, which also
-            // bounds pre-auth control handshakes (#147).
-            let Ok(p) = shared.data_semaphore.clone().try_acquire_owned() else {
-                shared
-                    .edge_log
-                    .record(EdgeRejectReason::DataConnectionLimit, ip);
-                return Err(());
-            };
-            EdgePermit::Data(p)
-        }
-        AdmissionPolicy::ControlOnly => {
-            // Control_only listeners acquire handshake-phase guards
-            // instead — per-IP handshake cap plus the global backstop
-            // (#169); the real control permit is taken only post-auth.
-            let Some(per_ip) = handshake_limiter.try_acquire(ip) else {
-                shared
-                    .edge_log
-                    .record(EdgeRejectReason::HandshakePerIpLimit, ip);
-                return Err(());
-            };
-            let Ok(global) = shared.handshake_semaphore.clone().try_acquire_owned() else {
-                shared
-                    .edge_log
-                    .record(EdgeRejectReason::HandshakeGlobalLimit, ip);
-                return Err(());
-            };
-            EdgePermit::ControlHandshake { per_ip, global }
-        }
+    // #176 step 3: EVERY listener bounds its pre-dispatch phase by
+    // handshake-phase guards — per-IP cap plus global backstop — never
+    // by the data permit. Before TLS/SNI nothing distinguishes visitors
+    // from clients, so spending the data permit here would let a visitor
+    // flood block reconnecting clients at accept (#130).
+    let Some(per_ip) = handshake_limiter.try_acquire(ip) else {
+        shared
+            .edge_log
+            .record(EdgeRejectReason::HandshakePerIpLimit, ip);
+        return Err(());
+    };
+    let Ok(global) = shared.handshake_semaphore.clone().try_acquire_owned() else {
+        shared
+            .edge_log
+            .record(EdgeRejectReason::HandshakeGlobalLimit, ip);
+        return Err(());
     };
     Ok(Phase::Accepted(AcceptBudget {
         _conn: conn,
-        permit,
+        handshake: HandshakeBudget {
+            _per_ip: per_ip,
+            _global: global,
+        },
+        policy,
     }))
 }
 
-/// Visitor dispatch (sni and passthrough): the accept budget moves into
-/// the visitor phase, held for the connection lifetime. A ControlHandshake
-/// permit on a visitor route means a client route on a control_only
-/// listener — operator misconfiguration; refuse it loudly rather than
-/// letting visitors consume control slots. `host` selects the log detail
-/// (sni paths log the hostname, passthrough does not).
+/// Visitor dispatch (sni post-SNI, passthrough immediate): on
+/// `data_capped` listeners the handshake guards are swapped for the DATA
+/// permit — acquired only now, after SNI identified the route, so control
+/// connections never touch the data cap and a data-cap flood cannot drop
+/// client reconnects (#176 step 3, #130). A visitor route on a
+/// `control_only` listener is operator misconfiguration (config +
+/// snapshot validation already reject it, #174); refuse it loudly rather
+/// than letting visitors consume control slots. `host` selects the log
+/// detail (sni paths log the hostname, passthrough does not).
 pub fn visitor(
     phase: Phase,
     shared: &Arc<Shared>,
@@ -157,7 +155,7 @@ pub fn visitor(
     let Phase::Accepted(budget) = phase else {
         return Err(());
     };
-    if let EdgePermit::ControlHandshake { .. } = budget.permit {
+    if budget.policy == AdmissionPolicy::ControlOnly {
         match host {
             Some(h) => shared.edge_log.record_with_detail(
                 EdgeRejectReason::ControlOnlyMisconfiguration,
@@ -170,7 +168,28 @@ pub fn visitor(
         }
         return Err(());
     }
-    Ok(Phase::Visitor(VisitorBudget { _accept: budget }))
+    // Secure the data permit FIRST, then release the handshake guards —
+    // the connection never holds neither budget.
+    let Ok(data) = shared.data_semaphore.clone().try_acquire_owned() else {
+        match host {
+            Some(h) => {
+                shared
+                    .edge_log
+                    .record_with_detail(EdgeRejectReason::DataConnectionLimit, ip, h)
+            }
+            None => shared
+                .edge_log
+                .record(EdgeRejectReason::DataConnectionLimit, ip),
+        }
+        return Err(());
+    };
+    let AcceptBudget {
+        _conn,
+        handshake,
+        policy: _,
+    } = budget;
+    drop(handshake);
+    Ok(Phase::Visitor(VisitorBudget { _conn, _data: data }))
 }
 
 /// #201: per-source stream budget within one client connection — one
@@ -221,21 +240,26 @@ pub fn streaming(phase: Phase, ip_stream: IpStreamPermit, stream: OwnedSemaphore
     })
 }
 
-/// Post-auth swap (#129/#154/#70/#147/#149/#169): the per-principal cap,
-/// then the global control backstop — secured FIRST, then the pre-auth
-/// permit is released, so the connection never holds neither. The per-IP
-/// conn guard moves into the authed phase (held for the whole connection,
-/// as before). Records the specific rejection reason; both rejections
-/// answer the same 429 at the call site.
+/// Post-auth swap (#129/#154/#70/#169, #176 step 3): the per-principal
+/// cap, then the global control backstop — secured FIRST, then the
+/// handshake guards are released, so the connection never holds neither.
+/// The per-IP conn guard moves into the authed phase (held for the whole
+/// connection, as before). Records the specific rejection reason; both
+/// rejections answer the same 429 at the call site.
 pub fn authed(
     shared: &Arc<Shared>,
     principal_id: &str,
     ip: IpAddr,
     phase: Phase,
 ) -> Result<Phase, ()> {
-    let Phase::PreAuth(AcceptBudget { _conn, permit }) = phase else {
+    let Phase::PreAuth(budget) = phase else {
         return Err(());
     };
+    let AcceptBudget {
+        _conn,
+        handshake,
+        policy: _,
+    } = budget;
     // #129/#154: per-principal cap on live control connections — pre-Hello
     // connections count too, so one token cannot park the global slots
     // with connections that never send a Hello.
@@ -256,9 +280,9 @@ pub fn authed(
             .record(EdgeRejectReason::ControlConnectionLimit, ip);
         return Err(());
     };
-    // The swap: pre-auth permit released only now, after the control
+    // The swap: handshake guards released only now, after the control
     // permit is secured.
-    drop(permit);
+    drop(handshake);
     Ok(Phase::Authed(AuthedBudget {
         _conn,
         _principal: principal_guard,
@@ -315,61 +339,75 @@ mod tests {
         IpAddr::from([127, 0, 0, octet])
     }
 
-    /// Invariant: pre-auth phases never hold an authenticated slot.
+    /// Invariant: pre-auth phases never hold an authenticated slot, and
+    /// (step 3) never hold a data slot either — accept spends only
+    /// handshake-phase guards on every listener.
     #[test]
     fn pre_auth_never_holds_an_authenticated_slot() {
         let shared = test_shared(4, 4, 4, 8);
         let hl = Arc::new(ConnLimiter::new(8));
 
-        // data_capped accept: data permit held, control untouched.
+        // data_capped accept: handshake guards held, data AND control
+        // untouched.
         let phase = accept(&shared, ip(1), AdmissionPolicy::DataCapped, &hl).unwrap();
-        assert_eq!(shared.data_semaphore.available_permits(), 3);
+        assert_eq!(
+            shared.handshake_semaphore.available_permits(),
+            3,
+            "pre-dispatch holds a handshake backstop slot"
+        );
+        assert_eq!(
+            shared.data_semaphore.available_permits(),
+            4,
+            "pre-dispatch must not hold a data slot (step 3)"
+        );
         assert_eq!(
             shared.control_semaphore.available_permits(),
             4,
             "pre-auth must not hold a control slot"
         );
-        assert_eq!(shared.handshake_semaphore.available_permits(), 4);
 
-        // control_only accept: handshake guards held, control untouched.
+        // control_only accept: same handshake-phase budget.
         let phase2 = accept(&shared, ip(2), AdmissionPolicy::ControlOnly, &hl).unwrap();
-        assert_eq!(shared.handshake_semaphore.available_permits(), 3);
-        assert_eq!(
-            shared.control_semaphore.available_permits(),
-            4,
-            "pre-auth must not hold a control slot"
-        );
+        assert_eq!(shared.handshake_semaphore.available_permits(), 2);
+        assert_eq!(shared.control_semaphore.available_permits(), 4);
+        assert_eq!(shared.data_semaphore.available_permits(), 4);
 
         // Dropping either phase releases everything (exit-path invariant).
         drop(phase);
         drop(phase2);
-        assert_eq!(shared.data_semaphore.available_permits(), 4);
         assert_eq!(shared.handshake_semaphore.available_permits(), 4);
+        assert_eq!(shared.data_semaphore.available_permits(), 4);
         assert!(
             shared.conn_limiter.try_acquire(ip(1)).is_some(),
             "conn guard released on drop"
         );
     }
 
-    /// Invariant: the post-auth swap releases the pre-auth permit and
+    /// Invariant: the post-auth swap releases the handshake guards and
     /// secures the control permit; dropping Authed releases everything.
     #[test]
     fn post_auth_swap_releases_pre_auth_and_secures_control() {
         let shared = test_shared(4, 4, 4, 8);
         let hl = Arc::new(ConnLimiter::new(8));
 
-        // data_capped: data permit released at the swap, control held.
+        // data_capped: handshake guards released at the swap, control
+        // held, data never touched.
         let phase = accept(&shared, ip(1), AdmissionPolicy::DataCapped, &hl).unwrap();
         let Phase::Accepted(budget) = phase else {
             panic!("accept returns Accepted")
         };
         let authed_phase = authed(&shared, "principal-a", ip(1), Phase::PreAuth(budget)).unwrap();
         assert_eq!(
-            shared.data_semaphore.available_permits(),
+            shared.handshake_semaphore.available_permits(),
             4,
-            "pre-auth data permit released at the swap"
+            "handshake backstop released at the swap"
         );
         assert_eq!(shared.control_semaphore.available_permits(), 3);
+        assert_eq!(
+            shared.data_semaphore.available_permits(),
+            4,
+            "control never touches the data cap (step 3)"
+        );
         assert_eq!(
             shared
                 .principal_conns
@@ -383,26 +421,98 @@ mod tests {
         assert_eq!(shared.control_semaphore.available_permits(), 4);
         assert!(shared.principal_conns.lock().unwrap().is_empty());
 
-        // control_only: handshake guards released at the swap.
+        // control_only: same swap.
         let phase = accept(&shared, ip(2), AdmissionPolicy::ControlOnly, &hl).unwrap();
         let Phase::Accepted(budget) = phase else {
             panic!("accept returns Accepted")
         };
         let authed_phase = authed(&shared, "principal-b", ip(2), Phase::PreAuth(budget)).unwrap();
-        assert_eq!(
-            shared.handshake_semaphore.available_permits(),
-            4,
-            "handshake backstop released at the swap"
-        );
+        assert_eq!(shared.handshake_semaphore.available_permits(), 4);
         assert_eq!(shared.control_semaphore.available_permits(), 3);
         drop(authed_phase);
         assert_eq!(shared.control_semaphore.available_permits(), 4);
     }
 
-    /// Invariant: a ControlHandshake permit can never become a visitor
-    /// budget (control_only misconfiguration), and rejection releases.
+    /// Invariant (step 3): visitor dispatch swaps the handshake guards
+    /// for the data permit — secured first, released after.
     #[test]
-    fn visitor_rejects_control_handshake_permit() {
+    fn visitor_swap_takes_data_permit_post_dispatch() {
+        let shared = test_shared(4, 4, 4, 8);
+        let hl = Arc::new(ConnLimiter::new(8));
+
+        let phase = accept(&shared, ip(1), AdmissionPolicy::DataCapped, &hl).unwrap();
+        assert_eq!(shared.handshake_semaphore.available_permits(), 3);
+        assert_eq!(shared.data_semaphore.available_permits(), 4);
+
+        let phase = visitor(phase, &shared, ip(1), Some("app.example.com")).unwrap();
+        assert_eq!(
+            shared.handshake_semaphore.available_permits(),
+            4,
+            "handshake guards released at the visitor swap"
+        );
+        assert_eq!(
+            shared.data_semaphore.available_permits(),
+            3,
+            "data permit held for the visitor connection lifetime"
+        );
+        drop(phase);
+        assert_eq!(shared.data_semaphore.available_permits(), 4);
+        assert!(
+            shared.conn_limiter.try_acquire(ip(1)).is_some(),
+            "conn guard released on drop"
+        );
+    }
+
+    /// Invariant (step 3, the #130 fix): a FULL data cap refuses visitor
+    /// dispatch but never control — a visitor flood holding every data
+    /// slot cannot block client reconnects.
+    #[test]
+    fn data_cap_exhaustion_blocks_visitors_not_control() {
+        let shared = test_shared(1, 4, 4, 8);
+        let hl = Arc::new(ConnLimiter::new(8));
+
+        // One visitor holds the only data slot.
+        let phase = accept(&shared, ip(1), AdmissionPolicy::DataCapped, &hl).unwrap();
+        let visitor_phase = visitor(phase, &shared, ip(1), Some("app.example.com")).unwrap();
+        assert_eq!(shared.data_semaphore.available_permits(), 0);
+
+        // A second visitor passes accept (handshake guards are free) but
+        // is refused at dispatch — post-SNI, not pre-TLS.
+        let phase = accept(&shared, ip(2), AdmissionPolicy::DataCapped, &hl).unwrap();
+        assert!(
+            visitor(phase, &shared, ip(2), Some("app.example.com")).is_err(),
+            "visitor refused at dispatch when the data cap is full"
+        );
+        assert_eq!(
+            shared.handshake_semaphore.available_permits(),
+            4,
+            "refused visitor released its handshake guards"
+        );
+
+        // A control connection still authenticates with the data cap
+        // fully held by visitors: accept, dispatch, post-auth swap all
+        // succeed without ever needing a data slot.
+        let phase = accept(&shared, ip(3), AdmissionPolicy::DataCapped, &hl).unwrap();
+        let Phase::Accepted(budget) = phase else {
+            panic!("accept returns Accepted")
+        };
+        let authed_phase = authed(&shared, "principal-a", ip(3), Phase::PreAuth(budget)).unwrap();
+        assert_eq!(shared.control_semaphore.available_permits(), 3);
+        assert_eq!(
+            shared.data_semaphore.available_permits(),
+            0,
+            "control never consumed a data slot"
+        );
+        drop(authed_phase);
+        drop(visitor_phase);
+        assert_eq!(shared.data_semaphore.available_permits(), 1);
+        assert_eq!(shared.control_semaphore.available_permits(), 4);
+    }
+
+    /// Invariant: a visitor route on a control_only listener is refused
+    /// (misconfiguration), and the rejection releases everything.
+    #[test]
+    fn visitor_rejects_control_only_policy() {
         let shared = test_shared(4, 4, 4, 8);
         let hl = Arc::new(ConnLimiter::new(8));
         let phase = accept(&shared, ip(1), AdmissionPolicy::ControlOnly, &hl).unwrap();
@@ -411,6 +521,11 @@ mod tests {
             shared.handshake_semaphore.available_permits(),
             4,
             "rejected visitor releases the handshake guards"
+        );
+        assert_eq!(
+            shared.data_semaphore.available_permits(),
+            4,
+            "rejected visitor never touched the data cap"
         );
         assert!(
             shared.conn_limiter.try_acquire(ip(1)).is_some(),
@@ -425,11 +540,11 @@ mod tests {
         let shared = test_shared(2, 2, 2, 2);
         let hl = Arc::new(ConnLimiter::new(2));
         let phase = accept(&shared, ip(1), AdmissionPolicy::DataCapped, &hl).unwrap();
-        assert_eq!(shared.data_semaphore.available_permits(), 1);
+        assert_eq!(shared.handshake_semaphore.available_permits(), 1);
         drop(phase);
+        assert_eq!(shared.handshake_semaphore.available_permits(), 2);
         assert_eq!(shared.data_semaphore.available_permits(), 2);
         assert_eq!(shared.control_semaphore.available_permits(), 2);
-        assert_eq!(shared.handshake_semaphore.available_permits(), 2);
         // Bind the guards — a temporary Option would drop instantly and
         // never reach the cap.
         let g1 = shared.conn_limiter.try_acquire(ip(1)).unwrap();

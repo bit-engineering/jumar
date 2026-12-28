@@ -69,23 +69,25 @@ pub struct ListenerConfig {
     /// testing.
     #[serde(default = "default_listener_address")]
     pub address: String,
-    /// Admission policy (#147/#149): which global semaphore bounds the
-    /// connections accepted on this listener. Defaults to `data_capped`.
+    /// Admission policy (#147/#149/#176 step 3): whether this listener
+    /// may dispatch visitor routes. Defaults to `data_capped`.
     #[serde(default)]
     pub admission: AdmissionPolicy,
-    /// Per-IP concurrent cap on the pre-auth HANDSHAKE phase of
-    /// `control_only` listeners (#169). Unauthenticated peers hold only
-    /// their own IP's handshake slots — never authenticated control
-    /// slots (the real control permit is taken post-auth, at the swap in
-    /// the control handler). Handshake-phase only: the guard is released
-    /// at auth, and authenticated connections keep the lifetime per-IP
-    /// cap (limits.max_connections_per_ip). Default 8: a same-IP boot
-    /// burst (e.g. ~25 containers starting together) drains in a few
-    /// batches of sub-second handshakes via the client's reconnect
+    /// Per-IP concurrent cap on the pre-dispatch HANDSHAKE phase of
+    /// EVERY listener (#169, #176 step 3). Before TLS/SNI nothing
+    /// distinguishes visitors from clients, so every accepted connection
+    /// holds handshake-phase slots until dispatch: unauthenticated peers
+    /// hold only their own IP's handshake slots — never authenticated
+    /// control slots (the real control permit is taken post-auth) and
+    /// never data slots (the data permit is taken at visitor dispatch,
+    /// post-SNI). Handshake-phase only: the guard is released at the
+    /// dispatch swap, and established connections keep the lifetime
+    /// per-IP cap (limits.max_connections_per_ip). Default 8: a same-IP
+    /// boot burst (e.g. ~25 containers starting together) drains in a
+    /// few batches of sub-second handshakes via the client's reconnect
     /// backoff, while a flood needs ~8x more source IPs than with the
     /// lifetime cap. Raise it for larger boot bursts, lower it to raise
-    /// the attack cost. Ignored on `data_capped` listeners (pre-auth
-    /// work there is bounded by the data cap, #147).
+    /// the attack cost. Must be > 0 (config validation).
     #[serde(default = "default_max_handshakes_per_ip")]
     pub max_handshakes_per_ip: usize,
 }
@@ -129,30 +131,29 @@ impl ListenerMode {
     }
 }
 
-/// Edge admission policy (#147/#149): which global semaphore bounds the
-/// connections a listener accepts, decided once at accept from the
-/// listener config — each connection holds exactly one permit for its
-/// whole life, with a single handover point (post-auth) on shared
-/// listeners.
+/// Edge admission policy (#147/#149, #176 step 3): whether a listener
+/// may dispatch visitor routes. The pre-dispatch budget is the same on
+/// both policies (per-IP conn guard + handshake-phase guards, #176
+/// step 3) — the policy decides what dispatch may do with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AdmissionPolicy {
-    /// Shared listener: the global DATA permit is acquired at accept and
-    /// bounds every connection, including pre-auth control handshakes
-    /// (#147: it is released only after the control permit is secured
-    /// post-auth, not at SNI dispatch). A visitor flood can still drop
-    /// reconnecting clients at accept on a shared port — before TLS/SNI
-    /// nothing distinguishes visitors from clients; use a dedicated
-    /// control listener for full protection (#149).
+    /// Shared listener (default): visitor routes are dispatched — the
+    /// data permit is acquired at dispatch, post-SNI, and held for the
+    /// visitor connection's lifetime (#176 step 3). Control connections
+    /// never touch the data cap, so a visitor flood holding every data
+    /// slot cannot block client reconnects (#130). Pre-auth control
+    /// handshakes hold handshake-phase slots until the post-auth swap.
     #[default]
     DataCapped,
-    /// Dedicated control listener: never touches the data cap. Pre-auth
-    /// handshakes hold only handshake-phase slots — a per-IP cap
-    /// (listeners[].max_handshakes_per_ip) plus a global backstop
-    /// (limits.max_control_handshakes) — and the real control permit is
-    /// acquired only after auth, at the post-auth swap in the control
-    /// handler (#169): unauthenticated peers can never spend
-    /// authenticated control slots. Only valid on sni-mode listeners.
+    /// Dedicated control listener: visitor dispatch is refused (config
+    /// and snapshot validation already prevent visitor routes here,
+    /// #174). Pre-auth handshakes hold only handshake-phase slots — a
+    /// per-IP cap (listeners[].max_handshakes_per_ip) plus a global
+    /// backstop (limits.max_control_handshakes) — and the real control
+    /// permit is acquired only after auth, at the post-auth swap
+    /// (#169): unauthenticated peers can never spend authenticated
+    /// control slots. Only valid on sni-mode listeners.
     ControlOnly,
 }
 
@@ -233,19 +234,23 @@ pub struct LimitsConfig {
     /// sharing one token across many client labels (one connection
     /// each) raise it as needed; the 429 log names the knob.
     pub max_control_connections_per_principal: usize,
-    /// Global cap on concurrently live edge connections (#125): bounds
-    /// task/socket accumulation from visitors across many source IPs —
-    /// per-IP limits alone do not bound the global total. Acquired at
-    /// accept, so it also bounds TLS-handshake holders; control
-    /// connections are additionally capped by max_control_connections.
+    /// Global cap on concurrently live VISITOR connections (#125,
+    /// #176 step 3): bounds task/socket accumulation from visitors
+    /// across many source IPs — per-IP limits alone do not bound the
+    /// global total. Acquired at visitor dispatch (post-SNI), NOT at
+    /// accept: control connections never touch this cap, so a visitor
+    /// flood holding every slot cannot block client reconnects (#130).
     pub max_data_connections: usize,
-    /// Global backstop on PRE-AUTH handshakes across all control_only
-    /// listeners (#169): acquired at accept, released at the post-auth
-    /// swap. Bounds task/socket accumulation from unauthenticated peers
-    /// before they can spend authenticated control slots. Sized
+    /// Global backstop on PRE-DISPATCH handshakes across all listeners
+    /// (#169, #176 step 3): acquired at accept, released at the dispatch
+    /// swap (visitor) or the post-auth swap (control). Bounds
+    /// task/socket accumulation from unauthenticated peers before they
+    /// can spend authenticated control slots or data slots. Sized
     /// generously — legit handshakes are sub-second; the pool only
     /// bounds slowloris-style holders. Default 1024: with the per-IP
-    /// handshake cap of 8, filling it takes ~128 source IPs (/64s).
+    /// handshake cap of 8 (hierarchically aggregated per /56 and /48
+    /// since #176 step 2), filling it takes many distinct prefixes.
+    /// (Name kept until the step-4 knob derivation renames/replaces it.)
     pub max_control_handshakes: usize,
 }
 

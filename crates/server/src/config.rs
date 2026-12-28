@@ -46,12 +46,13 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
                 l.mode.as_str()
             ));
         }
-        // #169: a zero handshake cap would drop every connection on a
-        // control_only listener — reject it as a config error instead of
-        // silently bricking the control port.
-        if l.admission == AdmissionPolicy::ControlOnly && l.max_handshakes_per_ip == 0 {
+        // #169/#176 step 3: a zero handshake cap would drop every
+        // connection on the listener — the handshake phase now bounds
+        // the pre-dispatch phase of EVERY listener — reject it as a
+        // config error instead of silently bricking the port.
+        if l.max_handshakes_per_ip == 0 {
             return Err(format!(
-                "listener port {} has admission = \"control_only\" but max_handshakes_per_ip = 0 (must be > 0)",
+                "listener port {} has max_handshakes_per_ip = 0 (must be > 0)",
                 l.port
             ));
         }
@@ -673,11 +674,12 @@ allowed_hostnames = ["*.example.com"]
         assert_eq!(cfg.listeners[0].max_handshakes_per_ip, 32);
         assert!(check(&toml).is_ok());
 
-        // Zero handshake cap on a control_only listener would drop every
-        // connection — rejected as a config error.
+        // Zero handshake cap on any listener would drop every
+        // connection — rejected as a config error (the handshake phase
+        // bounds every listener's pre-dispatch phase since #176 step 3).
         let toml = VALID.replace(
             "mode = \"sni\"",
-            "mode = \"sni\"\nadmission = \"control_only\"\nmax_handshakes_per_ip = 0",
+            "mode = \"sni\"\nmax_handshakes_per_ip = 0",
         );
         assert!(check(&toml)
             .unwrap_err()

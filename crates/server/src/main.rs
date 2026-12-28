@@ -1565,9 +1565,10 @@ async fn main() {
         let mode = l.mode;
         let port = l.port;
         let admission = l.admission;
-        // #169: per-listener handshake-phase per-IP limiter — used only
-        // by control_only admission (data_capped listeners bound pre-auth
-        // work by the data cap instead, #147).
+        // #169/#176 step 3: per-listener handshake-phase per-IP limiter
+        // — bounds the pre-dispatch phase of EVERY listener (before
+        // TLS/SNI nothing distinguishes visitors from clients, so the
+        // data permit is never spent at accept, #130).
         let handshake_limiter = Arc::new(ConnLimiter::new(l.max_handshakes_per_ip));
         tokio::spawn(async move {
             accept_loop(
@@ -1601,8 +1602,9 @@ fn accept_retry_delay(consecutive_failures: u32) -> Duration {
 
 /// Accept loop for one configured listener (#62). Applies the per-IP
 /// connection limits before any protocol work, then dispatches by mode.
-/// The global permit is acquired once at accept per the listener's
-/// admission policy (#147/#149/#169).
+/// The pre-dispatch budget (per-IP conn guard + handshake-phase guards)
+/// is acquired once at accept in the admission module (#176 step 3); the
+/// data permit is taken only at visitor dispatch, post-SNI.
 async fn accept_loop(
     listener: TcpListener,
     mode: ListenerMode,
@@ -1632,9 +1634,10 @@ async fn accept_loop(
                     shared.edge_log.record(EdgeRejectReason::ConnectionRate, ip);
                     continue;
                 }
-                // #125/#147/#149/#169: global caps decided once at accept
-                // from the listener's admission policy — per-IP conn guard
-                // plus the policy permit, acquired in ONE place.
+                // #125/#169/#176 step 3: the pre-dispatch budget — per-IP
+                // conn guard plus handshake-phase guards — acquired in
+                // ONE place; the data permit follows only at visitor
+                // dispatch (post-SNI), the control permit only post-auth.
                 let Ok(phase) = admission::accept(&shared, ip, admission, &handshake_limiter)
                 else {
                     continue;
@@ -1652,10 +1655,11 @@ async fn accept_loop(
                     if mode == ListenerMode::Passthrough {
                         // Passthrough never dispatches to the control route
                         // (the control key carries a hostname). The accept
-                        // budget moves into the visitor phase; a
-                        // ControlHandshake permit here means control_only
-                        // on a passthrough listener — config validation
-                        // rejects it, defend anyway (#169).
+                        // budget moves into the visitor phase, which swaps
+                        // the handshake guards for the data permit; a
+                        // control_only policy here means control_only on a
+                        // passthrough listener — config validation rejects
+                        // it, the admission module defends anyway (#169).
                         match admission::visitor(phase, &shared, ip, None) {
                             Ok(phase) => {
                                 edge::handle_passthrough(stream, shared, peer_addr, port, phase)
@@ -1697,11 +1701,11 @@ async fn accept_loop(
                     };
                     // #83: single TLS-terminating mode — SNI routing, no
                     // visitor HTTP parsing on data routes.
-                    // #147/#149: the phase budget moves into handle_sni,
+                    // #176 step 3: the phase budget moves into handle_sni,
                     // which passes it to handle_control on the control
-                    // dispatch (PreAuth; the pre-auth permit is released
+                    // dispatch (PreAuth; the handshake guards are released
                     // only post-auth) or into the visitor phase on visitor
-                    // routes.
+                    // routes (data permit swap, post-SNI).
                     edge::handle_sni(tls, shared, peer_addr, port, phase).await;
                 });
             }

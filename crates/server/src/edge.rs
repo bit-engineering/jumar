@@ -218,18 +218,22 @@ pub async fn handle_sni(
         Some(Dest::Control) => {
             // Reachable only on the control route's configured port (#83:
             // dispatch by SNI, not by Host header).
-            // #147: NO permit release at dispatch — the budget moves into
-            // handle_control (PreAuth phase), which releases the pre-auth
-            // permit only after auth succeeded and the control permit is
-            // secured, so pre-auth handshakes stay globally bounded.
+            // #176 step 3: NO permit release at dispatch — the budget
+            // moves into handle_control (PreAuth phase), which releases
+            // the handshake guards only after auth succeeded and the
+            // control permit is secured, so pre-auth handshakes stay
+            // globally bounded. Control never touches the data cap.
             let Phase::Accepted(budget) = phase else {
                 return;
             };
             crate::handle_control(tls, shared, peer_addr, Phase::PreAuth(budget)).await;
         }
         Some(Dest::Client(dest)) => {
-            // #176 step 1: visitor phase construction (incl. the
-            // control_only misconfiguration check) lives in admission.
+            // #176 step 1/3: visitor phase construction lives in
+            // admission — the control_only misconfiguration check and
+            // the post-SNI swap of the handshake guards for the data
+            // permit (#130: a data-cap flood can no longer drop client
+            // reconnects).
             let Ok(phase) = admission::visitor(phase, &shared, peer_addr.ip(), Some(&host)) else {
                 return;
             };
