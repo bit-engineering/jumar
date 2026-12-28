@@ -1,0 +1,61 @@
+name: Retag (one-off maintenance)
+
+# ONE-OFF utility, deleted after use: re-tag EXISTING ghcr manifests
+# without rebuilding — used to add the floating semver tags (v0.2, v0.3,
+# v0.4) to the already-published old releases. Manual dispatch only.
+# Inputs: source = existing exact tag (e.g. v0.3.2), target = new
+# floating tag (e.g. v0.3). No checkout, no repo code execution — only
+# docker manifest operations against ghcr.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: 'Existing exact tag to copy from (e.g. v0.3.2)'
+        required: true
+        type: string
+      target:
+        description: 'New floating tag to create (e.g. v0.3)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  retag:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # ghcr.io manifest push
+    steps:
+      - name: Validate inputs
+        env:
+          SOURCE: ${{ inputs.source }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          case "$TARGET" in
+            main|latest|dev|"")
+              echo "::error::refusing target tag '$TARGET' (reserved or empty)"
+              exit 1
+              ;;
+          esac
+          case "$SOURCE" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              echo "::error::source '$SOURCE' is not an exact vX.Y.Z tag"
+              exit 1
+              ;;
+          esac
+      - name: Log in to ghcr.io
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+      - name: Re-tag manifests (no rebuild)
+        env:
+          SOURCE: ${{ inputs.source }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          for BIN in jumar-server jumar-client; do
+            R=ghcr.io/${{ github.repository }}/$BIN
+            echo "== $BIN: $SOURCE -> $TARGET =="
+            docker buildx imagetools create -t $R:$TARGET $R:$SOURCE-amd64 $R:$SOURCE-arm64
+          done
