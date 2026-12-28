@@ -290,9 +290,9 @@ pub fn authed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arbiter::Arbiter;
     use crate::edge_log::EdgeLog;
     use crate::limits::{ConnLimiter, FailureTracker, RateLimiter};
-    use jumar_common::control::arbitration::Arbitrator;
     use jumar_common::control::machine;
     use jumar_common::LimitsConfig;
     use std::collections::{HashMap, HashSet};
@@ -317,7 +317,7 @@ mod tests {
             conns: Mutex::new(HashMap::new()),
             generations: Mutex::new(HashMap::new()),
             drivers: Mutex::new(HashMap::new()),
-            arbitrator: Mutex::new(Arbitrator::new(&cfg)),
+            arbiter: Arbiter::spawn(&cfg),
             next_conn_id: AtomicU64::new(1),
             control_semaphore: Arc::new(Semaphore::new(control_cap)),
             data_semaphore: Arc::new(Semaphore::new(data_cap)),
@@ -340,8 +340,8 @@ mod tests {
     /// Invariant: pre-auth phases never hold an authenticated slot, and
     /// (step 3) never hold a data slot either — accept spends only
     /// handshake-phase guards on every listener.
-    #[test]
-    fn pre_auth_never_holds_an_authenticated_slot() {
+    #[tokio::test]
+    async fn pre_auth_never_holds_an_authenticated_slot() {
         let shared = test_shared(4, 4, 4, 8);
 
         // data_capped accept: handshake guards held, data AND control
@@ -382,8 +382,8 @@ mod tests {
 
     /// Invariant: the post-auth swap releases the handshake guards and
     /// secures the control permit; dropping Authed releases everything.
-    #[test]
-    fn post_auth_swap_releases_pre_auth_and_secures_control() {
+    #[tokio::test]
+    async fn post_auth_swap_releases_pre_auth_and_secures_control() {
         let shared = test_shared(4, 4, 4, 8);
 
         // data_capped: handshake guards released at the swap, control
@@ -431,8 +431,8 @@ mod tests {
 
     /// Invariant (step 3): visitor dispatch swaps the handshake guards
     /// for the data permit — secured first, released after.
-    #[test]
-    fn visitor_swap_takes_data_permit_post_dispatch() {
+    #[tokio::test]
+    async fn visitor_swap_takes_data_permit_post_dispatch() {
         let shared = test_shared(4, 4, 4, 8);
 
         let phase = accept(&shared, ip(1), AdmissionPolicy::DataCapped).unwrap();
@@ -461,8 +461,8 @@ mod tests {
     /// Invariant (step 3, the #130 fix): a FULL data cap refuses visitor
     /// dispatch but never control — a visitor flood holding every data
     /// slot cannot block client reconnects.
-    #[test]
-    fn data_cap_exhaustion_blocks_visitors_not_control() {
+    #[tokio::test]
+    async fn data_cap_exhaustion_blocks_visitors_not_control() {
         let shared = test_shared(1, 4, 4, 8);
 
         // One visitor holds the only data slot.
@@ -505,8 +505,8 @@ mod tests {
 
     /// Invariant: a visitor route on a control_only listener is refused
     /// (misconfiguration), and the rejection releases everything.
-    #[test]
-    fn visitor_rejects_control_only_policy() {
+    #[tokio::test]
+    async fn visitor_rejects_control_only_policy() {
         let shared = test_shared(4, 4, 4, 8);
         let phase = accept(&shared, ip(1), AdmissionPolicy::ControlOnly).unwrap();
         assert!(visitor(phase, &shared, ip(1), Some("app.example.com")).is_err());
@@ -528,8 +528,8 @@ mod tests {
 
     /// Invariant: every exit path releases — accept then drop without
     /// any dispatch leaves all budgets full.
-    #[test]
-    fn every_exit_path_releases() {
+    #[tokio::test]
+    async fn every_exit_path_releases() {
         let shared = test_shared(2, 2, 2, 2);
         let phase = accept(&shared, ip(1), AdmissionPolicy::DataCapped).unwrap();
         assert_eq!(shared.handshake_semaphore.available_permits(), 1);

@@ -10,6 +10,7 @@
 //! on its configured port; passthrough listeners pipe raw TCP end-to-end.
 
 mod admission;
+mod arbiter;
 mod config;
 mod edge;
 mod edge_log;
@@ -32,10 +33,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Mutex, Notify, Semaphore};
 
 use admission::Phase;
+use arbiter::Arbiter;
 use config::validate_config;
 use edge_log::{EdgeLog, EdgeRejectReason, FLUSH_INTERVAL};
 use http::{header, send_401, send_simple, RESP_400, RESP_431};
-use jumar_common::control::arbitration::{ArbAction, ArbEvent, Arbitrator, ConnId};
+use jumar_common::control::arbitration::{ArbAction, ArbEvent, ConnId};
 use jumar_common::control::proto::{msg_type, ErrorCode, Liveness, Message};
 use jumar_common::control::{frame, machine};
 use jumar_common::headers::{read_headers, HeaderReadError};
@@ -326,17 +328,16 @@ impl ControlDriver {
                     let mut buf = Vec::with_capacity(frame::HEADER_LEN + payload.len());
                     frame::encode_frame(msg.type_id(), seq, &payload, &mut buf);
                     if let Some((nonce, key)) = &probe {
-                        let actions =
-                            self.shared
-                                .arbitrator
-                                .lock()
-                                .await
-                                .handle(ArbEvent::ProbeSending {
-                                    key: key.clone(),
-                                    conn: self.conn_id,
-                                    nonce: *nonce,
-                                    now: Instant::now(),
-                                });
+                        let actions = self
+                            .shared
+                            .arbiter
+                            .handle(ArbEvent::ProbeSending {
+                                key: key.clone(),
+                                conn: self.conn_id,
+                                nonce: *nonce,
+                                now: Instant::now(),
+                            })
+                            .await;
                         // A delayed write can fail the queue deadline here,
                         // even when no Tick ran while the driver was stalled.
                         self.route_arb_actions(actions).await;
@@ -374,17 +375,16 @@ impl ControlDriver {
                         // remains a valid ordinary liveness ping, so no seq
                         // gap is introduced.
                         let sent_at = Instant::now();
-                        let actions =
-                            self.shared
-                                .arbitrator
-                                .lock()
-                                .await
-                                .handle(ArbEvent::ProbeSent {
-                                    key,
-                                    conn: self.conn_id,
-                                    nonce,
-                                    now: sent_at,
-                                });
+                        let actions = self
+                            .shared
+                            .arbiter
+                            .handle(ArbEvent::ProbeSent {
+                                key,
+                                conn: self.conn_id,
+                                nonce,
+                                now: sent_at,
+                            })
+                            .await;
                         self.route_arb_actions(actions).await;
                         self.pending.push_back(machine::Event::ProbeSent { nonce });
                     }
@@ -447,12 +447,16 @@ impl ControlDriver {
                         // timestamp) against the deadline — not the
                         // processing time, which under queue backlog
                         // could purge a live incumbent.
-                        let actions = self.shared.arbitrator.lock().await.handle(ArbEvent::Pong {
-                            key: owner.key(),
-                            conn: self.conn_id,
-                            nonce,
-                            now: at,
-                        });
+                        let actions = self
+                            .shared
+                            .arbiter
+                            .handle(ArbEvent::Pong {
+                                key: owner.key(),
+                                conn: self.conn_id,
+                                nonce,
+                                now: at,
+                            })
+                            .await;
                         self.route_arb_actions(actions).await;
                     }
                 }
@@ -524,9 +528,9 @@ impl ControlDriver {
         // deferred contender must be registerable on arbitration win and
         // must report its death to the arbitrator on teardown.
         self.hello_owner = Some(owner.clone());
-        // Lock order: conns → arbitrator for Hello insertion/registration
-        // gates; conns → routes → generations for domain writes. Arbitrator
-        // guards are released before route actions or ClaimFinished.
+        // Domain-write lock order: conns → routes → generations. The
+        // arbiter is an actor task (#177), not a lock: it never takes
+        // conns, so holding conns across an arbiter round-trip is safe.
         let mut conns = self.shared.conns.lock().await;
         if let Some(existing) = conns.get(&owner) {
             let incumbent = existing.conn_id;
@@ -539,21 +543,18 @@ impl ControlDriver {
             let now = Instant::now();
             // #186: keep conns held through DuplicateHello insertion. Dropping
             // it here let a third connection register before the arbitration
-            // existed, leaving this driver with a stale incumbent id. The
-            // arbitrator guard is released before route_arb_actions re-locks
-            // conns for probe revalidation.
+            // existed, leaving this driver with a stale incumbent id.
             let actions = self
                 .shared
-                .arbitrator
-                .lock()
-                .await
+                .arbiter
                 .handle(ArbEvent::DuplicateHello {
                     key: owner.key(),
                     incumbent,
                     contender: self.conn_id,
                     hello_seq: seq,
                     now,
-                });
+                })
+                .await;
             drop(conns);
             self.route_arb_actions(actions).await;
             return;
@@ -562,15 +563,7 @@ impl ControlDriver {
         // cleanup may have unregistered the incumbent while a contender's
         // claim is still pending. Check while holding conns so a new
         // arbitration cannot be inserted between this check and registration.
-        // ClaimFinished is always reported after dropping conns, preserving
-        // the conns → arbitrator lock order used here.
-        if !self
-            .shared
-            .arbitrator
-            .lock()
-            .await
-            .registration_allowed(&owner.key())
-        {
+        if !self.shared.arbiter.registration_allowed(&owner.key()).await {
             drop(conns);
             self.pending.push_back(machine::Event::HelloDecision {
                 seq,
@@ -695,13 +688,12 @@ impl ControlDriver {
         // a no-incumbent Hello pass the registration gate.
         let _ = self
             .shared
-            .arbitrator
-            .lock()
-            .await
+            .arbiter
             .handle(ArbEvent::ClaimFinished {
                 key: owner.key(),
                 conn: self.conn_id,
-            });
+            })
+            .await;
         claimed
     }
 
@@ -812,15 +804,14 @@ impl ControlDriver {
                             .feed_conn(incumbent, machine::Event::Probe { nonce })
                             .await;
                     if !delivered {
-                        let actions =
-                            self.shared
-                                .arbitrator
-                                .lock()
-                                .await
-                                .handle(ArbEvent::Closed {
-                                    key,
-                                    conn: incumbent,
-                                });
+                        let actions = self
+                            .shared
+                            .arbiter
+                            .handle(ArbEvent::Closed {
+                                key,
+                                conn: incumbent,
+                            })
+                            .await;
                         // Appended to the work queue — processed iteratively
                         // in this same call (no async recursion).
                         queue.extend(actions);
@@ -895,15 +886,14 @@ impl ControlDriver {
                     if !delivered {
                         // #186: a winner that cannot receive the claim must
                         // not leave the owner key reserved forever.
-                        let _ =
-                            self.shared
-                                .arbitrator
-                                .lock()
-                                .await
-                                .handle(ArbEvent::ClaimFinished {
-                                    key,
-                                    conn: contender,
-                                });
+                        let _ = self
+                            .shared
+                            .arbiter
+                            .handle(ArbEvent::ClaimFinished {
+                                key,
+                                conn: contender,
+                            })
+                            .await;
                     }
                 }
                 ArbAction::RejectThird {
@@ -1020,14 +1010,13 @@ fn spawn_control_reader(
                 if let Ok(l) = Liveness::decode(payload.as_slice()) {
                     let at = Instant::now();
                     let _ = shared
-                        .arbitrator
-                        .lock()
-                        .await
+                        .arbiter
                         .handle(ArbEvent::PongArrived {
                             conn: conn_id,
                             nonce: l.nonce,
                             at,
-                        });
+                        })
+                        .await;
                 }
             }
             // #105: bounded channel — a flooding peer backs up here (TCP
@@ -1199,7 +1188,7 @@ async fn drive_control_v4(
             _ = tick.tick(), if driver.control_w.is_some() => {
                 let now = Instant::now();
                 driver.pending.push_back(machine::Event::Tick { now });
-                let actions = shared.arbitrator.lock().await.handle(ArbEvent::Tick { now });
+                let actions = shared.arbiter.handle(ArbEvent::Tick { now }).await;
                 driver.route_arb_actions(actions).await;
             }
             req = out_rx.recv() => {
@@ -1314,10 +1303,13 @@ async fn drive_control_v4(
     // arbitration (incumbent keeps everything), not leave it running to
     // the deadline, where it would purge a possibly-live incumbent.
     if let Some(owner) = driver.hello_owner.clone() {
-        let actions = shared.arbitrator.lock().await.handle(ArbEvent::Closed {
-            key: owner.key(),
-            conn: conn_id,
-        });
+        let actions = shared
+            .arbiter
+            .handle(ArbEvent::Closed {
+                key: owner.key(),
+                conn: conn_id,
+            })
+            .await;
         driver.route_arb_actions(actions).await;
     }
 
@@ -1325,9 +1317,8 @@ async fn drive_control_v4(
     // connection and no arbitration/claim can reference the owner key. Use
     // hello_owner (set on BOTH Hello paths), so a deferred winner that dies
     // before registration also prunes after releasing its claim reservation.
-    // The arbitrator guard is dropped before conns → generations is taken.
     if let Some(owner) = driver.hello_owner.clone() {
-        let arbitration_in_progress = shared.arbitrator.lock().await.in_progress(&owner.key());
+        let arbitration_in_progress = shared.arbiter.in_progress(&owner.key()).await;
         let conns = shared.conns.lock().await;
         let mut generations = shared.generations.lock().await;
         if register::prune_generation_if_idle(
@@ -1504,7 +1495,7 @@ async fn main() {
         conns: Mutex::new(HashMap::new()),
         generations: Mutex::new(HashMap::new()),
         drivers: Mutex::new(HashMap::new()),
-        arbitrator: Mutex::new(Arbitrator::new(&control_cfg)),
+        arbiter: Arbiter::spawn(&control_cfg),
         next_conn_id: AtomicU64::new(1),
         // #176 step 4: all caps derived from the three base knobs.
         control_semaphore: Arc::new(Semaphore::new(limits.max_control_connections())),

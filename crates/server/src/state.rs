@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify, Semaphore};
 
-use jumar_common::control::arbitration::{Arbitrator, ConnId, OwnerKey};
+use jumar_common::control::arbitration::{ConnId, OwnerKey};
 use jumar_common::control::machine::Event as MachineEvent;
 use jumar_common::{LimitsConfig, ListenerMode, RouteKey};
 
+use crate::arbiter::Arbiter;
 use crate::edge_log::EdgeLog;
 use crate::limits::{ConnLimiter, FailureTracker, RateLimiter};
 
@@ -154,8 +155,10 @@ pub struct Shared {
     /// removed at driver exit.
     pub drivers: Mutex<HashMap<ConnId, DriverTx>>,
     /// Duplicate-owner arbitration coordinator (#91 §5), shared across
-    /// all control connections.
-    pub arbitrator: Mutex<Arbitrator>,
+    /// all control connections. #177 step 1: a handle to the arbiter
+    /// ACTOR task that solely owns the `Arbitrator` — no more shared
+    /// `Mutex<Arbitrator>` (design decisions in issue #177, D1–D4).
+    pub arbiter: Arbiter,
     /// Globally unique connection ids (never reused).
     pub next_conn_id: AtomicU64,
     /// #174: ports whose admission is control_only — routes on them can
