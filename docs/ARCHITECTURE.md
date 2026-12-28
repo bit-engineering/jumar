@@ -130,7 +130,11 @@ jumar tunnels **any TCP traffic** on dedicated, configured ports (#51/#62), in t
 
 **Protocol knowledge is limited to TLS SNI** — the edge reads the SNI of a TLS ClientHello for routing, nothing else. Any other protocol knowledge (HTTP headers, SMTP commands, STARTTLS negotiation, IMAP, …) is out of scope on DATA routes: jumar pipes bytes unexamined, and application-protocol handling stays at the client backend. (The control handshake itself parses HTTP Upgrade headers — hardened with deadline + byte cap, #33; the only other HTTP bytes written are edge error responses 502/503 on sni visitor paths.)
 
-Primary use case: hosting a **mail server** (SMTP/IMAP) behind NAT. What jumar deliberately does not do for mail: certificate management (STARTTLS certificates live at the client, renewed by its own ACME client) and outbound deliverability (relay, SPF/PTR/DKIM setup) — both are the operator's job.
+Primary use case: **web services / self-hosted stacks behind NAT** (raw TCP
+passthrough mainly serves mail servers). What jumar deliberately does not do
+for mail: certificate management (STARTTLS certificates live at the client,
+renewed by its own ACME client) and outbound deliverability (relay,
+SPF/PTR/DKIM setup) — both are the operator's job.
 
 Still out of scope: arbitrary port passthrough and client-initiated (outbound) tunneling (open-proxy risk).
 
