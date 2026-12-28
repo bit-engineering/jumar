@@ -1,5 +1,6 @@
 # e2e fixture — server with aggressive rate limits for run-limits.sh.
-# Connection/stream/auth-failure limits are effectively disabled here;
+# Connection/auth-failure limits are set high here; the per-source stream
+# budget below is deliberately aggressive (2) for run-limits.sh section I;
 # the token-bucket rate limits are set low on purpose.
 control = "edge-ratelimit.jumar.test:8443"
 

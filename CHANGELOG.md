@@ -16,8 +16,8 @@ Pre-v4 clients and servers are not compatible with 0.4.0.
   `limits.max_control_connections_per_principal` (default **32**),
   instead of reusing `max_owners_per_principal` (256). If you share one
   token across many client labels (one connection each) and hold more
-  than 32 live connections per token, raise the new knob — the 429 log
-  names it.
+  than 32 live connections per token, raise `limits.max_control_connections_per_principal`
+  (the 429 aggregate log reason is `principal_control_connection_limit`).
 - **Client-side stream idle timeout (#155).** The client now enforces
   its own `stream_idle_timeout_secs` (default 300 s) independently of
   the server's `limits.stream_idle_timeout_secs`; the two knobs are not
@@ -36,9 +36,9 @@ Pre-v4 clients and servers are not compatible with 0.4.0.
   closed. The HTTP 503 remains on sni/HTTP paths.
 - **Client label validation (#158).** The Unicode format-control (Cf)
   denylist is now complete (Unicode 16.0): labels containing any Cf
-  character are rejected — including ZWJ (U+200D) and variation
-  selectors, so emoji labels built from ZWJ sequences no longer
-  validate. Labels are operator-chosen identifiers; use plain
+  character or variation selector (category Mn) are rejected —
+  including ZWJ (U+200D), so emoji labels built from ZWJ sequences no
+  longer validate. Labels are operator-chosen identifiers; use plain
   identifier characters (international letters like `Grüße` are fine).
 - **Control-port handshake admission (#169).** `control_only` listeners
   no longer take the global control permit at accept: pre-auth
@@ -87,7 +87,7 @@ Pre-v4 clients and servers are not compatible with 0.4.0.
   suite (#160).
 - Arbitration probes are throttled per owner key and Pong arrivals are
   recorded at read time, so a timely Pong cannot lose to a
-  cross-driver tick; outstanding pings are capped (#163).
+  cross-driver tick; outstanding arbitration probes are capped (#163).
 - Protobuf decode amplification is capped before validation: the hard
   route cap applies to both snapshot types on both roles, and known
   wrong-direction message types are rejected by header before payload

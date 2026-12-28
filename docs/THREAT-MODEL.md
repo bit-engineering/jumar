@@ -92,22 +92,24 @@ are accepted design decisions (so they are not re-reported as findings).
   legitimate clients behind the same IP are never locked out).
   Accepted residual (#90, decision A): a holder of any valid token can
   periodically reset their own IP's counter and thereby mask brute-force
-  attempts against other tokens — accepted because tokens are ≥256-bit
-  (guessing is infeasible) and the throttle's real job is deterring
+  attempts against other tokens — accepted because tokens are ≥32 bytes — guessing is infeasible
+  when they are generated randomly (e.g. `openssl rand -hex 32`; the
+  config enforces length, not entropy) — and the throttle's real job is deterring
   scanners, which hold no valid token to reset with.
 - Edge permit lifecycle (#147/#149/#169): each listener has an `admission`
   policy, decided once at accept — `data_capped` (default) acquires the
   global data permit, which bounds every connection including pre-auth
   control handshakes; on the control dispatch the permit moves into the
-  control handler and is released only after auth succeeded and the
-  global control permit is secured, so pre-auth handshakes cannot park
-  outside any global cap. `control_only` (dedicated control port) never
+  control handler at the post-auth swap; if the global control permit
+  cannot be secured the connection is refused (429) and terminates
+  immediately, so pre-auth handshakes cannot park outside any global cap. `control_only` (dedicated control port) never
   touches the data cap: pre-auth handshakes hold only handshake-phase
   slots — a per-IP cap (`listeners[].max_handshakes_per_ip`, default 8)
   plus a global backstop (`limits.max_control_handshakes`, default 1024) —
   and the real control permit is acquired only after auth, at the
   post-auth swap (#169). Unauthenticated peers therefore hold only their
-  own IP's handshake slots, never authenticated control slots, and one
+  own IP's slots (connection-limiter slot plus handshake slots), never
+  authenticated control slots, and one
   source's flood cannot block clients connecting from other IPs. Accepted
   limitations: on a SHARED port a visitor flood can still drop
   reconnecting clients at accept — before TLS/SNI nothing distinguishes
@@ -129,12 +131,13 @@ are accepted design decisions (so they are not re-reported as findings).
   ONCE and shared by its route entries via `Arc` (no per-route string
   copies); routes per snapshot are capped
   (`limits.max_routes_per_snapshot`, default 64 — excess rejected as
-  `too_many_routes`); live owners per principal are capped
+  `too_many_routes`; a raw snapshot beyond 4× the soft cap, minimum 256
+  routes, is protocol-error-closed before decoding, #104/#164); live owners per principal are capped
   (`limits.max_owners_per_principal`, default 256 — beyond it a Hello
   gets `OWNER_CAP_EXCEEDED`); live control connections per principal
   are capped separately (`limits.max_control_connections_per_principal`,
-  default 32 since #154 — beyond it a handshake gets 429, and the log
-  names the knob so operators self-serve); and a global semaphore caps
+  default 32 since #154 — beyond it a handshake gets 429; the aggregate
+  log reason is `principal_control_connection_limit`); and a global semaphore caps
   live control connections (`limits.max_control_connections`, default
   1024 — beyond it a handshake gets 429). All caps are config knobs;
   the defaults sit far above legitimate self-hosting use.
@@ -147,7 +150,9 @@ are accepted design decisions (so they are not re-reported as findings).
   warning instead (#203, decision A) — one expired zone must not take
   down all zones plus the control port at the next restart (clients
   reject that zone until it is renewed). Structural errors (unreadable
-  file, key mismatch, unparseable PEM) still fail startup fast.
+  file, key mismatch, unparseable PEM) retry with backoff (30 attempts,
+  ~26 min) before the process exits — certificate files may simply not be
+  mounted yet at boot.
 
 ## Accepted limitations (design decisions)
 
@@ -193,7 +198,9 @@ are accepted design decisions (so they are not re-reported as findings).
   one timeout queued, one in the bounded probe write, and one awaiting
   the post-transmission response before the new registration applies.
   Clean TCP deaths purge instantly. Operators can lower the knob; the
-  default (15 s) bounds the worst case at ~60 s. The client wait cap
+  default (15 s) bounds the normal reconnect path at ~60 s — probe-cooldown
+  rejections and probe-delivery timeouts can extend a degraded path beyond
+  that. The client wait cap
   scales to 4× its local timeout (including live reloads), leaving a
   one-timeout margin after the server's latest resolution.
 - **Changing the client label requires a reconnect** (#101 open): the

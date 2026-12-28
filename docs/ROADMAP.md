@@ -15,7 +15,9 @@ Open work is tracked as GitHub issues, not here — the docs describe the curren
 ## Explicitly cut (unless operation demands otherwise)
 
 - QUIC transport
-- Per-service certificates (would re-expose hostnames via Certificate Transparency)
+- Per-service certificates are supported (exact-hostname `[[certificates]]` zones,
+  SNI-selected) but discouraged: they re-expose hostnames via Certificate
+  Transparency — prefer one wildcard per zone
 - Server-side UI or API for managing routes (clients own their routes)
 - Persistence, clustering, multi-server federation
 - Outbound (client-initiated) TCP tunneling — open-proxy and spam-relay risk; inbound raw TCP on dedicated ports only (decided for 0.3, #51)

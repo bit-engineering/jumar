@@ -6,14 +6,14 @@ Release: [![CI](https://github.com/bit-engineering/jumar/actions/workflows/ci.ym
 
 jumar is a self-hosted reverse tunnel that exposes any web service, running anywhere, via your own trusted edge server — without broadcasting its existence.
 
-**State: early development (0.4.x).** Tunnel, TLS termination, routing and hardening are implemented and covered by an end-to-end test suite — expect breaking changes before 1.0. HTTP(S) and inbound raw TCP on dedicated configured ports (primary use case: mail).
+**State: early development (0.4.x).** Tunnel, TLS termination, routing and hardening are implemented and covered by an end-to-end test suite — expect breaking changes before 1.0. HTTP(S) and inbound raw TCP on dedicated configured ports (primary use case: web services / self-hosted stacks behind NAT; raw TCP mainly for mail servers).
 
 ## Features
 
 - **Clients behind NAT dial out** — no inbound ports or port forwarding on the client side; a stack can be restored anywhere and re-attaches itself.
-- **One wildcard certificate at the edge** — terminated there, selected by SNI; clients only handle certificates they opt into (private CA pinning via `ca_cert`, or their own STARTTLS certificates at the backend), and no per-service Certificate Transparency entries.
+- **One wildcard certificate at the edge** — terminated there, selected by SNI; clients trust the public CA roots plus an optional private CA (`ca_cert`); STARTTLS certificates live at the backend, and no per-service Certificate Transparency entries.
 - **Hostnames registered at runtime** — adding a service means starting its stack; no server config or DNS changes (one wildcard DNS record covers every single-level subdomain; deeper names need their own records and grants).
-- **Raw TCP on dedicated ports** — passthrough listeners (TLS end-to-end) or SNI-routed implicit-TLS listeners, with per-port authorization and PROXY protocol for real visitor IPs (primary use case: mail servers).
+- **Raw TCP on dedicated ports** — passthrough listeners (TLS end-to-end) or SNI-routed implicit-TLS listeners, with per-port (`allowed_tcp_ports`) or per-hostname grants and PROXY protocol for real visitor IPs (the main raw-TCP use case: mail servers).
 - **Per-client authorization** — each client authenticates with a bearer token that grants specific hostnames; duplicate connections are resolved by probe-first arbitration, not last-one-wins (#91).
 - **Real visitor IPs at the backend** — optional PROXY protocol header (v1, v2, v2-ssl) per route.
 - **Live config reload** — route changes are pushed as snapshots on the live control connection (wire v4, #91): no reconnect, no routing gap, in-flight requests undisturbed.
@@ -159,7 +159,7 @@ curl https://app.example.com/    # "Welcome to nginx" from the demo web server
 - [Security policy](SECURITY.md) — vulnerability reporting, supported versions
 - Examples: [compose.yml](examples/compose.yml) (client + web server), [jumar-server.service](examples/jumar-server.service) (systemd unit)
 
-Developing jumar itself: `cargo build && cargo test`, then `sh tests/e2e/run.sh` for the full Docker end-to-end suite.
+Developing jumar itself: `cargo build && cargo test`, then `sh tests/e2e/run.sh` and `sh tests/e2e/run-limits.sh` for the full Docker end-to-end suites.
 
 ### Issue tracker conventions
 

@@ -27,7 +27,7 @@
 
 ## E2E (local)
 - `tests/e2e/run.sh` and `tests/e2e/run-limits.sh` — NEVER concurrently; `docker compose down` between runs. CI runs both (since #160); still run both locally after behavior-changing fix batches.
-- Start detached from `tests/e2e`: `setsid nohup sh run.sh > log 2>&1 < /dev/null & disown`. Logs: `/tmp/e2e-run.log`, `/tmp/e2e-limits.log`.
+- Start detached from `tests/e2e`: `setsid nohup sh run.sh > /tmp/e2e-run.log 2>&1 < /dev/null & disown` (likewise `run-limits.sh > /tmp/e2e-limits.log`). Logs: `/tmp/e2e-run.log`, `/tmp/e2e-limits.log`.
 
 ## Commits
 - Small commit per fix; message references the issue (#N).
@@ -46,7 +46,7 @@
 - Key invariants to preserve: permit/semaphore lifecycles (`data_semaphore`, `control_semaphore`, per-IP guards, stream semaphores) traced on every exit path; lock order `conns → routes → generations`; arbitration claim-before-final-HelloAck; strict +1 frame seq; FIFO SnapshotAck correlation; backend addresses never leave the client.
 
 ## Release
-- Tag `v*` triggers `release.yml`: build (read-only token) → gate (requires green test/audit/e2e check runs from the github-actions app for the tag SHA) → publish (only job holding write tokens).
+- Tag `v*` triggers `release.yml`: build (read-only token) → gate (requires green test/audit/e2e check runs from the github-actions app for the tag SHA) → publish + images (the jobs holding write tokens: contents/packages).
 - Self-update downloads release binaries + `.sha256` from the same release (signing tracked in #68).
 - Release checklist (before tagging):
   1. Bump `version` in the root `Cargo.toml` (the workspace version is the release version).

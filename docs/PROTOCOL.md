@@ -10,16 +10,18 @@ pre-v4 `Upgrade` offers with a clear 400.
 - The edge listens on the ports declared in the server config's
   **`[[listeners]]` table** (#62) — one entry per port, each with a fixed
   mode: `sni` (TLS terminated at the edge, routing by the TLS SNI name
-  only) or `passthrough` (raw TCP, port-based routing). There is no
-  separate control port: the control channel lives on its configured
-  sni-mode listener via the `control` address, dispatched by SNI (#83).
+  only) or `passthrough` (raw TCP, port-based routing). By default the
+  control channel shares its configured sni-mode listener via the
+  `control` address, dispatched by SNI (#83); a dedicated
+  `admission = "control_only"` listener is supported (#169).
   TLS is terminated by the server on sni listeners (one or more wildcard
   certificates, selected by SNI — unmatched SNI names are refused at the
   handshake, #73/#83); passthrough listeners pipe raw TCP end-to-end.
 - Since #83 the edge never parses visitor HTTP on data routes: sni-mode
   routing uses the SNI name exclusively, so there is no Host-header
-  confusion and no header-parsing attack surface (#67). HTTP appears only
-  in the control handshake itself (an HTTP/1.1 Upgrade request).
+  confusion and no header-parsing attack surface (#67). HTTP appears in the control
+  handshake itself (an HTTP/1.1 Upgrade request) and in edge error
+  responses (502/503) written to sni visitor paths.
 
 ## Route keys (#66)
 
@@ -52,8 +54,8 @@ server's routing table under its **(port, hostname)** key with owner
 whose SNI name matches it is dispatched to the control handshake (#83).
 External clients always own routes under `Some(owner)` — the
 (principal, label) pair, see below — so the control route can never
-match an external owner: registering that exact key always yields
-`conflict`. Per-port semantics (#80): the control hostname is reserved
+match an external owner: an authorized registration of that exact key
+yields `conflict` (unauthorized principals get `not_authorized` first, #189). Per-port semantics (#80): the control hostname is reserved
 only on its exact **(port, hostname)** key.
 
 **Handshake (option A1, #91 amendment §2).** The HTTP/1.1 Upgrade
@@ -180,7 +182,8 @@ header strings had.
 
 **SnapshotAck correlation (#113)**: `SnapshotAck` carries no
 `in_reply_to` — the client correlates acks to snapshots **FIFO over the
-ordered control stream** (exactly one ack per snapshot, in send order).
+ordered control stream** (exactly one ack per snapshot, in send order — stale updates from
+purged connections are dropped inert as the connection is torn down).
 `Result.in_reply_to`, by contrast, is validated against the outstanding
 request where one exists (e.g. a Hello rejection must answer the Hello's
 seq; the unsolicited `SEQ_EXHAUSTED` farewell uses `in_reply_to = 0`).
@@ -216,9 +219,9 @@ closes without correlation.
   snapshot is an explicit desired-state push on an authenticated
   connection. Snapshots are idempotent.
 - **Arbitration (duplicate owner key, serialized per key).** A second
-  `Hello` for a key with a live connection gets an immediate
-  `HelloAck{wait_hint_secs}` and holds its snapshot (deferred =
-  unregistered). The server **probes the incumbent** with a `Ping`
+  `Hello` for a key with a live connection gets a `HelloAck{wait_hint_secs}`
+  (or an immediate `OWNER_CONFLICT` rejection during the per-key probe
+  cooldown, #163) and holds its snapshot (deferred = unregistered). The server **probes the incumbent** with a `Ping`
   (ping doubles as the probe — there is no dedicated probe message
   type, #91 amendment §8), deadline = `liveness_timeout`:
   - incumbent answers in time → incumbent keeps everything; contender
@@ -272,12 +275,13 @@ closes without correlation.
   instantly.
 - **Errors**: `Result` is the exception channel — every message has
   exactly one normal reply, *or* a `Result` with non-OK code, never
-  both. `Pong` and `Result` are never answered. `Result.in_reply_to`
+  both. `Pong`, `Result`, `HelloAck` and `SnapshotAck` are never answered. `Result.in_reply_to`
   correlates to the answered message's seq (0 = unsolicited, used by
   the SEQ_EXHAUSTED farewell).
 - **Seq exhaustion**: when the next seq would exceed `2^32 − 8`, the
   sender sends `Result{SEQ_EXHAUSTED}` (with that next seq) and closes
-  gracefully; the receiver logs and reconnects. Wrap without prior
+  gracefully; the receiver logs and closes (the client's redial loop
+  reconnects). Wrap without prior
   notice → protocol-error close (caught by the strict +1 check).
 - **Stale updates**: applies are guarded by a globally unique
   connection id plus a per-owner-key generation counter (#91 §5) — a
@@ -290,8 +294,9 @@ closes without correlation.
   (including the `Route` wrapper, where future payload like `alpn`
   attaches) are ignored — Tier 1 additive growth needs no bump and no
   capability. Caveat: protobuf *groups* (wire types 3/4) are rejected by
-  the raw wire walker — a snapshot containing one is a protocol-error
-  close, not an ignore (#146).
+  the raw wire walker — at the outer snapshot level that is a
+  protocol-error close; nested inside a `Route` it is a per-route
+  `malformed_route` rejection (#146/#204).
 - **Evolution policy (#91 §6)**: Tier 1 additive (new optional fields,
   new message types — skipped via `length`); Tier 2 new semantics
   (gated by the negotiated `capabilities` intersection); Tier 3
@@ -351,7 +356,7 @@ Each stream the server opens for an incoming connection starts with one
 data framing, #91 amendment §6: one frame per stream, unambiguous by
 position, version fixed per control connection; payload capped at 4 KiB
 on the client read — far below the general 1 MiB `MAX_FRAME_PAYLOAD`,
-since a real stream-open is well under 200 bytes (#191, checked before
+since even a maximal 253-octet hostname fits comfortably (#191, checked before
 allocation; the hostname is additionally validated against the 253-octet
 DNS limit) — followed by the raw
 visitor bytes (unexamined by the edge); the client pipes the stream to
@@ -439,8 +444,9 @@ append to — any `X-Forwarded-For` the visitor sent.
 
 - **Ownership** is the **(principal, client_id)** pair (#58). A
   **different principal** using the same label is a different owner:
-  its routes get `conflict` on the victim's keys — cross-principal
-  takeover is impossible by construction.
+  its routes get `conflict` on the victim's keys (after the grant
+  check — unauthorized principals get `not_authorized` first, #189) —
+  cross-principal takeover is impossible by construction.
 - **Duplicate owner key → probe-first arbitration** (see Semantics):
   the live incumbent wins; a stolen token reconnecting can no longer
   instantly hijack the routes (v3's last-one-wins is gone). Within one

@@ -44,7 +44,7 @@ optional `[limits]` section of the server config (defaults in
   open indefinitely).
 - **Concurrent connections per IP** and **concurrent streams per client
   connection** (a visitor opening idle connections cannot exhaust a stack's
-  yamux streams; excess gets `503`).
+  yamux streams; excess gets `503` on sni listeners, a plain close on passthrough (#157)).
 - **Token-bucket rate limits** for new edge connections and for control
   handshakes per source IP (excess handshakes get `429`).
 - **Auth-failure throttling:** repeated bad tokens per source IP change the
@@ -81,10 +81,12 @@ optional `[limits]` section of the server config (defaults in
 Deliberate limitation: **request-level** rate limiting is not possible at
 the edge — the server pipes raw bytes and routes per connection, never per
 request. That belongs to the stack's reverse proxy, which (with the PROXY
-protocol opt-in) even sees the real visitor IP. Per-IP tracker maps are
+protocol opt-in) even sees the real visitor IP. Rate-limit and auth-failure tracker maps are
 bounded at 10k entries with oldest-first batch eviction (#74) — never a
-wholesale clear, which would reset every client's buckets at once — so a
-botnet cannot grow memory without bound.
+wholesale clear, which would reset every client's buckets at once. The
+per-IP connection-count map (ConnLimiter) is bounded by live connections
+by construction (#82/C7), and edge-log source tracking caps at 256 sources
+per reason — so a botnet cannot grow memory without bound.
 
 **Docker networking note (#19):** all per-IP features depend on the server
 seeing the real visitor source address. In setups where Docker masquerades
@@ -104,8 +106,9 @@ optional `[log]` section in the config (server and client):
 
 Lifecycle events (startup banner, handshakes, registrations, reloads,
 renewals) log at `info`; limit hits, auth failures and connection errors
-at `warn`; fatal startup errors at `error`. CLI output (`--version`,
-`--self-update`) is not logging and stays on stdout.
+at `warn`; fatal startup errors after logging init log at `error` (before init — e.g. config
+errors — they go to stderr via `eprintln!`, #76). CLI success output
+(`--version`, `--self-update`) stays on stdout; refusals and failures go to stderr.
 
 ## Scope
 
@@ -114,7 +117,7 @@ jumar tunnels **any TCP traffic** on dedicated, configured ports (#51/#62), in t
 - **Passthrough with port-based routing** — the edge listens on a configured port and pipes raw bytes to one client backend; no host-name routing (plaintext protocols have no SNI). TLS stays end-to-end at the client (e.g. STARTTLS).
 - **Edge TLS termination with SNI routing** (`sni` mode) — for implicit-TLS ports the edge terminates TLS and routes by SNI. This is also how HTTPS works since #83: the edge routes by SNI only and never parses visitor HTTP, so web traffic and implicit-TLS mail ports share one mechanism.
 
-**Protocol knowledge is limited to TLS SNI** — the edge reads the SNI of a TLS ClientHello for routing, nothing else. Any other protocol knowledge (HTTP headers, SMTP commands, STARTTLS negotiation, IMAP, …) is out of scope on DATA routes: jumar pipes bytes unexamined, and application-protocol handling stays at the client backend. (The control handshake itself parses HTTP Upgrade headers — that is the one HTTP surface, hardened with deadline + byte cap, #33.)
+**Protocol knowledge is limited to TLS SNI** — the edge reads the SNI of a TLS ClientHello for routing, nothing else. Any other protocol knowledge (HTTP headers, SMTP commands, STARTTLS negotiation, IMAP, …) is out of scope on DATA routes: jumar pipes bytes unexamined, and application-protocol handling stays at the client backend. (The control handshake itself parses HTTP Upgrade headers — hardened with deadline + byte cap, #33; the only other HTTP bytes written are edge error responses 502/503 on sni visitor paths.)
 
 Primary use case: hosting a **mail server** (SMTP/IMAP) behind NAT. What jumar deliberately does not do for mail: certificate management (STARTTLS certificates live at the client, renewed by its own ACME client) and outbound deliverability (relay, SPF/PTR/DKIM setup) — both are the operator's job.
 

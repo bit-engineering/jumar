@@ -13,11 +13,7 @@ NAT-friendly, no tunnel involved.
 
 ![Mail server use case](diagrams/mail.svg)
 
-*Overview: inbound SMTP/SMTPS/IMAPS terminate at the edge (passthrough
-or SNI-routed) and tunnel to the MTA; outbound mail goes MTA → OpenSMTPD
-relay on the edge → internet. Certificates come from each site's own
-ACME client (DNS challenge), PEM files are picked up by jumar's file
-watcher. Diagram source: [diagrams/diagrams.json](diagrams/diagrams.json).*
+*Overview: inbound SMTP/SMTPS/IMAPS arrive at the edge — TLS terminated there on SNI-routed ports, end-to-end on passthrough — and tunnel to the MTA; outbound mail goes MTA → OpenSMTPD relay on the edge → internet. Certificates come from each site's own ACME client (DNS challenge); the edge server's PEM file watcher picks them up. Diagram source: [diagrams/diagrams.json](diagrams/diagrams.json).*
 
 ```
 internet                    edge (public IP)                     client site (NAT)
@@ -219,7 +215,7 @@ openssl s_client -connect mail.example.com:587 -servername mail.example.com -qui
 ```
 
 If a hop fails: check the jumar client log for the registered keys
-(section 3), the server log for `no route for ... on port ...` (the
+(section 3), the server log for aggregated `reason=no_route` summaries (the
 route is not registered on that port), and the MTA log for PROXY
 errors (trusted networks misconfigured, section 4).
 
