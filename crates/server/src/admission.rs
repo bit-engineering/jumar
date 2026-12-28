@@ -316,7 +316,6 @@ mod tests {
             control_only_ports: HashSet::new(),
             conns: Mutex::new(HashMap::new()),
             generations: Mutex::new(HashMap::new()),
-            drivers: Mutex::new(HashMap::new()),
             arbiter: Arbiter::spawn(&cfg),
             next_conn_id: AtomicU64::new(1),
             control_semaphore: Arc::new(Semaphore::new(control_cap)),

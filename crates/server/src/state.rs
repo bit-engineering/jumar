@@ -32,8 +32,6 @@ pub enum DriverMsg {
     ProtocolError(String),
 }
 
-pub type DriverTx = mpsc::UnboundedSender<DriverMsg>;
-
 /// Route owner (#58): the authenticated principal plus the client-chosen
 /// label. Ownership is the PAIR — a different principal using the same
 /// label is a different owner (conflict, never eviction).
@@ -150,10 +148,6 @@ pub struct Shared {
     /// after a prune are safe because all staleness guards are
     /// conn_id-based and conn ids are never reused).
     pub generations: Mutex<HashMap<Arc<Owner>, u64>>,
-    /// conn_id → driver channel, for cross-connection machine events
-    /// (arbitration probes and resolutions). Registered at driver start,
-    /// removed at driver exit.
-    pub drivers: Mutex<HashMap<ConnId, DriverTx>>,
     /// Duplicate-owner arbitration coordinator (#91 §5), shared across
     /// all control connections. #177 step 1: a handle to the arbiter
     /// ACTOR task that solely owns the `Arbitrator` — no more shared
