@@ -1,6 +1,8 @@
 # e2e fixture — server with aggressive rate limits for run-limits.sh.
-# Connection/stream/auth-failure limits are effectively disabled here;
-# the token-bucket rate limits are set low on purpose. Base knobs
+# Connection/auth-failure limits are set high (derived) here; the
+# per-source stream budget (8, derived below) is deliberately tight for
+# run-limits.sh section I; token-bucket rate limits are low on purpose.
+# Base knobs
 # (#176 step 4): C=8, V=64, R=16 → conn/ip 128 (off) · streams/client
 # 256 · streams/ip/client 8 (tested in section I) · handshakes/ip 16
 # (deliberately above section I's 9 concurrent connections, so the

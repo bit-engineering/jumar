@@ -1,6 +1,6 @@
 # e2e fixture — stack-a serves toolb (on three ports, #66) + a wildcard
 # apps host, and tries one host outside its auth rule (must be rejected in
-# the 101 response).
+# the SnapshotAck on the v4 control stream).
 server_addr = "edge.jumar.test:8443"
 client_id = "stack-a"
 token = "e2e-secret-a-0123456789abcdef0123456789"
@@ -32,7 +32,7 @@ edge = "evil.vpn.jumar.test:8443"
 backend = "backend-a:3001"
 
 # PROXY protocol opt-in: the client prepends a PROXY v1 line carrying the
-# visitor address (from the v2 stream frame) before piping. Caddy terminates
+# visitor address (from the StreamOpenV4 frame's peer field) before piping. Caddy terminates
 # it and sets X-Forwarded-For — asserted by run.sh incl. an XFF-spoof case.
 [[routes]]
 edge = "proxied.jumar.test:8443"

@@ -9,8 +9,9 @@ control = "edge.jumar.test:8443"
 # HTTP). 8443 = main TLS port (published as 18443), 8444 = second TLS port
 # (published as 18444; routes are per-port since #66 — a hostname must be
 # registered on each port explicitly), 4465 = another TLS port (published
-# as 14465). 443 exists so legacy pre-v3 handshakes (bare hostnames map to
-# port 443) can still register; it is not published.
+# as 14465). 443 exists because bare hostnames default to port 443; pre-v4
+# handshakes get a clear 400 (registration lives in the v4 control stream);
+# it is not published.
 # The passthrough ports back the #61/#62 registration tests (granted to
 # token A below); they are not published on the host — passthrough
 # data-plane tests use 2525-2527 via client-a (#63).
@@ -42,9 +43,9 @@ mode = "passthrough"
 port = 2527
 mode = "passthrough"
 
-# Dedicated passthrough ports for the #61 raw-handshake registration
-# tests (the real client-a holds 2525-2527, so the raw tests must not
-# collide with its routes). Granted to token A below; not published.
+# Passthrough ports 2531-2533 are currently unused by run.sh (registration
+# moved to the v4 control stream; raw probes test the handshake layer only)
+# — kept for manual probing. Granted to token A below; not published.
 [[listeners]]
 port = 2531
 mode = "passthrough"
@@ -78,18 +79,19 @@ key_file = "certs/wildcard.key"
 [[auth]]
 token = "e2e-secret-a-0123456789abcdef0123456789"
 allowed_hostnames = ["toolb.jumar.test", "*.apps.jumar.test", "proxied.jumar.test", "silent.jumar.test", "proxied2.jumar.test", "proxied2ssl.jumar.test", "drip.jumar.test", "newroute.jumar.test"]
-# #61/#62: TCP port grants for the registration e2e tests. 2525-2527 are
-# registered by the real client-a (#63 data-plane tests); 2531-2533 are
-# dedicated to the #61 raw-handshake tests.
+# #62: TCP port grants. 2525-2527 are registered by the real client-a
+# (#63 data-plane tests); 2531-2533 are currently unused (see above).
 allowed_tcp_ports = [2525, 2526, 2527, 2531, 2532, 2533]
 
 [[auth]]
 token = "e2e-secret-b-0123456789abcdef0123456789"
-# toolb.jumar.test granted for the #58 cross-principal conflict e2e test.
+# toolb.jumar.test grant is currently unused by run.sh (client-b registers
+# only nas.vpn.jumar.test) — kept for manual conflict probing.
 allowed_hostnames = ["*.vpn.jumar.test", "toolb.jumar.test"]
 
 # Grants the reserved control hostname on purpose: registering it must
-# still fail with conflict (pseudo-owner), tested by run.sh.
+# still fail with conflict (pseudo-owner) — covered by unit tests
+# (register/tests.rs), not by run.sh.
 [[auth]]
 token = "e2e-secret-c-0123456789abcdef0123456789"
 allowed_hostnames = ["edge.jumar.test"]

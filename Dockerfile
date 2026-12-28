@@ -39,9 +39,9 @@
 #   (world-readable, or chown 65534:65534) — root-owned 0600 files are
 #   not. Config is passed as the first argument.
 #
-# Base image matches the CI build runners (ubuntu-24.04) so the glibc
-# of the prebuilt binary always matches the image. Release binaries
-# likewise require glibc 2.39+ (Ubuntu 24.04+, Debian 13+).
+# Base image ubuntu:24.04 runs the prebuilt release binaries, which are
+# built on ubuntu-22.04 runners (#90) and need only glibc 2.35+
+# (Debian 12 / Ubuntu 22.04+) — forward compatible.
 #
 # The only system package ever installed is libcap2-bin (to set the file
 # capability above), purged in the same layer — the xattr persists on the

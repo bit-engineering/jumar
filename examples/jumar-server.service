@@ -18,11 +18,12 @@
 #
 # Renewing certificates: an external ACME client (acme.sh, lego, certbot)
 # writes new PEM files under /etc/jumar/certs/; the server picks them up
-# automatically within ~60 s (PEM file-watch reload, #55) — no restart and
-# no reload command needed.
+# at the next 60 s poll (PEM file-watch reload, #55) — up to ~2 min if cert
+# and key are replaced in two steps — no restart, no reload command needed.
 #
-# Updating: jumar-server --self-update downloads and installs the latest
-# release; then systemctl restart jumar-server.
+# Updating: jumar-server --self-update installs the latest release (no-op
+# when already latest; crossing a breaking line needs --force, #57); then
+# systemctl restart jumar-server.
 
 [Unit]
 Description=jumar edge server (reverse tunnel, wildcard TLS termination)
@@ -39,8 +40,8 @@ WorkingDirectory=/etc/jumar
 # The server binds :443 and reads certificate private keys, so the unit
 # runs as root. Hardening option: a dedicated user with
 # AmbientCapabilities=CAP_NET_BIND_SERVICE and group-read access to
-# /etc/jumar/certs — the Docker image takes exactly this route (numeric
-# uid 65534 + --cap-add NET_BIND_SERVICE at run time, #198).
+# /etc/jumar/certs — the Docker image takes a similar route (numeric
+# uid 65534 + file capability cap_net_bind_service set at image build, #198).
 Restart=on-failure
 RestartSec=5
 # jumar handles SIGTERM/SIGINT itself and exits promptly (#25), so the

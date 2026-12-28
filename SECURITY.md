@@ -14,9 +14,10 @@ acknowledge reports within a few days and credit reporters on request.
 ## Supported versions
 
 Only the latest release on `main` receives security fixes. Releases
-before 0.4.0 lack the current hardening (SNI-only routing with strict
-refusal #83, rate limits, auth-failure throttling, slowloris deadlines)
-and the current wire protocol (v4, #91) — upgrade.
+before 0.4.0 lack much of the current hardening (rate limits,
+auth-failure throttling, slowloris deadlines — SNI-only routing with
+strict refusal #83 already shipped in 0.3) and the current wire
+protocol (v4, #91) — upgrade.
 
 ## Scope
 
