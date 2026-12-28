@@ -19,7 +19,7 @@ jumar is a self-hosted reverse tunnel that exposes any web service, running anyw
 - **Per-client authorization** — each client authenticates with a bearer token that grants specific hostnames; duplicate connections are resolved by probe-first arbitration, not last-one-wins (#91).
 - **Real visitor IPs at the backend** — optional PROXY protocol header (v1, v2, v2-ssl) per route.
 - **Live config reload** — route changes are pushed as snapshots on the live control connection (wire v4, #91): no reconnect, no routing gap, in-flight requests undisturbed.
-- **Hardened edge** — per-IP connection and rate limits, auth-failure throttling, header/TLS deadlines, optional idle timeout.
+- **Hardened edge** — per-IP connection and rate limits (hierarchical /64→/56→/48), auth-failure throttling, one total handshake deadline, optional idle timeout; concurrency caps derive from three base knobs (`expected_clients`, `expected_visitors_per_client`, `expected_routes_per_client`, #176).
 - **Any ACME client for certificates** (acme.sh, lego, certbot, …) — renewed PEM files are picked up automatically, no restart.
 - **Structured logs** (human or JSON) and self-updating bare-metal binaries.
 

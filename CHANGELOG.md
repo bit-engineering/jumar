@@ -4,7 +4,66 @@ All notable changes to jumar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 Semantic Versioning.
 
-## [0.4.0] — unreleased
+## [0.5.0] — unreleased
+
+Refactoring release (#176): the edge admission and limit machinery is
+re-cut for simplicity and structural DoS resistance — one centralized
+admission module with explicit phase budgets, one hierarchical
+/64→/56→/48 IP limiter for every per-IP limit, the data permit acquired
+only at visitor dispatch (post-SNI), and knob derivation.
+
+### Upgrade notes (action required — configuration break)
+
+- **Knob derivation (#176 step 4).** The ~20 concurrency caps are now
+  DERIVED from three base knobs; the old knobs are gone and unknown
+  keys are rejected at startup:
+  - Server `[limits]`: new `expected_clients` (C, default 32),
+    `expected_visitors_per_client` (V, default 64),
+    `expected_routes_per_client` (R, default 16). Removed:
+    `max_connections_per_ip` (now 2×V), `max_streams_per_client`
+    (4×V), `max_streams_per_ip_per_client` (max(4, V/8)),
+    `max_routes_per_snapshot` (4×R), `max_owners_per_principal` (8×C),
+    `max_control_connections` (8×C),
+    `max_control_connections_per_principal` (2×C),
+    `max_data_connections` (16×C×V), `max_control_handshakes` (256×C).
+  - Server `[[listeners]]`: `max_handshakes_per_ip` removed — the
+    pre-dispatch per-IP handshake cap is now derived globally (2×C).
+  - Client: `max_inbound_streams` and `max_inbound_streams_per_sec`
+    removed — new `expected_visitors_per_client` (V, default 64)
+    derives them (4×V streams, 8×V per second; the rate limit can no
+    longer be disabled with 0).
+  - **Migration:** delete the old keys and set the three base knobs to
+    your expected capacity. Rule of thumb: C = number of client
+    connections (your docker stacks), V = concurrent visitors per
+    client, R = routes per client. The derived defaults (C=32, V=64,
+    R=16) sit far above typical self-hosting use; raise C for many
+    stacks, V for busy sites. Same-IP boot bursts are covered by
+    design (handshakes/ip = 2×C).
+- **Merged handshake deadline (#176 step 4).** `header_timeout_secs`
+  and `tls_handshake_timeout_secs` are replaced by ONE
+  `handshake_timeout_secs` (default 10 s) covering TLS + upgrade
+  headers as a single total budget (a slowloris drip can no longer get
+  2× the time by splitting across phases). It also bounds the
+  post-upgrade Hello wait.
+- **Data permit moved post-SNI (#176 step 3).** Visitor connections
+  acquire the global data cap only at dispatch, after SNI identified
+  the route; control connections never touch it. A visitor flood
+  holding every data slot can no longer block client reconnects — on a
+  shared port just as on a dedicated `control_only` one (#130).
+- **Hierarchical per-IP limits (#176 step 2).** All per-IP limits key
+  IPv6 sources at /64 → /56 → /48 and require budget at every level
+  (multipliers [1, 4, 16]), so one allocation can no longer multiply
+  its budget by its number of /64s (closes the #197 residual).
+  Sources sharing a prefix share that level's budget.
+
+### Other changes
+
+- **Admission centralization (#176 step 1).** All permit/guard
+  acquisition and phase transitions live in one server module
+  (`admission.rs`) with named invariant tests; no behavior change by
+  itself.
+
+## [0.4.0] — 2026-12-27
 
 Wire protocol v4 (protobuf control channel, #91) — a breaking release.
 Pre-v4 clients and servers are not compatible with 0.4.0.

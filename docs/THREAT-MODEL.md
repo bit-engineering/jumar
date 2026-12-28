@@ -79,20 +79,20 @@ are accepted design decisions (so they are not re-reported as findings).
   reconnecting can no longer instantly hijack a live client's routes —
   the incumbent answers the probe and the contender is superseded,
   loudly logged on both sides.
-- Edge limits: header/TLS-handshake deadlines (slowloris), per-IP
+- Edge limits: handshake deadline (slowloris — ONE total budget for
+  TLS + headers, `limits.handshake_timeout_secs`, #176 step 4), per-IP
   connection and rate limits (IPv6 sources keyed HIERARCHICALLY by
   /64 → /56 → /48 network since #176 step 2 — a source needs budget at
   every level, so one allocation can no longer multiply its budget by
   the number of /64s it controls; addresses canonicalized first so IPv4
   visitors on dual-stack listeners keep separate buckets), a global
   semaphore capping concurrently live VISITOR connections
-  (`limits.max_data_connections`, default 4096 — beyond it visitor
-  dispatch is refused; acquired at dispatch post-SNI, NOT at accept,
-  #125/#176 step 3), per-client stream limit plus a
-  per-source stream budget within each client (#201: one address holds
-  at most `max_streams_per_ip_per_client`, default 16, of the shared
-  pool — a few addresses holding idle passthrough streams can no longer
-  starve all of a client's routes), auth-failure
+  (derived `16×C×V` — beyond it visitor dispatch is refused; acquired
+  at dispatch post-SNI, NOT at accept, #125/#176 step 3/4), per-client
+  stream limit (derived `4×V`) plus a per-source stream budget within
+  each client (#201: one address holds at most derived `max(4, V/8)`
+  of the shared pool — a few addresses holding idle passthrough
+  streams can no longer starve all of a client's routes), auth-failure
   throttling (401 → 429; a successful auth resets the counter so
   legitimate clients behind the same IP are never locked out).
   Accepted residual (#90, decision A): a holder of any valid token can
@@ -100,11 +100,11 @@ are accepted design decisions (so they are not re-reported as findings).
   attempts against other tokens — accepted because tokens are ≥256-bit
   (guessing is infeasible) and the throttle's real job is deterring
   scanners, which hold no valid token to reset with.
-- Edge permit lifecycle (#147/#149/#169, #176 step 3): every accepted
+- Edge permit lifecycle (#147/#149/#169, #176 step 3/4): every accepted
   connection holds the per-IP conn guard plus HANDSHAKE-phase guards —
-  a per-IP cap (`listeners[].max_handshakes_per_ip`, default 8,
-  hierarchically aggregated per /56 and /48) plus a global backstop
-  (`limits.max_control_handshakes`, default 1024) — until dispatch.
+  a per-IP cap (derived `2×C`, hierarchically aggregated per /56 and
+  /48 with multipliers [1, 4, 16]) plus a global backstop (derived
+  `256×C` = 128× the per-IP cap) — until dispatch.
   Before TLS/SNI nothing distinguishes visitors from clients, so the
   data permit is never spent at accept. Visitor dispatch (post-SNI)
   swaps the handshake guards for the data permit, secured first;
@@ -117,27 +117,30 @@ are accepted design decisions (so they are not re-reported as findings).
   source's flood cannot block clients connecting from other IPs.
   `control_only` (dedicated control port) additionally refuses visitor
   dispatch outright. Accepted residual: a flood can still fill the
-  global handshake backstop with slowloris-style handshakes — with the
-  hierarchical per-IP cap (8 per /64, ×8 per /56, ×64 per /48) that
-  takes many distinct prefixes, and existing tunnels are never
-  affected; firewall-restrict the control port to client IPs where
-  possible for full protection. (The former #197 residual — per-/64
-  keying letting one /56 fill the backstop alone — is closed
-  structurally by the hierarchical limiter, #176 step 2.)
-- Authenticated memory growth is bounded (#70): client labels are capped
-  at 128 bytes (checked at `Hello`); each connection's owner is stored
-  ONCE and shared by its route entries via `Arc` (no per-route string
-  copies); routes per snapshot are capped
-  (`limits.max_routes_per_snapshot`, default 64 — excess rejected as
-  `too_many_routes`); live owners per principal are capped
-  (`limits.max_owners_per_principal`, default 256 — beyond it a Hello
+  global handshake backstop with slowloris-style handshakes — filling
+  it takes 128 distinct /64s, 32 /56s or 8 /48s at the derived defaults
+  (the hierarchical multipliers were re-tuned to [1, 4, 16] in #176
+  step 4 so the coarse caps stay meaningful next to the derived base
+  values), and existing tunnels are never affected; firewall-restrict
+  the control port to client IPs where possible for full protection.
+  (The former #197 residual — per-/64 keying letting one /56 fill the
+  backstop alone — is closed structurally by the hierarchical limiter,
+  #176 step 2.)
+- Authenticated memory growth is bounded (#70, #176 step 4): client
+  labels are capped at 128 bytes (checked at `Hello`); each
+  connection's owner is stored ONCE and shared by its route entries
+  via `Arc` (no per-route string copies); routes per snapshot are
+  capped (derived `4×R` — excess rejected as `too_many_routes`); live
+  owners per principal are capped (derived `8×C` — beyond it a Hello
   gets `OWNER_CAP_EXCEEDED`); live control connections per principal
-  are capped separately (`limits.max_control_connections_per_principal`,
-  default 32 since #154 — beyond it a handshake gets 429, and the log
-  names the knob so operators self-serve); and a global semaphore caps
-  live control connections (`limits.max_control_connections`, default
-  1024 — beyond it a handshake gets 429). All caps are config knobs;
-  the defaults sit far above legitimate self-hosting use.
+  are capped separately (derived `2×C` — beyond it a handshake gets
+  429, and the log names the cap so operators self-serve); and a
+  global semaphore caps live control connections (derived `8×C` —
+  beyond it a handshake gets 429). All concurrency caps are DERIVED
+  from three base knobs (`expected_clients` C,
+  `expected_visitors_per_client` V, `expected_routes_per_client` R,
+  defaults 32/64/16); only protocol-semantic times, abuse rates and
+  the auth throttle remain explicit knobs.
 - PEM certificate reloads verify the key matches the certificate before
   swapping; a failed reload keeps the previous certificate serving (#55).
   Since #199 the leaf is also checked at load and reload: SANs not

@@ -5,7 +5,7 @@
 ## Components
 
 **jumar server (edge)** — runs on a host with a public IP (or inside a VPN):
-- Listens on the ports declared in the config's `[[listeners]]` table — one entry per port, each with a fixed mode (#62): `sni` (TLS terminated at the edge, routing by the TLS SNI name only, #83) or `passthrough` (raw TCP, port-based routing). Each listener also has an `admission` policy (#147/#149, #176 step 3): `data_capped` (default — visitor routes are dispatched; the data permit is acquired at dispatch, post-SNI) or `control_only` (dedicated control port — visitor dispatch is refused). On BOTH policies every accepted connection first holds handshake-phase slots — a per-IP cap (`max_handshakes_per_ip`, default 8, hierarchically aggregated per /56 and /48 since #176 step 2) plus a global backstop (`limits.max_control_handshakes`, default 1024) — because before TLS/SNI nothing distinguishes visitors from clients; the real control permit is taken only post-auth (#169). Routes are per-port since #66 — a hostname must be registered on each port explicitly.
+- Listens on the ports declared in the config's `[[listeners]]` table — one entry per port, each with a fixed mode (#62): `sni` (TLS terminated at the edge, routing by the TLS SNI name only, #83) or `passthrough` (raw TCP, port-based routing). Each listener also has an `admission` policy (#147/#149, #176 step 3): `data_capped` (default — visitor routes are dispatched; the data permit is acquired at dispatch, post-SNI) or `control_only` (dedicated control port — visitor dispatch is refused). On BOTH policies every accepted connection first holds handshake-phase slots — a per-IP cap (derived `2×C`, hierarchically aggregated per /56 and /48 since #176 step 2) plus a global backstop (derived `256×C`) — because before TLS/SNI nothing distinguishes visitors from clients; the real control permit is taken only post-auth (#169). Routes are per-port since #66 — a hostname must be registered on each port explicitly.
 - Terminates TLS on sni listeners using one or more wildcard certificates, selected by SNI — unmatched SNI names are refused at the handshake (#73/#83). Each certificate is a PEM file pair renewed by an external ACME client (acme.sh, lego, certbot, ...); jumar reloads renewed files automatically via a file watcher (#55). Native ACME was removed in 0.3 (#56).
 - Keeps an in-memory routing table keyed by **(edge port, optional hostname)** (#66) — exact lookup, no cross-port transparency; the same hostname on two ports is two independent routes. The reserved `control` address is pre-seeded under its (port, hostname) key with an internal destination for the control channel; all other entries point at clients
 - Control channel lives on its configured sni-mode listener via HTTP Upgrade (Bearer token + version negotiation; identity and routes move into the v4 control stream as Hello/RouteSnapshot messages, #91), dispatched by SNI name (#83). The control port may be shared with visitor routes (default) or dedicated via `admission = "control_only"` on its listener (#147/#149). Since #176 step 3 the data permit is acquired only at visitor dispatch (post-SNI), so control connections never touch the data cap: a visitor flood holding every data slot can no longer drop client reconnects — on a shared port just as on a dedicated one (#130) — and unauthenticated peers can never spend authenticated control slots (#169); see THREAT-MODEL.md for the accepted handshake-backstop residual
@@ -39,14 +39,21 @@ Design principle: **new use cases may only produce new configuration, never new 
 
 The public edge is protected by per-source-IP limits, all configured in the
 optional `[limits]` section of the server config (defaults in
-`crates/common/src/lib.rs`, `LimitsConfig`):
+`crates/common/src/lib.rs`, `LimitsConfig`). Since #176 step 4 the
+concurrency caps are DERIVED from three base knobs — `expected_clients`
+(C, default 32), `expected_visitors_per_client` (V, default 64),
+`expected_routes_per_client` (R, default 16) — so operators tune
+capacity expectations instead of ~20 individual caps:
 
-- **Deadlines:** total header-read deadline and TLS-handshake deadline
-  (slowloris protection — a drip-feeding client cannot hold a connection
-  open indefinitely).
-- **Concurrent connections per IP** and **concurrent streams per client
-  connection** (a visitor opening idle connections cannot exhaust a stack's
-  yamux streams; excess gets `503`).
+- **Deadlines:** ONE total handshake deadline (`handshake_timeout_secs`,
+  default 10 s) covering TLS + upgrade headers — slowloris protection; a
+  drip-feeding client cannot hold a connection open indefinitely, and
+  splitting across phases cannot double the budget.
+- **Concurrent connections per IP** (derived `2×V`) and **concurrent
+  streams per client connection** (derived `4×V`, plus a per-source
+  budget `max(4, V/8)` within each client, #201) — a visitor opening
+  idle connections cannot exhaust a stack's yamux streams; excess gets
+  `503`.
 - **Token-bucket rate limits** for new edge connections and for control
   handshakes per source IP (excess handshakes get `429`).
 - **Auth-failure throttling:** repeated bad tokens per source IP change the
@@ -64,14 +71,16 @@ optional `[limits]` section of the server config (defaults in
   the client-side timer alone tears the stream down after 300 s idle
   even when the server opted out. The client similarly bounds its
   backend connect (`backend_connect_timeout_secs`, default 10 s).
-- **Authenticated growth bounds** (#70): client labels are capped at 128
-  bytes (checked at `Hello` → `LABEL_INVALID`), each connection's owner
-  is stored once and shared by its routes via `Arc`, and three config
-  knobs cap routes per snapshot (`max_routes_per_snapshot`, default 64 →
-  per-route `ROUTE_LIMIT`), live owners per principal
-  (`max_owners_per_principal`, default 256 → `OWNER_CAP_EXCEEDED` at
-  Hello) and live control connections globally
-  (`max_control_connections`, default 1024 → 429 at the handshake).
+- **Authenticated growth bounds** (#70, #176 step 4): client labels are
+  capped at 128 bytes (checked at `Hello` → `LABEL_INVALID`), each
+  connection's owner is stored once and shared by its routes via `Arc`,
+  and derived caps bound routes per snapshot (`4×R` → per-route
+  `ROUTE_LIMIT`), live owners per principal (`8×C` →
+  `OWNER_CAP_EXCEEDED` at Hello) and live control connections globally
+  (`8×C` → 429 at the handshake). All concurrency caps derive from
+  three base knobs — `expected_clients` (C),
+  `expected_visitors_per_client` (V), `expected_routes_per_client` (R);
+  only times, abuse rates and the auth throttle stay explicit.
 - **Control-channel liveness** (#91/#181): `liveness_timeout_secs` (default
   15 s) — ping interval is timeout/3, no Pong within the timeout
   declares the peer dead. The arbitration response deadline starts at

@@ -326,7 +326,7 @@ closes without correlation.
   `port_not_routable` (the port's admission is `control_only` — such
   routes can never serve visitors, #174), `conflict` (key owned by a
   different owner — different principal or label), `too_many_routes`
-  (beyond `limits.max_routes_per_snapshot`, #70). Identity-level problems
+  (beyond the derived `4×R` snapshot cap, #70/#176 step 4). Identity-level problems
   (unknown content, invalid port, missing identity) are rejected with
   `IDENTITY_UNSUPPORTED` before policy checks. Rejections are per-route
   in the `SnapshotAck`; the accepted subset applies. Additionally, a
@@ -338,13 +338,14 @@ closes without correlation.
   Clients declare all routes — host and port-only — from one unified
   `[[routes]]` list (`edge` + `backend`); the backend mapping never
   leaves the client.
-- Authenticated growth bounds (#70): client labels capped at 128 bytes
-  (checked at Hello → `LABEL_INVALID`); routes per snapshot capped
-  (`limits.max_routes_per_snapshot`, default 64 → `ROUTE_LIMIT`); live
-  owners per principal capped (`limits.max_owners_per_principal`,
-  default 256 → `OWNER_CAP_EXCEEDED` at Hello); live control
-  connections globally capped (`limits.max_control_connections`,
-  default 1024 → 429 at the handshake).
+- Authenticated growth bounds (#70, #176 step 4): client labels capped
+  at 128 bytes (checked at Hello → `LABEL_INVALID`); routes per snapshot
+  capped (derived `4×R` → `ROUTE_LIMIT`); live owners per principal
+  capped (derived `8×C` → `OWNER_CAP_EXCEEDED` at Hello); live control
+  connections globally capped (derived `8×C` → 429 at the handshake).
+  All concurrency caps derive from the base knobs `expected_clients`
+  (C), `expected_visitors_per_client` (V), `expected_routes_per_client`
+  (R).
 
 ## Tunneling
 
@@ -379,21 +380,21 @@ opening a stream — on **sni** listeners, where visitors speak HTTP. On
 **passthrough** listeners the connection is simply closed: passthrough
 never interprets the visitor's protocol, so HTTP bytes must never be
 written into a raw-TCP stream (#157, reverting #137). The limit is
-enforced on both sides: the server's `limits.max_streams_per_client`
-caps streams it opens, and the client's `max_inbound_streams` config
-knob (default 256, #107/#137) caps streams it accepts — the effective
-end-to-end limit is **min** of the two. When the client-side cap is hit
-the client drops the excess stream silently (log-counter limited); the
-server cannot answer 503 for a stream it already opened. Since #201 the
-server additionally enforces a per-source stream budget within each
-client connection (`limits.max_streams_per_ip_per_client`, default 16,
-0 = off; keyed like the other per-IP limits — canonical IP, IPv6
-hierarchically by /64 → /56 → /48 since #176 step 2): one source holds
-at most 16 of the pool's slots, so a few
+enforced on both sides: the server's derived stream pool (`4×V`)
+caps streams it opens, and the client's derived inbound cap (`4×V` from
+its own `expected_visitors_per_client`, default 64 → 256, #107/#137/
+#176 step 4) caps streams it accepts — the effective end-to-end limit
+is **min** of the two. When the client-side cap is hit the client drops
+the excess stream silently (log-counter limited); the server cannot
+answer 503 for a stream it already opened. Since #201 the server
+additionally enforces a per-source stream budget within each client
+connection (derived `max(4, V/8)`; keyed like the other per-IP limits —
+canonical IP, IPv6 hierarchically by /64 → /56 → /48 since #176 step 2):
+one source holds at most that many of the pool's slots, so a few
 addresses holding idle (passthrough) streams can no longer starve all
 of a client's routes (round-5 M1). The client
-additionally rate-limits inbound stream opens (`max_inbound_streams_per_sec`,
-default 500/s, burst = `max_inbound_streams`, 0 = off, #167/#196) —
+additionally rate-limits inbound stream opens (derived `8×V` per second,
+default 512/s, burst = the derived inbound cap, #167/#196/#176 step 4) —
 protection against a compromised server churning tasks, backend dials
 and logs; the default is sized so honest visitor churn (the server's
 per-source connection rate is 20/s) cannot starve legitimate visitors.
