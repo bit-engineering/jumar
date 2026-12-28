@@ -4,7 +4,7 @@ All notable changes to jumar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 Semantic Versioning.
 
-## [0.4.0] — unreleased
+## [0.4.0] — 2026-12-27
 
 Wire protocol v4 (protobuf control channel, #91) — a breaking release.
 Pre-v4 clients and servers are not compatible with 0.4.0.
