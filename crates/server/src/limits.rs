@@ -1,5 +1,12 @@
 //! Edge limiters (issues #13, #3, #5): per-source-IP connection limits,
 //! token-bucket rate limits, and auth-failure tracking.
+//!
+//! #176 step 2: all per-IP budgets are HIERARCHICAL for IPv6 — a source
+//! is keyed at three levels (/64, /56, /48) and must have budget at
+//! EVERY level, so one allocation can no longer multiply its budget by
+//! the number of addresses it controls (the #197 residual: a /56 holds
+//! 256 /64s). IPv4 keeps single-level keying: addresses are scarce
+//! (rotation is expensive) and coarser keys would punish CGNAT shares.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -12,7 +19,9 @@ use std::time::{Duration, Instant};
 /// botnet cannot grow memory without bound. On overflow the OLDEST entries
 /// are evicted (#74) — never a wholesale clear, which would reset every
 /// client's rate bucket and auth-failure counter at once. With /64 keying
-/// (#20) reaching this needs 10k distinct /64 networks, not 10k addresses.
+/// (#20) reaching this needs 10k distinct /64 networks, not 10k addresses;
+/// hierarchical keying (#176 step 2) adds up to two shared coarser entries
+/// per IPv6 source, which are shared across many /64s and grow far slower.
 const MAX_TRACKED_IPS: usize = 10_000;
 
 /// Evict the oldest ~10% of entries when the map is over the cap (#74).
@@ -21,12 +30,15 @@ const MAX_TRACKED_IPS: usize = 10_000;
 /// cap. Idle entries go first — an active attacker's bucket stays recent
 /// and keeps its (empty) state, which is exactly the semantics a
 /// wholesale clear destroyed.
-fn evict_oldest<V>(map: &mut HashMap<IpAddr, V>, age: impl Fn(&V) -> Instant) {
+fn evict_oldest<K, V>(map: &mut HashMap<K, V>, age: impl Fn(&V) -> Instant)
+where
+    K: Eq + std::hash::Hash + Copy,
+{
     if map.len() <= MAX_TRACKED_IPS {
         return;
     }
     let remove_count = (map.len() / 10).max(1);
-    let mut by_age: Vec<(Instant, IpAddr)> = map.iter().map(|(k, v)| (age(v), *k)).collect();
+    let mut by_age: Vec<(Instant, K)> = map.iter().map(|(k, v)| (age(v), *k)).collect();
     by_age.sort_unstable_by_key(|(t, _)| *t);
     for (_, k) in by_age.into_iter().take(remove_count) {
         map.remove(&k);
@@ -51,6 +63,68 @@ pub(crate) fn limit_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Hierarchy level key (#176 step 2): the masked network address TOGETHER
+/// with its prefix length. The prefix is part of the key because different
+/// levels can mask to the same address — 2001:db8::1 yields 2001:db8:: at
+/// /64, /56 and /48 — and without it the levels would share one map entry
+/// and multiply-count every operation. IPv4 uses a single level (prefix 32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LevelKey {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+/// #176 step 2: IPv6 hierarchy levels, finest to coarsest, and the cap
+/// multiplier per level. A limiter's configured value applies at the
+/// finest level; coarser levels get value × LEVEL_MULT[level]. Fixed
+/// constants (no knobs), re-tuned together with knob derivation (step 4).
+const IPV6_LEVEL_PREFIX: [u8; 3] = [64, 56, 48];
+const LEVEL_MULT: [usize; 3] = [1, 8, 64];
+
+/// Zero all bits of an IPv6 address beyond `prefix` bits.
+fn mask_v6(octets: &mut [u8; 16], prefix: u8) {
+    let p = prefix as usize;
+    for (i, byte) in octets.iter_mut().enumerate() {
+        let start = i * 8;
+        if start >= p {
+            *byte = 0;
+        } else if start + 8 > p {
+            let keep = p - start; // 1..=7 bits kept in this byte
+            *byte &= 0xFFu8 << (8 - keep);
+        }
+    }
+}
+
+/// Hierarchical limiter keys (#176 step 2): IPv4 yields its single
+/// canonical key (unchanged behavior); IPv6 yields three keys — the
+/// /64, /56 and /48 networks containing the address, finest first.
+/// Every budget limiter checks ALL returned levels.
+pub(crate) fn hier_keys(ip: IpAddr) -> Vec<LevelKey> {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => vec![LevelKey {
+            addr: IpAddr::V4(v4),
+            prefix: 32,
+        }],
+        IpAddr::V6(v6) => IPV6_LEVEL_PREFIX
+            .iter()
+            .map(|prefix| {
+                let mut octets = v6.octets();
+                mask_v6(&mut octets, *prefix);
+                LevelKey {
+                    addr: IpAddr::V6(Ipv6Addr::from(octets)),
+                    prefix: *prefix,
+                }
+            })
+            .collect(),
+    }
+}
+
+/// Cap for one hierarchy level: the configured value times the level
+/// multiplier (saturating — config validation bounds the base values).
+fn level_cap(base: usize, level: usize) -> usize {
+    base.saturating_mul(LEVEL_MULT[level])
+}
+
 // ---------------------------------------------------------------------------
 // Per-source stream budget within one client connection (#201)
 // ---------------------------------------------------------------------------
@@ -62,20 +136,21 @@ pub(crate) fn limit_key(ip: IpAddr) -> IpAddr {
 /// other route of that client (round-5 external review M1: 4 IPs × 64
 /// connections took down a whole mail client via its SMTP port).
 ///
-/// Keyed like every other per-IP limit (`limit_key`: canonicalize first,
-/// IPv6 by /64 #20). The count map only holds sources with live streams
-/// and entries are removed when the count returns to zero, so address
-/// rotation cannot grow it without bound. `limit == 0` disables the
-/// budget (every acquire succeeds, nothing is counted).
+/// Keyed hierarchically (#176 step 2): IPv6 sources occupy three level
+/// entries (/64, /56, /48) and must have budget at every level. The
+/// count map only holds sources with live streams and entries are
+/// removed when the count returns to zero, so address rotation cannot
+/// grow it without bound. `limit == 0` disables the budget (every
+/// acquire succeeds, nothing is counted).
 pub struct IpStreamBudget {
     limit: usize,
-    counts: Mutex<HashMap<IpAddr, usize>>,
+    counts: Mutex<HashMap<LevelKey, usize>>,
 }
 
 /// A held per-source stream slot; releases on drop.
 pub struct IpStreamPermit {
     budget: Arc<IpStreamBudget>,
-    key: IpAddr,
+    keys: Vec<LevelKey>,
     armed: bool,
 }
 
@@ -88,31 +163,37 @@ impl IpStreamBudget {
     }
 
     /// Acquire one stream slot for `ip`. Returns None when this source
-    /// already holds `limit` streams on this client connection.
+    /// (at ANY hierarchy level) already holds its level's cap of streams
+    /// on this client connection.
     pub fn acquire(self: &Arc<Self>, ip: IpAddr) -> Option<IpStreamPermit> {
         if self.limit == 0 {
             return Some(IpStreamPermit {
                 budget: Arc::clone(self),
-                key: ip,
+                keys: Vec::new(),
                 armed: false,
             });
         }
-        let key = limit_key(ip);
+        let keys = hier_keys(ip);
         let mut counts = self.counts.lock();
-        let count = counts.entry(key).or_insert(0);
-        if *count >= self.limit {
-            return None;
+        // Check every level first; increment only when all have budget.
+        for (level, key) in keys.iter().enumerate() {
+            if counts.get(key).copied().unwrap_or(0) >= level_cap(self.limit, level) {
+                return None;
+            }
         }
-        *count += 1;
+        for key in &keys {
+            *counts.entry(*key).or_insert(0) += 1;
+        }
         drop(counts);
         Some(IpStreamPermit {
             budget: Arc::clone(self),
-            key,
+            keys,
             armed: true,
         })
     }
 
-    /// Current number of tracked sources (test/inspection helper).
+    /// Current number of tracked entries (test/inspection helper). With
+    /// hierarchical keying an IPv6 source occupies up to three entries.
     #[cfg(test)]
     fn tracked(&self) -> usize {
         self.counts.lock().len()
@@ -125,10 +206,12 @@ impl Drop for IpStreamPermit {
             return;
         }
         let mut counts = self.budget.counts.lock();
-        if let Some(count) = counts.get_mut(&self.key) {
-            *count -= 1;
-            if *count == 0 {
-                counts.remove(&self.key);
+        for key in &self.keys {
+            if let Some(count) = counts.get_mut(key) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(key);
+                }
             }
         }
     }
@@ -149,11 +232,11 @@ impl Drop for IpStreamPermit {
 /// per-IP counts, protecting nothing.
 pub struct ConnLimiter {
     max: usize,
-    counts: Mutex<HashMap<IpAddr, usize>>,
+    counts: Mutex<HashMap<LevelKey, usize>>,
 }
 
 pub struct ConnGuard {
-    ip: IpAddr,
+    keys: Vec<LevelKey>,
     limiter: Arc<ConnLimiter>,
 }
 
@@ -165,16 +248,24 @@ impl ConnLimiter {
         }
     }
 
+    /// Acquire one connection slot for `ip`. Checks every hierarchy
+    /// level first and increments only when all have budget, so a
+    /// source needs room at /64, /56 and /48 simultaneously (#176
+    /// step 2). IPv4 keeps its single-level behavior.
     pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
-        let ip = limit_key(ip);
+        let keys = hier_keys(ip);
         let mut counts = self.counts.lock();
-        let c = counts.entry(ip).or_insert(0);
-        if *c >= self.max {
-            return None;
+        for (level, key) in keys.iter().enumerate() {
+            if counts.get(key).copied().unwrap_or(0) >= level_cap(self.max, level) {
+                return None;
+            }
         }
-        *c += 1;
+        for key in &keys {
+            *counts.entry(*key).or_insert(0) += 1;
+        }
+        drop(counts);
         Some(ConnGuard {
-            ip,
+            keys,
             limiter: Arc::clone(self),
         })
     }
@@ -183,10 +274,12 @@ impl ConnLimiter {
 impl Drop for ConnGuard {
     fn drop(&mut self) {
         let mut counts = self.limiter.counts.lock();
-        if let Some(c) = counts.get_mut(&self.ip) {
-            *c -= 1;
-            if *c == 0 {
-                counts.remove(&self.ip);
+        for key in &self.keys {
+            if let Some(count) = counts.get_mut(key) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(key);
+                }
             }
         }
     }
@@ -198,7 +291,7 @@ impl Drop for ConnGuard {
 pub struct RateLimiter {
     rate_per_sec: f64,
     burst: f64,
-    buckets: Mutex<HashMap<IpAddr, Bucket>>,
+    buckets: Mutex<HashMap<LevelKey, Bucket>>,
 }
 
 struct Bucket {
@@ -215,24 +308,35 @@ impl RateLimiter {
         }
     }
 
+    /// Hierarchical token bucket (#176 step 2): every level has its own
+    /// bucket with rate and burst scaled by the level multiplier. All
+    /// levels are refilled and checked first; tokens are consumed only
+    /// when EVERY level passes, so a rejected request consumes nothing.
     pub fn allow(&self, ip: IpAddr) -> bool {
-        let ip = limit_key(ip);
+        let keys = hier_keys(ip);
         let mut buckets = self.buckets.lock();
         evict_oldest(&mut buckets, |b| b.last);
-        let b = buckets.entry(ip).or_insert_with(|| Bucket {
-            tokens: self.burst,
-            last: Instant::now(),
-        });
         let now = Instant::now();
-        b.tokens = (b.tokens + now.duration_since(b.last).as_secs_f64() * self.rate_per_sec)
-            .min(self.burst);
-        b.last = now;
-        if b.tokens >= 1.0 {
-            b.tokens -= 1.0;
-            true
-        } else {
-            false
+        for (level, key) in keys.iter().enumerate() {
+            let mult = LEVEL_MULT[level] as f64;
+            let burst = self.burst * mult;
+            let rate = self.rate_per_sec * mult;
+            let b = buckets.entry(*key).or_insert_with(|| Bucket {
+                tokens: burst,
+                last: now,
+            });
+            b.tokens = (b.tokens + now.duration_since(b.last).as_secs_f64() * rate).min(burst);
+            b.last = now;
+            if b.tokens < 1.0 {
+                return false;
+            }
         }
+        for key in &keys {
+            if let Some(b) = buckets.get_mut(key) {
+                b.tokens -= 1.0;
+            }
+        }
+        true
     }
 }
 
@@ -242,7 +346,7 @@ impl RateLimiter {
 pub struct FailureTracker {
     threshold: u32,
     window: Duration,
-    inner: Mutex<HashMap<IpAddr, FailWindow>>,
+    inner: Mutex<HashMap<LevelKey, FailWindow>>,
 }
 
 struct FailWindow {
@@ -259,25 +363,41 @@ impl FailureTracker {
         }
     }
 
-    /// Record a failure; returns true when the IP is over the threshold.
+    /// Record a failure at every hierarchy level; returns true when ANY
+    /// level is over its (multiplied) threshold (#176 step 2).
     pub fn record(&self, ip: IpAddr) -> bool {
-        let ip = limit_key(ip);
+        let keys = hier_keys(ip);
         let mut inner = self.inner.lock();
         evict_oldest(&mut inner, |w| w.start);
-        let w = inner.entry(ip).or_insert_with(|| FailWindow {
-            count: 0,
-            start: Instant::now(),
-        });
-        if w.start.elapsed() > self.window {
-            w.count = 0;
-            w.start = Instant::now();
+        let now = Instant::now();
+        let mut over = false;
+        for (level, key) in keys.iter().enumerate() {
+            let threshold = (self.threshold as usize).saturating_mul(LEVEL_MULT[level]) as u32;
+            let w = inner.entry(*key).or_insert_with(|| FailWindow {
+                count: 0,
+                start: now,
+            });
+            if w.start.elapsed() > self.window {
+                w.count = 0;
+                w.start = now;
+            }
+            w.count += 1;
+            if w.count > threshold {
+                over = true;
+            }
         }
-        w.count += 1;
-        w.count > self.threshold
+        over
     }
 
+    /// A successful auth resets the source's OWN (finest-level) counter.
+    /// Coarser levels keep aggregating the prefix-wide bad-token rate and
+    /// reset themselves when their window expires — removing shared keys
+    /// here would let one valid token wipe a whole prefix's throttle
+    /// state. (Throttling only changes bad-token responses 401 → 429;
+    /// valid tokens are never affected.)
     pub fn reset(&self, ip: IpAddr) {
-        self.inner.lock().remove(&limit_key(ip));
+        // Finest level only (the source's own /64 or IPv4 address).
+        self.inner.lock().remove(&hier_keys(ip)[0]);
     }
 }
 
@@ -592,7 +712,9 @@ mod tests {
         // ...but a different /64 has its own.
         let other64: IpAddr = "2001:db9::1".parse().unwrap();
         let o = budget.acquire(other64).unwrap();
-        assert_eq!(budget.tracked(), 4, "four sources tracked");
+        // Four sources, but IPv6 sources occupy three level entries each
+        // (/64 + /56 + /48): 1 + 1 + 3 + 3 = 8 entries (#176 step 2).
+        assert_eq!(budget.tracked(), 8, "four sources tracked hierarchically");
         // Release on drop: slots free up again.
         drop(p1);
         let p3 = budget.acquire(a).unwrap();
@@ -628,5 +750,190 @@ mod tests {
             budget.acquire(mapped).is_none(),
             "mapped and plain IPv4 share the budget"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // #176 step 2: hierarchical /64 → /56 → /48 keying
+    // ------------------------------------------------------------------
+
+    /// IPv6 test address with variable bytes: b4 varies the /48, b6 the
+    /// /56 within a /48, b7 the /64 within a /56. Base 2001:db8::.
+    fn v6_in(b4: u8, b6: u8, b7: u8) -> IpAddr {
+        IpAddr::from([
+            0x20, 0x01, 0x0d, 0xb8, b4, 0, b6, b7, 0, 0, 0, 0, 0, 0, 0, 0,
+        ])
+    }
+
+    #[test]
+    fn hier_keys_masks_ipv6_to_64_56_48() {
+        let keys = hier_keys(v6_in(0xAB, 0xCD, 0xEF));
+        assert_eq!(keys.len(), 3);
+        // /64 keeps the first 8 bytes, /56 the first 7, /48 the first 6
+        // (the test address already has zeros beyond byte 7). The prefix
+        // is part of the key: all three masked addresses here are
+        // distinct, but for e.g. 2001:db8::1 they would coincide — the
+        // prefix keeps the levels in separate map entries.
+        assert_eq!(
+            keys[0],
+            LevelKey {
+                addr: v6_in(0xAB, 0xCD, 0xEF),
+                prefix: 64
+            }
+        );
+        assert_eq!(
+            keys[1],
+            LevelKey {
+                addr: v6_in(0xAB, 0xCD, 0),
+                prefix: 56
+            }
+        );
+        assert_eq!(
+            keys[2],
+            LevelKey {
+                addr: v6_in(0xAB, 0, 0),
+                prefix: 48
+            }
+        );
+        // Levels that mask to the same address stay distinct keys:
+        let low = hier_keys(v6_in(0, 0, 0)); // 2001:db8::
+        assert_eq!(low.len(), 3);
+        assert_eq!(low[0].addr, low[1].addr);
+        assert_eq!(low[1].addr, low[2].addr);
+        assert_ne!(low[0], low[1]);
+        assert_ne!(low[1], low[2]);
+        // IPv4 keeps a single level, unchanged; canonicalization first.
+        assert_eq!(
+            hier_keys(ip(7)),
+            vec![LevelKey {
+                addr: ip(7),
+                prefix: 32
+            }]
+        );
+        let mapped: IpAddr = "::ffff:10.0.0.7".parse().unwrap();
+        assert_eq!(
+            hier_keys(mapped),
+            vec![LevelKey {
+                addr: ip(7),
+                prefix: 32
+            }]
+        );
+    }
+
+    #[test]
+    fn hierarchical_conn_limiter_aggregates_64s_within_56() {
+        // Cap 1 per level → /64 cap 1, /56 cap 8 (×8), /48 cap 64 (×64).
+        let limiter = Arc::new(ConnLimiter::new(1));
+        // Eight distinct /64s inside one /56, one guard each:
+        let held: Vec<_> = (1..=8u8)
+            .map(|b7| limiter.try_acquire(v6_in(0, 0, b7)).unwrap())
+            .collect();
+        // A ninth /64 in the same /56 has a fresh /64 budget, but the /56
+        // level is full (8 = 1 × 8) — the hierarchy binds (#197 closed):
+        assert!(
+            limiter.try_acquire(v6_in(0, 0, 9)).is_none(),
+            "/56 level aggregates its /64s"
+        );
+        // A different /56 in the same /48 is unaffected:
+        assert!(
+            limiter.try_acquire(v6_in(0, 1, 1)).is_some(),
+            "other /56 unaffected"
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn hierarchical_conn_limiter_aggregates_56s_within_48() {
+        // Cap 1 per level → /48 cap 64.
+        let limiter = Arc::new(ConnLimiter::new(1));
+        // 64 distinct /56s inside one /48 (byte 6 varies), one guard each:
+        let held: Vec<_> = (0..64u8)
+            .map(|b6| limiter.try_acquire(v6_in(0, b6, 1)).unwrap())
+            .collect();
+        // A 65th /56 in the same /48 is refused at the /48 level:
+        assert!(
+            limiter.try_acquire(v6_in(0, 64, 1)).is_none(),
+            "/48 level aggregates its /56s"
+        );
+        // A different /48 (byte 4 varies) is unaffected:
+        assert!(
+            limiter.try_acquire(v6_in(1, 0, 1)).is_some(),
+            "other /48 unaffected"
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn hierarchical_rate_limiter_aggregates_within_56() {
+        // 0.1 tokens/sec → burst 5 at /64, 40 at /56 (×8), 320 at /48.
+        let limiter = RateLimiter::new(0.1);
+        // Exhaust five tokens from each of eight /64s in one /56:
+        for b7 in 1..=8u8 {
+            for _ in 0..5 {
+                assert!(limiter.allow(v6_in(0, 0, b7)));
+            }
+        }
+        // 40 tokens consumed at the /56 level (cap 40): a fresh /64 in
+        // the same /56 is throttled even though its own bucket is full:
+        assert!(
+            !limiter.allow(v6_in(0, 0, 9)),
+            "/56 level aggregates its /64s' rates"
+        );
+        // A different /56 has its own budget:
+        assert!(limiter.allow(v6_in(0, 1, 1)), "other /56 unaffected");
+    }
+
+    #[test]
+    fn hierarchical_failure_tracker_aggregates_within_56() {
+        // Threshold 2 → /64 threshold 2, /56 threshold 16 (×8).
+        let tracker = FailureTracker::new(2, Duration::from_secs(60));
+        // 16 bad tokens spread over eight /64s in one /56 (2 each) —
+        // every /64 stays at its own threshold (not over):
+        for b7 in 1..=8u8 {
+            assert!(!tracker.record(v6_in(0, 0, b7)));
+            assert!(!tracker.record(v6_in(0, 0, b7)));
+        }
+        // The 17th failure — from a fresh /64 in the same /56 — trips the
+        // /56 level (16 + 1 > 16):
+        assert!(
+            tracker.record(v6_in(0, 0, 9)),
+            "/56 level aggregates its /64s' failures"
+        );
+        // Once the /56 level trips, bad tokens from anywhere in the /56
+        // are throttled until the window expires. A successful auth
+        // resets only the source's own /64 counter — the shared /56
+        // aggregate keeps counting:
+        tracker.reset(v6_in(0, 0, 1));
+        assert!(
+            tracker.record(v6_in(0, 0, 1)),
+            "prefix-wide throttle survives another source's reset"
+        );
+        // Own-/64 reset works when the prefix aggregate is not over:
+        let tracker2 = FailureTracker::new(2, Duration::from_secs(60));
+        tracker2.record(v6_in(0, 0, 1));
+        tracker2.record(v6_in(0, 0, 1));
+        tracker2.reset(v6_in(0, 0, 1));
+        assert!(!tracker2.record(v6_in(0, 0, 1)), "own /64 counter reset");
+    }
+
+    #[test]
+    fn hierarchical_ip_stream_budget_aggregates_within_56() {
+        // Limit 2 → /64 cap 2, /56 cap 16 (×8).
+        let budget = Arc::new(IpStreamBudget::new(2));
+        // 16 permits spread over eight /64s in one /56 (2 each):
+        let mut held = Vec::new();
+        for b7 in 1..=8u8 {
+            held.push(budget.acquire(v6_in(0, 0, b7)).unwrap());
+            held.push(budget.acquire(v6_in(0, 0, b7)).unwrap());
+        }
+        // A fresh /64 in the same /56 is refused at the /56 level:
+        assert!(
+            budget.acquire(v6_in(0, 0, 9)).is_none(),
+            "/56 level aggregates its /64s' streams"
+        );
+        // A different /56 is unaffected:
+        let other = budget.acquire(v6_in(0, 1, 1)).unwrap();
+        drop(held);
+        drop(other);
+        assert_eq!(budget.tracked(), 0, "all level entries removed on drop");
     }
 }
