@@ -58,7 +58,7 @@ pub struct Config {
     /// stream opens (armed by the adapter via arm_hello_deadline) →
     /// protocol-error close. Pre-Hello connections answer pings and
     /// would otherwise hold their permits indefinitely. Injected by the
-    /// server adapter (limits.header_timeout).
+    /// server adapter (limits.handshake_timeout, #176 step 4).
     pub hello_timeout: Duration,
     /// Capability bits this side honors (Hello/HelloAck intersection).
     /// No bits are defined yet (SERVER_EVENTS is #98).

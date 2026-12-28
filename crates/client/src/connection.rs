@@ -326,25 +326,24 @@ pub async fn run_connection(
 
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let mut unknown_types: u64 = 0;
-    // #107/#137: bound concurrent inbound streams (client config knob
-    // max_inbound_streams, default 256 — without it a malicious server
-    // pins ~1 MiB per stalled open frame plus task overhead).
-    let max_inbound = config.max_inbound_streams;
+    // #107/#137/#176 step 4: bound concurrent inbound streams (derived
+    // from the client's expected_visitors_per_client, 4×V, default 256
+    // — without it a malicious server pins ~1 MiB per stalled open
+    // frame plus task overhead).
+    let max_inbound = config.max_inbound_streams();
     let inbound_streams = Arc::new(Semaphore::new(max_inbound));
     // #168/#192: per-connection budget for ALL stream-open warnings in
     // handle_request (a malicious server must not flood the client log
     // via repeated StreamOpenV4 frames on any warning path).
     let proxy_log_budget = Arc::new(AtomicU64::new(8));
-    // #167: data-plane stream-open RATE limit (token bucket; knob
-    // max_inbound_streams_per_sec, burst = max_inbound_streams, 0 = off).
-    // The semaphore bounds concurrency only — a malicious server could
+    // #167/#176 step 4: data-plane stream-open RATE limit (token bucket;
+    // derived 8×V per second, burst = max_inbound_streams()). The
+    // semaphore bounds concurrency only — a malicious server could
     // otherwise churn tasks/backend dials/logs at an unbounded rate.
-    let mut inbound_rate = (config.max_inbound_streams_per_sec > 0).then(|| {
-        frame::FrameRateLimit::with_limits(
-            u32::try_from(max_inbound).unwrap_or(u32::MAX),
-            config.max_inbound_streams_per_sec as f64,
-        )
-    });
+    let mut inbound_rate = frame::FrameRateLimit::with_limits(
+        u32::try_from(max_inbound).unwrap_or(u32::MAX),
+        config.max_inbound_streams_per_sec() as f64,
+    );
     // #167: separate counter for rate-limit rejections (distinct from the
     // concurrency-limit counter below).
     let mut rate_rejections: u64 = 0;
@@ -443,14 +442,15 @@ pub async fn run_connection(
                         // must not be able to kill the tunnel, only be
                         // throttled).
                         let mut rate_ok = true;
-                        if let Some(bucket) = inbound_rate.as_mut() {
+                        {
+                            let bucket = &mut inbound_rate;
                             if !bucket.charge() {
                                 rate_ok = false;
                                 rate_rejections = rate_rejections.saturating_add(1);
                                 if rate_rejections <= 8 {
                                     warn!(
                                         "connection to {host}:{port}: inbound stream rate limit ({} /s) exceeded — dropping stream (#167)",
-                                        config.max_inbound_streams_per_sec
+                                        config.max_inbound_streams_per_sec()
                                     );
                                 } else if rate_rejections == 9 {
                                     warn!(

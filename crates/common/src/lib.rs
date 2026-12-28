@@ -73,27 +73,6 @@ pub struct ListenerConfig {
     /// may dispatch visitor routes. Defaults to `data_capped`.
     #[serde(default)]
     pub admission: AdmissionPolicy,
-    /// Per-IP concurrent cap on the pre-dispatch HANDSHAKE phase of
-    /// EVERY listener (#169, #176 step 3). Before TLS/SNI nothing
-    /// distinguishes visitors from clients, so every accepted connection
-    /// holds handshake-phase slots until dispatch: unauthenticated peers
-    /// hold only their own IP's handshake slots — never authenticated
-    /// control slots (the real control permit is taken post-auth) and
-    /// never data slots (the data permit is taken at visitor dispatch,
-    /// post-SNI). Handshake-phase only: the guard is released at the
-    /// dispatch swap, and established connections keep the lifetime
-    /// per-IP cap (limits.max_connections_per_ip). Default 8: a same-IP
-    /// boot burst (e.g. ~25 containers starting together) drains in a
-    /// few batches of sub-second handshakes via the client's reconnect
-    /// backoff, while a flood needs ~8x more source IPs than with the
-    /// lifetime cap. Raise it for larger boot bursts, lower it to raise
-    /// the attack cost. Must be > 0 (config validation).
-    #[serde(default = "default_max_handshakes_per_ip")]
-    pub max_handshakes_per_ip: usize,
-}
-
-fn default_max_handshakes_per_ip() -> usize {
-    8
 }
 
 fn default_listener_address() -> String {
@@ -149,8 +128,8 @@ pub enum AdmissionPolicy {
     /// Dedicated control listener: visitor dispatch is refused (config
     /// and snapshot validation already prevent visitor routes here,
     /// #174). Pre-auth handshakes hold only handshake-phase slots — a
-    /// per-IP cap (listeners[].max_handshakes_per_ip) plus a global
-    /// backstop (limits.max_control_handshakes) — and the real control
+    /// per-IP cap (limits-derived, 2× expected_clients) plus a global
+    /// backstop (limits-derived, 256× expected_clients) — and the real control
     /// permit is acquired only after auth, at the post-auth swap
     /// (#169): unauthenticated peers can never spend authenticated
     /// control slots. Only valid on sni-mode listeners.
@@ -166,35 +145,46 @@ impl AdmissionPolicy {
     }
 }
 
-/// Edge hardening limits. Request-level rate limiting is intentionally NOT
-/// here: the edge pipes raw bytes and routes per connection, so it never
-/// sees individual requests — that is the stack's reverse proxy job.
+/// Edge hardening limits (#176 step 4: KNOB DERIVATION). Three base
+/// knobs — expected_clients (C), expected_visitors_per_client (V),
+/// expected_routes_per_client (R) — derive every concurrency cap;
+/// only protocol-semantic times, abuse rates and the auth throttle
+/// stay explicit. Fewer knobs means fewer operator-misconfiguration
+/// opportunities. Request-level rate limiting is intentionally NOT
+/// here: the edge pipes raw bytes and routes per connection, so it
+/// never sees individual requests — that is the stack's reverse
+/// proxy job.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LimitsConfig {
-    /// Total deadline for reading request headers (slowloris protection).
-    pub header_timeout_secs: u64,
-    /// Deadline for the TLS handshake itself (slowloris at the TLS layer).
-    pub tls_handshake_timeout_secs: u64,
-    /// Max concurrent edge connections per source IP.
-    pub max_connections_per_ip: usize,
-    /// Max concurrent streams per client control connection.
-    pub max_streams_per_client: usize,
-    /// #201: max concurrent streams per source IP WITHIN one client
-    /// connection. The per-client pool above is shared by all of the
-    /// client's routes; without this cap a few addresses holding idle
-    /// (passthrough) streams fill the pool and starve every other route
-    /// of that client. Keyed like the other per-IP limits (canonical
-    /// IP, IPv6 by /64). Default 16 — one source holds at most 16 of
-    /// the 256 default slots, so filling the pool needs ~16 distinct
-    /// /64s instead of 4. 0 disables.
-    pub max_streams_per_ip_per_client: usize,
-    /// Control handshakes allowed per source IP per minute (token bucket).
+    /// ONE total deadline for the whole pre-auth handshake phase —
+    /// TLS handshake PLUS upgrade-header read — merged from the former
+    /// header_timeout_secs + tls_handshake_timeout_secs (#176 step 4).
+    /// One total deadline, not per-phase, so a slowloris drip cannot
+    /// get 2× the time by splitting across phases. Also used for the
+    /// post-upgrade Hello/control-stream wait and as the per-write
+    /// backpressure deadline of handshake responses. Must be > 0.
+    pub handshake_timeout_secs: u64,
+    /// Base knob C: the number of client connections this server
+    /// expects (across all tokens). Derives the control-plane caps
+    /// (see the derived getters below). Default 32.
+    pub expected_clients: usize,
+    /// Base knob V: the number of concurrent visitors each client
+    /// route set expects. Derives the visitor/data-plane caps. The
+    /// CLIENT config has the same knob and derives its inbound caps
+    /// from its own V. Default 64.
+    pub expected_visitors_per_client: usize,
+    /// Base knob R: the number of routes each client expects to
+    /// register. Derives max_routes_per_snapshot (4×R). Default 16.
+    pub expected_routes_per_client: usize,
+    /// Control handshakes allowed per source IP per minute (token
+    /// bucket). Explicit: abuse semantics, not capacity.
     pub control_rate_per_min: u32,
-    /// New edge connections allowed per source IP per second (token bucket).
+    /// New edge connections allowed per source IP per second (token
+    /// bucket). Explicit: abuse semantics, not capacity.
     pub conn_rate_per_sec: u32,
     /// Bad-token failures per source IP within the window before the
-    /// response changes from 401 to 429.
+    /// response changes from 401 to 429. Explicit: abuse semantics.
     pub auth_fail_threshold: u32,
     /// Window for auth-failure counting, in seconds.
     pub auth_fail_window_secs: u64,
@@ -203,87 +193,102 @@ pub struct LimitsConfig {
     /// in #72). 0 disables it explicitly — long-lived streams (WebSockets,
     /// downloads, SSE) are legitimate, so operators serving them can opt
     /// out. The default bounds how long a silent connection can hold a
-    /// per-client stream permit (#72).
+    /// per-client stream permit (#72). Protocol-semantic, stays explicit.
     pub stream_idle_timeout_secs: u64,
     /// Liveness timeout of the v4 control channel (#91/#181): the ping
     /// interval is timeout/3; no Pong within the timeout declares the peer
     /// dead. The arbitration response deadline starts at actual probe
     /// transmission and the HelloAck wait hint is 4× this timeout. Worst-case
     /// visitor outage on a silently-dead path is ~4× this timeout (a clean
-    /// TCP death purges instantly).
+    /// TCP death purges instantly). Protocol-semantic, stays explicit.
     pub liveness_timeout_secs: u64,
-    /// Max routes accepted per RouteSnapshot (#70). Excess routes are
-    /// rejected per-route as `too_many_routes` (ErrorCode::RouteLimit).
-    pub max_routes_per_snapshot: usize,
-    /// Max live owners (distinct labels) per principal (#70). A Hello
-    /// that would create an owner beyond the cap is refused with a
-    /// post-upgrade `Result{OwnerCapExceeded}` + close (v4 moved the
-    /// check out of the HTTP handshake; pre-v4 it was an HTTP 429).
-    /// Since #154 this knob NO LONGER caps live control connections —
-    /// that is max_control_connections_per_principal, a semantically
-    /// unrelated limit decoupled in #154.
-    pub max_owners_per_principal: usize,
-    /// Global cap on live control connections across all principals
-    /// (#70 backstop): a handshake beyond the cap is refused with 429.
-    pub max_control_connections: usize,
-    /// Per-principal cap on live control connections (#129/#154):
-    /// counts pre-Hello connections too, so one token cannot park the
-    /// global slots with connections that never send a Hello. Default
-    /// 32 (decoupled from max_owners_per_principal in #154 — route
-    /// owners and connections are unrelated limits). Self-hosters
-    /// sharing one token across many client labels (one connection
-    /// each) raise it as needed; the 429 log names the knob.
-    pub max_control_connections_per_principal: usize,
-    /// Global cap on concurrently live VISITOR connections (#125,
-    /// #176 step 3): bounds task/socket accumulation from visitors
-    /// across many source IPs — per-IP limits alone do not bound the
-    /// global total. Acquired at visitor dispatch (post-SNI), NOT at
-    /// accept: control connections never touch this cap, so a visitor
-    /// flood holding every slot cannot block client reconnects (#130).
-    pub max_data_connections: usize,
-    /// Global backstop on PRE-DISPATCH handshakes across all listeners
-    /// (#169, #176 step 3): acquired at accept, released at the dispatch
-    /// swap (visitor) or the post-auth swap (control). Bounds
-    /// task/socket accumulation from unauthenticated peers before they
-    /// can spend authenticated control slots or data slots. Sized
-    /// generously — legit handshakes are sub-second; the pool only
-    /// bounds slowloris-style holders. Default 1024: with the per-IP
-    /// handshake cap of 8 (hierarchically aggregated per /56 and /48
-    /// since #176 step 2), filling it takes many distinct prefixes.
-    /// (Name kept until the step-4 knob derivation renames/replaces it.)
-    pub max_control_handshakes: usize,
 }
 
 impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
-            header_timeout_secs: 10,
-            tls_handshake_timeout_secs: 10,
-            max_connections_per_ip: 64,
-            max_streams_per_client: 256,
-            max_streams_per_ip_per_client: 16,
+            handshake_timeout_secs: 10,
+            expected_clients: 32,
+            expected_visitors_per_client: 64,
+            expected_routes_per_client: 16,
             control_rate_per_min: 30,
             conn_rate_per_sec: 20,
             auth_fail_threshold: 5,
             auth_fail_window_secs: 60,
             stream_idle_timeout_secs: 300,
             liveness_timeout_secs: 15,
-            max_routes_per_snapshot: 64,
-            max_owners_per_principal: 256,
-            max_control_connections: 1024,
-            max_control_connections_per_principal: 32,
-            max_data_connections: 4096,
-            max_control_handshakes: 1024,
         }
     }
 }
 
+/// Derived caps (#176 step 4). All saturating — config validation
+/// bounds the base knobs so the derived values fit their consumers
+/// (semaphore permits, u32 machine config); saturation is defense in
+/// depth, never the expected path.
 impl LimitsConfig {
-    pub fn header_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.header_timeout_secs)
+    /// Max concurrent edge connections per source IP: 2×V.
+    pub fn max_connections_per_ip(&self) -> usize {
+        self.expected_visitors_per_client.saturating_mul(2)
     }
-    pub fn tls_handshake_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.tls_handshake_timeout_secs)
+    /// Max concurrent streams per client control connection: 4×V.
+    pub fn max_streams_per_client(&self) -> usize {
+        self.expected_visitors_per_client.saturating_mul(4)
+    }
+    /// #201: max concurrent streams per source IP WITHIN one client
+    /// connection: max(4, V/8) — one source can never fill the shared
+    /// per-client pool alone, so idle passthrough streams cannot
+    /// starve the client's other routes.
+    pub fn max_streams_per_ip_per_client(&self) -> usize {
+        (self.expected_visitors_per_client / 8).max(4)
+    }
+    /// Max routes accepted per RouteSnapshot: 4×R. Excess routes are
+    /// rejected per-route as `too_many_routes` (ErrorCode::RouteLimit).
+    pub fn max_routes_per_snapshot(&self) -> usize {
+        self.expected_routes_per_client.saturating_mul(4)
+    }
+    /// Max live owners (distinct labels) per principal: 8×C. A Hello
+    /// beyond the cap is refused with `Result{OwnerCapExceeded}` + close.
+    pub fn max_owners_per_principal(&self) -> usize {
+        self.expected_clients.saturating_mul(8)
+    }
+    /// Global cap on live control connections across all principals:
+    /// 8×C — a handshake beyond the cap is refused with 429.
+    pub fn max_control_connections(&self) -> usize {
+        self.expected_clients.saturating_mul(8)
+    }
+    /// Per-principal cap on live control connections: 2×C — counts
+    /// pre-Hello connections too, so one token cannot park the global
+    /// slots with connections that never send a Hello (#129/#154).
+    pub fn max_control_connections_per_principal(&self) -> usize {
+        self.expected_clients.saturating_mul(2)
+    }
+    /// Global cap on concurrently live VISITOR connections: 16×C×V
+    /// (16× the expected concurrent visitor load). Acquired at visitor
+    /// dispatch (post-SNI), never by control connections (#176 step 3).
+    pub fn max_data_connections(&self) -> usize {
+        self.expected_clients
+            .saturating_mul(self.expected_visitors_per_client)
+            .saturating_mul(16)
+    }
+    /// Global backstop on PRE-DISPATCH handshakes across all listeners:
+    /// 256×C = 128× the per-IP handshake cap, preserving the pre-0.5
+    /// fill ratio (128 distinct /64s; with the hierarchical limiter
+    /// multipliers [1,4,16] that is 32 /56s or 8 /48s — decision 6's
+    /// "many distinct /48s"). Acquired at accept, released at the
+    /// dispatch swap (visitor) or post-auth swap (control).
+    pub fn max_control_handshakes(&self) -> usize {
+        self.expected_clients.saturating_mul(256)
+    }
+    /// Per-IP cap on the pre-dispatch handshake phase: 2×C — covers
+    /// same-IP boot bursts (the docker-host case: ~C clients from one
+    /// IP starting together drain in ~2 batches). One shared limiter
+    /// for all listeners (the former per-listener knob is gone).
+    pub fn max_handshakes_per_ip(&self) -> usize {
+        self.expected_clients.saturating_mul(2)
+    }
+
+    pub fn handshake_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.handshake_timeout_secs)
     }
     pub fn auth_fail_window(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.auth_fail_window_secs)
@@ -380,26 +385,14 @@ pub struct ClientConfig {
     /// WebSockets, downloads, SSE).
     #[serde(default = "default_stream_idle_timeout_secs")]
     pub stream_idle_timeout_secs: u64,
-    /// Cap on concurrently live inbound (visitor) streams per control
-    /// connection (#107/#137). Bounds what a malicious server can pin
-    /// (buffers, tasks, backend sockets). Default 256; the effective
-    /// end-to-end limit is min(server limits.max_streams_per_client,
-    /// this knob) — documented in PROTOCOL.md.
-    #[serde(default = "default_max_inbound_streams")]
-    pub max_inbound_streams: usize,
-    /// #167/#196: sustained rate limit for inbound (data-plane) stream
-    /// opens — token bucket refill in streams/second; the burst
-    /// allowance equals max_inbound_streams. Bounds what a MALICIOUS
-    /// SERVER can churn (tasks, backend dials, logs) — the concurrency
-    /// cap alone does not bound the RATE. Exceeding drops the stream
-    /// with a rate-limited warn (not a connection kill). 0 disables.
-    /// Default 500/s: sized so honest visitor churn cannot starve
-    /// legitimate visitors (the server's own per-source connection rate
-    /// is 20/s, so a few source addresses could otherwise keep the
-    /// bucket empty and drop legit streams, #196) while still bounding
-    /// a compromised server's churn.
-    #[serde(default = "default_max_inbound_streams_per_sec")]
-    pub max_inbound_streams_per_sec: u64,
+    /// Base knob V (client side): the number of concurrent visitors
+    /// this client expects across its routes (#176 step 4). Derives
+    /// the inbound data-plane caps (see the derived getters below) —
+    /// the same knob name as the server's limits, each side derives
+    /// from its own value. Default 64 (derives 256 streams / 512 per
+    /// second, ≈ the pre-0.5 defaults of 256 / 500).
+    #[serde(default = "default_expected_visitors_per_client")]
+    pub expected_visitors_per_client: usize,
     /// Logging format and level (#4). Optional — human/info by default.
     #[serde(default)]
     pub log: crate::logging::LogConfig,
@@ -421,10 +414,9 @@ impl std::fmt::Debug for ClientConfig {
             )
             .field("liveness_timeout_secs", &self.liveness_timeout_secs)
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
-            .field("max_inbound_streams", &self.max_inbound_streams)
             .field(
-                "max_inbound_streams_per_sec",
-                &self.max_inbound_streams_per_sec,
+                "expected_visitors_per_client",
+                &self.expected_visitors_per_client,
             )
             .field("log", &self.log)
             .field("routes", &self.routes)
@@ -447,19 +439,10 @@ fn default_stream_idle_timeout_secs() -> u64 {
     300
 }
 
-/// Default cap on concurrent inbound streams per control connection
-/// (#107/#137) — mirrors the server's max_streams_per_client default.
-pub const DEFAULT_MAX_INBOUND_STREAMS: usize = 256;
-
-fn default_max_inbound_streams() -> usize {
-    DEFAULT_MAX_INBOUND_STREAMS
-}
-
-/// #167/#196: default sustained inbound stream-open rate (see the knob
-/// doc) — 500/s, sized against honest visitor churn, not just a
-/// compromised server.
-fn default_max_inbound_streams_per_sec() -> u64 {
-    500
+/// Default base knob V (client side) (#176 step 4) — 64, deriving
+/// 256 inbound streams / 512 per second (≈ the pre-0.5 defaults).
+fn default_expected_visitors_per_client() -> usize {
+    64
 }
 
 impl ClientConfig {
@@ -473,6 +456,27 @@ impl ClientConfig {
 
     pub fn stream_idle_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.stream_idle_timeout_secs)
+    }
+
+    /// Derived cap on concurrently live inbound (visitor) streams per
+    /// control connection: 4×V (#107/#137, #176 step 4). Bounds what a
+    /// malicious server can pin (buffers, tasks, backend sockets); the
+    /// effective end-to-end limit is min(server-derived pool, this).
+    pub fn max_inbound_streams(&self) -> usize {
+        self.expected_visitors_per_client.saturating_mul(4)
+    }
+
+    /// Derived sustained rate limit for inbound (data-plane) stream
+    /// opens: 8×V per second (#167/#196, #176 step 4); the burst
+    /// allowance equals max_inbound_streams(). Bounds what a MALICIOUS
+    /// SERVER can churn (tasks, backend dials, logs) — the concurrency
+    /// cap alone does not bound the RATE. Sized so honest visitor
+    /// churn cannot starve legitimate visitors while still bounding a
+    /// compromised server's churn.
+    pub fn max_inbound_streams_per_sec(&self) -> u64 {
+        u64::try_from(self.expected_visitors_per_client)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(8)
     }
 }
 

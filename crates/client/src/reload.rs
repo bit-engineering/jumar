@@ -497,15 +497,15 @@ backend = "127.0.0.1:3000"
             last_failed: None,
             read_error_latched: false,
         };
-        let overflow = (tokio::sync::Semaphore::MAX_PERMITS + 1).to_string();
+        let overflow = (tokio::sync::Semaphore::MAX_PERMITS / 4 + 1).to_string();
         let invalid = VALID.replace(
             "[[routes]]",
-            &format!("max_inbound_streams = {overflow}\n\n[[routes]]"),
+            &format!("expected_visitors_per_client = {overflow}\n\n[[routes]]"),
         );
         std::fs::write(&path, invalid).unwrap();
         match poll_config(&path, &mut state).await {
             WatchOutcome::Invalid(error) => {
-                assert!(error.contains("max_inbound_streams"), "{error}");
+                assert!(error.contains("expected_visitors_per_client"), "{error}");
                 assert!(error.contains("Tokio semaphore maximum"), "{error}");
             }
             other => panic!("expected Invalid, got {other:?}"),

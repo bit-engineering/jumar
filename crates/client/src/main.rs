@@ -43,10 +43,10 @@ fn is_identity_change(notice: &reload::ReloadNotice, config: &ClientConfig) -> b
 
 /// #121/#151: how a reloaded config affects the live connection.
 /// Classified BEFORE the config assignment in the main loop.
-/// - identity change (server/token/label/CA) or a max_inbound_streams
-///   change → reconnect (Shutdown + redial): the inbound limit backs a
-///   semaphore created once per connection, and a live resize is not
-///   cleanly supported
+/// - identity change (server/token/label/CA) or an
+///   expected_visitors_per_client change → reconnect (Shutdown + redial):
+///   the derived inbound limits back a semaphore / rate bucket created
+///   once per connection, and a live resize is not cleanly supported
 /// - timing knobs (backend connect timeout, liveness timeout, stream
 ///   idle timeout) → UpdateTiming on the live task: new streams get the
 ///   new values immediately (the idle timeout is read per spawn from the
@@ -74,8 +74,8 @@ fn reload_impact(notice: &reload::ReloadNotice, config: &ClientConfig) -> Reload
     let new = &notice.config;
     ReloadImpact {
         identity_changed: is_identity_change(notice, config),
-        inbound_limit_changed: new.max_inbound_streams != config.max_inbound_streams
-            || new.max_inbound_streams_per_sec != config.max_inbound_streams_per_sec,
+        inbound_limit_changed: new.expected_visitors_per_client
+            != config.expected_visitors_per_client,
         timing_changed: new.backend_connect_timeout_secs != config.backend_connect_timeout_secs
             || new.liveness_timeout_secs != config.liveness_timeout_secs
             || new.stream_idle_timeout_secs != config.stream_idle_timeout_secs,
@@ -399,7 +399,7 @@ async fn main() {
                             info!("config reloaded with new identity — tearing down and redialing");
                         } else {
                             info!(
-                                "max_inbound_streams changed — tearing down and redialing (#151)"
+                                "expected_visitors_per_client changed — tearing down and redialing (#151)"
                             );
                         }
                         if let Some(tx) = &cmd_tx {
@@ -447,8 +447,7 @@ mod tests {
             backend_connect_timeout_secs: 5,
             liveness_timeout_secs: 30,
             stream_idle_timeout_secs: 300,
-            max_inbound_streams: 256,
-            max_inbound_streams_per_sec: 500,
+            expected_visitors_per_client: 64,
             log: Default::default(),
             routes: vec![],
         }
@@ -593,37 +592,36 @@ mod tests {
     }
 
     #[test]
-    fn reload_impact_max_inbound_streams_reconnects() {
-        // #151/#167: the inbound limits back once-created state (the
-        // semaphore / the rate bucket) — a change reconnects (without
-        // being an identity change).
+    fn reload_impact_expected_visitors_reconnects() {
+        // #151/#167/#176 step 4: the derived inbound limits back
+        // once-created state (the semaphore / the rate bucket) — a
+        // change of the base knob reconnects (without being an
+        // identity change).
         let cfg = base_config();
         let mut new = base_config();
-        new.max_inbound_streams = 128;
+        new.expected_visitors_per_client = 32;
         let impact = reload_impact(&notice(new), &cfg);
         assert!(impact.reconnect());
         assert!(!impact.identity_changed);
         assert!(impact.inbound_limit_changed);
-
-        let mut new = base_config();
-        new.max_inbound_streams_per_sec = 100;
-        let impact = reload_impact(&notice(new), &cfg);
-        assert!(impact.reconnect());
-        assert!(impact.inbound_limit_changed);
     }
 
     #[test]
-    fn max_inbound_streams_per_sec_defaults_and_parses() {
-        // #167/#196: absent → 500; explicit values (incl. 0 = off) parse.
+    fn expected_visitors_per_client_defaults_and_derives() {
+        // #176 step 4: absent → 64, deriving 256 streams / 512 per
+        // second (≈ the pre-0.5 defaults of 256 / 500).
         let minimal = "server_addr = \"jumar.example.com\"\nclient_id = \"c\"\ntoken = \"0123456789abcdef0123456789abcdef\"\nroutes = []";
         let cfg: ClientConfig = jumar_common::startup::load_config_str(minimal, "test").unwrap();
-        assert_eq!(cfg.max_inbound_streams_per_sec, 500);
+        assert_eq!(cfg.expected_visitors_per_client, 64);
+        assert_eq!(cfg.max_inbound_streams(), 256);
+        assert_eq!(cfg.max_inbound_streams_per_sec(), 512);
         let cfg: ClientConfig = jumar_common::startup::load_config_str(
-            &format!("{minimal}\nmax_inbound_streams_per_sec = 0"),
+            &format!("{minimal}\nexpected_visitors_per_client = 10"),
             "test",
         )
         .unwrap();
-        assert_eq!(cfg.max_inbound_streams_per_sec, 0);
+        assert_eq!(cfg.max_inbound_streams(), 40);
+        assert_eq!(cfg.max_inbound_streams_per_sec(), 80);
     }
 
     #[test]

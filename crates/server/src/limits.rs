@@ -74,12 +74,20 @@ pub(crate) struct LevelKey {
     prefix: u8,
 }
 
-/// #176 step 2: IPv6 hierarchy levels, finest to coarsest, and the cap
-/// multiplier per level. A limiter's configured value applies at the
-/// finest level; coarser levels get value × LEVEL_MULT[level]. Fixed
-/// constants (no knobs), re-tuned together with knob derivation (step 4).
+/// #176 step 2/4: IPv6 hierarchy levels, finest to coarsest, and the cap
+/// multiplier per level. A limiter's configured (or derived, step 4)
+/// value applies at the finest level; coarser levels get value ×
+/// LEVEL_MULT[level]. Fixed constants (no knobs).
+///
+/// Multipliers [1, 4, 16] (#176 step 4 re-tune from [1, 8, 64]): the
+/// coarse caps must stay meaningful next to the DERIVED base values —
+/// with handshakes/ip = 2×C, a ×64 /48 multiplier would let one /48
+/// hold 128×C slots and fill any sane global backstop alone. [1,4,16]
+/// keeps the fill ratios honest: the global handshake backstop
+/// (256×C = 128× the per-IP cap) takes 128 /64s, 32 /56s or 8 /48s —
+/// decision 6's "many distinct /48s".
 const IPV6_LEVEL_PREFIX: [u8; 3] = [64, 56, 48];
-const LEVEL_MULT: [usize; 3] = [1, 8, 64];
+const LEVEL_MULT: [usize; 3] = [1, 4, 16];
 
 /// Zero all bits of an IPv6 address beyond `prefix` bits.
 fn mask_v6(octets: &mut [u8; 16], prefix: u8) {
@@ -821,16 +829,17 @@ mod tests {
 
     #[test]
     fn hierarchical_conn_limiter_aggregates_64s_within_56() {
-        // Cap 1 per level → /64 cap 1, /56 cap 8 (×8), /48 cap 64 (×64).
+        // Cap 1 per level → /64 cap 1, /56 cap 4 (×4), /48 cap 16 (×16).
         let limiter = Arc::new(ConnLimiter::new(1));
-        // Eight distinct /64s inside one /56, one guard each:
-        let held: Vec<_> = (1..=8u8)
+        // Four distinct /64s inside one /56, one guard each:
+        let held: Vec<_> = (1..=4u8)
             .map(|b7| limiter.try_acquire(v6_in(0, 0, b7)).unwrap())
             .collect();
-        // A ninth /64 in the same /56 has a fresh /64 budget, but the /56
-        // level is full (8 = 1 × 8) — the hierarchy binds (#197 closed):
+        // A fifth /64 in the same /56 has a fresh /64 budget, but the
+        // /56 level is full (4 = 1 × 4) — the hierarchy binds (#197
+        // closed):
         assert!(
-            limiter.try_acquire(v6_in(0, 0, 9)).is_none(),
+            limiter.try_acquire(v6_in(0, 0, 5)).is_none(),
             "/56 level aggregates its /64s"
         );
         // A different /56 in the same /48 is unaffected:
@@ -843,15 +852,15 @@ mod tests {
 
     #[test]
     fn hierarchical_conn_limiter_aggregates_56s_within_48() {
-        // Cap 1 per level → /48 cap 64.
+        // Cap 1 per level → /48 cap 16 (×16).
         let limiter = Arc::new(ConnLimiter::new(1));
-        // 64 distinct /56s inside one /48 (byte 6 varies), one guard each:
-        let held: Vec<_> = (0..64u8)
+        // 16 distinct /56s inside one /48 (byte 6 varies), one guard each:
+        let held: Vec<_> = (0..16u8)
             .map(|b6| limiter.try_acquire(v6_in(0, b6, 1)).unwrap())
             .collect();
-        // A 65th /56 in the same /48 is refused at the /48 level:
+        // A 17th /56 in the same /48 is refused at the /48 level:
         assert!(
-            limiter.try_acquire(v6_in(0, 64, 1)).is_none(),
+            limiter.try_acquire(v6_in(0, 16, 1)).is_none(),
             "/48 level aggregates its /56s"
         );
         // A different /48 (byte 4 varies) is unaffected:
@@ -864,18 +873,18 @@ mod tests {
 
     #[test]
     fn hierarchical_rate_limiter_aggregates_within_56() {
-        // 0.1 tokens/sec → burst 5 at /64, 40 at /56 (×8), 320 at /48.
+        // 0.1 tokens/sec → burst 5 at /64, 20 at /56 (×4), 80 at /48.
         let limiter = RateLimiter::new(0.1);
-        // Exhaust five tokens from each of eight /64s in one /56:
-        for b7 in 1..=8u8 {
+        // Exhaust five tokens from each of four /64s in one /56:
+        for b7 in 1..=4u8 {
             for _ in 0..5 {
                 assert!(limiter.allow(v6_in(0, 0, b7)));
             }
         }
-        // 40 tokens consumed at the /56 level (cap 40): a fresh /64 in
+        // 20 tokens consumed at the /56 level (cap 20): a fresh /64 in
         // the same /56 is throttled even though its own bucket is full:
         assert!(
-            !limiter.allow(v6_in(0, 0, 9)),
+            !limiter.allow(v6_in(0, 0, 5)),
             "/56 level aggregates its /64s' rates"
         );
         // A different /56 has its own budget:
@@ -884,18 +893,18 @@ mod tests {
 
     #[test]
     fn hierarchical_failure_tracker_aggregates_within_56() {
-        // Threshold 2 → /64 threshold 2, /56 threshold 16 (×8).
+        // Threshold 2 → /64 threshold 2, /56 threshold 8 (×4).
         let tracker = FailureTracker::new(2, Duration::from_secs(60));
-        // 16 bad tokens spread over eight /64s in one /56 (2 each) —
+        // 8 bad tokens spread over four /64s in one /56 (2 each) —
         // every /64 stays at its own threshold (not over):
-        for b7 in 1..=8u8 {
+        for b7 in 1..=4u8 {
             assert!(!tracker.record(v6_in(0, 0, b7)));
             assert!(!tracker.record(v6_in(0, 0, b7)));
         }
-        // The 17th failure — from a fresh /64 in the same /56 — trips the
-        // /56 level (16 + 1 > 16):
+        // The 9th failure — from a fresh /64 in the same /56 — trips the
+        // /56 level (8 + 1 > 8):
         assert!(
-            tracker.record(v6_in(0, 0, 9)),
+            tracker.record(v6_in(0, 0, 5)),
             "/56 level aggregates its /64s' failures"
         );
         // Once the /56 level trips, bad tokens from anywhere in the /56
@@ -917,17 +926,17 @@ mod tests {
 
     #[test]
     fn hierarchical_ip_stream_budget_aggregates_within_56() {
-        // Limit 2 → /64 cap 2, /56 cap 16 (×8).
+        // Limit 2 → /64 cap 2, /56 cap 8 (×4).
         let budget = Arc::new(IpStreamBudget::new(2));
-        // 16 permits spread over eight /64s in one /56 (2 each):
+        // 8 permits spread over four /64s in one /56 (2 each):
         let mut held = Vec::new();
-        for b7 in 1..=8u8 {
+        for b7 in 1..=4u8 {
             held.push(budget.acquire(v6_in(0, 0, b7)).unwrap());
             held.push(budget.acquire(v6_in(0, 0, b7)).unwrap());
         }
         // A fresh /64 in the same /56 is refused at the /56 level:
         assert!(
-            budget.acquire(v6_in(0, 0, 9)).is_none(),
+            budget.acquire(v6_in(0, 0, 5)).is_none(),
             "/56 level aggregates its /64s' streams"
         );
         // A different /56 is unaffected:

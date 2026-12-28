@@ -184,6 +184,11 @@ pub async fn handle_sni(
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
     port: u16,
+    // #176 step 4: the ONE total pre-auth deadline (TLS + headers),
+    // started at accept; forwarded to handle_control on the control
+    // dispatch. Visitor routes never read headers, so it is unused on
+    // the visitor path.
+    pre_auth_deadline: tokio::time::Instant,
     // #176 step 1: the connection's phase budget from the admission
     // module (Accepted on entry).
     phase: Phase,
@@ -226,7 +231,14 @@ pub async fn handle_sni(
             let Phase::Accepted(budget) = phase else {
                 return;
             };
-            crate::handle_control(tls, shared, peer_addr, Phase::PreAuth(budget)).await;
+            crate::handle_control(
+                tls,
+                shared,
+                peer_addr,
+                pre_auth_deadline,
+                Phase::PreAuth(budget),
+            )
+            .await;
         }
         Some(Dest::Client(dest)) => {
             // #176 step 1/3: visitor phase construction lives in

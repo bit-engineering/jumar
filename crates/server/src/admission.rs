@@ -29,13 +29,13 @@ use tokio::sync::OwnedSemaphorePermit;
 use jumar_common::AdmissionPolicy;
 
 use crate::edge_log::EdgeRejectReason;
-use crate::limits::{ConnGuard, ConnLimiter, IpStreamPermit};
+use crate::limits::{ConnGuard, IpStreamPermit};
 use crate::state::{ClientDest, PrincipalConnGuard, Shared};
 
-/// The pre-dispatch budget every accepted connection holds (#176 step 3):
-/// the per-IP handshake guard (listener knob `max_handshakes_per_ip`)
-/// plus the global handshake backstop permit
-/// (`limits.max_control_handshakes`). Released at the transition out of
+/// The pre-dispatch budget every accepted connection holds (#176 step 3/4):
+/// the per-IP handshake guard (derived `2×C`, one shared limiter) plus
+/// the global handshake backstop permit (derived `256×C`). Released at
+/// the transition out of
 /// the pre-dispatch phase — the visitor swap (data permit secured first)
 /// or the post-auth swap (control permit secured first).
 // Variant fields are held for their Drop side effect (permit release),
@@ -96,12 +96,7 @@ pub struct StreamBudget {
 /// Accept phase: per-IP connection guard + handshake-phase guards
 /// (#13/#125/#169, #176 step 3). Records the matching edge-log reason on
 /// every rejection. Rate checks stay at the call site (stateless).
-pub fn accept(
-    shared: &Arc<Shared>,
-    ip: IpAddr,
-    policy: AdmissionPolicy,
-    handshake_limiter: &Arc<ConnLimiter>,
-) -> Result<Phase, ()> {
+pub fn accept(shared: &Arc<Shared>, ip: IpAddr, policy: AdmissionPolicy) -> Result<Phase, ()> {
     // #13: concurrent connection limit per source IP. The guard lives as
     // long as the connection (moves through the phase chain).
     let Some(conn) = shared.conn_limiter.try_acquire(ip) else {
@@ -114,8 +109,10 @@ pub fn accept(
     // handshake-phase guards — per-IP cap plus global backstop — never
     // by the data permit. Before TLS/SNI nothing distinguishes visitors
     // from clients, so spending the data permit here would let a visitor
-    // flood block reconnecting clients at accept (#130).
-    let Some(per_ip) = handshake_limiter.try_acquire(ip) else {
+    // flood block reconnecting clients at accept (#130). #176 step 4:
+    // the per-IP cap is derived (2×C), one shared limiter for all
+    // listeners.
+    let Some(per_ip) = shared.handshake_limiter.try_acquire(ip) else {
         shared
             .edge_log
             .record(EdgeRejectReason::HandshakePerIpLimit, ip);
@@ -265,7 +262,7 @@ pub fn authed(
     // with connections that never send a Hello.
     let Some(principal_guard) = shared.try_acquire_principal_conn(
         principal_id,
-        shared.limits.max_control_connections_per_principal,
+        shared.limits.max_control_connections_per_principal(),
     ) else {
         shared
             .edge_log
@@ -294,7 +291,7 @@ pub fn authed(
 mod tests {
     use super::*;
     use crate::edge_log::EdgeLog;
-    use crate::limits::{FailureTracker, RateLimiter};
+    use crate::limits::{ConnLimiter, FailureTracker, RateLimiter};
     use jumar_common::control::arbitration::Arbitrator;
     use jumar_common::control::machine;
     use jumar_common::LimitsConfig;
@@ -329,6 +326,7 @@ mod tests {
             edge_log: Arc::new(EdgeLog::default()),
             limits,
             conn_limiter: Arc::new(ConnLimiter::new(per_ip)),
+            handshake_limiter: Arc::new(ConnLimiter::new(per_ip)),
             conn_rate: RateLimiter::new(1000.0),
             control_rate: RateLimiter::new(1000.0),
             auth_failures: FailureTracker::new(5, Duration::from_secs(60)),
@@ -345,11 +343,10 @@ mod tests {
     #[test]
     fn pre_auth_never_holds_an_authenticated_slot() {
         let shared = test_shared(4, 4, 4, 8);
-        let hl = Arc::new(ConnLimiter::new(8));
 
         // data_capped accept: handshake guards held, data AND control
         // untouched.
-        let phase = accept(&shared, ip(1), AdmissionPolicy::DataCapped, &hl).unwrap();
+        let phase = accept(&shared, ip(1), AdmissionPolicy::DataCapped).unwrap();
         assert_eq!(
             shared.handshake_semaphore.available_permits(),
             3,
@@ -367,7 +364,7 @@ mod tests {
         );
 
         // control_only accept: same handshake-phase budget.
-        let phase2 = accept(&shared, ip(2), AdmissionPolicy::ControlOnly, &hl).unwrap();
+        let phase2 = accept(&shared, ip(2), AdmissionPolicy::ControlOnly).unwrap();
         assert_eq!(shared.handshake_semaphore.available_permits(), 2);
         assert_eq!(shared.control_semaphore.available_permits(), 4);
         assert_eq!(shared.data_semaphore.available_permits(), 4);
@@ -388,11 +385,10 @@ mod tests {
     #[test]
     fn post_auth_swap_releases_pre_auth_and_secures_control() {
         let shared = test_shared(4, 4, 4, 8);
-        let hl = Arc::new(ConnLimiter::new(8));
 
         // data_capped: handshake guards released at the swap, control
         // held, data never touched.
-        let phase = accept(&shared, ip(1), AdmissionPolicy::DataCapped, &hl).unwrap();
+        let phase = accept(&shared, ip(1), AdmissionPolicy::DataCapped).unwrap();
         let Phase::Accepted(budget) = phase else {
             panic!("accept returns Accepted")
         };
@@ -422,7 +418,7 @@ mod tests {
         assert!(shared.principal_conns.lock().unwrap().is_empty());
 
         // control_only: same swap.
-        let phase = accept(&shared, ip(2), AdmissionPolicy::ControlOnly, &hl).unwrap();
+        let phase = accept(&shared, ip(2), AdmissionPolicy::ControlOnly).unwrap();
         let Phase::Accepted(budget) = phase else {
             panic!("accept returns Accepted")
         };
@@ -438,9 +434,8 @@ mod tests {
     #[test]
     fn visitor_swap_takes_data_permit_post_dispatch() {
         let shared = test_shared(4, 4, 4, 8);
-        let hl = Arc::new(ConnLimiter::new(8));
 
-        let phase = accept(&shared, ip(1), AdmissionPolicy::DataCapped, &hl).unwrap();
+        let phase = accept(&shared, ip(1), AdmissionPolicy::DataCapped).unwrap();
         assert_eq!(shared.handshake_semaphore.available_permits(), 3);
         assert_eq!(shared.data_semaphore.available_permits(), 4);
 
@@ -469,16 +464,15 @@ mod tests {
     #[test]
     fn data_cap_exhaustion_blocks_visitors_not_control() {
         let shared = test_shared(1, 4, 4, 8);
-        let hl = Arc::new(ConnLimiter::new(8));
 
         // One visitor holds the only data slot.
-        let phase = accept(&shared, ip(1), AdmissionPolicy::DataCapped, &hl).unwrap();
+        let phase = accept(&shared, ip(1), AdmissionPolicy::DataCapped).unwrap();
         let visitor_phase = visitor(phase, &shared, ip(1), Some("app.example.com")).unwrap();
         assert_eq!(shared.data_semaphore.available_permits(), 0);
 
         // A second visitor passes accept (handshake guards are free) but
         // is refused at dispatch — post-SNI, not pre-TLS.
-        let phase = accept(&shared, ip(2), AdmissionPolicy::DataCapped, &hl).unwrap();
+        let phase = accept(&shared, ip(2), AdmissionPolicy::DataCapped).unwrap();
         assert!(
             visitor(phase, &shared, ip(2), Some("app.example.com")).is_err(),
             "visitor refused at dispatch when the data cap is full"
@@ -492,7 +486,7 @@ mod tests {
         // A control connection still authenticates with the data cap
         // fully held by visitors: accept, dispatch, post-auth swap all
         // succeed without ever needing a data slot.
-        let phase = accept(&shared, ip(3), AdmissionPolicy::DataCapped, &hl).unwrap();
+        let phase = accept(&shared, ip(3), AdmissionPolicy::DataCapped).unwrap();
         let Phase::Accepted(budget) = phase else {
             panic!("accept returns Accepted")
         };
@@ -514,8 +508,7 @@ mod tests {
     #[test]
     fn visitor_rejects_control_only_policy() {
         let shared = test_shared(4, 4, 4, 8);
-        let hl = Arc::new(ConnLimiter::new(8));
-        let phase = accept(&shared, ip(1), AdmissionPolicy::ControlOnly, &hl).unwrap();
+        let phase = accept(&shared, ip(1), AdmissionPolicy::ControlOnly).unwrap();
         assert!(visitor(phase, &shared, ip(1), Some("app.example.com")).is_err());
         assert_eq!(
             shared.handshake_semaphore.available_permits(),
@@ -538,8 +531,7 @@ mod tests {
     #[test]
     fn every_exit_path_releases() {
         let shared = test_shared(2, 2, 2, 2);
-        let hl = Arc::new(ConnLimiter::new(2));
-        let phase = accept(&shared, ip(1), AdmissionPolicy::DataCapped, &hl).unwrap();
+        let phase = accept(&shared, ip(1), AdmissionPolicy::DataCapped).unwrap();
         assert_eq!(shared.handshake_semaphore.available_permits(), 1);
         drop(phase);
         assert_eq!(shared.handshake_semaphore.available_permits(), 2);

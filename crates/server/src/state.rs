@@ -164,15 +164,20 @@ pub struct Shared {
     pub control_only_ports: std::collections::HashSet<u16>,
     /// Global backstop on live control connections (#70): one permit per
     /// in-flight control handshake/connection, across all principals.
+    /// Size derived: 8× expected_clients.
     pub control_semaphore: Arc<Semaphore>,
-    /// Global backstop on live edge connections (#125): one permit per
-    /// accepted TCP connection, held for the connection task's lifetime —
-    /// bounds task/socket accumulation across many source IPs.
+    /// Global backstop on live VISITOR connections (#125, #176 step 3):
+    /// one permit per dispatched visitor connection, held for the
+    /// connection task's lifetime — bounds task/socket accumulation
+    /// across many source IPs. Acquired at visitor dispatch (post-SNI),
+    /// never by control connections. Size derived: 16×C×V.
     pub data_semaphore: Arc<Semaphore>,
-    /// #169: global backstop on PRE-AUTH handshakes on control_only
-    /// listeners — acquired at accept, released at the post-auth swap in
-    /// handle_control. Unauthenticated peers hold only handshake-phase
-    /// slots, never authenticated control slots (control_semaphore).
+    /// #169/#176 step 3/4: global backstop on PRE-DISPATCH handshakes
+    /// across all listeners — acquired at accept, released at the
+    /// dispatch swap (visitor) or the post-auth swap (control).
+    /// Unauthenticated peers hold only handshake-phase slots, never
+    /// authenticated control slots (control_semaphore) or data slots
+    /// (data_semaphore). Size derived: 256× expected_clients.
     pub handshake_semaphore: Arc<Semaphore>,
     /// #129: principal id → live control connections (pre-registration
     /// connections count too), capped per principal so one token cannot
@@ -185,6 +190,11 @@ pub struct Shared {
     /// Edge hardening limits and their per-IP trackers.
     pub limits: LimitsConfig,
     pub conn_limiter: Arc<ConnLimiter>,
+    /// #176 step 4: per-IP cap on the pre-dispatch handshake phase,
+    /// derived (2× expected_clients) — ONE shared limiter for all
+    /// listeners (the former per-listener knob is gone). Covers
+    /// same-IP boot bursts (the docker-host case).
+    pub handshake_limiter: Arc<ConnLimiter>,
     pub conn_rate: RateLimiter,
     pub control_rate: RateLimiter,
     pub auth_failures: FailureTracker,
@@ -199,8 +209,8 @@ impl Shared {
     /// #129: count one more live control connection for this principal
     /// (pre-registration connections count too, so one token cannot park
     /// the global slots with connections that never send a Hello).
-    /// Returns None when the per-principal cap is reached; the cap reuses
-    /// limits.max_owners_per_principal.
+    /// Returns None when the per-principal cap is reached; the cap is
+    /// the derived limits.max_control_connections_per_principal() (2×C).
     pub fn try_acquire_principal_conn(
         self: &Arc<Self>,
         principal: &str,

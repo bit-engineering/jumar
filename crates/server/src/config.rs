@@ -46,16 +46,6 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
                 l.mode.as_str()
             ));
         }
-        // #169/#176 step 3: a zero handshake cap would drop every
-        // connection on the listener — the handshake phase now bounds
-        // the pre-dispatch phase of EVERY listener — reject it as a
-        // config error instead of silently bricking the port.
-        if l.max_handshakes_per_ip == 0 {
-            return Err(format!(
-                "listener port {} has max_handshakes_per_ip = 0 (must be > 0)",
-                l.port
-            ));
-        }
     }
     if !config.listeners.iter().any(|l| l.mode == ListenerMode::Sni) {
         return Err(
@@ -213,8 +203,7 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
     // config errors instead of silently bricking the server.
     let l = &config.limits;
     for (name, v) in [
-        ("header_timeout_secs", l.header_timeout_secs),
-        ("tls_handshake_timeout_secs", l.tls_handshake_timeout_secs),
+        ("handshake_timeout_secs", l.handshake_timeout_secs),
         ("auth_fail_window_secs", l.auth_fail_window_secs),
         ("liveness_timeout_secs", l.liveness_timeout_secs),
     ] {
@@ -239,40 +228,38 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
             jumar_common::config::MAX_CONFIG_DURATION_SECS
         ));
     }
+    // #176 step 4: the three base knobs must be positive (0 would derive
+    // zero caps and lock the edge down completely).
     for (name, v) in [
-        ("max_connections_per_ip", l.max_connections_per_ip),
-        ("max_streams_per_client", l.max_streams_per_client),
-        ("max_routes_per_snapshot", l.max_routes_per_snapshot),
-        ("max_owners_per_principal", l.max_owners_per_principal),
-        ("max_control_connections", l.max_control_connections),
+        ("expected_clients", l.expected_clients),
         (
-            "max_control_connections_per_principal",
-            l.max_control_connections_per_principal,
+            "expected_visitors_per_client",
+            l.expected_visitors_per_client,
         ),
-        ("max_data_connections", l.max_data_connections),
-        ("max_control_handshakes", l.max_control_handshakes),
+        ("expected_routes_per_client", l.expected_routes_per_client),
     ] {
         if v == 0 {
             return Err(format!("limits.{name} must be > 0"));
         }
     }
-    // #185: every server value used to size a Tokio semaphore must fit
-    // Tokio's permit bound, not only be non-zero.
+    // #185: every DERIVED value used to size a Tokio semaphore must fit
+    // Tokio's permit bound — validating the derived values bounds the
+    // base knobs against overflow at the same time.
     for (name, value) in [
-        ("limits.max_streams_per_client", l.max_streams_per_client),
-        ("limits.max_control_connections", l.max_control_connections),
-        ("limits.max_data_connections", l.max_data_connections),
-        ("limits.max_control_handshakes", l.max_control_handshakes),
+        ("limits.expected_visitors_per_client (derived max_streams_per_client = 4×)", l.max_streams_per_client()),
+        ("limits.expected_clients (derived max_control_connections = 8×)", l.max_control_connections()),
+        ("limits.expected_clients×expected_visitors_per_client (derived max_data_connections = 16×C×V)", l.max_data_connections()),
+        ("limits.expected_clients (derived max_control_handshakes = 256×)", l.max_control_handshakes()),
     ] {
         jumar_common::config::validate_semaphore_permits(name, value)?;
     }
     // #184: the control machine stores this cap as u32. Reject values that
     // would truncate in the adapter instead of silently changing the hard
     // cap (2^32 used to become zero and fall back to the minimum 256).
-    if l.max_routes_per_snapshot > u32::MAX as usize {
+    if l.max_routes_per_snapshot() > u32::MAX as usize {
         return Err(format!(
-            "limits.max_routes_per_snapshot must be <= {}",
-            u32::MAX
+            "limits.expected_routes_per_client (derived max_routes_per_snapshot = 4×) must be <= {}",
+            u32::MAX / 4
         ));
     }
     for (name, v) in [
@@ -315,7 +302,7 @@ allowed_hostnames = ["*.example.com"]
     #[test]
     fn valid_config_passes() {
         assert!(check(VALID).is_ok());
-        assert!(check(&format!("{VALID}\n[limits]\nheader_timeout_secs = 5\n")).is_ok());
+        assert!(check(&format!("{VALID}\n[limits]\nhandshake_timeout_secs = 5\n")).is_ok());
     }
 
     #[test]
@@ -323,8 +310,7 @@ allowed_hostnames = ["*.example.com"]
         // #208: a duration typo (u64::MAX) would panic Instant
         // arithmetic in connection tasks — validation must reject it.
         for knob in [
-            "header_timeout_secs",
-            "tls_handshake_timeout_secs",
+            "handshake_timeout_secs",
             "auth_fail_window_secs",
             "liveness_timeout_secs",
             "stream_idle_timeout_secs",
@@ -337,7 +323,7 @@ allowed_hostnames = ["*.example.com"]
         }
         // The boundary value itself is accepted.
         assert!(check(&format!(
-            "{VALID}\n[limits]\nheader_timeout_secs = {}\n",
+            "{VALID}\n[limits]\nhandshake_timeout_secs = {}\n",
             jumar_common::config::MAX_CONFIG_DURATION_SECS
         ))
         .is_ok());
@@ -489,87 +475,97 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn rejects_zero_limits() {
-        let toml = format!("{VALID}\n[limits]\nmax_connections_per_ip = 0\n");
-        assert!(check(&toml).unwrap_err().contains("must be > 0"));
-        // #125: the global data-connection cap is validated too.
-        let toml = format!("{VALID}\n[limits]\nmax_data_connections = 0\n");
-        assert!(check(&toml).unwrap_err().contains("must be > 0"));
+        // #176 step 4: the three base knobs are validated (0 would
+        // derive zero caps and lock the edge down completely).
+        for knob in [
+            "expected_clients",
+            "expected_visitors_per_client",
+            "expected_routes_per_client",
+        ] {
+            let toml = format!("{VALID}\n[limits]\n{knob} = 0\n");
+            assert!(check(&toml).unwrap_err().contains("must be > 0"), "{knob}");
+        }
     }
 
     #[test]
     fn snapshot_route_cap_validates_u32_boundary() {
+        // #184/#176 step 4: derived max_routes_per_snapshot = 4×R must
+        // fit the machine's u32 cap.
         let mut cfg: ServerConfig = toml::from_str(VALID).unwrap();
-        cfg.limits.max_routes_per_snapshot = 0;
+        cfg.limits.expected_routes_per_client = 0;
         assert!(validate_config(&cfg)
             .unwrap_err()
-            .contains("max_routes_per_snapshot must be > 0"));
+            .contains("expected_routes_per_client must be > 0"));
 
-        cfg.limits.max_routes_per_snapshot = u32::MAX as usize;
+        cfg.limits.expected_routes_per_client = (u32::MAX / 4) as usize;
         assert!(validate_config(&cfg).is_ok());
 
         #[cfg(target_pointer_width = "64")]
         {
-            cfg.limits.max_routes_per_snapshot = (u64::from(u32::MAX) + 1) as usize;
+            cfg.limits.expected_routes_per_client = (u32::MAX / 4 + 1) as usize;
             assert!(validate_config(&cfg)
                 .unwrap_err()
-                .contains("max_routes_per_snapshot must be <="));
+                .contains("expected_routes_per_client"));
         }
     }
 
     #[test]
     fn semaphore_caps_validate_tokio_upper_bound() {
-        type Setter = fn(&mut jumar_common::LimitsConfig, usize);
-        let setters: [(&str, Setter); 4] = [
-            ("limits.max_streams_per_client", |c, v| {
-                c.max_streams_per_client = v
-            }),
-            ("limits.max_control_connections", |c, v| {
-                c.max_control_connections = v
-            }),
-            ("limits.max_data_connections", |c, v| {
-                c.max_data_connections = v
-            }),
-            ("limits.max_control_handshakes", |c, v| {
-                c.max_control_handshakes = v
-            }),
-        ];
-        for (name, set) in setters {
-            let mut cfg: ServerConfig = toml::from_str(VALID).unwrap();
-            set(&mut cfg.limits, tokio::sync::Semaphore::MAX_PERMITS);
-            assert!(validate_config(&cfg).is_ok(), "{name} maximum must pass");
-            set(&mut cfg.limits, tokio::sync::Semaphore::MAX_PERMITS + 1);
-            let error = validate_config(&cfg).unwrap_err();
-            assert!(error.contains(name), "{name}: {error}");
-            assert!(error.contains("Tokio semaphore maximum"), "{error}");
-        }
+        // #185/#176 step 4: the DERIVED semaphore caps must fit Tokio's
+        // permit bound. The derived caps interact (all scale with the
+        // base knobs), so the test pins the OTHER knob small and walks
+        // the binding cap to its exact boundary: data = 16×C×V binds
+        // first for V (V ≤ MAX/16 at C=1), handshakes = 256×C binds
+        // first for C (C ≤ MAX/256 at V=1).
+        let max = tokio::sync::Semaphore::MAX_PERMITS;
+        // V boundary via the data cap (C=1): 16×1×V == MAX passes.
+        let mut cfg: ServerConfig = toml::from_str(VALID).unwrap();
+        cfg.limits.expected_clients = 1;
+        cfg.limits.expected_visitors_per_client = max / 16;
+        assert!(validate_config(&cfg).is_ok(), "16×C×V maximum must pass");
+        cfg.limits.expected_visitors_per_client = max / 16 + 1;
+        let error = validate_config(&cfg).unwrap_err();
+        assert!(error.contains("expected_visitors_per_client"), "{error}");
+        assert!(error.contains("Tokio semaphore maximum"), "{error}");
+        // C boundary via the handshake backstop (V=1): 256×C == MAX passes.
+        let mut cfg: ServerConfig = toml::from_str(VALID).unwrap();
+        cfg.limits.expected_visitors_per_client = 1;
+        cfg.limits.expected_clients = max / 256;
+        assert!(validate_config(&cfg).is_ok(), "256×C maximum must pass");
+        cfg.limits.expected_clients = max / 256 + 1;
+        let error = validate_config(&cfg).unwrap_err();
+        assert!(error.contains("expected_clients"), "{error}");
+        assert!(error.contains("Tokio semaphore maximum"), "{error}");
     }
 
     #[test]
-    fn data_connection_cap_defaults_and_parses() {
-        // #125: absent → generous default; explicit value parses.
+    fn derived_caps_default_and_scale_with_base_knobs() {
+        // #176 step 4: defaults C=32, V=64, R=16 and the derivation
+        // formulas.
         let cfg: ServerConfig = toml::from_str(VALID).unwrap();
-        assert_eq!(cfg.limits.max_data_connections, 4096);
-        let cfg: ServerConfig =
-            toml::from_str(&format!("{VALID}\n[limits]\nmax_data_connections = 100\n")).unwrap();
-        assert_eq!(cfg.limits.max_data_connections, 100);
-    }
+        assert_eq!(cfg.limits.expected_clients, 32);
+        assert_eq!(cfg.limits.expected_visitors_per_client, 64);
+        assert_eq!(cfg.limits.expected_routes_per_client, 16);
+        assert_eq!(cfg.limits.max_data_connections(), 16 * 32 * 64);
+        assert_eq!(cfg.limits.max_control_connections(), 8 * 32);
+        assert_eq!(cfg.limits.max_control_connections_per_principal(), 2 * 32);
+        assert_eq!(cfg.limits.max_owners_per_principal(), 8 * 32);
+        assert_eq!(cfg.limits.max_streams_per_client(), 4 * 64);
+        assert_eq!(cfg.limits.max_streams_per_ip_per_client(), 8);
+        assert_eq!(cfg.limits.max_connections_per_ip(), 2 * 64);
+        assert_eq!(cfg.limits.max_control_handshakes(), 256 * 32);
+        assert_eq!(cfg.limits.max_handshakes_per_ip(), 2 * 32);
+        assert_eq!(cfg.limits.max_routes_per_snapshot(), 4 * 16);
 
-    #[test]
-    fn per_principal_control_cap_defaults_and_parses() {
-        // #154: absent → 32 (decoupled from max_owners_per_principal);
-        // explicit value parses; zero is rejected like the other caps.
-        let cfg: ServerConfig = toml::from_str(VALID).unwrap();
-        assert_eq!(cfg.limits.max_control_connections_per_principal, 32);
-        assert_eq!(cfg.limits.max_owners_per_principal, 256);
         let cfg: ServerConfig = toml::from_str(&format!(
-            "{VALID}\n[limits]\nmax_control_connections_per_principal = 100\n"
+            "{VALID}\n[limits]\nexpected_clients = 2\nexpected_visitors_per_client = 3\nexpected_routes_per_client = 5\n"
         ))
         .unwrap();
-        assert_eq!(cfg.limits.max_control_connections_per_principal, 100);
-        let toml = format!("{VALID}\n[limits]\nmax_control_connections_per_principal = 0\n");
-        assert!(check(&toml)
-            .unwrap_err()
-            .contains("max_control_connections_per_principal must be > 0"));
+        assert_eq!(cfg.limits.max_data_connections(), 16 * 2 * 3);
+        assert_eq!(cfg.limits.max_control_connections_per_principal(), 4);
+        assert_eq!(cfg.limits.max_streams_per_client(), 12);
+        assert_eq!(cfg.limits.max_streams_per_ip_per_client(), 4); // max(4, 3/8)
+        assert_eq!(cfg.limits.max_routes_per_snapshot(), 20);
     }
 
     #[test]
@@ -659,35 +655,18 @@ allowed_hostnames = ["*.example.com"]
     }
 
     #[test]
-    fn handshake_knobs_default_and_validate() {
-        // #169: defaults — per-listener handshake cap 8, global
-        // backstop 1024; explicit values parse; zero is rejected.
+    fn handshake_caps_are_derived() {
+        // #169/#176 step 4: the handshake-phase caps are derived from
+        // expected_clients (per-IP 2×C, global backstop 256×C) — no
+        // per-listener knob anymore.
         let cfg: ServerConfig = toml::from_str(VALID).unwrap();
-        assert_eq!(cfg.listeners[0].max_handshakes_per_ip, 8);
-        assert_eq!(cfg.limits.max_control_handshakes, 1024);
+        assert_eq!(cfg.limits.max_handshakes_per_ip(), 2 * 32);
+        assert_eq!(cfg.limits.max_control_handshakes(), 256 * 32);
 
-        let toml = VALID.replace(
-            "mode = \"sni\"",
-            "mode = \"sni\"\nadmission = \"control_only\"\nmax_handshakes_per_ip = 32",
-        );
-        let cfg: ServerConfig = toml::from_str(&toml).unwrap();
-        assert_eq!(cfg.listeners[0].max_handshakes_per_ip, 32);
-        assert!(check(&toml).is_ok());
-
-        // Zero handshake cap on any listener would drop every
-        // connection — rejected as a config error (the handshake phase
-        // bounds every listener's pre-dispatch phase since #176 step 3).
-        let toml = VALID.replace(
-            "mode = \"sni\"",
-            "mode = \"sni\"\nmax_handshakes_per_ip = 0",
-        );
-        assert!(check(&toml)
-            .unwrap_err()
-            .contains("max_handshakes_per_ip = 0"));
-
-        let toml = format!("{VALID}\n[limits]\nmax_control_handshakes = 0\n");
-        assert!(check(&toml)
-            .unwrap_err()
-            .contains("limits.max_control_handshakes must be > 0"));
+        let cfg: ServerConfig =
+            toml::from_str(&format!("{VALID}\n[limits]\nexpected_clients = 4\n")).unwrap();
+        assert_eq!(cfg.limits.max_handshakes_per_ip(), 8);
+        assert_eq!(cfg.limits.max_control_handshakes(), 1024);
+        assert!(validate_config(&cfg).is_ok());
     }
 }

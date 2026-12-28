@@ -73,6 +73,11 @@ async fn handle_control(
     mut tls: tokio_rustls::server::TlsStream<TcpStream>,
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
+    // #176 step 4: ONE total deadline for the whole pre-auth handshake
+    // phase (TLS + headers), started at accept — the header read below
+    // gets only the REMAINING budget, so a slowloris drip cannot get
+    // 2× the time by splitting across phases.
+    pre_auth_deadline: tokio::time::Instant,
     // #176 step 1: the connection's phase budget, acquired at accept in
     // the admission module. PreAuth on entry; the post-auth swap below
     // moves it to Authed — every permit/guard transition lives there.
@@ -84,31 +89,32 @@ async fn handle_control(
     let ip = peer_addr.ip();
     // #165: deadline for every post-header handshake WRITE — a
     // backpressured peer must not hold the task's permits indefinitely.
-    let write_timeout = shared.limits.header_timeout();
+    let write_timeout = shared.limits.handshake_timeout();
 
     // #83: read the handshake header block here. Same caps as before: one
-    // total deadline, 64 KiB, 64 headers.
-    let (buf, header_end) =
-        match read_headers(&mut tls, shared.limits.header_timeout(), 64 * 1024).await {
-            Ok(r) => r,
-            Err(HeaderReadError::Deadline) => {
-                shared
-                    .edge_log
-                    .record(EdgeRejectReason::ControlHeaderDeadline, ip);
-                return;
-            }
-            Err(HeaderReadError::TooLarge) => {
-                shared
-                    .edge_log
-                    .record(EdgeRejectReason::ControlHeaderTooLarge, ip);
-                let _ = http::write_deadline(&mut tls, RESP_431, write_timeout).await;
-                return;
-            }
-            Err(HeaderReadError::Closed) => return,
-            // #208: local misconfiguration (validation rejects
-            // overflowing durations at startup) — fail closed.
-            Err(HeaderReadError::InvalidTimeout) => return,
-        };
+    // total deadline (the REMAINING pre-auth budget, #176 step 4),
+    // 64 KiB, 64 headers.
+    let remaining = pre_auth_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let (buf, header_end) = match read_headers(&mut tls, remaining, 64 * 1024).await {
+        Ok(r) => r,
+        Err(HeaderReadError::Deadline) => {
+            shared
+                .edge_log
+                .record(EdgeRejectReason::ControlHeaderDeadline, ip);
+            return;
+        }
+        Err(HeaderReadError::TooLarge) => {
+            shared
+                .edge_log
+                .record(EdgeRejectReason::ControlHeaderTooLarge, ip);
+            let _ = http::write_deadline(&mut tls, RESP_431, write_timeout).await;
+            return;
+        }
+        Err(HeaderReadError::Closed) => return,
+        // #208: local misconfiguration (validation rejects
+        // overflowing durations at startup) — fail closed.
+        Err(HeaderReadError::InvalidTimeout) => return,
+    };
     let mut headers = [httparse::EMPTY_HEADER; 64];
     {
         let mut req = httparse::Request::new(&mut headers);
@@ -585,7 +591,7 @@ impl ControlDriver {
             &owner,
             self.conn_id,
             handle,
-            self.shared.limits.max_owners_per_principal,
+            self.shared.limits.max_owners_per_principal(),
         ) {
             Ok(g) => {
                 self.owner = Some(owner.clone());
@@ -646,7 +652,7 @@ impl ControlDriver {
             &owner,
             self.conn_id,
             handle,
-            self.shared.limits.max_owners_per_principal,
+            self.shared.limits.max_owners_per_principal(),
         );
         drop(generations);
         drop(routes_map);
@@ -719,7 +725,7 @@ impl ControlDriver {
             allowed_tcp_ports: self.principal.allowed_tcp_ports.clone(),
             listener_modes: self.shared.listener_modes.clone(),
             control_only_ports: self.shared.control_only_ports.clone(),
-            max_routes: self.shared.limits.max_routes_per_snapshot,
+            max_routes: self.shared.limits.max_routes_per_snapshot(),
         };
         // Lock order: conns → routes (register.rs contract).
         let conns = self.shared.conns.lock().await;
@@ -1055,22 +1061,22 @@ async fn drive_control_v4(
     let conn_id = shared.next_conn_id();
     let cfg = machine::Config {
         liveness_timeout: shared.limits.liveness_timeout(),
-        max_snapshot_routes: u32::try_from(shared.limits.max_routes_per_snapshot)
-            .expect("max_routes_per_snapshot is validated to fit u32 (#184)"),
+        max_snapshot_routes: u32::try_from(shared.limits.max_routes_per_snapshot())
+            .expect("derived max_routes_per_snapshot is validated to fit u32 (#184)"),
         // #129: a control stream that never receives a Hello is closed
         // after this deadline (pre-Hello connections must not hold their
         // permits indefinitely).
-        hello_timeout: shared.limits.header_timeout(),
+        hello_timeout: shared.limits.handshake_timeout(),
         ..machine::Config::default()
     };
     let (out_tx, mut out_rx) = mpsc::channel::<OpenRequest>(64);
     // #13: bounds concurrent request streams on this connection.
-    let streams = Arc::new(Semaphore::new(shared.limits.max_streams_per_client));
+    let streams = Arc::new(Semaphore::new(shared.limits.max_streams_per_client()));
     // #201: per-source stream budget within this connection — a few
     // addresses holding idle streams cannot starve the client's other
     // routes (round-5 M1).
     let ip_streams = Arc::new(limits::IpStreamBudget::new(
-        shared.limits.max_streams_per_ip_per_client,
+        shared.limits.max_streams_per_ip_per_client(),
     ));
     // #105: reader events (floodable, payload-bearing) go through a BOUNDED
     // channel — a flooding peer backs up against TCP instead of growing
@@ -1120,12 +1126,12 @@ async fn drive_control_v4(
     // entries without bound. The cap equals the per-client stream limit:
     // every queued request corresponds to a visitor holding a stream
     // permit, so legitimate load never reaches it.
-    let max_pending_out = shared.limits.max_streams_per_client;
+    let max_pending_out = shared.limits.max_streams_per_client();
     let mut pending_out: VecDeque<OpenRequest> = VecDeque::new();
     let mut reader: Option<tokio::task::JoinHandle<()>> = None;
     // A connected client that never opens its control stream must not
     // hold the connection (and its semaphore permit) forever.
-    let control_deadline = tokio::time::sleep(shared.limits.header_timeout());
+    let control_deadline = tokio::time::sleep(shared.limits.handshake_timeout());
     tokio::pin!(control_deadline);
     let mut tick = tokio::time::interval(Duration::from_millis(500));
 
@@ -1500,11 +1506,13 @@ async fn main() {
         drivers: Mutex::new(HashMap::new()),
         arbitrator: Mutex::new(Arbitrator::new(&control_cfg)),
         next_conn_id: AtomicU64::new(1),
-        control_semaphore: Arc::new(Semaphore::new(limits.max_control_connections)),
-        data_semaphore: Arc::new(Semaphore::new(limits.max_data_connections)),
-        handshake_semaphore: Arc::new(Semaphore::new(limits.max_control_handshakes)),
+        // #176 step 4: all caps derived from the three base knobs.
+        control_semaphore: Arc::new(Semaphore::new(limits.max_control_connections())),
+        data_semaphore: Arc::new(Semaphore::new(limits.max_data_connections())),
+        handshake_semaphore: Arc::new(Semaphore::new(limits.max_control_handshakes())),
         principal_conns: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
-        conn_limiter: Arc::new(ConnLimiter::new(limits.max_connections_per_ip)),
+        conn_limiter: Arc::new(ConnLimiter::new(limits.max_connections_per_ip())),
+        handshake_limiter: Arc::new(ConnLimiter::new(limits.max_handshakes_per_ip())),
         conn_rate: RateLimiter::new(limits.conn_rate_per_sec as f64),
         control_rate: RateLimiter::new(limits.control_rate_per_min as f64 / 60.0),
         auth_failures: FailureTracker::new(limits.auth_fail_threshold, limits.auth_fail_window()),
@@ -1565,22 +1573,8 @@ async fn main() {
         let mode = l.mode;
         let port = l.port;
         let admission = l.admission;
-        // #169/#176 step 3: per-listener handshake-phase per-IP limiter
-        // — bounds the pre-dispatch phase of EVERY listener (before
-        // TLS/SNI nothing distinguishes visitors from clients, so the
-        // data permit is never spent at accept, #130).
-        let handshake_limiter = Arc::new(ConnLimiter::new(l.max_handshakes_per_ip));
         tokio::spawn(async move {
-            accept_loop(
-                tcp,
-                mode,
-                port,
-                admission,
-                handshake_limiter,
-                shared,
-                tls_config,
-            )
-            .await;
+            accept_loop(tcp, mode, port, admission, shared, tls_config).await;
         });
     }
 
@@ -1610,7 +1604,6 @@ async fn accept_loop(
     mode: ListenerMode,
     port: u16,
     admission: AdmissionPolicy,
-    handshake_limiter: Arc<ConnLimiter>,
     shared: Arc<Shared>,
     tls_config: Arc<rustls::ServerConfig>,
 ) {
@@ -1634,12 +1627,12 @@ async fn accept_loop(
                     shared.edge_log.record(EdgeRejectReason::ConnectionRate, ip);
                     continue;
                 }
-                // #125/#169/#176 step 3: the pre-dispatch budget — per-IP
-                // conn guard plus handshake-phase guards — acquired in
-                // ONE place; the data permit follows only at visitor
-                // dispatch (post-SNI), the control permit only post-auth.
-                let Ok(phase) = admission::accept(&shared, ip, admission, &handshake_limiter)
-                else {
+                // #125/#169/#176 step 3/4: the pre-dispatch budget — per-IP
+                // conn guard plus handshake-phase guards (derived caps) —
+                // acquired in ONE place; the data permit follows only at
+                // visitor dispatch (post-SNI), the control permit only
+                // post-auth.
+                let Ok(phase) = admission::accept(&shared, ip, admission) else {
                     continue;
                 };
                 // TCP keepalive so silently dead control/data connections
@@ -1650,7 +1643,11 @@ async fn accept_loop(
                 let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
                 let tls_config = tls_config.clone();
                 let shared = shared.clone();
-                let handshake_timeout = shared.limits.tls_handshake_timeout();
+                // #176 step 4: ONE total deadline for the whole pre-auth
+                // handshake phase (TLS + headers) — started NOW, at
+                // accept, so the phases cannot each get the full budget.
+                let pre_auth_deadline =
+                    tokio::time::Instant::now() + shared.limits.handshake_timeout();
                 tokio::spawn(async move {
                     if mode == ListenerMode::Passthrough {
                         // Passthrough never dispatches to the control route
@@ -1677,36 +1674,39 @@ async fn accept_loop(
                     let mut conn_config = (*tls_config).clone();
                     conn_config.cert_resolver = Arc::new(recorder);
                     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(conn_config));
-                    // #13: deadline for the TLS handshake itself.
-                    let tls = match tokio::time::timeout(handshake_timeout, acceptor.accept(stream))
-                        .await
-                    {
-                        Ok(Ok(tls)) => tls,
-                        Ok(Err(_e)) => {
-                            shared.edge_log.record_with_detail(
-                                EdgeRejectReason::TlsHandshakeFailed,
-                                ip,
-                                &sni_log.get().to_string(),
-                            );
-                            return;
-                        }
-                        Err(_) => {
-                            shared.edge_log.record_with_detail(
-                                EdgeRejectReason::TlsHandshakeTimeout,
-                                ip,
-                                &sni_log.get().to_string(),
-                            );
-                            return;
-                        }
-                    };
+                    // #13/#176 step 4: the TLS handshake gets the pre-auth
+                    // deadline (shared with the header read below).
+                    let tls =
+                        match tokio::time::timeout_at(pre_auth_deadline, acceptor.accept(stream))
+                            .await
+                        {
+                            Ok(Ok(tls)) => tls,
+                            Ok(Err(_e)) => {
+                                shared.edge_log.record_with_detail(
+                                    EdgeRejectReason::TlsHandshakeFailed,
+                                    ip,
+                                    &sni_log.get().to_string(),
+                                );
+                                return;
+                            }
+                            Err(_) => {
+                                shared.edge_log.record_with_detail(
+                                    EdgeRejectReason::TlsHandshakeTimeout,
+                                    ip,
+                                    &sni_log.get().to_string(),
+                                );
+                                return;
+                            }
+                        };
                     // #83: single TLS-terminating mode — SNI routing, no
                     // visitor HTTP parsing on data routes.
-                    // #176 step 3: the phase budget moves into handle_sni,
-                    // which passes it to handle_control on the control
-                    // dispatch (PreAuth; the handshake guards are released
-                    // only post-auth) or into the visitor phase on visitor
+                    // #176 step 3/4: the phase budget moves into handle_sni
+                    // together with the pre-auth deadline, which passes
+                    // both to handle_control on the control dispatch
+                    // (PreAuth; the handshake guards are released only
+                    // post-auth) or into the visitor phase on visitor
                     // routes (data permit swap, post-SNI).
-                    edge::handle_sni(tls, shared, peer_addr, port, phase).await;
+                    edge::handle_sni(tls, shared, peer_addr, port, pre_auth_deadline, phase).await;
                 });
             }
             Err(e) => {

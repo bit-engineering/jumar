@@ -40,7 +40,7 @@ fn validate_backend(backend: &str) -> Result<(), String> {
 /// `Instant::now() + duration` (and tokio's timers, which add the
 /// duration to the current instant internally) PANIC when the sum
 /// overflows the representable instant range — a typo like
-/// `header_timeout_secs = 18446744073709551615` would take down
+/// `handshake_timeout_secs = 18446744073709551615` would take down
 /// connection tasks with panic logs. 31 days is far beyond any
 /// legitimate timeout, idle timeout or failure-counting window, so the
 /// bound rejects only misconfiguration. Validated on both the server
@@ -101,12 +101,16 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
             ));
         }
     }
-    // #137: the inbound stream cap must be positive (0 would drop every
-    // visitor stream silently).
-    if config.max_inbound_streams == 0 {
-        return Err("max_inbound_streams must be > 0".to_string());
+    // #137/#176 step 4: the base knob must be positive (0 would derive
+    // a zero inbound cap and drop every visitor stream silently), and
+    // the DERIVED cap must fit Tokio's semaphore permit bound.
+    if config.expected_visitors_per_client == 0 {
+        return Err("expected_visitors_per_client must be > 0".to_string());
     }
-    validate_semaphore_permits("max_inbound_streams", config.max_inbound_streams)?;
+    validate_semaphore_permits(
+        "expected_visitors_per_client (derived max_inbound_streams = 4×)",
+        config.max_inbound_streams(),
+    )?;
     // #66: unified routes — hostname (if present) must be valid, route
     // keys must be unique, backends must parse. (Server-side listener and
     // grant checks happen at registration.)
@@ -145,8 +149,7 @@ mod tests {
             backend_connect_timeout_secs: 10,
             liveness_timeout_secs: 15,
             stream_idle_timeout_secs: 300,
-            max_inbound_streams: crate::DEFAULT_MAX_INBOUND_STREAMS,
-            max_inbound_streams_per_sec: 500,
+            expected_visitors_per_client: 64,
             log: crate::logging::LogConfig::default(),
             routes: vec![RouteConfig {
                 edge: crate::parse_edge("app.example.com").unwrap(),
@@ -169,16 +172,17 @@ mod tests {
     #[test]
     fn semaphore_permit_boundary_is_enforced() {
         let mut c = valid();
-        c.max_inbound_streams = 0;
+        c.expected_visitors_per_client = 0;
         assert!(validate_client_config(&c)
             .unwrap_err()
-            .contains("max_inbound_streams must be > 0"));
+            .contains("expected_visitors_per_client must be > 0"));
 
-        c.max_inbound_streams = tokio::sync::Semaphore::MAX_PERMITS;
+        // Derived cap = 4×V must fit Tokio's semaphore permit bound.
+        c.expected_visitors_per_client = tokio::sync::Semaphore::MAX_PERMITS / 4;
         assert!(validate_client_config(&c).is_ok());
-        c.max_inbound_streams = tokio::sync::Semaphore::MAX_PERMITS + 1;
+        c.expected_visitors_per_client = tokio::sync::Semaphore::MAX_PERMITS / 4 + 1;
         let error = validate_client_config(&c).unwrap_err();
-        assert!(error.contains("max_inbound_streams"), "{error}");
+        assert!(error.contains("expected_visitors_per_client"), "{error}");
         assert!(error.contains("Tokio semaphore maximum"), "{error}");
     }
 
