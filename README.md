@@ -4,7 +4,7 @@ Release: [![CI](https://github.com/bit-engineering/jumar/actions/workflows/ci.ym
 
 > **Audience:** operators installing and running jumar (server and client). Developers: see [docs/README.md](docs/README.md).
 
-> **Branch policy:** day-to-day development happens on the [`dev`](https://github.com/bit-engineering/jumar/tree/dev) branch — `main` moves only at releases and always shows the latest release state.
+> **Branch policy:** day-to-day development happens on the [`dev`](https://github.com/bit-engineering/jumar/tree/dev) branch — `main` moves only at tagged releases (feature or bug-fix, #219) and always shows the latest released state.
 
 jumar is a self-hosted reverse tunnel that exposes any web service, running anywhere, via your own trusted edge server — without broadcasting its existence.
 

@@ -25,4 +25,4 @@
 - Close an issue: POST a comment naming the commit hash (`-F body=@file`), then `gh api -X PATCH repos/bit-engineering/jumar/issues/<N> -f state=closed`, then verify state via GET. (The close *discipline* — when closing is allowed — is in CODING-STYLE.md, "Issues & workflow".)
 - Issue and PR numbers share one space (dependabot PRs included) — check the newest number before filing.
 - Milestone numbers: look up via `gh api repos/bit-engineering/jumar/milestones`.
-- Merging: repo history is linear — squash-merge PRs (`gh pr merge <N> --squash`).
+- Merging: strategy rules in [docs/CODING-STYLE.md](docs/CODING-STYLE.md), "Branches" (merge commit by default, FF when merging locally, never rebase/force-push main or dev, no squash — decided in #219). Command: `gh pr merge <N> --merge`.

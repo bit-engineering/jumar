@@ -6,9 +6,13 @@ How to read this file: every section leads with its **hard rule** (first line); 
 
 ## Branches
 
-**Work on `dev`. `main` moves only at releases.**
+**Development happens on `dev`. `main` shows the released state only and moves exclusively at tags. Never rebase or force-push `main` or `dev`.**
 
-Day-to-day development happens on `dev`; `main` is frozen between releases and always shows the latest release state. Dependabot PRs target `main` by default — retarget deliberately (PATCH the pull's `base`) and rebase onto `dev` before merging. Versioning: pre-1.0 `0.a.b` with `a` the breaking line (see [RELEASE.md](RELEASE.md)).
+- **Normal work:** branch from `dev`, PR to `dev`.
+- **Bug fixes that cannot wait for the next feature release:** branch from `main`, apply the fix, and run the full bug-fix release procedure in [RELEASE.md](RELEASE.md) — version bump, full checks, tag, publish, ff main. Afterwards merge `main` into `dev` to propagate the fix (resolve version-file conflicts in favor of `dev`).
+- **Dependabot PRs** target `main` by default: retarget non-urgent bumps to `dev` (PATCH the pull's `base`) so they ship with the next feature release; security-urgent bumps go through the bug-fix release procedure from `main`. **Never merge anything into `main` outside a tagged release.**
+- **Merge strategy:** merge commit by default (`gh pr merge --merge`); fast-forward when merging locally and possible. **No squash:** fixes propagated between main and dev must keep identical commit SHAs on both branches, or every later main↔dev merge sees duplicate changes and conflicts. (decided in #219)
+- Versioning: pre-1.0 `0.a.b` with `a` the breaking line (see [RELEASE.md](RELEASE.md)).
 
 ## Formatting
 

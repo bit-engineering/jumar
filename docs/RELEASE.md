@@ -1,16 +1,37 @@
 # Release
 
-> **Audience:** maintainers performing a release, and agents executing one. (decided in #218)
+> **Audience:** maintainers performing a release, and agents executing one. Unified procedure decided in #219 (doc restructure: #218).
 
-**Never tag a release before the checklist below is complete.**
+**Never tag a release before the steps below are complete. `main` only ever moves to a commit that is tagged AND published.**
 
-## Pipeline
+## One procedure for every release
 
-Tagging `v*` triggers `release.yml`: **build** (read-only token) → **gate** (requires green test/audit/e2e check runs from the github-actions app for the tag SHA) → **publish** (the only job holding write tokens). The publish job runs `tests/image-smoke.sh` per native arch (amd64 + arm64) before pushing images — a smoke failure blocks the release. Self-update downloads release binaries + `.sha256` from the same release (signing tracked in #68).
+Feature releases (release branch = `dev`) and bug-fix releases (release branch = a bug-fix branch from `main`) follow the **same steps in the same order**. Only the cleanup afterwards differs.
 
-## Checklist (before tagging)
+### Precondition
 
-1. **Bump `version` in the root `Cargo.toml`** (the workspace version is the release version). Versioning: pre-1.0 `0.a.b`, `a` = the breaking line.
-2. **Bump the client image tag in `examples/compose.yml`** to the new tag and verify the example deployment — a 0.3.x client cannot talk to a 0.4 server (protocol v4 is a flag day, #200); the compose comment alone has been missed before.
-3. **Run both e2e suites locally** per [TESTING.md](TESTING.md).
-4. **Tag `v*`** and move `main` to the tag commit (`main` moves only at releases).
+The release branch **contains current `main`** — branched from main's tip, or main merged in. Verify mechanically:
+
+```
+git merge-base --is-ancestor main <release-branch>
+```
+
+For `dev` this holds automatically if every bug-fix release did its propagation merge (see cleanup); the check guards against forgetting.
+
+### Steps (identical for both release types)
+
+1. **Version bump** on the release branch: root `Cargo.toml` (workspace version = release version; pre-1.0 `0.a.b`, `a` = breaking line, patch bump for bug-fixes) and the client image tag in `examples/compose.yml` — verify the example deployment (a 0.3.x client cannot talk to a 0.4 server, protocol v4 flag day, #200).
+2. **Full checks on the release branch:** green CI + both e2e suites locally per [TESTING.md](TESTING.md).
+3. **Tag the release branch head** (`v*`) and push the tag. `ci.yml` runs on the tag SHA; `release.yml` runs **gate** (green test/audit/e2e check runs from the github-actions app for the tag SHA) → **publish** (binaries + `.sha256`, images with `tests/image-smoke.sh` per native arch — a smoke failure blocks the release). Self-update downloads binaries + `.sha256` from the same release (signing tracked in #68).
+4. **Only after publish is green: fast-forward `main` to the tagged commit** (`git merge --ff-only <tag>`) and push main. If FF is impossible (main moved meanwhile): abort, merge main into the release branch, re-run the checks, re-tag. Never force-push.
+
+### Cleanup (the only difference between release types)
+
+- **Bug-fix release:** delete the bug-fix branch; merge `main` into `dev` to propagate the fix (resolve version-file conflicts in favor of `dev` — dev works on the next version).
+- **Feature release:** nothing — `dev` was the source; main now equals the tagged dev head.
+
+## Why this order
+
+- The tag always names exactly what main serves (main moves ff-only to the tag).
+- Main never moves to an unpublished or unverified state: anything failing before step 4 leaves main untouched — delete the tag, fix, retry.
+- No rebase, no force-push anywhere. Merge strategy: see [CODING-STYLE.md](CODING-STYLE.md), "Branches".
