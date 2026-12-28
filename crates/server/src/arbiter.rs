@@ -11,12 +11,18 @@
 //!   and removes the deadlock class by construction; race classes
 //!   (#110, #132, #163, #186) disappear because events are processed
 //!   sequentially, one at a time.
-//! - **Step 1 (here):** a thin async façade mirrors today's
+//! - **Steps 1–3 (done):** a thin async façade mirrors today's
 //!   `Mutex<Arbitrator>::lock().await.handle(event)` signature, so call
-//!   sites change mechanically only. Later steps migrate the reader path
-//!   (fire-and-forget `PongArrived`), then teardown/Hello handling, then
-//!   remove the façade, the `Tick` event and the last lock sites; the
-//!   actor also takes over the arbitration clock (D3) in the final step.
+//!   sites changed mechanically only; action-less arms (`PongArrived`,
+//!   `ProbeSent`, `ClaimFinished`) moved to fire-and-forget `tell`.
+//!   Events whose arm can emit actions (`DuplicateHello`, `Pong`,
+//!   `Closed`, `ProbeSending`, `Tick`) keep the round-trip `handle`.
+//! - **Step 4 (planned):** the actor takes over the arbitration clock
+//!   (D3: `select!` over mailbox + interval, no `Tick` event), the
+//!   façade and the last round-trips go away, and action routing to
+//!   other connections moves to per-connection command mailboxes (D2) —
+//!   which needs an actor-owned connection registry (open design point,
+//!   issue #177).
 
 use jumar_common::control::arbitration::{ArbAction, ArbEvent, Arbitrator, OwnerKey};
 use jumar_common::control::machine;

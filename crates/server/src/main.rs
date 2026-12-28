@@ -375,17 +375,20 @@ impl ControlDriver {
                         // remains a valid ordinary liveness ping, so no seq
                         // gap is introduced.
                         let sent_at = Instant::now();
-                        let actions = self
-                            .shared
+                        // #177 step 3: the ProbeSent arm never emits
+                        // actions (deadline arming is actor-state only) —
+                        // fire-and-forget. Mailbox FIFO orders this
+                        // before any later Tick, so the armed deadline
+                        // cannot be expired unseen.
+                        self.shared
                             .arbiter
-                            .handle(ArbEvent::ProbeSent {
+                            .tell(ArbEvent::ProbeSent {
                                 key,
                                 conn: self.conn_id,
                                 nonce,
                                 now: sent_at,
                             })
                             .await;
-                        self.route_arb_actions(actions).await;
                         self.pending.push_back(machine::Event::ProbeSent { nonce });
                     }
                 }
@@ -686,10 +689,13 @@ impl ControlDriver {
         };
         // #186: conns/routes/generations are already released. Only now may
         // a no-incumbent Hello pass the registration gate.
-        let _ = self
-            .shared
+        // #177 step 3: the ClaimFinished arm never emits actions —
+        // fire-and-forget. A concurrent Hello whose registration query
+        // overtakes this tell still sees the reservation and is rejected
+        // with OwnerConflict (retry path) — same race as the old mutex.
+        self.shared
             .arbiter
-            .handle(ArbEvent::ClaimFinished {
+            .tell(ArbEvent::ClaimFinished {
                 key: owner.key(),
                 conn: self.conn_id,
             })
@@ -886,10 +892,11 @@ impl ControlDriver {
                     if !delivered {
                         // #186: a winner that cannot receive the claim must
                         // not leave the owner key reserved forever.
-                        let _ = self
-                            .shared
+                        // #177 step 3: ClaimFinished never emits actions —
+                        // fire-and-forget (see the claim path above).
+                        self.shared
                             .arbiter
-                            .handle(ArbEvent::ClaimFinished {
+                            .tell(ArbEvent::ClaimFinished {
                                 key,
                                 conn: contender,
                             })
