@@ -73,17 +73,18 @@ echo "== assertions: server-limits =="
 
 # A. Slowloris header deadline: #83 — data routes pipe raw from the first
 # byte, so the only header-reading path left is the CONTROL handshake.
-# Drip-feed a control handshake, pause past the 3s total deadline, then
-# complete it. The server must have closed the connection (no 401/400),
-# not waited for the complete headers.
+# Drip-feed a control handshake, pause past the 3s total handshake
+# deadline (TLS + headers share ONE budget, #176 step 4), then complete
+# it. The server must have closed the connection (no 401/400), not
+# waited for the complete headers.
 slow_resp=$( { printf 'GET / HTTP/1.1\r\nHost: edge-limits.jumar.test\r\n'; sleep 5; printf 'X-A: b\r\n\r\n'; sleep 1; } \
     | timeout 8 openssl s_client -connect 127.0.0.1:$LIM -servername edge-limits.jumar.test -CAfile "$CA" -quiet 2>/dev/null )
 [ -z "$slow_resp" ] \
-    && ok "slowloris drip cut at the total header deadline (control handshake)" \
+    && ok "slowloris drip cut at the total handshake deadline (control handshake)" \
     || bad "slowloris connection survived the deadline: $slow_resp"
 
 # B. TLS handshake timeout: stall the handshake with a partial ClientHello;
-# the server must close the connection after tls_handshake_timeout_secs (3s).
+# the server must close the connection after handshake_timeout_secs (3s).
 tls_stall=$(python3 - << 'EOF'
 import socket, time
 s = socket.create_connection(("127.0.0.1", 18445), timeout=5)
@@ -103,15 +104,17 @@ EOF
     && ok "stalled TLS handshake closed at the handshake deadline" \
     || bad "stalled TLS handshake still open: $tls_stall"
 
-# C. Per-IP concurrent connection limit (max 5): hold 5 connections open
-# at the TLS handshake (partial ClientHello — each holds its connection
-# slot until the 3s handshake deadline; #83: data routes no longer read
-# headers, so the hold happens at the handshake layer). A 6th handshake
-# attempt must be dropped before TLS (no response line).
+# C. Per-IP concurrent connection limit (derived 2×V = 6, #176 step 4):
+# hold 6 connections open at the TLS handshake (partial ClientHello —
+# each holds its connection slot until the 3s handshake deadline; #83:
+# data routes no longer read headers, so the hold happens at the
+# handshake layer). A 7th handshake attempt must be dropped before TLS
+# (no response line). The derived handshake cap (2×C = 8) is deliberately
+# higher, so this isolates the CONNECTION cap.
 python3 - << 'EOF' &
 import socket, time
 socks = []
-for _ in range(5):
+for _ in range(6):
     s = socket.create_connection(("127.0.0.1", 18445), timeout=5)
     s.send(b"\x16\x03\x01\x00\x2f")  # partial TLS record
     socks.append(s)
@@ -124,17 +127,19 @@ sleep 2
 sixth=$(handshake $LIM edge-limits.jumar.test wrong-token)
 wait $holder 2>/dev/null
 case "$sixth" in
-    "") ok "6th concurrent connection from one IP dropped";;
-    *) bad "6th concurrent connection got through: $sixth";;
+    "") ok "7th concurrent connection from one IP dropped (derived cap 2×V = 6)";;
+    *) bad "7th concurrent connection got through: $sixth";;
 esac
 
-# D. Per-client stream limit (max 2): three concurrent requests to the slow
-# backend (5s each) — two succeed, one gets 503. (The per-source budget
-# #201 is tested on server-ratelimit, section I: from one gateway source
-# IP the per-IP cap always binds before the pool, so both caps cannot be
-# isolated on one server.)
+# D. Per-source stream budget (derived max(4, V/8) = 4 with V=3, #201/
+# #176 step 4): five concurrent requests to the slow backend (5s each)
+# from the one gateway source IP — four succeed, the fifth is refused
+# by the PER-SOURCE cap (the derived pool 4×V = 12 has room, so the
+# refusal proves the per-source cap). Under knob derivation the
+# per-source cap always binds before the pool for a single source, so
+# the pool cap itself cannot be isolated from one gateway IP.
 rm -f /tmp/jumar-lim-*.out /tmp/jumar-lim-*.code
-for i in 1 2 3; do
+for i in 1 2 3 4 5; do
     curl -s --max-time 15 --cacert "$CA" --resolve "slow.apps.jumar.test:$LIM:127.0.0.1" \
         -o "/tmp/jumar-lim-$i.out" -w '%{http_code}' "https://slow.apps.jumar.test:$LIM/" \
         > "/tmp/jumar-lim-$i.code" 2>/dev/null &
@@ -142,9 +147,9 @@ done
 wait
 ok_count=$(grep -l 'slow ok' /tmp/jumar-lim-*.out 2>/dev/null | wc -l)
 code_503=$(grep -l 503 /tmp/jumar-lim-*.code 2>/dev/null | wc -l)
-[ "$ok_count" -eq 2 ] && [ "$code_503" -eq 1 ] \
-    && ok "stream limit: 2 of 3 concurrent requests served, 1 got 503" \
-    || bad "stream limit: ok=$ok_count 503=$code_503 (codes: $(cat /tmp/jumar-lim-*.code 2>/dev/null | tr '\n' ' '))"
+[ "$ok_count" -eq 4 ] && [ "$code_503" -eq 1 ] \
+    && ok "per-source stream budget: 4 of 5 concurrent served, 1 got 503 (derived cap max(4, V/8) = 4)" \
+    || bad "per-source stream budget: ok=$ok_count 503=$code_503 (codes: $(cat /tmp/jumar-lim-*.code 2>/dev/null | tr '\n' ' '))"
 rm -f /tmp/jumar-lim-*.out /tmp/jumar-lim-*.code
 
 # E. Auth-failure throttling (threshold 2 / 300s): bad tokens get 401, 401,
@@ -238,14 +243,17 @@ sleep 4 # past the server's control-stream deadline for the bare upgrade
     || bad "route broken after Hello-less upgrade"
 rm -f /tmp/jumar-drain.out
 
-# I. Per-source stream budget (#201, round-5 M1): three concurrent requests
-# from the one gateway source IP to client-ipcap's route on server-ratelimit
-# — the per-source cap is 2 while the client pool is 256, so the third is
-# refused by the PER-SOURCE cap: one source cannot fill the pool and starve
-# the client's other routes. (Runs last: it consumes connection-rate burst
-# on server-ratelimit, which sections F/G measure.)
+# I. Per-source stream budget (#201, round-5 M1; derived max(4, V/8) = 8
+# with V=64, #176 step 4): nine concurrent requests from the one gateway
+# source IP to client-ipcap's route on server-ratelimit — the per-source
+# cap is 8 while the client pool is 256, so the ninth is refused by the
+# PER-SOURCE cap: one source cannot fill the pool and starve the
+# client's other routes. The derived handshake cap (2×C = 16) stays
+# above the 9 concurrent connections, so it is the stream cap — not the
+# handshake cap — that refuses the ninth. (Runs last: it consumes
+# connection-rate burst on server-ratelimit, which sections F/G measure.)
 rm -f /tmp/jumar-lim-*.out /tmp/jumar-lim-*.code
-for i in 1 2 3; do
+for i in 1 2 3 4 5 6 7 8 9; do
     curl -s --max-time 15 --cacert "$CA" --resolve "slow.apps.jumar.test:$RAT:127.0.0.1" \
         -o "/tmp/jumar-lim-$i.out" -w '%{http_code}' "https://slow.apps.jumar.test:$RAT/" \
         > "/tmp/jumar-lim-$i.code" 2>/dev/null &
@@ -253,8 +261,8 @@ done
 wait
 ok_count=$(grep -l 'slow ok' /tmp/jumar-lim-*.out 2>/dev/null | wc -l)
 code_503=$(grep -l 503 /tmp/jumar-lim-*.code 2>/dev/null | wc -l)
-[ "$ok_count" -eq 2 ] && [ "$code_503" -eq 1 ] \
-    && ok "per-source stream budget: 2 of 3 concurrent from one source served, 1 got 503 (#201)" \
+[ "$ok_count" -eq 8 ] && [ "$code_503" -eq 1 ] \
+    && ok "per-source stream budget: 8 of 9 concurrent from one source served, 1 got 503 (#201, derived cap 8)" \
     || bad "per-source stream budget: ok=$ok_count 503=$code_503 (codes: $(cat /tmp/jumar-lim-*.code 2>/dev/null | tr '\n' ' '))"
 rm -f /tmp/jumar-lim-*.out /tmp/jumar-lim-*.code
 

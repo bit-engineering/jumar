@@ -1,7 +1,7 @@
 # e2e fixture — second client stack for the per-source stream budget test
 # (#201): registers the same slow route on server-ratelimit, where the
-# per-client pool (256) has room, so run-limits.sh section I isolates the
-# PER-SOURCE cap (2) from the pool cap.
+# per-client pool (derived 256) has room, so run-limits.sh section I
+# isolates the PER-SOURCE cap (derived 8) from the pool cap.
 server_addr = "edge-ratelimit.jumar.test:8443"
 client_id = "stack-ipcap"
 token = "e2e-secret-a-0123456789abcdef0123456789"

@@ -1,6 +1,10 @@
 # e2e fixture — server with aggressive rate limits for run-limits.sh.
 # Connection/stream/auth-failure limits are effectively disabled here;
-# the token-bucket rate limits are set low on purpose.
+# the token-bucket rate limits are set low on purpose. Base knobs
+# (#176 step 4): C=8, V=64, R=16 → conn/ip 128 (off) · streams/client
+# 256 · streams/ip/client 8 (tested in section I) · handshakes/ip 16
+# (deliberately above section I's 9 concurrent connections, so the
+# PER-SOURCE stream cap — not the handshake cap — refuses the 9th).
 control = "edge-ratelimit.jumar.test:8443"
 
 [[listeners]]
@@ -24,14 +28,10 @@ token = "e2e-secret-a-0123456789abcdef0123456789"
 allowed_hostnames = ["*.apps.jumar.test"]
 
 [limits]
-header_timeout_secs = 10
-tls_handshake_timeout_secs = 10
-max_connections_per_ip = 1000 # effectively off (tested on server-limits)
-max_streams_per_client = 256
-# #201: per-source stream budget — tested in run-limits.sh section I
-# (client-ipcap registers slow.apps.jumar.test here; the pool of 256 has
-# room, so a refusal proves the PER-SOURCE cap, not the pool).
-max_streams_per_ip_per_client = 2
+handshake_timeout_secs = 10
+expected_clients = 8
+expected_visitors_per_client = 64
+expected_routes_per_client = 16
 control_rate_per_min = 6 # 0.1/s, burst 5
 conn_rate_per_sec = 2    # burst 20
 auth_fail_threshold = 1000 # effectively off (tested on server-limits)

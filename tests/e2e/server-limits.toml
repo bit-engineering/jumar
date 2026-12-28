@@ -1,7 +1,10 @@
 # e2e fixture — server with aggressive edge limits for run-limits.sh.
 # Test tokens only, not real secrets. Rate limits are effectively disabled
 # on this instance (tested on server-ratelimit.toml instead); the connection,
-# stream, header-deadline and auth-failure limits are set low on purpose.
+# stream, deadline and auth-failure limits are set low on purpose via the
+# derived base knobs (#176 step 4):
+#   C=4, V=3, R=4  →  conn/ip 6 · handshakes/ip 8 · streams/client 12
+#   · streams/ip/client 4 · data 192 · control_conns 32 · routes/snapshot 16
 control = "edge-limits.jumar.test:8443"
 
 [[listeners]]
@@ -25,10 +28,10 @@ token = "e2e-secret-a-0123456789abcdef0123456789"
 allowed_hostnames = ["*.apps.jumar.test"]
 
 [limits]
-header_timeout_secs = 3
-tls_handshake_timeout_secs = 3
-max_connections_per_ip = 5
-max_streams_per_client = 2
+handshake_timeout_secs = 3
+expected_clients = 4
+expected_visitors_per_client = 3
+expected_routes_per_client = 4
 control_rate_per_min = 6000 # effectively off (rate limiting tested elsewhere)
 conn_rate_per_sec = 6000    # effectively off
 auth_fail_threshold = 2

@@ -1,6 +1,6 @@
 """Slow backend for the e2e stream-limit test: holds every request for 5
-seconds so concurrent streams overlap and the per-client stream limit
-(max_streams_per_client = 2 on server-limits) can be observed.
+seconds so concurrent streams overlap and the derived per-source stream
+budget (max(4, V/8) on server-limits/server-ratelimit) can be observed.
 ThreadingHTTPServer so the held requests actually run concurrently.
 """
 import time
