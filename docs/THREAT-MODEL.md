@@ -80,12 +80,15 @@ are accepted design decisions (so they are not re-reported as findings).
   the incumbent answers the probe and the contender is superseded,
   loudly logged on both sides.
 - Edge limits: header/TLS-handshake deadlines (slowloris), per-IP
-  connection and rate limits (IPv6 sources keyed by /64 network, #20;
-  addresses canonicalized first so IPv4 visitors on dual-stack listeners
-  keep separate buckets), a global semaphore capping concurrently live
-  edge connections (`limits.max_data_connections`, default 4096 — beyond
-  it new connections are dropped; acquired at accept, so it also bounds
-  TLS-handshake holders, #125), per-client stream limit plus a
+  connection and rate limits (IPv6 sources keyed HIERARCHICALLY by
+  /64 → /56 → /48 network since #176 step 2 — a source needs budget at
+  every level, so one allocation can no longer multiply its budget by
+  the number of /64s it controls; addresses canonicalized first so IPv4
+  visitors on dual-stack listeners keep separate buckets), a global
+  semaphore capping concurrently live VISITOR connections
+  (`limits.max_data_connections`, default 4096 — beyond it visitor
+  dispatch is refused; acquired at dispatch post-SNI, NOT at accept,
+  #125/#176 step 3), per-client stream limit plus a
   per-source stream budget within each client (#201: one address holds
   at most `max_streams_per_ip_per_client`, default 16, of the shared
   pool — a few addresses holding idle passthrough streams can no longer
@@ -97,35 +100,30 @@ are accepted design decisions (so they are not re-reported as findings).
   attempts against other tokens — accepted because tokens are ≥256-bit
   (guessing is infeasible) and the throttle's real job is deterring
   scanners, which hold no valid token to reset with.
-- Edge permit lifecycle (#147/#149/#169): each listener has an `admission`
-  policy, decided once at accept — `data_capped` (default) acquires the
-  global data permit, which bounds every connection including pre-auth
-  control handshakes; on the control dispatch the permit moves into the
-  control handler and is released only after auth succeeded and the
-  global control permit is secured, so pre-auth handshakes cannot park
-  outside any global cap. `control_only` (dedicated control port) never
-  touches the data cap: pre-auth handshakes hold only handshake-phase
-  slots — a per-IP cap (`listeners[].max_handshakes_per_ip`, default 8)
-  plus a global backstop (`limits.max_control_handshakes`, default 1024) —
-  and the real control permit is acquired only after auth, at the
-  post-auth swap (#169). Unauthenticated peers therefore hold only their
-  own IP's handshake slots, never authenticated control slots, and one
-  source's flood cannot block clients connecting from other IPs. Accepted
-  limitations: on a SHARED port a visitor flood can still drop
-  reconnecting clients at accept — before TLS/SNI nothing distinguishes
-  visitors from clients. A dedicated `control_only` port removes that
-  data-cap coupling but is not by itself a reconnect guarantee against a
-  flood targeted at the control port: filling the global handshake
-  backstop takes ~128 source IPs (/64s) at the default per-IP cap of 8
-  (vs ~16 /64s when the control permit was acquired at accept, #149) —
-  restrict the port to client IPs by firewall where possible for full
-  protection. **Accepted residual for 0.4.0 (#197):** the per-source
-  keying is per /64, and one common home/hoster /56 allocation contains
-  256 /64s — a single /56 can therefore fill the 1024 backstop alone.
-  This is an availability residual only (no authenticated-slot bypass);
-  a hierarchical aggregate limit per /56 or /48 and/or shorter
-  control-port handshake deadlines are deferred to 0.5. Until then,
-  firewall-restrict the control port to client IPs where possible.
+- Edge permit lifecycle (#147/#149/#169, #176 step 3): every accepted
+  connection holds the per-IP conn guard plus HANDSHAKE-phase guards —
+  a per-IP cap (`listeners[].max_handshakes_per_ip`, default 8,
+  hierarchically aggregated per /56 and /48) plus a global backstop
+  (`limits.max_control_handshakes`, default 1024) — until dispatch.
+  Before TLS/SNI nothing distinguishes visitors from clients, so the
+  data permit is never spent at accept. Visitor dispatch (post-SNI)
+  swaps the handshake guards for the data permit, secured first;
+  control dispatch keeps the handshake guards until the post-auth swap
+  secures the real control permit (#169). Consequences: control
+  connections NEVER touch the data cap, so a visitor flood holding
+  every data slot cannot block client reconnects on a shared port
+  (#130, fixed in #176 step 3); unauthenticated peers hold only their
+  own IP's handshake slots, never authenticated control slots; and one
+  source's flood cannot block clients connecting from other IPs.
+  `control_only` (dedicated control port) additionally refuses visitor
+  dispatch outright. Accepted residual: a flood can still fill the
+  global handshake backstop with slowloris-style handshakes — with the
+  hierarchical per-IP cap (8 per /64, ×8 per /56, ×64 per /48) that
+  takes many distinct prefixes, and existing tunnels are never
+  affected; firewall-restrict the control port to client IPs where
+  possible for full protection. (The former #197 residual — per-/64
+  keying letting one /56 fill the backstop alone — is closed
+  structurally by the hierarchical limiter, #176 step 2.)
 - Authenticated memory growth is bounded (#70): client labels are capped
   at 128 bytes (checked at `Hello`); each connection's owner is stored
   ONCE and shared by its route entries via `Arc` (no per-route string
@@ -203,8 +201,10 @@ are accepted design decisions (so they are not re-reported as findings).
   Hello), so a label change tears the old connection down first and
   redials. Re-keying within the same connection is a planned follow-up.
 - **Per-IP tracker maps are bounded at 10k entries** — a deliberate
-  bounded-memory tradeoff; with /64 keying (#20) reaching it needs 10k
-  distinct /64 networks, not 10k addresses. On overflow the OLDEST
+  bounded-memory tradeoff; with hierarchical /64 → /56 → /48 keying
+  (#20, #176 step 2) reaching it needs 10k distinct tracked networks,
+  not 10k addresses (coarser levels are shared across many /64s and
+  grow far slower). On overflow the OLDEST
   entries are evicted in batches (#74) — never a wholesale
   clear, which would reset every client's rate bucket and auth-failure
   counter at once. Eviction recency differs per map (#146): rate-limit
