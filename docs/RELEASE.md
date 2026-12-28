@@ -2,7 +2,7 @@
 
 > **Audience:** maintainers performing a release, and agents executing one. Unified procedure decided in #219 (doc restructure: #218).
 
-**Never tag a release before the steps below are complete. `main` only ever moves to a commit that is tagged AND published.**
+**Never tag a release before the steps below are complete. `main` only ever moves to a commit that is tagged AND published** — with one narrow exception for docs-only misinformation fixes, see the last section.
 
 ## One procedure for every release
 
@@ -35,3 +35,26 @@ For `dev` this holds automatically if every bug-fix release did its propagation 
 - The tag always names exactly what main serves (main moves ff-only to the tag).
 - Main never moves to an unpublished or unverified state: anything failing before step 4 leaves main untouched — delete the tag, fix, retry.
 - No rebase, no force-push anywhere. Merge strategy: see [CODING-STYLE.md](CODING-STYLE.md), "Branches".
+
+## Exception: docs-only misinformation fixes on main (decided post-#219)
+
+**Documentation that misdescribes the RELEASED state is a bug fix, not a
+feature** — anyone reading `main` (the GitHub front page, the README, the
+CHANGELOG) must not see wrong information about what is released. Therefore:
+
+- A **docs-only** commit that corrects misinformation about the released
+  state (wrong CHANGELOG headers, stale README/doc statements about
+  released behavior) **may be committed directly on `main` without a
+  release or tag** — it changes no binary, so the tagged release still
+  names exactly what is published. First instance: `f9a1681` (CHANGELOG
+  0.4.0 header said "unreleased" although v0.4.0 was tagged).
+- Scope is strict: **docs/markdown only**. Any code, config, workflow or
+  binary-affecting change on `main` still requires the full release
+  procedure above (bug-fix branch from main → checks → tag → publish →
+  ff-only main move).
+- After such a commit, **merge `main` back into `dev`** (merge commit;
+  resolve CHANGELOG conflicts in favor of `dev`, which carries the
+  unreleased section) so the precondition check keeps holding.
+- The tag still names the binary; `main` may additionally carry
+docs-only commits on top of it. CI on such a main commit is docs-only —
+no release workflow runs (no tag).
