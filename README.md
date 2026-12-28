@@ -79,9 +79,12 @@ key_file = "/etc/letsencrypt/live/edge/privkey.pem"
 [[auth]]
 # generate a real one: openssl rand -hex 32
 token = "change-me-please-use-a-long-random-token"
+# or keep the plaintext out of the server config (#211) — print the hash with:
+#   printf '%s' 'change-me-please-use-a-long-random-token' | openssl dgst -sha256
+# token_sha256 = "<the 64 hex chars printed above>"
 allowed_hostnames = ["*.example.com"]
 EOF
-sudo chmod 600 /etc/jumar/server.toml   # contains the plaintext token
+sudo chmod 600 /etc/jumar/server.toml   # contains the token (or its hash, #211)
 
 # run as a service (unit from the repo) and open the firewall
 sudo curl -Lo /etc/systemd/system/jumar-server.service \

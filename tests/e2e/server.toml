@@ -84,7 +84,8 @@ allowed_hostnames = ["toolb.jumar.test", "*.apps.jumar.test", "proxied.jumar.tes
 allowed_tcp_ports = [2525, 2526, 2527, 2531, 2532, 2533]
 
 [[auth]]
-token = "e2e-secret-b-0123456789abcdef0123456789"
+# #211: hash form (sha256 of the plaintext client-b presents).
+token_sha256 = "e09aa4d1b5b456f374af0e6917ecfbea5f3768b202d3928e6550b6827a25b70e"
 # toolb.jumar.test grant is currently unused by run.sh (client-b registers
 # only nas.vpn.jumar.test) — kept for manual conflict probing.
 allowed_hostnames = ["*.vpn.jumar.test", "toolb.jumar.test"]

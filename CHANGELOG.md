@@ -58,6 +58,13 @@ only at visitor dispatch (post-SNI), and knob derivation.
 
 ### Other changes
 
+- **Server config: optional `token_sha256` (#211).** An `[[auth]]` rule
+  may configure `token_sha256 = "<64 hex>"` (print with
+  `openssl dgst -sha256`) instead of the plaintext `token` — the server
+  then never holds the plaintext (lookup already works on SHA-256).
+  Exactly one of the two must be set; client configs still hold the
+  plaintext (the client needs the secret for the Bearer credential).
+  Opt-in hardening against config leaks; no migration required.
 - **Admission centralization (#176 step 1).** All permit/guard
   acquisition and phase transitions live in one server module
   (`admission.rs`) with named invariant tests; no behavior change by

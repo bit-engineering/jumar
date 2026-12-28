@@ -113,7 +113,8 @@ are accepted design decisions (so they are not re-reported as findings).
   connections NEVER touch the data cap, so a visitor flood holding
   every data slot cannot block client reconnects on a shared port
   (#130, fixed in #176 step 3); unauthenticated peers hold only their
-  own IP's handshake slots, never authenticated control slots; and one
+  own IP's slots (conn guard plus handshake guards), never authenticated
+  control slots; and one
   source's flood cannot block clients connecting from other IPs.
   `control_only` (dedicated control port) additionally refuses visitor
   dispatch outright. Accepted residual: a flood can still fill the
@@ -130,11 +131,13 @@ are accepted design decisions (so they are not re-reported as findings).
   labels are capped at 128 bytes (checked at `Hello`); each
   connection's owner is stored ONCE and shared by its route entries
   via `Arc` (no per-route string copies); routes per snapshot are
-  capped (derived `4×R` — excess rejected as `too_many_routes`); live
+  capped (derived `4×R` — excess rejected as `too_many_routes`; a raw
+  snapshot beyond 4× the soft cap, minimum 256 routes, is
+  protocol-error-closed before decoding, #104/#164); live
   owners per principal are capped (derived `8×C` — beyond it a Hello
   gets `OWNER_CAP_EXCEEDED`); live control connections per principal
   are capped separately (derived `2×C` — beyond it a handshake gets
-  429, and the log names the cap so operators self-serve); and a
+  429; the aggregate log reason is `principal_control_connection_limit`); and a
   global semaphore caps live control connections (derived `8×C` —
   beyond it a handshake gets 429). All concurrency caps are DERIVED
   from three base knobs (`expected_clients` C,
@@ -150,7 +153,9 @@ are accepted design decisions (so they are not re-reported as findings).
   warning instead (#203, decision A) — one expired zone must not take
   down all zones plus the control port at the next restart (clients
   reject that zone until it is renewed). Structural errors (unreadable
-  file, key mismatch, unparseable PEM) still fail startup fast.
+  file, key mismatch, unparseable PEM) retry with backoff (30 attempts,
+  ~26 min) before the process exits — certificate files may simply not be
+  mounted yet at boot.
 
 ## Accepted limitations (design decisions)
 
@@ -196,7 +201,9 @@ are accepted design decisions (so they are not re-reported as findings).
   one timeout queued, one in the bounded probe write, and one awaiting
   the post-transmission response before the new registration applies.
   Clean TCP deaths purge instantly. Operators can lower the knob; the
-  default (15 s) bounds the worst case at ~60 s. The client wait cap
+  default (15 s) bounds the normal reconnect path at ~60 s — probe-cooldown
+  rejections and probe-delivery timeouts can extend a degraded path beyond
+  that. The client wait cap
   scales to 4× its local timeout (including live reloads), leaving a
   one-timeout margin after the server's latest resolution.
 - **Changing the client label requires a reconnect** (#101 open): the
@@ -244,8 +251,11 @@ are accepted design decisions (so they are not re-reported as findings).
   principal whose grants cover it may register it there, but that
   requires the client to configure the route explicitly (the same trust
   decision as any other hostname or port).
-- **Tokens are plaintext in the TOML** (the server must compare them);
-  config file permissions are the operator's responsibility. Minimum
-  length 32 bytes (UTF-8) is enforced at config validation (#31/#124).
+- **Tokens may be plaintext in the TOML** — a rule may instead configure
+  `token_sha256` (the SHA-256 hex, #211), and the server then never holds
+  the plaintext; client configs always hold it (the client needs the
+  secret for the Bearer credential). Config file permissions remain the
+  operator's responsibility. Minimum length 32 bytes (UTF-8) is enforced
+  at config validation (#31/#124).
 - **No clustering, persistence or UI** — server restart means clients
   reconnect and re-register (Hello + first snapshot).

@@ -313,7 +313,19 @@ pub struct AuthRule {
     /// position in the [[auth]] array. Do not reorder rules across a
     /// config reload — positions are principal identities then.
     pub id: Option<String>,
+    /// Plaintext token (#58). Exactly one of `token` / `token_sha256`
+    /// must be set (#211); an absent or empty `token` means "use the
+    /// hash". The server only ever needs the SHA-256 at runtime.
+    #[serde(default)]
     pub token: String,
+    /// SHA-256 hex of the token (#211) — configure this instead of
+    /// `token` to keep the plaintext out of the server config. Print
+    /// with `openssl dgst -sha256`. 64 hex characters, case-insensitive
+    /// (normalized to lowercase for lookup). Client configs still hold
+    /// the plaintext (the client needs the secret for the Bearer
+    /// credential) — this hardening is server-side only.
+    #[serde(default)]
+    pub token_sha256: Option<String>,
     pub allowed_hostnames: Vec<String>,
     /// Raw-TCP ports this principal may register (#62). Strict allowlist:
     /// only configured passthrough listener ports can be granted.
@@ -326,9 +338,26 @@ impl std::fmt::Debug for AuthRule {
         f.debug_struct("AuthRule")
             .field("id", &self.id)
             .field("token", &"<redacted>")
+            .field(
+                "token_sha256",
+                &self.token_sha256.as_ref().map(|_| "<redacted>"),
+            )
             .field("allowed_hostnames", &self.allowed_hostnames)
             .field("allowed_tcp_ports", &self.allowed_tcp_ports)
             .finish()
+    }
+}
+
+impl AuthRule {
+    /// Lookup key for the token → principal table (#58, #211): the
+    /// configured hash (normalized to lowercase) or the SHA-256 of the
+    /// plaintext token. Call after config validation, which enforces
+    /// exactly one of `token` / `token_sha256` and the hash format.
+    pub fn lookup_key(&self) -> String {
+        match &self.token_sha256 {
+            Some(h) => h.to_ascii_lowercase(),
+            None => token_key(&self.token),
+        }
     }
 }
 
@@ -891,11 +920,32 @@ mod tests {
         );
     }
 
+    // #211
+    #[test]
+    fn lookup_key_uses_hash_or_plaintext() {
+        let mut rule = AuthRule {
+            id: None,
+            token: "abc".into(),
+            token_sha256: None,
+            allowed_hostnames: vec![],
+            allowed_tcp_ports: vec![],
+        };
+        assert_eq!(rule.lookup_key(), token_key("abc"));
+        // Hash rule: normalized to lowercase, plaintext ignored.
+        rule.token_sha256 =
+            Some("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD".into());
+        assert_eq!(
+            rule.lookup_key(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
     #[test]
     fn principal_id_prefers_explicit_id() {
         let mut rule = AuthRule {
             id: None,
             token: "t".into(),
+            token_sha256: None,
             allowed_hostnames: vec![],
             allowed_tcp_ports: vec![],
         };

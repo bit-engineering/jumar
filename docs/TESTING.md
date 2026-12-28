@@ -23,6 +23,6 @@ Run all three before every push.
 
 ## Gotchas
 
-- Detached start from `tests/e2e`: `setsid nohup sh run.sh > log 2>&1 < /dev/null & disown`. Logs: `/tmp/e2e-run.log`, `/tmp/e2e-limits.log`.
+- Detached start from `tests/e2e`: `setsid nohup sh run.sh > /tmp/e2e-run.log 2>&1 < /dev/null & disown` (likewise `run-limits.sh > /tmp/e2e-limits.log`). Logs: `/tmp/e2e-run.log`, `/tmp/e2e-limits.log`.
 - Docker rewrites visitor source IPs to the bridge gateway on published ports — per-IP tests must account for this.
 - Stray containers after a run: the remedy is `docker compose down` in `tests/e2e`, not `kill`.

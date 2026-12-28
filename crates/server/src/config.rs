@@ -124,7 +124,7 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
     // or, when absent, the rule's array position. Two rules sharing a
     // principal would silently share route ownership.
     let mut principal_ids = std::collections::HashSet::new();
-    let mut tokens: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (i, rule) in config.auth.iter().enumerate() {
         let pid = jumar_common::principal_id(rule, i);
         if !principal_ids.insert(pid.clone()) {
@@ -137,28 +137,51 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
                 return Err(format!("auth rule with invalid id {id:?}"));
             }
         }
-        if rule.token.is_empty() {
-            return Err("auth rule with empty token".into());
-        }
-        // #116: candidate tokens are trimmed before hashing while rule
-        // tokens are hashed raw — a whitespace-padded rule token would
-        // resolve as its trimmed twin (credential confusion between two
-        // rules). Reject at validation, fail fast. The token itself is
-        // never echoed in the error (#115: tokens never logged).
-        if rule.token.trim() != rule.token {
-            return Err(format!(
-                "auth rule {pid:?} token has leading/trailing whitespace"
-            ));
-        }
-        // #31: short tokens are brute-forceable within the rate limits.
-        // #124: the minimum is 32 BYTES (UTF-8), not characters — the
-        // message must say bytes (THREAT-MODEL aligned in the docs pass).
-        if rule.token.len() < 32 {
-            return Err(format!(
-                "auth rule token too short ({} bytes, minimum 32 bytes)",
-                rule.token.len()
-            ));
-        }
+        // #211: exactly one of `token` / `token_sha256` must be set; the
+        // lookup key is the configured hash or the SHA-256 of the
+        // plaintext (the server never needs the plaintext at runtime).
+        let key = match (&rule.token_sha256, rule.token.is_empty()) {
+            (Some(_), false) => {
+                return Err(format!(
+                    "auth rule {pid:?} sets both token and token_sha256 (#211): set exactly one"
+                ))
+            }
+            (None, true) => {
+                return Err(format!(
+                    "auth rule {pid:?} with empty token (#211): set token or token_sha256"
+                ))
+            }
+            (Some(h), true) => {
+                if h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "auth rule {pid:?} token_sha256 must be 64 hex characters (print with `openssl dgst -sha256`)"
+                    ));
+                }
+                rule.lookup_key()
+            }
+            (None, false) => {
+                // #116: candidate tokens are trimmed before hashing while rule
+                // tokens are hashed raw — a whitespace-padded rule token would
+                // resolve as its trimmed twin (credential confusion between two
+                // rules). Reject at validation, fail fast. The token itself is
+                // never echoed in the error (#115: tokens never logged).
+                if rule.token.trim() != rule.token {
+                    return Err(format!(
+                        "auth rule {pid:?} token has leading/trailing whitespace"
+                    ));
+                }
+                // #31: short tokens are brute-forceable within the rate limits.
+                // #124: the minimum is 32 BYTES (UTF-8), not characters — the
+                // message must say bytes (THREAT-MODEL aligned in the docs pass).
+                if rule.token.len() < 32 {
+                    return Err(format!(
+                        "auth rule token too short ({} bytes, minimum 32 bytes)",
+                        rule.token.len()
+                    ));
+                }
+                rule.lookup_key()
+            }
+        };
         if rule.allowed_hostnames.is_empty() && rule.allowed_tcp_ports.is_empty() {
             return Err(
                 "auth rule with no grants (allowed_hostnames and allowed_tcp_ports are both empty)"
@@ -194,8 +217,10 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
         // principals map insert would silently make the last rule win —
         // the token's identity becomes ambiguous. Fail fast instead.
         // (One token shared by several CLIENTS is fine — that is one rule
-        // used by many clients, not two rules.)
-        if !tokens.insert(rule.token.as_str()) {
+        // used by many clients, not two rules.) Compared on the lookup KEY
+        // (#211), so a plaintext rule and a hash rule of the same token
+        // collide too.
+        if !tokens.insert(key) {
             return Err("duplicate token in [[auth]] rules".to_string());
         }
     }
@@ -471,6 +496,58 @@ allowed_hostnames = ["*.example.com"]
             "{VALID}\n[[auth]]\ntoken = \"0123456789abcdef0123456789abcdef\"\nallowed_hostnames = [\"*.example.com\"]\n"
         );
         assert!(check(&same_grants).unwrap_err().contains("duplicate token"));
+    }
+
+    #[test]
+    fn accepts_token_sha256_rules() {
+        // #211
+        let hash = jumar_common::token_key("0123456789abcdef0123456789abcdef");
+        let toml = VALID.replace(
+            "token = \"0123456789abcdef0123456789abcdef\"",
+            &format!("token_sha256 = \"{hash}\""),
+        );
+        assert!(check(&toml).is_ok(), "hash rule must validate: {toml}");
+        // Uppercase hex is accepted (normalized at lookup).
+        let upper = toml.replace(&hash, &hash.to_ascii_uppercase());
+        assert!(check(&upper).is_ok());
+    }
+
+    #[test]
+    fn rejects_both_token_and_hash() {
+        // #211
+        let hash = jumar_common::token_key("0123456789abcdef0123456789abcdef");
+        let toml = VALID.replace(
+            "allowed_hostnames",
+            &format!("token_sha256 = \"{hash}\"\nallowed_hostnames"),
+        );
+        assert!(check(&toml).unwrap_err().contains("exactly one"));
+    }
+
+    #[test]
+    fn rejects_malformed_hash() {
+        // #211
+        let short = VALID.replace(
+            "token = \"0123456789abcdef0123456789abcdef\"",
+            "token_sha256 = \"abcd\"",
+        );
+        assert!(check(&short).unwrap_err().contains("64 hex"));
+        let non_hex = VALID.replace(
+            "token = \"0123456789abcdef0123456789abcdef\"",
+            &format!("token_sha256 = \"{}\"", "z".repeat(64)),
+        );
+        assert!(check(&non_hex).unwrap_err().contains("64 hex"));
+    }
+
+    #[test]
+    fn rejects_duplicate_across_plaintext_and_hash() {
+        // #211
+        // #80 on the lookup key: a plaintext rule and a hash rule of the
+        // same token collide.
+        let hash = jumar_common::token_key("0123456789abcdef0123456789abcdef");
+        let toml = format!(
+            "{VALID}\n[[auth]]\ntoken_sha256 = \"{hash}\"\nallowed_hostnames = [\"other.example.com\"]\n"
+        );
+        assert!(check(&toml).unwrap_err().contains("duplicate token"));
     }
 
     #[test]

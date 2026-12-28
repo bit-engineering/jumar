@@ -1352,13 +1352,14 @@ async fn main() {
     );
     let limits = config.limits.clone();
     // #58: token → principal lookup table, keyed by SHA-256(token) so raw
-    // tokens never appear in map keys or debug output. The principal id is
+    // tokens never appear in map keys or debug output. #211: a rule may
+    // configure the hash directly (token_sha256) instead of the plaintext. The principal id is
     // the rule's explicit `id`, defaulting to its array position (do not
     // reorder [[auth]] rules across a config reload).
     let mut principals = HashMap::new();
     for (i, rule) in config.auth.iter().enumerate() {
         principals.insert(
-            jumar_common::token_key(&rule.token),
+            rule.lookup_key(),
             Principal {
                 id: jumar_common::principal_id(rule, i),
                 allowed_hostnames: rule.allowed_hostnames.clone(),

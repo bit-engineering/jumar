@@ -298,12 +298,27 @@ mod tests {
         let rule = crate::AuthRule {
             id: None,
             token: c.token.clone(),
+            token_sha256: None,
             allowed_hostnames: vec!["*.example.com".to_string()],
             allowed_tcp_ports: vec![],
         };
         let dbg = format!("{rule:?}");
         assert!(!dbg.contains(&rule.token), "Debug leaked the token: {dbg}");
         assert!(dbg.contains("<redacted>"), "{dbg}");
+
+        // #211: the configured hash is redacted too.
+        let hashed = crate::AuthRule {
+            id: None,
+            token: String::new(),
+            token_sha256: Some("ab".repeat(32)),
+            allowed_hostnames: vec![],
+            allowed_tcp_ports: vec![],
+        };
+        let dbg = format!("{hashed:?}");
+        assert!(
+            !dbg.contains(&"ab".repeat(32)),
+            "Debug leaked the hash: {dbg}"
+        );
     }
 
     #[test]

@@ -309,7 +309,8 @@ closes without correlation.
 
 - Server config holds **auth rules only** — no per-client entries, so new
   stacks join with just a token (zero server reconfiguration):
-  `[[auth]] token = "..." allowed_hostnames = ["*.example.com", ...]`
+  `[[auth]] token = "..." (or `token_sha256 = "<64 hex>"`, #211)
+  allowed_hostnames = ["*.example.com", ...]`
 - Auth = the Bearer token in the HTTP Upgrade handshake. The server
   SHA-256-hashes the candidate and looks the digest up in the principal
   table (ordinary HashMap equality, not a constant-time comparison —
