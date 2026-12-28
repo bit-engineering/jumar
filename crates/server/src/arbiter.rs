@@ -33,6 +33,11 @@ enum ArbRequest {
         event: ArbEvent,
         reply: oneshot::Sender<Vec<ArbAction>>,
     },
+    /// Fire-and-forget event (#177 step 2): the sender stamps any
+    /// timestamps at event creation and needs no reply. Mailbox FIFO
+    /// still orders it against later round-trip events from the same
+    /// causal chain (see `tell`).
+    Tell(ArbEvent),
     RegistrationAllowed {
         key: OwnerKey,
         reply: oneshot::Sender<bool>,
@@ -74,6 +79,20 @@ impl Arbiter {
             return vec![];
         }
         reply_rx.await.unwrap_or_default()
+    }
+
+    /// Fire-and-forget event send (#177 step 2, reader-path
+    /// `PongArrived`): awaits mailbox capacity only (backpressure, D1),
+    /// never the actor's processing — no round-trip on the read path.
+    ///
+    /// Ordering guarantee: the send completes (event enqueue) before the
+    /// caller's next causal step, so a later round-trip `handle` from the
+    /// same chain (e.g. the driver-processed `Pong`) is processed by the
+    /// actor AFTER this event — the #163/#180 arrival record is in place
+    /// before any resolution that depends on it. Events whose arm can
+    /// emit actions for the sender must NOT use `tell`.
+    pub async fn tell(&self, event: ArbEvent) {
+        let _ = self.tx.send(ArbRequest::Tell(event)).await;
     }
 
     /// Façade for `Arbitrator::registration_allowed`. Fails closed (false)
@@ -123,6 +142,9 @@ async fn actor(mut arbitrator: Arbitrator, mut rx: mpsc::Receiver<ArbRequest>) {
             ArbRequest::Event { event, reply } => {
                 let _ = reply.send(arbitrator.handle(event));
             }
+            ArbRequest::Tell(event) => {
+                let _ = arbitrator.handle(event);
+            }
             ArbRequest::RegistrationAllowed { key, reply } => {
                 let _ = reply.send(arbitrator.registration_allowed(&key));
             }
@@ -136,7 +158,7 @@ async fn actor(mut arbitrator: Arbitrator, mut rx: mpsc::Receiver<ArbRequest>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     fn key(label: &str) -> OwnerKey {
         OwnerKey {
@@ -209,6 +231,80 @@ mod tests {
             })
             .await;
         assert!(actions.is_empty());
+    }
+
+    /// #163/#180 through the actor (step 2 invariant): a Pong that
+    /// ARRIVED before the deadline wins even when the driver-processed
+    /// Pong event is handled long after it — the fire-and-forget `tell`
+    /// record is processed first (mailbox FIFO across the causal chain:
+    /// reader's tell send completes before the frame reaches the driver,
+    /// whose Pong send happens later).
+    #[tokio::test]
+    async fn tell_arrival_record_beats_late_processed_pong() {
+        let cfg = machine::Config {
+            liveness_timeout: Duration::from_secs(15),
+            ..machine::Config::default()
+        };
+        let arbiter = Arbiter::spawn(&cfg);
+        let t0 = Instant::now();
+        let k = key("a");
+        let actions = arbiter
+            .handle(ArbEvent::DuplicateHello {
+                key: k.clone(),
+                incumbent: 1,
+                contender: 2,
+                hello_seq: 1,
+                now: t0,
+            })
+            .await;
+        let nonce = match actions[0] {
+            ArbAction::Probe { nonce, .. } => nonce,
+            ref a => panic!("expected Probe, got {a:?}"),
+        };
+        // Probe write starts at t0+1s; response deadline = start + 15s.
+        let _ = arbiter
+            .handle(ArbEvent::ProbeSending {
+                key: k.clone(),
+                conn: 1,
+                nonce,
+                now: t0 + Duration::from_secs(1),
+            })
+            .await;
+        let _ = arbiter
+            .handle(ArbEvent::ProbeSent {
+                key: k.clone(),
+                conn: 1,
+                nonce,
+                now: t0 + Duration::from_secs(1),
+            })
+            .await;
+        // The Pong ARRIVED at t0+2s (before the t0+16s deadline) —
+        // recorded fire-and-forget, as the reader does at read time.
+        arbiter
+            .tell(ArbEvent::PongArrived {
+                conn: 1,
+                nonce,
+                at: t0 + Duration::from_secs(2),
+            })
+            .await;
+        // The driver-processed Pong is handled at t0+100s — far past the
+        // deadline. The arrival record must still win.
+        let actions = arbiter
+            .handle(ArbEvent::Pong {
+                key: k.clone(),
+                conn: 1,
+                nonce,
+                now: t0 + Duration::from_secs(100),
+            })
+            .await;
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [ArbAction::SupersedeContender { contender: 2 }]
+            ),
+            "timely arrival must supersede despite late processing, got {actions:?}"
+        );
+        assert!(!arbiter.in_progress(&k).await);
     }
 
     /// D1 invariant: many concurrent senders are serialized by the single

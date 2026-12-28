@@ -1006,12 +1006,16 @@ fn spawn_control_reader(
             // (before the frame queues in the driver channel). Decode
             // failure → skip the record; the machine still validates the
             // frame and protocol-errors on malformed payloads.
+            // #177 step 2: fire-and-forget `tell` — no round-trip await
+            // on the read path; the arrival timestamp is stamped here and
+            // mailbox FIFO orders this record before the driver-processed
+            // Pong that depends on it (#163/#180).
             if h.msg_type == msg_type::PONG {
                 if let Ok(l) = Liveness::decode(payload.as_slice()) {
                     let at = Instant::now();
-                    let _ = shared
+                    shared
                         .arbiter
-                        .handle(ArbEvent::PongArrived {
+                        .tell(ArbEvent::PongArrived {
                             conn: conn_id,
                             nonce: l.nonce,
                             at,
