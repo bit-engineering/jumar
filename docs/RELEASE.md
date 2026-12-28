@@ -36,6 +36,27 @@ For `dev` this holds automatically if every bug-fix release did its propagation 
 - Main never moves to an unpublished or unverified state: anything failing before step 4 leaves main untouched — delete the tag, fix, retry.
 - No rebase, no force-push anywhere. Merge strategy: see [CODING-STYLE.md](CODING-STYLE.md), "Branches".
 
+## Manual image publishes (workflow_dispatch)
+
+Docker images for testing are published **only on manual dispatch** —
+dev pushes no longer publish anything (decided post-#219; CI on branch
+pushes stays automatic via ci.yml):
+
+- Dispatch the **Release** workflow on any **non-main** branch (Actions
+  UI → Release → Run workflow → pick the branch). Main is refused
+  outright; `:latest` comes from version-tag releases only.
+- The images are tagged with the **sanitized branch name**
+  (`feature/foo` → `feature-foo`; docker tags cannot contain `/`), so a
+  feature or bug-fix can be tested on production before merging.
+- Manual publishes are **gated like tag releases**: the gate job
+  requires green test/audit/e2e check-runs on the dispatched SHA, and
+  the image smoke test runs before any push. Dispatching a red branch
+  refuses to publish.
+- Version-tag releases additionally get **floating semver tags** for
+  automatic updates: `vX.Y` always (patch updates within a
+  non-breaking line), `vX` only from 1.0 on (pre-1.0 the minor line is
+  the breaking line, so no `v0` tag may exist), plus `:latest`.
+
 ## Exception: docs-only misinformation fixes on main (decided post-#219)
 
 **Documentation that misdescribes the RELEASED state is a bug fix, not a

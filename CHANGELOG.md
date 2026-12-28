@@ -64,11 +64,16 @@ only at visitor dispatch (post-SNI), and knob derivation.
   itself.
 - **CI/publishing model.** `main` triggers no workflows at all (it only
   moves FF-only to an already-green, tag-published SHA — docs/RELEASE.md);
-  CI now runs on all non-main branches, tags and PRs. The `:main` Docker
-  image tag is retired (it was published ungated on main pushes);
-  `:latest` — published on version tags only — tracks the released
-  state. Anyone pulling `:main` manually should switch to `:latest` or a
-  pinned `vX.Y.Z` tag.
+  CI now runs on all non-main branches, tags and PRs. Docker images are
+  published **only on manual workflow dispatch** (any non-main branch,
+  tagged with the sanitized branch name, gated on green CI for that
+  SHA) or on version tags — dev pushes no longer publish. Version tags
+  additionally get floating semver tags (`vX.Y` always, `vX` from 1.0
+  on) for automatic updates. The `:main` Docker image tag is retired
+  (it was published ungated on main pushes); `:latest` — published on
+  version tags only — tracks the released state. Anyone pulling `:main`
+  or `:dev` manually should switch to `:latest`, a pinned `vX.Y.Z` tag,
+  or a manually dispatched branch image.
 
 ## [0.4.0] — 2026-12-27
 

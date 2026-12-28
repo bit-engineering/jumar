@@ -2,12 +2,17 @@ name: Release
 
 # Builds release binaries and Docker images (#36, #37).
 # - version tags (v*): binaries + checksums attached to the GitHub
-#   release, multi-arch images tagged vX.Y.Z and latest
-# - dev pushes: images tagged dev for pre-release testing
-# - main pushes: NOTHING — main triggers no workflow (it only moves
-#   FF-only to an already-green, tag-published SHA; docs/RELEASE.md).
-#   The former `:main` image tag is retired; `:latest` (tag pushes
-#   only) tracks the released state.
+#   release, multi-arch images tagged vX.Y.Z plus floating semver tags
+#   (vX.Y always; vX from 1.0 on — pre-1.0 the minor line is the
+#   breaking line, so no v0 major tag) and latest. Gated on green CI.
+# - manual dispatch (workflow_dispatch) on any non-main branch: images
+#   tagged with the sanitized branch name (feature/bug-fix testing on
+#   production before merging), gated on green CI for that SHA.
+#   Dev pushes no longer publish — publishing happens only when
+#   manually triggered or on a version tag.
+# - main pushes and dispatches: NOTHING (main triggers no workflow;
+#   docs/RELEASE.md). The former `:main` image tag is retired;
+#   `:latest` (tag pushes only) tracks the released state.
 #
 # #85: split into build (NO write tokens — it compiles repo-controlled
 # code, build scripts execute) and publish (the only job holding write
@@ -20,8 +25,8 @@ name: Release
 
 on:
   push:
-    branches: [dev]
     tags: ['v*']
+  workflow_dispatch:
 
 # Permissions are scoped per job (#79, #85).
 
@@ -53,6 +58,15 @@ jobs:
             triple: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
     steps:
+      - name: Refuse main (main never gets images)
+        # Main triggers no workflow and never publishes: :latest comes
+        # from version-tag releases only (docs/RELEASE.md). Fail fast
+        # before the expensive build on an accidental main dispatch.
+        run: |
+          if [ "${GITHUB_REF_NAME}" = "main" ]; then
+            echo "::error::refusing to build/publish images from main — dispatch on a non-main branch or cut a version tag release"
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false # #85
@@ -83,11 +97,12 @@ jobs:
           retention-days: 7
 
   gate:
-    # #85: tag publishes only when CI (test/audit/e2e) has concluded
-    # successfully for the same SHA. Skipped for branch pushes (dev
-    # images are pre-release testing artifacts); a skipped needed job does
-    # not block publish.
-    if: startsWith(github.ref, 'refs/tags/')
+    # #85: publishes only when CI (test/audit/e2e) has concluded
+    # successfully for the same SHA — on version tags AND on manual
+    # dispatches (a manually published branch image must come from a
+    # green branch, symmetric with tag releases). Skipped on main
+    # dispatches (main has no CI; the build job refuses main anyway).
+    if: ${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && github.ref_name != 'main' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -132,10 +147,9 @@ jobs:
     # execution — the Dockerfile) happen BEFORE the login, so even a
     # future malicious Dockerfile RUN step finds no credentials.
     needs: [build, gate]
-    # #85 follow-up: a skipped needed job (gate on branch pushes) would
-    # skip this job by default — state the condition explicitly so branch
-    # pushes still publish dev images, while a failed build or a
-    # red-CI gate still blocks publishing.
+    # #85 follow-up: state the condition explicitly so a skipped gate
+    # never silently enables publishing; a failed build or a red-CI gate
+    # still blocks publishing.
     if: ${{ always() && needs.build.result == 'success' && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
     strategy:
       matrix:
@@ -156,6 +170,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false # #85
+
+      - name: Compute image tag from ref name (docker-sanitized)
+        # Docker tags match [a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127} — branch
+        # names with '/' (dependabot/..., feature/foo) must be sanitized
+        # or the push fails. Version tags pass through unchanged (vX.Y.Z).
+        run: |
+          TAG=$(printf '%s' "${GITHUB_REF_NAME}" | sed -e 's/[^a-zA-Z0-9_.-]/-/g' -e 's/^[^a-zA-Z0-9_]\+//' | cut -c1-128)
+          if [ -z "$TAG" ]; then
+            echo "::error::ref name '${GITHUB_REF_NAME}' sanitizes to an empty docker tag"
+            exit 1
+          fi
+          echo "IMAGE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "image tag: $TAG (from ref ${GITHUB_REF_NAME})"
 
       - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -178,7 +205,7 @@ jobs:
             # cap_net_bind_service=+ep for low-port binding (see the
             # Dockerfile header).
             docker build --build-arg BINARY=$BIN --build-arg RUN_USER=65534:65534 \
-              -t $REGISTRY/$IMAGE_REPO/$BIN:${GITHUB_REF_NAME}-${{ matrix.arch }} .
+              -t $REGISTRY/$IMAGE_REPO/$BIN:${IMAGE_TAG}-${{ matrix.arch }} .
           done
 
       # #198: verify the non-root image on this NATIVE arch (the matrix
@@ -188,7 +215,7 @@ jobs:
       # Runs before the registry login, like the build itself.
       - name: Smoke test server image (this arch — #198)
         run: |
-          sh tests/image-smoke.sh $REGISTRY/$IMAGE_REPO/jumar-server:${GITHUB_REF_NAME}-${{ matrix.arch }}
+          sh tests/image-smoke.sh $REGISTRY/$IMAGE_REPO/jumar-server:${IMAGE_TAG}-${{ matrix.arch }}
 
       - name: Log in to ghcr.io
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
@@ -196,7 +223,7 @@ jobs:
       - name: Push image (this arch)
         run: |
           for BIN in jumar-server jumar-client; do
-            docker push $REGISTRY/$IMAGE_REPO/$BIN:${GITHUB_REF_NAME}-${{ matrix.arch }}
+            docker push $REGISTRY/$IMAGE_REPO/$BIN:${IMAGE_TAG}-${{ matrix.arch }}
           done
 
       - name: Attach release assets (version tags only)
@@ -222,9 +249,9 @@ jobs:
   images:
     needs: publish
     # Same skip-cascade as publish (#85 follow-up): a skipped upstream
-    # job (gate on branch pushes) skips dependents unless they state an
-    # explicit condition. Run the manifest merge whenever publish
-    # succeeded; skip it when publish failed or was skipped.
+    # job skips dependents unless they state an explicit condition. Run
+    # the manifest merge whenever publish succeeded; skip it when publish
+    # failed or was skipped.
     if: ${{ always() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
@@ -234,17 +261,51 @@ jobs:
       - name: Log in to ghcr.io
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
 
+      - name: Compute image tag from ref name (docker-sanitized)
+        run: |
+          TAG=$(printf '%s' "${GITHUB_REF_NAME}" | sed -e 's/[^a-zA-Z0-9_.-]/-/g' -e 's/^[^a-zA-Z0-9_]\+//' | cut -c1-128)
+          if [ -z "$TAG" ]; then
+            echo "::error::ref name '${GITHUB_REF_NAME}' sanitizes to an empty docker tag"
+            exit 1
+          fi
+          echo "IMAGE_TAG=$TAG" >> "$GITHUB_ENV"
+
       - name: Merge multi-arch image manifests
         run: |
           for BIN in jumar-server jumar-client; do
             docker buildx imagetools create \
-              -t $REGISTRY/$IMAGE_REPO/$BIN:${GITHUB_REF_NAME} \
-              $REGISTRY/$IMAGE_REPO/$BIN:${GITHUB_REF_NAME}-amd64 \
-              $REGISTRY/$IMAGE_REPO/$BIN:${GITHUB_REF_NAME}-arm64
+              -t $REGISTRY/$IMAGE_REPO/$BIN:${IMAGE_TAG} \
+              $REGISTRY/$IMAGE_REPO/$BIN:${IMAGE_TAG}-amd64 \
+              $REGISTRY/$IMAGE_REPO/$BIN:${IMAGE_TAG}-arm64
             if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+              # Floating semver tags for automatic updates (#semver-tags
+              # decision): the minor-series tag always (vX.Y — patch
+              # updates within a non-breaking line), the major-series tag
+              # only from 1.0 on (pre-1.0 the MINOR line is the breaking
+              # line per docs/RELEASE.md versioning, so a v0 tag would
+              # span breaking changes and must not exist). :latest tracks
+              # the newest release.
+              V="${GITHUB_REF_NAME#v}"
+              MAJOR="${V%%.*}"
+              REST="${V#*.}"
+              MINOR="${REST%%.*}"
+              if ! printf '%s' "$MAJOR" | grep -qE '^[0-9]+$' || ! printf '%s' "$MINOR" | grep -qE '^[0-9]+$'; then
+                echo "::error::tag ${GITHUB_REF_NAME} is not a semantic version vX.Y.Z"
+                exit 1
+              fi
+              docker buildx imagetools create \
+                -t $REGISTRY/$IMAGE_REPO/$BIN:v${MAJOR}.${MINOR} \
+                $REGISTRY/$IMAGE_REPO/$BIN:${IMAGE_TAG}-amd64 \
+                $REGISTRY/$IMAGE_REPO/$BIN:${IMAGE_TAG}-arm64
+              if [ "$MAJOR" -ge 1 ]; then
+                docker buildx imagetools create \
+                  -t $REGISTRY/$IMAGE_REPO/$BIN:v${MAJOR} \
+                  $REGISTRY/$IMAGE_REPO/$BIN:${IMAGE_TAG}-amd64 \
+                  $REGISTRY/$IMAGE_REPO/$BIN:${IMAGE_TAG}-arm64
+              fi
               docker buildx imagetools create \
                 -t $REGISTRY/$IMAGE_REPO/$BIN:latest \
-                $REGISTRY/$IMAGE_REPO/$BIN:${GITHUB_REF_NAME}-amd64 \
-                $REGISTRY/$IMAGE_REPO/$BIN:${GITHUB_REF_NAME}-arm64
+                $REGISTRY/$IMAGE_REPO/$BIN:${IMAGE_TAG}-amd64 \
+                $REGISTRY/$IMAGE_REPO/$BIN:${IMAGE_TAG}-arm64
             fi
           done
