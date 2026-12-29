@@ -37,7 +37,7 @@ use arbiter::Arbiter;
 use config::validate_config;
 use edge_log::{EdgeLog, EdgeRejectReason, FLUSH_INTERVAL};
 use http::{header, send_401, send_simple, RESP_400, RESP_431};
-use jumar_common::control::arbitration::{ArbEvent, ConnId};
+use jumar_common::control::arbitration::{AskEvent, ConnId, TellEvent};
 use jumar_common::control::proto::{msg_type, ErrorCode, Liveness, Message};
 use jumar_common::control::{frame, machine, Teardown};
 use jumar_common::headers::{read_headers, HeaderReadError};
@@ -383,7 +383,7 @@ impl ControlDriver {
                             .shared
                             .arbiter
                             .handle(
-                                ArbEvent::ProbeSending {
+                                AskEvent::ProbeSending {
                                     key: key.clone(),
                                     conn: self.conn_id,
                                     nonce: *nonce,
@@ -441,7 +441,7 @@ impl ControlDriver {
                         // cannot be expired unseen.
                         self.shared
                             .arbiter
-                            .tell(ArbEvent::ProbeSent {
+                            .tell(TellEvent::ProbeSent {
                                 key,
                                 conn: self.conn_id,
                                 nonce,
@@ -512,7 +512,7 @@ impl ControlDriver {
                             .shared
                             .arbiter
                             .handle(
-                                ArbEvent::Pong {
+                                AskEvent::Pong {
                                     key: owner.key(),
                                     conn: self.conn_id,
                                     nonce,
@@ -612,7 +612,7 @@ impl ControlDriver {
                 .shared
                 .arbiter
                 .handle(
-                    ArbEvent::DuplicateHello {
+                    AskEvent::DuplicateHello {
                         key: owner.key(),
                         incumbent,
                         contender: self.conn_id,
@@ -742,7 +742,7 @@ impl ControlDriver {
         // with OwnerConflict (retry path) — same race as the old mutex.
         self.shared
             .arbiter
-            .tell(ArbEvent::ClaimFinished {
+            .tell(TellEvent::ClaimFinished {
                 key: owner.key(),
                 conn: self.conn_id,
             })
@@ -919,7 +919,7 @@ fn spawn_control_reader(
                     let at = Instant::now();
                     shared
                         .arbiter
-                        .tell(ArbEvent::PongArrived {
+                        .tell(TellEvent::PongArrived {
                             conn: conn_id,
                             nonce: l.nonce,
                             at,

@@ -95,6 +95,124 @@ pub enum ArbEvent {
     Tick { now: Instant },
 }
 
+/// Events sent fire-and-forget via `Arbiter::tell` (#243): their arms
+/// never emit actions, so the type enforces what the old doc comment
+/// only requested ("events whose arm can emit actions must NOT use
+/// tell").
+pub enum TellEvent {
+    /// #163/#182: a Pong frame ARRIVED on a connection — recorded by the
+    /// reader at read time.
+    PongArrived {
+        conn: ConnId,
+        nonce: u64,
+        at: Instant,
+    },
+    /// #181: the probe write completed successfully; arms the response
+    /// deadline.
+    ProbeSent {
+        key: OwnerKey,
+        conn: ConnId,
+        nonce: u64,
+        now: Instant,
+    },
+    /// #186: the winner finished its atomic purge+claim; releases the
+    /// owner-key reservation.
+    ClaimFinished { key: OwnerKey, conn: ConnId },
+}
+
+/// Events sent round-trip via `Arbiter::handle` (#243): their arms can
+/// emit actions, so they need the reply channel for caller-targeted
+/// parts.
+pub enum AskEvent {
+    /// A Hello arrived for an owner key that already has a live connection.
+    DuplicateHello {
+        key: OwnerKey,
+        incumbent: ConnId,
+        contender: ConnId,
+        hello_seq: u32,
+        now: Instant,
+    },
+    /// A Pong arrived on some connection of this owner key.
+    Pong {
+        key: OwnerKey,
+        conn: ConnId,
+        nonce: u64,
+        now: Instant,
+    },
+    /// #181: the adapter is starting the actual probe write.
+    ProbeSending {
+        key: OwnerKey,
+        conn: ConnId,
+        nonce: u64,
+        now: Instant,
+    },
+    /// A connection of this owner key closed (any reason).
+    Closed { key: OwnerKey, conn: ConnId },
+}
+
+impl From<TellEvent> for ArbEvent {
+    fn from(e: TellEvent) -> Self {
+        match e {
+            TellEvent::PongArrived { conn, nonce, at } => ArbEvent::PongArrived { conn, nonce, at },
+            TellEvent::ProbeSent {
+                key,
+                conn,
+                nonce,
+                now,
+            } => ArbEvent::ProbeSent {
+                key,
+                conn,
+                nonce,
+                now,
+            },
+            TellEvent::ClaimFinished { key, conn } => ArbEvent::ClaimFinished { key, conn },
+        }
+    }
+}
+
+impl From<AskEvent> for ArbEvent {
+    fn from(e: AskEvent) -> Self {
+        match e {
+            AskEvent::DuplicateHello {
+                key,
+                incumbent,
+                contender,
+                hello_seq,
+                now,
+            } => ArbEvent::DuplicateHello {
+                key,
+                incumbent,
+                contender,
+                hello_seq,
+                now,
+            },
+            AskEvent::Pong {
+                key,
+                conn,
+                nonce,
+                now,
+            } => ArbEvent::Pong {
+                key,
+                conn,
+                nonce,
+                now,
+            },
+            AskEvent::ProbeSending {
+                key,
+                conn,
+                nonce,
+                now,
+            } => ArbEvent::ProbeSending {
+                key,
+                conn,
+                nonce,
+                now,
+            },
+            AskEvent::Closed { key, conn } => ArbEvent::Closed { key, conn },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ArbAction {
     /// Send a Ping with this nonce on the incumbent (proof of life).

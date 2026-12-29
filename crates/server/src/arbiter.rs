@@ -36,7 +36,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use jumar_common::control::arbitration::{ArbAction, ArbEvent, Arbitrator, ConnId, OwnerKey};
+use jumar_common::control::arbitration::{
+    ArbAction, ArbEvent, Arbitrator, AskEvent, ConnId, OwnerKey, TellEvent,
+};
 use jumar_common::control::machine;
 use jumar_common::logging::{info, sanitize_log_field, warn};
 use tokio::sync::{mpsc, oneshot};
@@ -110,14 +112,15 @@ impl Arbiter {
 
     /// Round-trip event send: returns the caller-targeted action parts
     /// as `ArbMsg`s (process them like arbitration-channel messages).
+    /// #243: takes `AskEvent` only — action-emitting arms need the reply.
     /// Remote parts are already routed by the actor. Returns no messages
     /// when the actor is gone (server shutdown).
-    pub async fn handle(&self, event: ArbEvent, caller: ConnId) -> Vec<ArbMsg> {
+    pub async fn handle(&self, event: AskEvent, caller: ConnId) -> Vec<ArbMsg> {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .tx
             .send(ArbRequest::Event {
-                event,
+                event: event.into(),
                 caller,
                 reply: reply_tx,
             })
@@ -136,9 +139,11 @@ impl Arbiter {
     /// caller's next causal step, so a later round-trip `handle` from
     /// the same chain is processed AFTER this event — e.g. the #163/#180
     /// arrival record is in place before any resolution depending on it.
-    /// Events whose arm can emit actions must NOT use `tell`.
-    pub async fn tell(&self, event: ArbEvent) {
-        let _ = self.tx.send(ArbRequest::Tell(event)).await;
+    ///
+    /// #243: takes `TellEvent` only — events whose arm can emit actions
+    /// are unrepresentable here (they need `handle`'s reply channel).
+    pub async fn tell(&self, event: TellEvent) {
+        let _ = self.tx.send(ArbRequest::Tell(event.into())).await;
     }
 
     /// #235: cleanup notification for a dead connection. Round-trip like
@@ -151,7 +156,7 @@ impl Arbiter {
     /// (Aborted/ContenderWon to other connections) are still routed by
     /// the actor.
     pub async fn closed(&self, key: OwnerKey, conn: ConnId) {
-        let msgs = self.handle(ArbEvent::Closed { key, conn }, conn).await;
+        let msgs = self.handle(AskEvent::Closed { key, conn }, conn).await;
         debug_assert!(
             msgs.is_empty(),
             "ArbEvent::Closed must not produce caller-targeted messages"
@@ -456,6 +461,7 @@ fn route_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jumar_common::control::arbitration::{AskEvent, TellEvent};
     use std::time::Instant;
 
     fn key(label: &str) -> OwnerKey {
@@ -481,7 +487,7 @@ mod tests {
 
         let reply = arbiter
             .handle(
-                ArbEvent::DuplicateHello {
+                AskEvent::DuplicateHello {
                     key: key("a"),
                     incumbent: 1,
                     contender: 2,
@@ -519,7 +525,7 @@ mod tests {
 
         let reply = arbiter
             .handle(
-                ArbEvent::DuplicateHello {
+                AskEvent::DuplicateHello {
                     key: key("a"),
                     incumbent: 1,
                     contender: 2,
@@ -554,7 +560,7 @@ mod tests {
 
         let reply = arbiter
             .handle(
-                ArbEvent::DuplicateHello {
+                AskEvent::DuplicateHello {
                     key: key("a"),
                     incumbent: 1,
                     contender: 2,
@@ -573,7 +579,7 @@ mod tests {
         // The winner must still finish the claim to release the key.
         assert!(arbiter.in_progress(&key("a")).await);
         arbiter
-            .tell(ArbEvent::ClaimFinished {
+            .tell(TellEvent::ClaimFinished {
                 key: key("a"),
                 conn: 2,
             })
@@ -590,7 +596,7 @@ mod tests {
         let _contender_rx = register(&arbiter, 2).await;
         let _ = arbiter
             .handle(
-                ArbEvent::DuplicateHello {
+                AskEvent::DuplicateHello {
                     key: key("a"),
                     incumbent: 1,
                     contender: 2,
@@ -604,7 +610,7 @@ mod tests {
 
         let reply = arbiter
             .handle(
-                ArbEvent::Closed {
+                AskEvent::Closed {
                     key: key("a"),
                     conn: 2,
                 },
@@ -628,7 +634,7 @@ mod tests {
         assert!(arbiter.registration_allowed(&key("nope")).await);
         let reply = arbiter
             .handle(
-                ArbEvent::Closed {
+                AskEvent::Closed {
                     key: key("nope"),
                     conn: 9,
                 },
@@ -655,7 +661,7 @@ mod tests {
         let k = key("a");
         let reply = arbiter
             .handle(
-                ArbEvent::DuplicateHello {
+                AskEvent::DuplicateHello {
                     key: k.clone(),
                     incumbent: 1,
                     contender: 2,
@@ -673,7 +679,7 @@ mod tests {
         // Probe write starts at t0+1s; response deadline = start + 15s.
         let _ = arbiter
             .handle(
-                ArbEvent::ProbeSending {
+                AskEvent::ProbeSending {
                     key: k.clone(),
                     conn: 1,
                     nonce,
@@ -683,7 +689,7 @@ mod tests {
             )
             .await;
         arbiter
-            .tell(ArbEvent::ProbeSent {
+            .tell(TellEvent::ProbeSent {
                 key: k.clone(),
                 conn: 1,
                 nonce,
@@ -692,7 +698,7 @@ mod tests {
             .await;
         // The Pong ARRIVED at t0+2s (before the t0+16s deadline).
         arbiter
-            .tell(ArbEvent::PongArrived {
+            .tell(TellEvent::PongArrived {
                 conn: 1,
                 nonce,
                 at: t0 + Duration::from_secs(2),
@@ -702,7 +708,7 @@ mod tests {
         // deadline. The arrival record must still win.
         let reply = arbiter
             .handle(
-                ArbEvent::Pong {
+                AskEvent::Pong {
                     key: k.clone(),
                     conn: 1,
                     nonce,
@@ -747,7 +753,7 @@ mod tests {
                 a.register_conn(contender, tx2).await;
                 let reply = a
                     .handle(
-                        ArbEvent::DuplicateHello {
+                        AskEvent::DuplicateHello {
                             key: k.clone(),
                             incumbent,
                             contender,
@@ -761,7 +767,7 @@ mod tests {
                 assert!(a.in_progress(&k).await);
                 let reply = a
                     .handle(
-                        ArbEvent::Closed {
+                        AskEvent::Closed {
                             key: k.clone(),
                             conn: contender,
                         },
