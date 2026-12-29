@@ -461,7 +461,7 @@ fn apply_all_rejected_purges_the_owner() {
 }
 
 #[test]
-fn apply_is_idempotent() {
+fn apply_same_snapshot_preserves_route_set() {
     let (conns, o) = registered();
     let mut routes = HashMap::new();
     let desired = vec![key("a.example.com", 443), key("", 25)];
@@ -474,7 +474,9 @@ fn apply_is_idempotent() {
         &desired,
         dest()
     ));
-    let first: Vec<_> = routes.keys().cloned().collect();
+    // #236: compare as a set — HashMap iteration order is not a
+    // contractual idempotency property.
+    let first: HashSet<_> = routes.keys().cloned().collect();
     // The same snapshot again changes nothing (#91 §5: idempotent).
     assert!(apply_snapshot(
         &conns,
@@ -485,7 +487,7 @@ fn apply_is_idempotent() {
         &desired,
         dest()
     ));
-    let second: Vec<_> = routes.keys().cloned().collect();
+    let second: HashSet<_> = routes.keys().cloned().collect();
     assert_eq!(first, second);
     assert_eq!(routes.len(), 2);
 }
