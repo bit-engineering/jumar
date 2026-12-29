@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use jumar_common::control::{frame, machine};
+use jumar_common::control::{frame, machine, Teardown};
 use jumar_common::headers::{read_headers, HeaderReadError};
 use jumar_common::{parse_server_addr, ClientConfig, RouteConfig, CONTROL_PROTOCOL_V4};
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
@@ -368,7 +368,7 @@ pub async fn run_connection(
     // #128: JoinHandles of the spawned request tasks, aborted at teardown.
     let mut request_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
-    let reason: String = 'drive: loop {
+    let reason: Teardown = 'drive: loop {
         while let Some(ev) = pending.pop_front() {
             if !process(
                 &mut machine,
@@ -384,7 +384,7 @@ pub async fn run_connection(
             )
             .await
             {
-                break 'drive "machine closed the connection".to_string();
+                break 'drive Teardown::MachineClosed;
             }
         }
         tokio::select! {
@@ -399,7 +399,7 @@ pub async fn run_connection(
                         });
                     }
                     Some(ConnCommand::Shutdown) => {
-                        break 'drive "shutdown for identity change".to_string();
+                        break 'drive Teardown::IdentityChange;
                     }
                     Some(ConnCommand::UpdateTiming {
                         backend_connect_timeout_secs,
@@ -423,18 +423,18 @@ pub async fn run_connection(
                             "timing config applied on the live connection (#121/#151): backend_connect_timeout_secs={backend_connect_timeout_secs}, liveness_timeout_secs={liveness_timeout_secs}, stream_idle_timeout_secs={stream_idle_timeout_secs}"
                         );
                     }
-                    None => break 'drive "command channel closed".to_string(),
+                    None => break 'drive Teardown::CommandChannelClosed,
                 }
             }
             msg = ctrl_rx.recv() => {
                 match msg {
                     Some(CtrlMsg::Event(ev)) => pending.push_back(ev),
-                    Some(CtrlMsg::Eof) => break 'drive "control stream closed".to_string(),
+                    Some(CtrlMsg::Eof) => break 'drive Teardown::ControlStreamClosed,
                     Some(CtrlMsg::ProtocolError(e)) => {
                         warn!("control stream to {host}:{port}: frame error: {e}");
-                        break 'drive format!("frame error: {e}");
+                        break 'drive Teardown::FrameError(e.to_string());
                     }
-                    None => break 'drive "control channel closed".to_string(),
+                    None => break 'drive Teardown::ControlChannelClosed,
                 }
             }
             _ = tick.tick() => {
@@ -513,8 +513,8 @@ pub async fn run_connection(
                             }
                         }
                     }
-                    Some(Err(e)) => break 'drive format!("connection error: {e}"),
-                    None => break 'drive "connection closed by peer".to_string(),
+                    Some(Err(e)) => break 'drive Teardown::ConnectionError(e.to_string()),
+                    None => break 'drive Teardown::ConnectionClosedByPeer,
                 }
             }
         }

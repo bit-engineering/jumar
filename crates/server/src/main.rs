@@ -39,7 +39,7 @@ use edge_log::{EdgeLog, EdgeRejectReason, FLUSH_INTERVAL};
 use http::{header, send_401, send_simple, RESP_400, RESP_431};
 use jumar_common::control::arbitration::{ArbEvent, ConnId};
 use jumar_common::control::proto::{msg_type, ErrorCode, Liveness, Message};
-use jumar_common::control::{frame, machine};
+use jumar_common::control::{frame, machine, Teardown};
 use jumar_common::headers::{read_headers, HeaderReadError};
 use jumar_common::prefixed::PrefixedStream;
 use jumar_common::{
@@ -784,7 +784,7 @@ impl ControlDriver {
     /// registry routing (arb_rx) or a handle() reply (self-targeted
     /// parts, #177 step 4 / D5). Returns Some(reason) when the
     /// connection must be torn down.
-    async fn on_arb_msg(&mut self, msg: DriverMsg) -> Option<String> {
+    async fn on_arb_msg(&mut self, msg: DriverMsg) -> Option<Teardown> {
         match msg {
             DriverMsg::Event(ev) => {
                 self.pending.push_back(ev);
@@ -795,7 +795,7 @@ impl ControlDriver {
                 // atomically under one lock hold, BEFORE the machine
                 // sends the final HelloAck.
                 if !self.claim_after_arbitration_win(incumbent).await {
-                    return Some("arbitration win: purge+claim failed".to_string());
+                    return Some(Teardown::ArbitrationClaimFailed);
                 }
                 self.pending.push_back(machine::Event::ArbitrationResolved {
                     outcome: machine::ArbitrationOutcome::Accept,
@@ -987,23 +987,23 @@ async fn drive_control_v4(
     tokio::pin!(control_deadline);
     let mut tick = tokio::time::interval(jumar_common::timing::DRIVER_TICK);
 
-    let reason: String = 'drive: loop {
+    let reason: Teardown = 'drive: loop {
         // Process self-targeted feedback first.
         while let Some(ev) = driver.pending.pop_front() {
             // #110: an ArbitrationResolved::Accept event only enters
             // pending AFTER the winner's purge+claim succeeded (arb_rx
             // arm), so the claim-before-HelloAck invariant holds here.
             if !driver.process(ev).await {
-                break 'drive "machine closed the connection".to_string();
+                break 'drive Teardown::MachineClosed;
             }
         }
         tokio::select! {
             biased;
             _ = driver.shutdown.notified() => {
-                break 'drive "purged by arbitration or liveness".to_string();
+                break 'drive Teardown::PurgedByArbitration;
             }
             _ = &mut control_deadline, if driver.control_w.is_none() => {
-                break 'drive "client never opened the control stream".to_string();
+                break 'drive Teardown::ControlStreamTimeout;
             }
             // #110 race 2: channel messages are drained BEFORE the tick
             // fires (biased select) — a Pong that already arrived must be
@@ -1019,7 +1019,7 @@ async fn drive_control_v4(
                             break 'drive reason;
                         }
                     }
-                    None => break 'drive "arbitration channel closed".to_string(),
+                    None => break 'drive Teardown::ArbitrationChannelClosed,
                 }
             }
             msg = driver_rx.recv() => {
@@ -1029,13 +1029,13 @@ async fn drive_control_v4(
                         warn!("control {peer}: ArbitrationWon on the reader channel — unexpected")
                     }
                     Some(DriverMsg::ControlStreamEof) => {
-                        break 'drive "control stream closed".to_string();
+                        break 'drive Teardown::ControlStreamClosed;
                     }
                     Some(DriverMsg::ProtocolError(e)) => {
                         warn!("control {peer}: frame error: {e}");
-                        break 'drive format!("frame error: {e}");
+                        break 'drive Teardown::FrameError(e.to_string());
                     }
-                    None => break 'drive "driver channel closed".to_string(),
+                    None => break 'drive Teardown::DriverChannelClosed,
                 }
             }
             _ = tick.tick(), if driver.control_w.is_some() => {
@@ -1062,7 +1062,7 @@ async fn drive_control_v4(
                         }
                         pending_out.push_back(r);
                     }
-                    None => break 'drive "edge channel closed".to_string(),
+                    None => break 'drive Teardown::EdgeChannelClosed,
                 }
             }
             item = futures::future::poll_fn(|cx| {
@@ -1087,7 +1087,7 @@ async fn drive_control_v4(
                             // v4 invariant: exactly ONE client-opened
                             // stream (the control stream), #91 amendment §3.
                             warn!("control {peer}: client opened a second stream — protocol error");
-                            break 'drive "second client-opened stream".to_string();
+                            break 'drive Teardown::SecondClientStream;
                         }
                         let (rd, wr) = tokio::io::split(stream.compat());
                         driver.control_w = Some(wr);
@@ -1105,8 +1105,8 @@ async fn drive_control_v4(
                         ));
                         info!("control {peer}: control stream open (conn {conn_id})");
                     }
-                    Some(Err(e)) => break 'drive format!("connection error: {e}"),
-                    None => break 'drive "connection closed by peer".to_string(),
+                    Some(Err(e)) => break 'drive Teardown::ConnectionError(e.to_string()),
+                    None => break 'drive Teardown::ConnectionClosedByPeer,
                 }
             }
         }
