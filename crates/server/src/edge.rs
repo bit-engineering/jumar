@@ -169,6 +169,129 @@ where
     let _ = tokio::time::timeout(timeout, response).await;
 }
 
+/// Visitor-transport facts for [`dispatch`] (#247): sni (TLS terminated
+/// at the edge, SNI host known, HTTP error responses allowed) versus
+/// passthrough (raw TCP, no host, bare close only — #157).
+#[derive(Clone, Copy)]
+struct VisitorTransport<'a> {
+    host: Option<&'a str>,
+    tls_terminated: bool,
+}
+
+/// Why a visitor dispatch failed (#247): one enum shared by the sni and
+/// passthrough paths so the two cannot drift apart — they had diverged
+/// (OpenError::Gone was logged as OwnerGone on sni but StreamOpenFailed
+/// on passthrough).
+#[derive(Debug)]
+enum DispatchReject {
+    /// Per-source stream budget exhausted; already logged inside
+    /// admission::ip_stream_permit (StreamLimitPerIp).
+    IpStreamLimit,
+    /// Per-client concurrent stream limit reached.
+    StreamLimit,
+    /// The owning client connection is gone.
+    OwnerGone,
+    /// #131: the stream open did not complete within the liveness timeout.
+    StreamOpenTimeout,
+    /// The open frame could not be written to the client.
+    SendOpenFrameFailed,
+}
+
+impl DispatchReject {
+    /// HTTP response for the sni path; passthrough never writes bytes
+    /// into the visitor's raw TCP connection (#157). None = close
+    /// without a response.
+    fn http_response(&self) -> Option<&'static [u8]> {
+        match self {
+            DispatchReject::IpStreamLimit
+            | DispatchReject::StreamLimit
+            | DispatchReject::StreamOpenTimeout => Some(RESP_503),
+            DispatchReject::OwnerGone => Some(RESP_502),
+            DispatchReject::SendOpenFrameFailed => None,
+        }
+    }
+}
+
+/// Forward one visitor to its client's backend (#247): the shared
+/// implementation of the sni and passthrough data paths — per-source
+/// stream budget, stream open, open frame, then the pipe. Rejections
+/// are aggregate-logged here (with the SNI host when known); the caller
+/// only decides how to respond (HTTP status on sni, bare close on
+/// passthrough). The visitor phase budget must already be constructed
+/// (admission::visitor) by the caller.
+async fn dispatch<S>(
+    io: &mut S,
+    dest: &ClientDest,
+    shared: &Arc<Shared>,
+    peer_addr: SocketAddr,
+    port: u16,
+    transport: VisitorTransport<'_>,
+    phase: Phase,
+) -> Result<(), DispatchReject>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let host = transport.host;
+    let ip = peer_addr.ip();
+    // #201: per-source stream budget within this client — one address
+    // cannot fill the shared per-client pool and starve the client's
+    // other routes. Held for the stream lifetime.
+    let ip_permit = admission::ip_stream_permit(dest, ip, host, shared)
+        .map_err(|_| DispatchReject::IpStreamLimit)?;
+    let (stream_permit, mut stream) = open_stream(dest, shared.limits.liveness_timeout())
+        .await
+        .map_err(|e| match e {
+            OpenError::Limit => {
+                shared
+                    .edge_log
+                    .record_opt(EdgeRejectReason::StreamLimit, ip, host);
+                DispatchReject::StreamLimit
+            }
+            OpenError::Gone => {
+                shared
+                    .edge_log
+                    .record_opt(EdgeRejectReason::OwnerGone, ip, host);
+                DispatchReject::OwnerGone
+            }
+            OpenError::Timeout => {
+                // #131: the client's yamux window is exhausted — the
+                // open did not complete within the liveness timeout.
+                shared
+                    .edge_log
+                    .record_opt(EdgeRejectReason::StreamOpenTimeout, ip, host);
+                DispatchReject::StreamOpenTimeout
+            }
+        })?;
+    if send_open_frame(
+        &mut stream,
+        port,
+        host,
+        &peer_string(peer_addr),
+        transport.tls_terminated,
+    )
+    .await
+    .is_err()
+    {
+        shared
+            .edge_log
+            .record_opt(EdgeRejectReason::SendOpenFrameFailed, ip, host);
+        return Err(DispatchReject::SendOpenFrameFailed);
+    }
+    // #176: the Streaming phase holds visitor + ip-stream + stream
+    // permits across the pipe.
+    let _phase = admission::streaming(phase, ip_permit, stream_permit);
+    // Pipe raw from the first byte — the edge read nothing (#83).
+    // Idle timeout (#22, default 300 s since #72; 0 opts out).
+    let _ = pipe_with_owner_shutdown(
+        io,
+        &mut stream,
+        shared.limits.stream_idle_timeout(),
+        dest.visitor_shutdown.clone(),
+    )
+    .await;
+    Ok(())
+}
+
 /// sni-mode listener (#62, #83): TLS terminated at the edge, routed by the
 /// SNI name under the (port, hostname) key (#66) — the ONLY routing input;
 /// the edge never parses visitor HTTP, so there is no Host-header confusion
@@ -193,8 +316,6 @@ pub async fn handle_sni(
     // module (Accepted on entry).
     phase: Phase,
 ) {
-    let peer = peer_string(peer_addr);
-
     let sni = tls.get_ref().1.server_name().map(str::to_owned);
     let Some(sni) = sni else {
         shared
@@ -249,72 +370,27 @@ pub async fn handle_sni(
             let Ok(phase) = admission::visitor(phase, &shared, peer_addr.ip(), Some(&host)) else {
                 return;
             };
-            // #201: per-source stream budget within this client — one
-            // address cannot fill the shared per-client pool and starve
-            // the client's other routes. Held for the stream lifetime.
-            let Ok(ip_permit) =
-                admission::ip_stream_permit(&dest, peer_addr.ip(), Some(&host), &shared)
-            else {
-                respond_and_close(&mut tls, RESP_503).await;
-                return;
-            };
-            let (stream_permit, mut stream) =
-                match open_stream(&dest, shared.limits.liveness_timeout()).await {
-                    Ok(s) => s,
-                    Err(OpenError::Limit) => {
-                        shared.edge_log.record_with_detail(
-                            EdgeRejectReason::StreamLimit,
-                            peer_addr.ip(),
-                            &host,
-                        );
-                        respond_and_close(&mut tls, RESP_503).await;
-                        return;
-                    }
-                    Err(OpenError::Gone) => {
-                        shared.edge_log.record_with_detail(
-                            EdgeRejectReason::OwnerGone,
-                            peer_addr.ip(),
-                            &host,
-                        );
-                        respond_and_close(&mut tls, RESP_502).await;
-                        return;
-                    }
-                    Err(OpenError::Timeout) => {
-                        // #131: the client's yamux window is exhausted — the
-                        // open did not complete within the liveness timeout.
-                        shared.edge_log.record_with_detail(
-                            EdgeRejectReason::StreamOpenTimeout,
-                            peer_addr.ip(),
-                            &host,
-                        );
-                        respond_and_close(&mut tls, RESP_503).await;
-                        return;
-                    }
-                };
-            // tls_terminated: the edge terminated the visitor's TLS.
-            if send_open_frame(&mut stream, port, Some(&host), &peer, true)
-                .await
-                .is_err()
-            {
-                shared.edge_log.record_with_detail(
-                    EdgeRejectReason::SendOpenFrameFailed,
-                    peer_addr.ip(),
-                    &host,
-                );
-                return;
-            }
-            // #176: the Streaming phase holds visitor + ip-stream +
-            // stream permits across the pipe.
-            let _phase = admission::streaming(phase, ip_permit, stream_permit);
-            // Pipe raw from the first byte — the edge read nothing (#83).
-            // Idle timeout (#22, default 300 s since #72; 0 opts out).
-            let _ = pipe_with_owner_shutdown(
+            // #247: one dispatch implementation for both visitor
+            // transports; only the rejection response differs. tls_
+            // terminated: the edge terminated the visitor's TLS.
+            if let Err(reject) = dispatch(
                 &mut tls,
-                &mut stream,
-                shared.limits.stream_idle_timeout(),
-                dest.visitor_shutdown.clone(),
+                &dest,
+                &shared,
+                peer_addr,
+                port,
+                VisitorTransport {
+                    host: Some(&host),
+                    tls_terminated: true,
+                },
+                phase,
             )
-            .await;
+            .await
+            {
+                if let Some(resp) = reject.http_response() {
+                    respond_and_close(&mut tls, resp).await;
+                }
+            }
         }
     }
 }
@@ -327,10 +403,11 @@ pub async fn handle_passthrough(
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
     port: u16,
-    // #176 step 1: the visitor phase budget from the admission module.
+    // #176 step 1: the visitor phase budget from the admission module
+    // (constructed by the accept loop, which never dispatches
+    // passthrough to the control route).
     phase: Phase,
 ) {
-    let peer = peer_string(peer_addr);
     let key = RouteKey {
         port,
         hostname: None,
@@ -342,58 +419,23 @@ pub async fn handle_passthrough(
             .record(EdgeRejectReason::NoRoute, peer_addr.ip());
         return;
     };
-    // #201: per-source stream budget within this client (see the sni
-    // path). Bare close on refusal — passthrough never writes HTTP (#157).
-    // #176: acquisition lives in the admission module.
-    let Ok(ip_permit) = admission::ip_stream_permit(&dest, peer_addr.ip(), None, &shared) else {
-        return;
-    };
-    let (stream_permit, mut stream) =
-        match open_stream(&dest, shared.limits.liveness_timeout()).await {
-            Ok(s) => s,
-            // #157: bare close on the stream limit — passthrough never
-            // interprets the visitor's protocol, so HTTP bytes must never be
-            // written into a raw-TCP connection (an SMTP server would see
-            // "HTTP/1.1 503…" instead of a 4xx, an SSH client protocol
-            // garbage). This reverts the #137 choice (round-2 decision,
-            // overridden in the round-3 review); the HTTP 503 remains on
-            // the sni path where visitors actually speak HTTP.
-            Err(OpenError::Limit) => {
-                shared
-                    .edge_log
-                    .record(EdgeRejectReason::StreamLimit, peer_addr.ip());
-                return;
-            }
-            Err(OpenError::Gone) => {
-                shared
-                    .edge_log
-                    .record(EdgeRejectReason::StreamOpenFailed, peer_addr.ip());
-                return;
-            }
-            Err(OpenError::Timeout) => {
-                shared
-                    .edge_log
-                    .record(EdgeRejectReason::StreamOpenTimeout, peer_addr.ip());
-                return;
-            }
-        };
-    // tls_terminated: false — the visitor's TLS (if any) is end-to-end.
-    if send_open_frame(&mut stream, port, None, &peer, false)
-        .await
-        .is_err()
-    {
-        shared
-            .edge_log
-            .record(EdgeRejectReason::SendOpenFrameFailed, peer_addr.ip());
-        return;
-    }
-    // #176: the Streaming phase holds the budgets across the pipe.
-    let _phase = admission::streaming(phase, ip_permit, stream_permit);
-    let _ = pipe_with_owner_shutdown(
+    // #247: shared dispatch with the sni path. Bare close on any
+    // rejection — passthrough never interprets the visitor's protocol,
+    // so HTTP bytes must never be written into a raw-TCP connection
+    // (#157: an SMTP server would see "HTTP/1.1 503…" instead of a 4xx,
+    // an SSH client protocol garbage). tls_terminated: false — the
+    // visitor's TLS (if any) is end-to-end.
+    let _ = dispatch(
         &mut visitor,
-        &mut stream,
-        shared.limits.stream_idle_timeout(),
-        dest.visitor_shutdown.clone(),
+        &dest,
+        &shared,
+        peer_addr,
+        port,
+        VisitorTransport {
+            host: None,
+            tls_terminated: false,
+        },
+        phase,
     )
     .await;
 }
