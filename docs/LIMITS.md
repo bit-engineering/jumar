@@ -64,7 +64,8 @@ Threats and accepted residuals: [THREAT-MODEL.md](THREAT-MODEL.md).
 
 - auth-failure throttle: fixed 5 failures / 60 s per source before 401→429
   (not a knob, #252); client label 128 B (#70); hostname 253 octets; frame payload 1 MiB;
-  stream-open frame 4 KiB (#191); stream-open request channel capacity 64
+  stream-open frame 4 KiB (#191); client open-frame read bound 10 s fixed
+  (#247 — decoupled from `liveness_timeout_secs`); stream-open request channel capacity 64
   (fixed, main.rs) AND pending-out queue cap 4×V (derived, default 256) —
   two distinct mechanisms, #252; 64 outstanding arbitration probes (#163); edge-log 256 sources/reason
   (#183); per-IP tracker eviction threshold ~10k entries (#74 — rate/failure
