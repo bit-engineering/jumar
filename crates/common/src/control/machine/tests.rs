@@ -175,6 +175,30 @@ fn snapshot_ack_unknown_reject_code_is_preserved_not_mapped_to_ok() {
 }
 
 #[test]
+fn snapshot_dropped_removes_correlation_entry() {
+    // #231: a deliberately dropped snapshot must not leave its seq in
+    // awaiting_decision — a later decision for it is uncorrelated.
+    let (mut m, now) = server_ready();
+    let snap = Message::RouteSnapshot(RouteSnapshot {
+        routes: vec![Route::from_key(&key("a.example.com", 443))],
+    });
+    let actions = m.handle(frame(now, 2, &snap));
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, Action::SnapshotReceived { seq: 2, .. })));
+    m.handle(Event::SnapshotDropped { seq: 2 });
+    let actions = m.handle(Event::SnapshotDecision {
+        seq: 2,
+        accepted: vec![],
+        rejected: vec![],
+    });
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Close(CloseReason::ProtocolError(e)) if e.contains("uncorrelated")
+    )));
+}
+
+#[test]
 fn arbitration_wait_cap_scales_with_liveness_and_keeps_absolute_cap() {
     // #181: default 15 s → 60 s; non-default 30 s → 120 s. The separate
     // absolute cap still wins when lower, and huge server hints cannot

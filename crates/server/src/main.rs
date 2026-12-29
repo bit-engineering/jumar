@@ -733,8 +733,10 @@ impl ControlDriver {
     ) {
         let Some(owner) = self.owner.clone() else {
             // The machine only emits SnapshotReceived after HelloAccept —
-            // defensive.
+            // defensive. #231: drop the correlation entry either way.
             warn!("control {}: snapshot before registration", self.peer);
+            self.pending
+                .push_back(machine::Event::SnapshotDropped { seq });
             return;
         };
         let policy = register::RoutePolicy {
@@ -763,11 +765,14 @@ impl ControlDriver {
         drop(conns);
         if !applied {
             // Stale update from a purged connection — inert (#91 §5). The
-            // purge path tears this connection down; drop the update.
+            // purge path tears this connection down; drop the update and
+            // its correlation entry (#231).
             warn!(
                 "control {}: stale snapshot seq {seq} from conn {} — inert",
                 self.peer, self.conn_id
             );
+            self.pending
+                .push_back(machine::Event::SnapshotDropped { seq });
             return;
         }
         // #133: cap + sanitize the echoed rejected list — the keys and

@@ -167,6 +167,10 @@ pub enum Event {
         accepted: Vec<RouteKey>,
         rejected: Vec<RejectedRoute>,
     },
+    /// Server adapter: a received snapshot was deliberately dropped without
+    /// a decision (stale update, defensive pre-registration path) — remove
+    /// its correlation entry (#231).
+    SnapshotDropped { seq: u32 },
     /// Server adapter: arbitration resolved for this deferred connection.
     ArbitrationResolved { outcome: ArbitrationOutcome },
     /// Server adapter: arbitration asks this connection to prove liveness
@@ -423,6 +427,7 @@ impl Machine {
                 accepted,
                 rejected,
             } => self.on_snapshot_decision(seq, accepted, rejected, &mut actions),
+            Event::SnapshotDropped { seq } => self.on_snapshot_dropped(seq),
             Event::ArbitrationResolved { outcome } => {
                 self.on_arbitration_resolved(outcome, &mut actions)
             }
@@ -1004,6 +1009,13 @@ impl Machine {
         }
     }
 
+    /// #231: the adapter deliberately dropped a received snapshot without a
+    /// decision — remove its seq from the correlation queue so entries
+    /// cannot leak until connection close.
+    fn on_snapshot_dropped(&mut self, seq: u32) {
+        self.awaiting_decision.retain(|&s| s != seq);
+    }
+
     fn on_snapshot_decision(
         &mut self,
         seq: u32,
@@ -1018,8 +1030,9 @@ impl Machine {
             return;
         }
         // #113: the decision must correlate to a snapshot we actually
-        // received (membership, not strict FIFO — the adapter may
-        // deliberately drop a stale update without a decision).
+        // received (membership, not strict FIFO). Deliberate adapter drops
+        // remove their entry via Event::SnapshotDropped (#231), so an
+        // uncorrelated decision is always a protocol error.
         if !self.awaiting_decision.contains(&seq) {
             self.protocol_error(
                 actions,
