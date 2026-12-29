@@ -271,7 +271,6 @@ struct ControlDriver {
     /// arbitrator even when it never registered.
     hello_owner: Option<Arc<Owner>>,
     generation: u64,
-    hello_seq: u32,
     dest: ClientDest,
     shutdown: Arc<Notify>,
     /// #187: set during cleanup to cancel every visitor pipe using dest.
@@ -439,7 +438,6 @@ impl ControlDriver {
                     client_id,
                     capabilities: _,
                 } => {
-                    self.hello_seq = seq;
                     self.on_hello(seq, client_id).await;
                     if self.machine.is_closed() {
                         return false;
@@ -990,7 +988,6 @@ async fn drive_control_v4(
         owner: None,
         hello_owner: None,
         generation: 0,
-        hello_seq: 0,
         dest: ClientDest {
             open: out_tx,
             streams: streams.clone(),
