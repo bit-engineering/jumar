@@ -246,6 +246,57 @@ async fn handle_control(
     drive_control_v4(conn, shared, principal, peer).await;
 }
 
+/// Registration state (#243): the owner-key lifecycle was encoded in
+/// `owner`/`hello_owner` Options plus a generation field, where invalid
+/// combinations were representable and cleanup had to infer state from
+/// Option patterns — exactly where the #102/#103/#186 bugs lived.
+enum Registration {
+    /// No Hello received yet.
+    None,
+    /// Hello received: the owner key is known (#102/#103) but not
+    /// claimed — a deferred arbitration contender or a rejected Hello.
+    /// Cleanup must still report the death to the arbitrator.
+    HelloReceived { owner: Arc<Owner> },
+    /// Registered: the owner key is claimed with this generation.
+    Registered { owner: Arc<Owner>, generation: u64 },
+}
+
+impl Registration {
+    /// The Hello owner key in every state that has seen a Hello
+    /// (#102/#103: a deferred contender knows its key before it is
+    /// registered, and cleanup must report its death even when it never
+    /// registered).
+    fn hello_owner(&self) -> Option<&Arc<Owner>> {
+        match self {
+            Registration::None => None,
+            Registration::HelloReceived { owner } | Registration::Registered { owner, .. } => {
+                Some(owner)
+            }
+        }
+    }
+
+    /// The registered owner and generation, when the key is claimed.
+    fn registered(&self) -> Option<(&Arc<Owner>, u64)> {
+        match self {
+            Registration::Registered { owner, generation } => Some((owner, *generation)),
+            _ => None,
+        }
+    }
+}
+
+/// Control-stream state (#243): "stream open" was encoded three times —
+/// the `control_w` Option, the reader-handle Option and the select!
+/// guards — so invalid combinations were representable.
+enum ControlStream {
+    /// The client has not opened its control stream yet.
+    Awaiting,
+    /// Stream open: write half + reader task.
+    Open {
+        w: tokio::io::WriteHalf<tokio_util::compat::Compat<yamux::Stream>>,
+        reader: tokio::task::JoinHandle<()>,
+    },
+}
+
 /// The v4 control-connection driver: thin adapter around the sans-I/O
 /// machine (#100). Owns the machine, the control-stream write half and
 /// the domain state; the reader task turns control-stream bytes into
@@ -257,20 +308,14 @@ struct ControlDriver {
     conn_id: ConnId,
     cfg: machine::Config,
     machine: machine::Machine,
-    /// Control-stream write half; None until the client opens the stream.
-    control_w: Option<tokio::io::WriteHalf<tokio_util::compat::Compat<yamux::Stream>>>,
+    /// Control-stream state (#243).
+    stream: ControlStream,
     /// Self-targeted feedback events (domain decisions, arbitration
     /// resolutions) — processed at the top of the driver loop.
     pending: VecDeque<machine::Event>,
-    /// Registered owner — set only once the owner key is claimed
-    /// (Hello-accept or arbitration win). Drives unregistration.
-    owner: Option<Arc<Owner>>,
-    /// Owner key from the Hello — set in BOTH Hello paths, decoupled from
-    /// registration state (#102/#103): a deferred contender knows its key
-    /// before it is registered, and cleanup must report its death to the
-    /// arbitrator even when it never registered.
-    hello_owner: Option<Arc<Owner>>,
-    generation: u64,
+    /// Registration state (#243): one enum instead of the
+    /// owner/hello_owner/generation field combination.
+    registration: Registration,
     dest: ClientDest,
     shutdown: Arc<Notify>,
     /// #187: set during cleanup to cancel every visitor pipe using dest.
@@ -315,7 +360,7 @@ impl ControlDriver {
                     // machine pings keep their existing schedule timestamps.
                     let probe = match &msg {
                         Message::Ping(l) if l.nonce >> 63 == 1 => {
-                            let Some(owner) = &self.owner else {
+                            let Some((owner, _)) = self.registration.registered() else {
                                 warn!(
                                     "control {}: arbitration probe without a registered owner — closing (internal error)",
                                     self.peer
@@ -355,7 +400,7 @@ impl ControlDriver {
                             }
                         }
                     }
-                    let Some(w) = &mut self.control_w else {
+                    let ControlStream::Open { w, .. } = &mut self.stream else {
                         warn!("control {}: send before control stream open", self.peer);
                         return false;
                     };
@@ -456,7 +501,7 @@ impl ControlDriver {
                     }
                 }
                 machine::Action::PongMatched { nonce, at } => {
-                    if let Some(owner) = &self.owner {
+                    if let Some((owner, _)) = self.registration.registered() {
                         // #110 race 2: the arbitrator compares the Pong's
                         // ARRIVAL time (carried from the reader's frame
                         // timestamp) against the deadline — not the
@@ -543,7 +588,9 @@ impl ControlDriver {
         // #102/#103: remember the owner key in BOTH Hello paths — a
         // deferred contender must be registerable on arbitration win and
         // must report its death to the arbitrator on teardown.
-        self.hello_owner = Some(owner.clone());
+        self.registration = Registration::HelloReceived {
+            owner: owner.clone(),
+        };
         // Domain-write lock order: conns → routes → generations. The
         // arbiter is an actor task (#177), not a lock: it never takes
         // conns, so holding conns across an arbiter round-trip is safe.
@@ -608,8 +655,10 @@ impl ControlDriver {
         // was removed (decision 1) — the per-principal connection cap
         // already bounds live owners.
         let g = register::register_conn(&mut conns, &mut generations, &owner, self.conn_id, handle);
-        self.owner = Some(owner.clone());
-        self.generation = g;
+        self.registration = Registration::Registered {
+            owner: owner.clone(),
+            generation: g,
+        };
         info!(
             "control {}: principal {} label {:?} registered (conn {}, gen {})",
             self.peer, owner.principal, owner.label, self.conn_id, g
@@ -629,7 +678,7 @@ impl ControlDriver {
     /// Returns false when the claim failed; the connection closes and
     /// the client reconnects and re-arbitrates.
     async fn claim_after_arbitration_win(&mut self, incumbent: ConnId) -> bool {
-        let Some(owner) = self.hello_owner.clone() else {
+        let Some(owner) = self.registration.hello_owner().cloned() else {
             warn!(
                 "control {}: arbitration win without a Hello owner key",
                 self.peer
@@ -666,8 +715,10 @@ impl ControlDriver {
         }
         let claimed = match result {
             Ok(g) => {
-                self.owner = Some(owner.clone());
-                self.generation = g;
+                self.registration = Registration::Registered {
+                    owner: owner.clone(),
+                    generation: g,
+                };
                 info!(
                     "control {}: principal {} label {:?} registered after arbitration (conn {}, gen {})",
                     self.peer, owner.principal, owner.label, self.conn_id, g
@@ -707,7 +758,8 @@ impl ControlDriver {
         routes: Vec<RouteKey>,
         malformed: Vec<machine::RejectedRoute>,
     ) {
-        let Some(owner) = self.owner.clone() else {
+        let Some((owner, generation)) = self.registration.registered().map(|(o, g)| (o.clone(), g))
+        else {
             // The machine only emits SnapshotReceived after HelloAccept —
             // defensive. #231: drop the correlation entry either way.
             warn!("control {}: snapshot before registration", self.peer);
@@ -735,7 +787,7 @@ impl ControlDriver {
             &mut routes_map,
             &owner,
             self.conn_id,
-            self.generation,
+            generation,
             &accepted,
             self.dest.clone(),
         );
@@ -770,7 +822,7 @@ impl ControlDriver {
             self.peer,
             owner.principal,
             owner.label,
-            self.generation,
+            generation,
             accepted.len(),
             rejected.len(),
             rejected_log
@@ -957,11 +1009,9 @@ async fn drive_control_v4(
         conn_id,
         cfg: cfg.clone(),
         machine: machine::Machine::new_server(cfg.clone(), Instant::now()),
-        control_w: None,
+        stream: ControlStream::Awaiting,
         pending: VecDeque::new(),
-        owner: None,
-        hello_owner: None,
-        generation: 0,
+        registration: Registration::None,
         dest: ClientDest {
             open: out_tx,
             streams: streams.clone(),
@@ -982,7 +1032,6 @@ async fn drive_control_v4(
     // permit, so legitimate load never reaches it.
     let max_pending_out = shared.limits.max_streams_per_client();
     let mut pending_out: VecDeque<OpenRequest> = VecDeque::new();
-    let mut reader: Option<tokio::task::JoinHandle<()>> = None;
     // A connected client that never opens its control stream must not
     // hold the connection (and its semaphore permit) forever.
     let control_deadline = tokio::time::sleep(shared.limits.handshake_timeout());
@@ -1004,7 +1053,7 @@ async fn drive_control_v4(
             _ = driver.shutdown.notified() => {
                 break 'drive Teardown::PurgedByArbitration;
             }
-            _ = &mut control_deadline, if driver.control_w.is_none() => {
+            _ = &mut control_deadline, if matches!(driver.stream, ControlStream::Awaiting) => {
                 break 'drive Teardown::ControlStreamTimeout;
             }
             // #110 race 2: channel messages are drained BEFORE the tick
@@ -1040,7 +1089,7 @@ async fn drive_control_v4(
                     None => break 'drive Teardown::DriverChannelClosed,
                 }
             }
-            _ = tick.tick(), if driver.control_w.is_some() => {
+            _ = tick.tick(), if matches!(driver.stream, ControlStream::Open { .. }) => {
                 // #177 step 4 (D3): the machine tick stays per-driver;
                 // the ARBITRATION clock moved into the arbiter actor
                 // (500 ms interval, MissedTickBehavior::Skip) — drivers
@@ -1085,26 +1134,28 @@ async fn drive_control_v4(
             }) => {
                 match item {
                     Some(Ok(stream)) => {
-                        if driver.control_w.is_some() {
+                        if matches!(driver.stream, ControlStream::Open { .. }) {
                             // v4 invariant: exactly ONE client-opened
                             // stream (the control stream), #91 amendment §3.
                             warn!("control {peer}: client opened a second stream — protocol error");
                             break 'drive Teardown::SecondClientStream;
                         }
                         let (rd, wr) = tokio::io::split(stream.compat());
-                        driver.control_w = Some(wr);
                         // #129: the Hello deadline starts when the control
                         // stream opens — until then the client may still
                         // be setting up, and the accept-time deadline
                         // covered that phase.
                         driver.machine.arm_hello_deadline(Instant::now());
-                        reader = Some(spawn_control_reader(
-                            rd,
-                            driver_tx.clone(),
-                            cfg.max_frame_payload,
-                            shared.clone(),
-                            conn_id,
-                        ));
+                        driver.stream = ControlStream::Open {
+                            w: wr,
+                            reader: spawn_control_reader(
+                                rd,
+                                driver_tx.clone(),
+                                cfg.max_frame_payload,
+                                shared.clone(),
+                                conn_id,
+                            ),
+                        };
                         info!("control {peer}: control stream open (conn {conn_id})");
                     }
                     Some(Err(e)) => break 'drive Teardown::ConnectionError(e.to_string()),
@@ -1137,11 +1188,14 @@ async fn drive_control_v4(
 
     // ── cleanup ────────────────────────────────────────────────────────
     shared.arbiter.deregister_conn(conn_id).await;
-    if let Some(r) = reader {
-        r.abort();
+    if let ControlStream::Open { reader, .. } = &driver.stream {
+        reader.abort();
     }
-    let owner = driver.owner.clone();
-    if let Some(owner) = owner {
+    let registered = driver
+        .registration
+        .registered()
+        .map(|(o, g)| (o.clone(), g));
+    if let Some((owner, _generation)) = registered {
         // Lock order: conns → routes (register.rs contract).
         let mut conns = shared.conns.lock().await;
         let mut routes_map = shared.routes.lock().await;
@@ -1159,7 +1213,7 @@ async fn drive_control_v4(
     // ever sent a Hello — a deferred contender's death must ABORT the
     // arbitration (incumbent keeps everything), not leave it running to
     // the deadline, where it would purge a possibly-live incumbent.
-    if let Some(owner) = driver.hello_owner.clone() {
+    if let Some(owner) = driver.registration.hello_owner().cloned() {
         // #235: specialized cleanup notification — the caller is dead and
         // has no reply channel; nothing is routed back into the
         // tearing-down driver (remote Aborted/ContenderWon still route).
@@ -1170,7 +1224,7 @@ async fn drive_control_v4(
     // connection and no arbitration/claim can reference the owner key. Use
     // hello_owner (set on BOTH Hello paths), so a deferred winner that dies
     // before registration also prunes after releasing its claim reservation.
-    if let Some(owner) = driver.hello_owner.clone() {
+    if let Some(owner) = driver.registration.hello_owner().cloned() {
         let arbitration_in_progress = shared.arbiter.in_progress(&owner.key()).await;
         let conns = shared.conns.lock().await;
         let mut generations = shared.generations.lock().await;
