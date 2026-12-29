@@ -250,11 +250,6 @@ impl LimitsConfig {
     pub fn max_routes_per_snapshot(&self) -> usize {
         self.expected_routes_per_client.saturating_mul(4)
     }
-    /// Max live owners (distinct labels) per principal: 8×C. A Hello
-    /// beyond the cap is refused with `Result{OwnerCapExceeded}` + close.
-    pub fn max_owners_per_principal(&self) -> usize {
-        self.expected_clients.saturating_mul(8)
-    }
     /// Global cap on live control connections across all principals:
     /// 8×C — a handshake beyond the cap is refused with 429.
     pub fn max_control_connections(&self) -> usize {

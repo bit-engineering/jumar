@@ -280,12 +280,12 @@ fn register_conn_assigns_incrementing_generations() {
     let mut conns = HashMap::new();
     let mut generations = HashMap::new();
     let o = owner("p", "a");
-    let g1 = register_conn(&mut conns, &mut generations, &o, 1, handle(), 2).unwrap();
+    let g1 = register_conn(&mut conns, &mut generations, &o, 1, handle());
     assert_eq!(g1, 1);
     // After unregister, the next registration gets the next generation —
     // the counter persists until the idle prune at driver exit (#109).
     unregister_if_current(&mut conns, &mut HashMap::new(), &o, 1);
-    let g2 = register_conn(&mut conns, &mut generations, &o, 2, handle(), 2).unwrap();
+    let g2 = register_conn(&mut conns, &mut generations, &o, 2, handle());
     assert_eq!(g2, 2);
     assert_eq!(conns.get(&o).unwrap().conn_id, 2);
     assert_eq!(conns.get(&o).unwrap().generation, 2);
@@ -347,64 +347,9 @@ fn prune_generation_only_when_fully_idle() {
     // Re-registering after a prune starts a fresh generation — safe
     // because every staleness guard is conn_id-based and conn ids are
     // globally unique, never reused.
-    let g = register_conn(&mut conns, &mut generations, &o, 99, handle(), 2).unwrap();
+    let g = register_conn(&mut conns, &mut generations, &o, 99, handle());
     assert_eq!(g, 1);
     assert_eq!(conns.get(&o).unwrap().conn_id, 99);
-}
-
-#[test]
-fn register_conn_enforces_the_owner_cap() {
-    let mut conns = HashMap::new();
-    let mut generations = HashMap::new();
-    // Cap 2: two owners of principal "p" fit, a third does not.
-    register_conn(
-        &mut conns,
-        &mut generations,
-        &owner("p", "a"),
-        1,
-        handle(),
-        2,
-    )
-    .unwrap();
-    register_conn(
-        &mut conns,
-        &mut generations,
-        &owner("p", "b"),
-        2,
-        handle(),
-        2,
-    )
-    .unwrap();
-    let err = register_conn(
-        &mut conns,
-        &mut generations,
-        &owner("p", "c"),
-        3,
-        handle(),
-        2,
-    );
-    assert_eq!(err, Err(RegisterError::OwnerCapExceeded));
-    assert!(!conns.contains_key(&owner("p", "c")), "nothing registered");
-    // A different principal has its own budget.
-    assert!(register_conn(
-        &mut conns,
-        &mut generations,
-        &owner("q", "c"),
-        4,
-        handle(),
-        2
-    )
-    .is_ok());
-    // Defensive: re-registering an EXISTING owner is always allowed.
-    assert!(register_conn(
-        &mut conns,
-        &mut generations,
-        &owner("p", "a"),
-        5,
-        handle(),
-        2
-    )
-    .is_ok());
 }
 
 // ---------------------------------------------------------------------------
@@ -543,7 +488,7 @@ fn stale_update_in_pipeline_is_inert_after_re_registration() {
     let o = owner("p", "a");
 
     // Generation 1 (conn 1) registers and applies a snapshot.
-    let g1 = register_conn(&mut conns, &mut generations, &o, 1, handle(), 2).unwrap();
+    let g1 = register_conn(&mut conns, &mut generations, &o, 1, handle());
     assert!(apply_snapshot(
         &conns,
         &mut routes,
@@ -556,7 +501,7 @@ fn stale_update_in_pipeline_is_inert_after_re_registration() {
 
     // Conn 1 is purged (arbitration loss); conn 2 re-registers (gen 2).
     purge_conn(&mut conns, &mut routes, &o, 1);
-    let g2 = register_conn(&mut conns, &mut generations, &o, 2, handle(), 2).unwrap();
+    let g2 = register_conn(&mut conns, &mut generations, &o, 2, handle());
     assert_eq!(g2, 2);
     assert!(apply_snapshot(
         &conns,
@@ -627,10 +572,10 @@ fn claim_after_arbitration_registers_the_winner() {
     let mut conns = HashMap::new();
     let mut generations = HashMap::new();
     let o = owner("p", "a");
-    register_conn(&mut conns, &mut generations, &o, 1, handle(), 4).unwrap();
+    register_conn(&mut conns, &mut generations, &o, 1, handle());
     purge_conn(&mut conns, &mut HashMap::new(), &o, 1);
 
-    let g = claim_after_arbitration(&mut conns, &mut generations, &o, 2, handle(), 4).unwrap();
+    let g = claim_after_arbitration(&mut conns, &mut generations, &o, 2, handle()).unwrap();
     assert_eq!(g, 2, "generation counter persists across the purge");
     assert_eq!(conns.get(&o).unwrap().conn_id, 2);
     assert_eq!(conns.get(&o).unwrap().generation, 2);
@@ -643,40 +588,13 @@ fn claim_after_arbitration_refuses_to_overwrite_a_racing_claim() {
     let mut conns = HashMap::new();
     let mut generations = HashMap::new();
     let o = owner("p", "a");
-    register_conn(&mut conns, &mut generations, &o, 7, handle(), 4).unwrap();
+    register_conn(&mut conns, &mut generations, &o, 7, handle());
 
-    let err = claim_after_arbitration(&mut conns, &mut generations, &o, 2, handle(), 4);
+    let err = claim_after_arbitration(&mut conns, &mut generations, &o, 2, handle());
     assert_eq!(err, Err(ClaimError::KeyClaimedElsewhere));
     assert_eq!(
         conns.get(&o).unwrap().conn_id,
         7,
         "the racing winner's entry is untouched"
     );
-}
-
-#[test]
-fn claim_after_arbitration_enforces_the_owner_cap() {
-    let mut conns = HashMap::new();
-    let mut generations = HashMap::new();
-    // Cap 1: principal "p" already has one live owner (a different key).
-    register_conn(
-        &mut conns,
-        &mut generations,
-        &owner("p", "b"),
-        1,
-        handle(),
-        1,
-    )
-    .unwrap();
-
-    let err = claim_after_arbitration(
-        &mut conns,
-        &mut generations,
-        &owner("p", "a"),
-        2,
-        handle(),
-        1,
-    );
-    assert_eq!(err, Err(ClaimError::OwnerCapExceeded));
-    assert!(!conns.contains_key(&owner("p", "a")));
 }

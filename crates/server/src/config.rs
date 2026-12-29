@@ -626,7 +626,6 @@ allowed_hostnames = ["*.example.com"]
         assert_eq!(cfg.limits.max_data_connections(), 16 * 32 * 64);
         assert_eq!(cfg.limits.max_control_connections(), 8 * 32);
         assert_eq!(cfg.limits.max_control_connections_per_principal(), 2 * 32);
-        assert_eq!(cfg.limits.max_owners_per_principal(), 8 * 32);
         assert_eq!(cfg.limits.max_streams_per_client(), 4 * 64);
         assert_eq!(cfg.limits.max_streams_per_ip_per_client(), 8);
         assert_eq!(cfg.limits.max_connections_per_ip(), 2 * 64);

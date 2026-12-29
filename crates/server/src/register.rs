@@ -149,19 +149,15 @@ pub fn validate_snapshot(
     (accepted, rejected)
 }
 
-/// Why a Hello-accept registration was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RegisterError {
-    /// #70: the handshake would create an owner beyond the principal's
-    /// live-owner cap.
-    OwnerCapExceeded,
-}
-
 /// Claim an owner key for a connection at Hello-accept time (#91 §5).
 /// Returns the new per-owner-key generation. A reconnect of an EXISTING
 /// owner is always allowed (it goes through arbitration instead — this
-/// path is only reached when no live connection holds the key); a NEW
-/// owner beyond the #70 cap is refused before anything is registered.
+/// path is only reached when no live connection holds the key).
+///
+/// #252 (decision 1): the former per-principal live-owner cap (8×C) is
+/// removed — it could never bind because the per-principal control-
+/// connection cap (2×C) always applies first and every owner needs a
+/// live connection. Registration is therefore infallible here.
 ///
 /// Locking: caller holds `conns` and `generations`.
 pub fn register_conn(
@@ -170,17 +166,7 @@ pub fn register_conn(
     owner: &Arc<Owner>,
     conn_id: ConnId,
     handle: ConnHandle,
-    max_owners_per_principal: usize,
-) -> Result<u64, RegisterError> {
-    if !conns.contains_key(owner)
-        && conns
-            .keys()
-            .filter(|o| o.principal == owner.principal)
-            .count()
-            >= max_owners_per_principal
-    {
-        return Err(RegisterError::OwnerCapExceeded);
-    }
+) -> u64 {
     let generation = {
         let g = generations.entry(owner.clone()).or_insert(0);
         *g += 1;
@@ -194,14 +180,12 @@ pub fn register_conn(
             generation,
         },
     );
-    Ok(generation)
+    generation
 }
 
 /// Why a post-arbitration owner-key claim was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimError {
-    /// #70: the live-owner cap was reached while the contender waited.
-    OwnerCapExceeded,
     /// Another connection claimed the owner key between the incumbent's
     /// purge and this claim (third-Hello race) — the loser must close and
     /// re-arbitrate rather than silently overwrite the winner.
@@ -220,20 +204,11 @@ pub fn claim_after_arbitration(
     owner: &Arc<Owner>,
     conn_id: ConnId,
     handle: ConnHandle,
-    max_owners_per_principal: usize,
 ) -> Result<u64, ClaimError> {
     if conns.contains_key(owner) {
         return Err(ClaimError::KeyClaimedElsewhere);
     }
-    register_conn(
-        conns,
-        generations,
-        owner,
-        conn_id,
-        handle,
-        max_owners_per_principal,
-    )
-    .map_err(|RegisterError::OwnerCapExceeded| ClaimError::OwnerCapExceeded)
+    Ok(register_conn(conns, generations, owner, conn_id, handle))
 }
 
 /// Apply a validated snapshot atomically — WYSIWYG desired-state replace

@@ -600,40 +600,20 @@ impl ControlDriver {
         let handle = ConnHandle {
             shutdown: self.shutdown.clone(),
         };
-        match register::register_conn(
-            &mut conns,
-            &mut generations,
-            &owner,
-            self.conn_id,
-            handle,
-            self.shared.limits.max_owners_per_principal(),
-        ) {
-            Ok(g) => {
-                self.owner = Some(owner.clone());
-                self.generation = g;
-                info!(
-                    "control {}: principal {} label {:?} registered (conn {}, gen {})",
-                    self.peer, owner.principal, owner.label, self.conn_id, g
-                );
-                self.pending.push_back(machine::Event::HelloDecision {
-                    seq,
-                    decision: machine::HelloDecision::Accept,
-                });
-            }
-            Err(register::RegisterError::OwnerCapExceeded) => {
-                warn!(
-                    "control {}: principal {} label {:?}: live-owner cap reached -> rejected",
-                    self.peer, owner.principal, owner.label
-                );
-                self.pending.push_back(machine::Event::HelloDecision {
-                    seq,
-                    decision: machine::HelloDecision::Reject {
-                        code: ErrorCode::OwnerCapExceeded,
-                        detail: "too many live owners for this principal".into(),
-                    },
-                });
-            }
-        }
+        // #252: registration is infallible since the unreachable owner cap
+        // was removed (decision 1) — the per-principal connection cap
+        // already bounds live owners.
+        let g = register::register_conn(&mut conns, &mut generations, &owner, self.conn_id, handle);
+        self.owner = Some(owner.clone());
+        self.generation = g;
+        info!(
+            "control {}: principal {} label {:?} registered (conn {}, gen {})",
+            self.peer, owner.principal, owner.label, self.conn_id, g
+        );
+        self.pending.push_back(machine::Event::HelloDecision {
+            seq,
+            decision: machine::HelloDecision::Accept,
+        });
     }
 
     /// #110 race 3: the winner purges the arbitration loser and claims
@@ -667,7 +647,6 @@ impl ControlDriver {
             &owner,
             self.conn_id,
             handle,
-            self.shared.limits.max_owners_per_principal(),
         );
         drop(generations);
         drop(routes_map);
@@ -694,13 +673,6 @@ impl ControlDriver {
             Err(register::ClaimError::KeyClaimedElsewhere) => {
                 warn!(
                     "control {}: arbitration won but the owner key was claimed by another connection meanwhile — closing to re-arbitrate",
-                    self.peer
-                );
-                false
-            }
-            Err(register::ClaimError::OwnerCapExceeded) => {
-                warn!(
-                    "control {}: arbitration won but the live-owner cap was reached meanwhile — closing",
                     self.peer
                 );
                 false
