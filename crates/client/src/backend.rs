@@ -237,65 +237,87 @@ fn proxy_header_bytes(
     dst_port: u16,
     tls_terminated: bool,
 ) -> std::io::Result<Option<Vec<u8>>> {
-    match mode {
-        ProxyMode::Off => Ok(None),
-        ProxyMode::V1 => Ok(Some(
-            proxy_line_v1(visitor, edge_ip, dst_port)?.into_bytes(),
-        )),
-        ProxyMode::V2 => Ok(Some(proxy_header_v2(visitor, edge_ip, dst_port, false)?)),
-        ProxyMode::V2Ssl => Ok(Some(proxy_header_v2(
-            visitor,
-            edge_ip,
+    let addrs = match mode {
+        ProxyMode::Off => return Ok(None),
+        _ => ProxyAddresses::parse(visitor, edge_ip, dst_port)?,
+    };
+    Ok(Some(match mode {
+        ProxyMode::V1 => proxy_line_v1(&addrs).into_bytes(),
+        ProxyMode::V2 => proxy_header_v2(&addrs, false),
+        ProxyMode::V2Ssl => proxy_header_v2(&addrs, tls_terminated),
+        ProxyMode::Off => return Ok(None),
+    }))
+}
+
+/// Parsed and validated PROXY addresses (#247): the server-controlled
+/// visitor string is split, parsed and canonicalized exactly once, here;
+/// the v1/v2 builders only serialize. A family mismatch or a missing
+/// destination becomes the same-family zero placeholder (#16/#32), so
+/// `src` and `dst` always share a family.
+struct ProxyAddresses {
+    src: IpAddr,
+    src_port: u16,
+    dst: IpAddr,
+    dst_port: u16,
+}
+
+impl ProxyAddresses {
+    fn parse(visitor: &str, dst_ip: Option<IpAddr>, dst_port: u16) -> std::io::Result<Self> {
+        let (src_ip, src_port) = split_host_port(visitor);
+        if src_ip.is_empty() {
+            return Err(invalid_input("empty visitor address"));
+        }
+        // #69: strict like both builders were — the visitor address is
+        // server-authoritative (a real SocketAddr), so it must parse. A
+        // text line must never carry garbage: unparseable input (CRLF,
+        // spaces, extra fields) would be interpolated verbatim and allow
+        // forged PROXY lines / request smuggling from a buggy or
+        // malicious server. Parse failure errors out and the caller drops
+        // the stream.
+        let src = src_ip
+            .parse::<IpAddr>()
+            .map_err(|_| {
+                // #168: static message — the visitor address is
+                // server-controlled and must never reach a log line raw.
+                invalid_input("unparseable visitor address")
+            })?
+            .to_canonical();
+        // Port sanitized the same way as before: non-numeric → 0, never
+        // interpolated raw.
+        let src_port = src_port.parse::<u16>().unwrap_or(0);
+        let dst = match (src, dst_ip.map(|a| a.to_canonical())) {
+            (IpAddr::V4(_), Some(IpAddr::V4(d))) => IpAddr::V4(d),
+            (IpAddr::V6(_), Some(IpAddr::V6(d))) => IpAddr::V6(d),
+            (IpAddr::V4(_), _) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            (IpAddr::V6(_), _) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        };
+        Ok(Self {
+            src,
+            src_port,
+            dst,
             dst_port,
-            tls_terminated,
-        )?)),
+        })
     }
 }
 
-/// Build a PROXY protocol v1 line:
+fn invalid_input(msg: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)
+}
+
+/// Serialize a PROXY protocol v1 line:
 /// `PROXY TCP4|TCP6 <src-ip> <dst-ip> <src-port> <dst-port>\r\n`.
 /// Source = visitor (from the stream frame, server-authoritative), dest =
-/// the edge address the visitor connected to. The PROXY spec requires
-/// both addresses in one line to share a family; on mismatch a same-family
-/// placeholder destination is used (#16) — receivers care about the source.
-fn proxy_line_v1(visitor: &str, dst_ip: Option<IpAddr>, dst_port: u16) -> std::io::Result<String> {
-    let (src_ip, src_port) = split_host_port(visitor);
-    if src_ip.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "empty visitor address",
-        ));
-    }
-    // #69: strict like the v2 path — the visitor address is
-    // server-authoritative (a real SocketAddr), so it must parse. A text
-    // line must never carry garbage: unparseable input (CRLF, spaces,
-    // extra fields) would be interpolated verbatim and allow forged PROXY
-    // lines / request smuggling from a buggy or malicious server. Parse
-    // failure errors out and the caller drops the stream.
-    let src = src_ip
-        .parse::<IpAddr>()
-        .map_err(|_| {
-            // #168: static message — the visitor address is
-            // server-controlled and must never reach a log line raw.
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "unparseable visitor address",
-            )
-        })?
-        .to_canonical();
-    // Port sanitized the same way as the v2 path: non-numeric → 0, never
-    // interpolated raw.
-    let src_port = src_port.parse::<u16>().unwrap_or(0);
-    let dst = dst_ip.map(|a| a.to_canonical());
-    let (family, dst_ip) = match (src, dst) {
-        (std::net::IpAddr::V4(_), Some(std::net::IpAddr::V4(d))) => ("TCP4", d.to_string()),
-        (std::net::IpAddr::V6(_), Some(std::net::IpAddr::V6(d))) => ("TCP6", d.to_string()),
-        (std::net::IpAddr::V4(_), _) => ("TCP4", "0.0.0.0".to_string()),
-        (std::net::IpAddr::V6(_), _) => ("TCP6", "::".to_string()),
+/// the edge address the visitor connected to. Pure serialization of
+/// already-parsed addresses (#247).
+fn proxy_line_v1(addrs: &ProxyAddresses) -> String {
+    let family = match addrs.src {
+        IpAddr::V4(_) => "TCP4",
+        IpAddr::V6(_) => "TCP6",
     };
-    Ok(format!(
-        "PROXY {family} {src} {dst_ip} {src_port} {dst_port}\r\n"
-    ))
+    format!(
+        "PROXY {family} {} {} {} {}\r\n",
+        addrs.src, addrs.dst, addrs.src_port, addrs.dst_port
+    )
 }
 
 /// PROXY protocol v2 signature (\r\n\r\n\0\r\nQUIT\n).
@@ -303,72 +325,45 @@ const V2_SIGNATURE: [u8; 12] = [
     0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
 ];
 
-/// Build a PROXY protocol v2 binary header (#52): signature, ver/cmd (0x21),
-/// family+protocol (0x11 TCP4 / 0x21 TCP6), length, src/dst addresses and
-/// ports, and — when `ssl` — the PP2_TYPE_SSL TLV with the PP2_CLIENT_SSL
-/// bit set ("visitor→edge was TLS, edge→backend is plaintext"). The
-/// family-mismatch placeholder (#16) and missing-destination handling
-/// (#32) carry over from v1: the destination becomes the same-family zero
-/// address; the destination port is emitted as given.
-fn proxy_header_v2(
-    visitor: &str,
-    dst_ip: Option<IpAddr>,
-    dst_port: u16,
-    ssl: bool,
-) -> std::io::Result<Vec<u8>> {
-    let (src_ip, src_port) = split_host_port(visitor);
-    if src_ip.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "empty visitor address",
-        ));
-    }
-    // The visitor address is server-authoritative (a real SocketAddr), so
-    // it must parse — a binary header cannot carry a garbage string.
-    let src = src_ip
-        .parse::<IpAddr>()
-        .map_err(|_| {
-            // #168: static message — the visitor address is
-            // server-controlled and must never reach a log line raw.
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "unparseable visitor address",
-            )
-        })?
-        .to_canonical();
-    let dst = dst_ip.map(|a| a.to_canonical());
-    let sport = src_port.parse::<u16>().unwrap_or(0);
-
-    // Address block per family; mismatched/missing destination → zero
-    // address of the source family (placeholder, as in v1).
-    let (fam, mut block) = match (src, dst) {
-        (std::net::IpAddr::V4(s), Some(std::net::IpAddr::V4(d))) => (0x11u8, {
+/// Serialize a PROXY protocol v2 binary header (#52): signature, ver/cmd
+/// (0x21), family+protocol (0x11 TCP4 / 0x21 TCP6), length, src/dst
+/// addresses and ports, and — when `ssl` — the PP2_TYPE_SSL TLV with the
+/// PP2_CLIENT_SSL bit set ("visitor→edge was TLS, edge→backend is
+/// plaintext"). Pure serialization of already-parsed addresses (#247);
+/// the family-mismatch placeholder (#16) and missing-destination handling
+/// (#32) were resolved by `ProxyAddresses::parse`.
+fn proxy_header_v2(addrs: &ProxyAddresses, ssl: bool) -> Vec<u8> {
+    // parse() guarantees src and dst share a family; the mismatched arms
+    // are kept total so a future change to that invariant degrades to a
+    // placeholder header instead of a panic.
+    let (fam, mut block) = match (addrs.src, addrs.dst) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => (0x11u8, {
             let mut b = Vec::with_capacity(12);
             b.extend_from_slice(&s.octets());
             b.extend_from_slice(&d.octets());
             b
         }),
-        (std::net::IpAddr::V4(s), _) => (0x11, {
-            let mut b = Vec::with_capacity(12);
-            b.extend_from_slice(&s.octets());
-            b.extend_from_slice(&[0, 0, 0, 0]);
-            b
-        }),
-        (std::net::IpAddr::V6(s), Some(std::net::IpAddr::V6(d))) => (0x21, {
+        (IpAddr::V6(s), IpAddr::V6(d)) => (0x21u8, {
             let mut b = Vec::with_capacity(36);
             b.extend_from_slice(&s.octets());
             b.extend_from_slice(&d.octets());
             b
         }),
-        (std::net::IpAddr::V6(s), _) => (0x21, {
+        (IpAddr::V4(s), _) => (0x11u8, {
+            let mut b = Vec::with_capacity(12);
+            b.extend_from_slice(&s.octets());
+            b.extend_from_slice(&[0, 0, 0, 0]);
+            b
+        }),
+        (IpAddr::V6(s), _) => (0x21u8, {
             let mut b = Vec::with_capacity(36);
             b.extend_from_slice(&s.octets());
             b.extend_from_slice(&[0u8; 16]);
             b
         }),
     };
-    block.extend_from_slice(&sport.to_be_bytes());
-    block.extend_from_slice(&dst_port.to_be_bytes());
+    block.extend_from_slice(&addrs.src_port.to_be_bytes());
+    block.extend_from_slice(&addrs.dst_port.to_be_bytes());
 
     if ssl {
         // PP2_TYPE_SSL (0x20), length 5: client bitfield = PP2_CLIENT_SSL
@@ -382,7 +377,7 @@ fn proxy_header_v2(
     out.push(fam);
     out.extend_from_slice(&(block.len() as u16).to_be_bytes());
     out.extend_from_slice(&block);
-    Ok(out)
+    out
 }
 
 /// Split "ip:port" (IPv6 bracketed) into (ip, port); missing port → 0.
@@ -400,6 +395,20 @@ fn split_host_port(addr: &str) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
+
+    /// Test helper: parse + serialize a v1 line (mirrors
+    /// proxy_header_bytes for ProxyMode::V1).
+    fn v1(visitor: &str, dst: Option<IpAddr>, port: u16) -> std::io::Result<String> {
+        Ok(proxy_line_v1(&ProxyAddresses::parse(visitor, dst, port)?))
+    }
+
+    /// Test helper: parse + serialize a v2 header.
+    fn v2(visitor: &str, dst: Option<IpAddr>, port: u16, ssl: bool) -> std::io::Result<Vec<u8>> {
+        Ok(proxy_header_v2(
+            &ProxyAddresses::parse(visitor, dst, port)?,
+            ssl,
+        ))
+    }
     use super::*;
 
     fn v4(s: &str) -> Option<IpAddr> {
@@ -455,7 +464,7 @@ mod tests {
     #[test]
     fn proxy_line_ipv4_both() {
         assert_eq!(
-            proxy_line_v1("203.0.113.7:51234", v4("192.0.2.10"), 443).unwrap(),
+            v1("203.0.113.7:51234", v4("192.0.2.10"), 443).unwrap(),
             "PROXY TCP4 203.0.113.7 192.0.2.10 51234 443\r\n"
         );
     }
@@ -463,7 +472,7 @@ mod tests {
     #[test]
     fn proxy_line_ipv6_both() {
         assert_eq!(
-            proxy_line_v1("[2001:db8::7]:51234", v4("2001:db8::10"), 443).unwrap(),
+            v1("[2001:db8::7]:51234", v4("2001:db8::10"), 443).unwrap(),
             "PROXY TCP6 2001:db8::7 2001:db8::10 51234 443\r\n"
         );
     }
@@ -473,12 +482,12 @@ mod tests {
         // IPv4 visitor, IPv6 edge -> TCP4 with placeholder dst (#16); the
         // frame's edge port is still emitted.
         assert_eq!(
-            proxy_line_v1("203.0.113.7:51234", v4("2001:db8::10"), 465).unwrap(),
+            v1("203.0.113.7:51234", v4("2001:db8::10"), 465).unwrap(),
             "PROXY TCP4 203.0.113.7 0.0.0.0 51234 465\r\n"
         );
         // IPv6 visitor, IPv4 edge -> TCP6 with placeholder dst.
         assert_eq!(
-            proxy_line_v1("[2001:db8::7]:51234", v4("192.0.2.10"), 443).unwrap(),
+            v1("[2001:db8::7]:51234", v4("192.0.2.10"), 443).unwrap(),
             "PROXY TCP6 2001:db8::7 :: 51234 443\r\n"
         );
     }
@@ -487,25 +496,25 @@ mod tests {
     fn proxy_line_canonicalizes_mapped_addresses() {
         // Dual-stack listener shows IPv4 visitors as ::ffff:a.b.c.d (#16).
         assert_eq!(
-            proxy_line_v1("[::ffff:203.0.113.7]:51234", v4("192.0.2.10"), 443).unwrap(),
+            v1("[::ffff:203.0.113.7]:51234", v4("192.0.2.10"), 443).unwrap(),
             "PROXY TCP4 203.0.113.7 192.0.2.10 51234 443\r\n"
         );
     }
 
     #[test]
     fn proxy_line_rejects_empty_visitor() {
-        assert!(proxy_line_v1("", v4("192.0.2.10"), 443).is_err());
+        assert!(v1("", v4("192.0.2.10"), 443).is_err());
     }
 
     #[test]
     fn proxy_line_v1_rejects_garbage_visitor_addresses() {
         // #69: a buggy or malicious server must not be able to inject
         // CRLF, spaces or extra fields into the text line.
-        assert!(proxy_line_v1("not-an-ip:1234", v4("192.0.2.10"), 443).is_err());
+        assert!(v1("not-an-ip:1234", v4("192.0.2.10"), 443).is_err());
         // CRLF in the IP position → unparseable → error, stream dropped.
-        assert!(proxy_line_v1("1.2.3.4\r\nPROXY TCP4 6.6.6.6:80", v4("192.0.2.10"), 443).is_err());
+        assert!(v1("1.2.3.4\r\nPROXY TCP4 6.6.6.6:80", v4("192.0.2.10"), 443).is_err());
         // Space-based field forgery in the IP position → error.
-        assert!(proxy_line_v1("1.2.3.4 6.6.6.6:80", v4("192.0.2.10"), 443).is_err());
+        assert!(v1("1.2.3.4 6.6.6.6:80", v4("192.0.2.10"), 443).is_err());
     }
 
     #[test]
@@ -514,11 +523,11 @@ mod tests {
         // interpolated raw into the line. A CRLF payload in the port
         // position is neutralized the same way: the emitted line is clean.
         assert_eq!(
-            proxy_line_v1("203.0.113.7:abc", v4("192.0.2.10"), 443).unwrap(),
+            v1("203.0.113.7:abc", v4("192.0.2.10"), 443).unwrap(),
             "PROXY TCP4 203.0.113.7 192.0.2.10 0 443\r\n"
         );
         assert_eq!(
-            proxy_line_v1(
+            v1(
                 "1.2.3.4:80\r\nPROXY TCP4 6.6.6.6 1.1.1.1 80 443\r\n",
                 v4("192.0.2.10"),
                 443
@@ -533,18 +542,18 @@ mod tests {
         // #32: edge IP unknown (peer_addr() failed) -> placeholder IP, but
         // the frame's edge port is still emitted.
         assert_eq!(
-            proxy_line_v1("203.0.113.7:51234", None, 2525).unwrap(),
+            v1("203.0.113.7:51234", None, 2525).unwrap(),
             "PROXY TCP4 203.0.113.7 0.0.0.0 51234 2525\r\n"
         );
         assert_eq!(
-            proxy_line_v1("[2001:db8::7]:51234", None, 443).unwrap(),
+            v1("[2001:db8::7]:51234", None, 443).unwrap(),
             "PROXY TCP6 2001:db8::7 :: 51234 443\r\n"
         );
     }
 
     #[test]
     fn proxy_v2_ipv4_exact_bytes() {
-        let h = proxy_header_v2("203.0.113.7:51234", v4("192.0.2.10"), 443, false).unwrap();
+        let h = v2("203.0.113.7:51234", v4("192.0.2.10"), 443, false).unwrap();
         let mut want = V2_SIGNATURE.to_vec();
         want.extend_from_slice(&[0x21, 0x11, 0x00, 0x0C]); // ver/cmd, TCP4, len 12
         want.extend_from_slice(&[203, 0, 113, 7]); // src
@@ -556,7 +565,7 @@ mod tests {
 
     #[test]
     fn proxy_v2_ipv6_exact_bytes() {
-        let h = proxy_header_v2("[2001:db8::7]:51234", v4("2001:db8::10"), 443, false).unwrap();
+        let h = v2("[2001:db8::7]:51234", v4("2001:db8::10"), 443, false).unwrap();
         assert_eq!(&h[12..16], &[0x21, 0x21, 0x00, 0x24]); // ver/cmd, TCP6, len 36
         assert_eq!(
             &h[16..32],
@@ -574,19 +583,19 @@ mod tests {
     #[test]
     fn proxy_v2_family_mismatch_and_missing_destination_use_placeholder() {
         // #16/#32 carry over: v4 visitor + v6 edge → TCP4 with 0.0.0.0 dst.
-        let h = proxy_header_v2("203.0.113.7:51234", v4("2001:db8::10"), 443, false).unwrap();
+        let h = v2("203.0.113.7:51234", v4("2001:db8::10"), 443, false).unwrap();
         assert_eq!(&h[13], &0x11);
         assert_eq!(&h[20..24], &[0, 0, 0, 0]);
         // v6 visitor + missing edge → TCP6 with :: dst.
-        let h = proxy_header_v2("[2001:db8::7]:51234", None, 443, false).unwrap();
+        let h = v2("[2001:db8::7]:51234", None, 443, false).unwrap();
         assert_eq!(&h[13], &0x21);
         assert_eq!(&h[32..48], &[0u8; 16]);
     }
 
     #[test]
     fn proxy_v2_ssl_appends_client_ssl_tlv() {
-        let plain = proxy_header_v2("203.0.113.7:51234", v4("192.0.2.10"), 443, false).unwrap();
-        let ssl = proxy_header_v2("203.0.113.7:51234", v4("192.0.2.10"), 443, true).unwrap();
+        let plain = v2("203.0.113.7:51234", v4("192.0.2.10"), 443, false).unwrap();
+        let ssl = v2("203.0.113.7:51234", v4("192.0.2.10"), 443, true).unwrap();
         // Length field grows by the 8-byte TLV; the TLV itself is
         // type 0x20, len 5, client bitfield PP2_CLIENT_SSL (0x01), verify 0.
         assert_eq!(&ssl[14..16], &20u16.to_be_bytes());
@@ -603,12 +612,11 @@ mod tests {
     #[test]
     fn proxy_v2_canonicalizes_mapped_and_rejects_bad_visitor() {
         // Dual-stack listener shows IPv4 visitors as ::ffff:a.b.c.d (#16).
-        let h =
-            proxy_header_v2("[::ffff:203.0.113.7]:51234", v4("192.0.2.10"), 443, false).unwrap();
+        let h = v2("[::ffff:203.0.113.7]:51234", v4("192.0.2.10"), 443, false).unwrap();
         assert_eq!(&h[13], &0x11, "mapped visitor must encode as TCP4");
         assert_eq!(&h[16..20], &[203, 0, 113, 7]);
-        assert!(proxy_header_v2("", v4("192.0.2.10"), 443, false).is_err());
-        assert!(proxy_header_v2("not-an-ip:1", v4("192.0.2.10"), 443, false).is_err());
+        assert!(v2("", v4("192.0.2.10"), 443, false).is_err());
+        assert!(v2("not-an-ip:1", v4("192.0.2.10"), 443, false).is_err());
     }
 
     #[test]
@@ -665,7 +673,7 @@ mod tests {
         // #168: the error must not embed the server-controlled address
         // (log flooding / Unicode forging via a malicious server).
         let evil = "evil\u{2028}\u{202e}forged\r\nPROXY TCP4 1.2.3.4 5.6.7.8 1 443";
-        let err = proxy_line_v1(evil, v4("192.0.2.10"), 443).unwrap_err();
+        let err = v1(evil, v4("192.0.2.10"), 443).unwrap_err();
         assert_eq!(err.to_string(), "unparseable visitor address");
         assert!(!err.to_string().contains("evil"));
     }
@@ -674,7 +682,7 @@ mod tests {
     fn proxy_v2_unparseable_visitor_static_error() {
         // #168: same for the binary v2 path.
         let evil = "evil\u{2028}forged";
-        let err = proxy_header_v2(evil, v4("192.0.2.10"), 443, false).unwrap_err();
+        let err = v2(evil, v4("192.0.2.10"), 443, false).unwrap_err();
         assert_eq!(err.to_string(), "unparseable visitor address");
         assert!(!err.to_string().contains("evil"));
     }
