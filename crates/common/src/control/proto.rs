@@ -6,7 +6,7 @@
 //! is the reference; there is no protoc at build time. Field numbers are
 //! never reused. prost discards unknown fields on decode, which is what
 //! makes Tier-1 additive evolution work — and what the identity-rule check
-//! in [`super::frame::has_unknown_content`] relies on.
+//! in [`super::frame::reencode_len_differs`] relies on.
 
 use prost::Message as _;
 

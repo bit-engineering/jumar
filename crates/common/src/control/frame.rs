@@ -198,7 +198,7 @@ pub fn decode_data_frame(buf: &[u8], max_payload: u32) -> Result<(usize, &[u8]),
 /// prost rejects larger payloads; we must too, rather than silently
 /// wrapping). NOTE: overlong (non-minimal) encodings are NOT rejected
 /// here — non-canonical Identity encodings are caught separately by
-/// `has_unknown_content` via the re-encode length compare (#91 §6).
+/// `reencode_len_differs` via the re-encode length compare (#91 §6).
 fn read_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
     let mut value: u64 = 0;
     let mut shift: u32 = 0;
@@ -219,76 +219,26 @@ fn read_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
     }
 }
 
-/// Walk all fields of a protobuf message; true when the entire buffer is
-/// consumed by well-formed fields (varint / fixed64 / length-delimited /
-/// fixed32). Groups and invalid wire types → false. All arithmetic is
-/// checked (#122): safe on arbitrary input by construction.
-pub fn wire_clean(mut buf: &[u8]) -> bool {
-    while !buf.is_empty() {
-        let Some((key, pos)) = read_varint(buf, 0) else {
-            return false;
-        };
-        let field = key >> 3;
-        if field == 0 {
-            return false;
-        }
-        match key & 7 {
-            0 => {
-                let Some((_, p)) = read_varint(buf, pos) else {
-                    return false;
-                };
-                buf = &buf[p..];
-            }
-            1 => {
-                let Some(end) = pos.checked_add(8) else {
-                    return false;
-                };
-                if end > buf.len() {
-                    return false;
-                }
-                buf = &buf[end..];
-            }
-            2 => {
-                let Some((len, p)) = read_varint(buf, pos) else {
-                    return false;
-                };
-                let Ok(len) = usize::try_from(len) else {
-                    return false;
-                };
-                let Some(end) = p.checked_add(len) else {
-                    return false;
-                };
-                if end > buf.len() {
-                    return false;
-                }
-                buf = &buf[end..];
-            }
-            5 => {
-                let Some(end) = pos.checked_add(4) else {
-                    return false;
-                };
-                if end > buf.len() {
-                    return false;
-                }
-                buf = &buf[end..];
-            }
-            _ => return false,
-        }
-    }
-    true
+/// One field encountered during a raw walk (#241).
+struct Field<'a> {
+    /// Field number (key >> 3).
+    number: u32,
+    /// Raw value bytes for length-delimited fields (wire type 2); None for
+    /// varint / fixed32 / fixed64 fields.
+    value: Option<&'a [u8]>,
 }
 
-/// Raw bytes of every occurrence of a length-delimited field in `buf`.
+/// Walk every field of `buf`, invoking `on_field` for each (#241: ONE
+/// walker behind `wire_clean` / `length_delimited_fields` /
+/// `count_fields_capped` — the three copies had drifted: `wire_clean`
+/// missed the oversized-key check the other two had).
 ///
-/// #179/#204: FAIL-CLOSED like `count_fields_capped` — malformed input,
-/// field zero, oversized keys, groups and invalid wire types all return
-/// `None`. Returning partial results let a group inside a Route hide
-/// Identity occurrences from the duplicate/unknown-content checks while
-/// prost skipped the group and decoded them (#204). All arithmetic is
-/// checked: safe on arbitrary input by construction. `Some` means the
-/// WHOLE buffer walked cleanly, so every occurrence was collected.
-pub fn length_delimited_fields(buf: &[u8], field_number: u32) -> Option<Vec<&[u8]>> {
-    let mut out = Vec::new();
+/// Returns None — FAIL-CLOSED (#179/#204) — on malformed input, field
+/// zero, oversized keys (prost rejects them), groups and invalid wire
+/// types; `Some` means the WHOLE buffer walked cleanly, so every field was
+/// seen. The callback returns None to bail early (the count cap). All
+/// arithmetic is checked: safe on arbitrary input by construction.
+fn walk_fields<'a>(buf: &'a [u8], mut on_field: impl FnMut(Field<'a>) -> Option<()>) -> Option<()> {
     let mut pos = 0usize;
     while pos < buf.len() {
         let (key, p) = read_varint(buf, pos)?;
@@ -296,17 +246,25 @@ pub fn length_delimited_fields(buf: &[u8], field_number: u32) -> Option<Vec<&[u8
         if key > u64::from(u32::MAX) || key >> 3 == 0 {
             return None;
         }
-        let field = (key >> 3) as u32;
+        let number = (key >> 3) as u32;
         match key & 7 {
             0 => {
                 let (_, p) = read_varint(buf, pos)?;
                 pos = p;
+                on_field(Field {
+                    number,
+                    value: None,
+                })?;
             }
             1 => {
                 let end = pos.checked_add(8)?;
                 if end > buf.len() {
                     return None;
                 }
+                on_field(Field {
+                    number,
+                    value: None,
+                })?;
                 pos = end;
             }
             2 => {
@@ -317,9 +275,10 @@ pub fn length_delimited_fields(buf: &[u8], field_number: u32) -> Option<Vec<&[u8
                 if end > buf.len() {
                     return None;
                 }
-                if field == field_number {
-                    out.push(&buf[pos..end]);
-                }
+                on_field(Field {
+                    number,
+                    value: Some(&buf[pos..end]),
+                })?;
                 pos = end;
             }
             5 => {
@@ -327,11 +286,45 @@ pub fn length_delimited_fields(buf: &[u8], field_number: u32) -> Option<Vec<&[u8
                 if end > buf.len() {
                     return None;
                 }
+                on_field(Field {
+                    number,
+                    value: None,
+                })?;
                 pos = end;
             }
             _ => return None,
         }
     }
+    Some(())
+}
+
+/// Walk all fields of a protobuf message; true when the entire buffer is
+/// consumed by well-formed fields (varint / fixed64 / length-delimited /
+/// fixed32). Groups, invalid wire types, field zero and oversized keys
+/// → false. All arithmetic is checked (#122): safe on arbitrary input by
+/// construction.
+pub fn wire_clean(buf: &[u8]) -> bool {
+    walk_fields(buf, |_| Some(())).is_some()
+}
+
+/// Raw bytes of every occurrence of a length-delimited field in `buf`.
+///
+/// #179/#204: FAIL-CLOSED like `count_fields_capped` — malformed input,
+/// field zero, oversized keys, groups and invalid wire types all return
+/// `None`. Returning partial results let a group inside a Route hide
+/// Identity occurrences from the duplicate/unknown-content checks while
+/// prost skipped the group and decoded them (#204). `Some` means the
+/// WHOLE buffer walked cleanly, so every occurrence was collected.
+pub fn length_delimited_fields(buf: &[u8], field_number: u32) -> Option<Vec<&[u8]>> {
+    let mut out = Vec::new();
+    walk_fields(buf, |f| {
+        if f.number == field_number {
+            if let Some(v) = f.value {
+                out.push(v);
+            }
+        }
+        Some(())
+    })?;
     Some(out)
 }
 
@@ -346,65 +339,31 @@ pub fn length_delimited_fields(buf: &[u8], field_number: u32) -> Option<Vec<&[u8
 /// decode an unbounded number of routes following it.
 pub fn count_fields_capped(buf: &[u8], field_number: u32, cap: usize) -> Option<usize> {
     let mut count = 0usize;
-    let mut pos = 0usize;
-    while pos < buf.len() {
-        let (key, p) = read_varint(buf, pos)?;
-        pos = p;
-        if key > u64::from(u32::MAX) || key >> 3 == 0 {
-            return None;
+    walk_fields(buf, |f| {
+        if f.number == field_number && f.value.is_some() {
+            count = count.checked_add(1)?;
+            if count > cap {
+                return None;
+            }
         }
-        let field = (key >> 3) as u32;
-        match key & 7 {
-            0 => {
-                let (_, p) = read_varint(buf, pos)?;
-                pos = p;
-            }
-            1 => {
-                let end = pos.checked_add(8)?;
-                if end > buf.len() {
-                    return None;
-                }
-                pos = end;
-            }
-            2 => {
-                let (len, p) = read_varint(buf, pos)?;
-                pos = p;
-                let len = usize::try_from(len).ok()?;
-                let end = pos.checked_add(len)?;
-                if end > buf.len() {
-                    return None;
-                }
-                if field == field_number {
-                    count = count.checked_add(1)?;
-                    if count > cap {
-                        return None;
-                    }
-                }
-                pos = end;
-            }
-            5 => {
-                let end = pos.checked_add(4)?;
-                if end > buf.len() {
-                    return None;
-                }
-                pos = end;
-            }
-            _ => return None,
-        }
-    }
+        Some(())
+    })?;
     Some(count)
 }
 
-/// True when `raw` decodes as `M` but re-encodes to a different LENGTH —
-/// i.e. the peer sent content this binary does not know (prost discards
-/// unknown fields on decode) or used a non-canonical encoding. This is the
-/// identity-rule check (#91 §6): unknown content inside `Identity` → reject
-/// that route with IDENTITY_UNSUPPORTED. Spec-literal length-compare.
-pub fn has_unknown_content<M: Message + Default>(raw: &[u8]) -> Result<bool, prost::DecodeError> {
-    let decoded = M::decode(raw)?;
-    Ok(decoded.encode_to_vec().len() != raw.len())
+/// True when `decoded` re-encodes to a different LENGTH than the `raw`
+/// bytes it was decoded from — i.e. the peer sent content this binary does
+/// not know (prost discards unknown fields on decode) or used a
+/// non-canonical encoding. This is the identity-rule check (#91 §6):
+/// unknown content inside `Identity` → reject that route with
+/// IDENTITY_UNSUPPORTED. Spec-literal length-compare.
+///
+/// #241: takes the ALREADY-DECODED message, so a caller that decoded the
+/// enclosing message once (RouteSnapshot → Route → Identity) does not
+/// decode the raw bytes a second time.
+pub fn reencode_len_differs<M: Message>(decoded: &M, raw: &[u8]) -> bool {
+    decoded.encode_to_vec().len() != raw.len()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,6 +517,14 @@ mod tests {
         let mut truncated = hello.clone();
         truncated.truncate(hello.len() - 1);
         assert!(!wire_clean(&truncated));
+        // #241 drift fix: oversized keys (field numbers beyond u32, which
+        // prost rejects) are fail-closed in ALL walkers now — previously
+        // wire_clean missed this check the other two had. Key = 2^32
+        // (varint 0x80 0x80 0x80 0x80 0x10), wire type 0, value 1.
+        let oversized_key = [0x80, 0x80, 0x80, 0x80, 0x10, 0x01];
+        assert!(!wire_clean(&oversized_key));
+        assert_eq!(length_delimited_fields(&oversized_key, 1), None);
+        assert_eq!(count_fields_capped(&oversized_key, 1, 64), None);
     }
 
     #[test]
@@ -630,20 +597,24 @@ mod tests {
             listen_port: 443,
         };
         let mut raw = id.encode_to_vec();
-        assert!(!has_unknown_content::<Identity>(&raw).unwrap());
+        assert!(!reencode_len_differs(&id, &raw));
         // Append an unknown field 15 (varint): key = (15<<3)|0 = 120 = 0x78.
+        // Decoding drops the unknown field, so the re-encode is shorter.
         raw.push(0x78);
         raw.push(0x01);
-        assert!(has_unknown_content::<Identity>(&raw).unwrap());
+        let decoded = Identity::decode(&raw[..]).unwrap();
+        assert!(reencode_len_differs(&decoded, &raw));
         // Non-canonical varint: listen_port 443 = 0xBB 0x03 canonically;
         // overlong encoding 0xBB 0x83 0x00 re-encodes shorter.
         // Identity with only field 2 (listen_port) as an overlong varint
         // for 443 (canonical would be 0xBB 0x03).
         let noncanonical = vec![0x10, 0xBB, 0x83, 0x00];
         assert!(wire_clean(&noncanonical));
-        assert!(has_unknown_content::<Identity>(&noncanonical).unwrap());
-        // Malformed bytes → decode error, not a false "unknown".
-        assert!(has_unknown_content::<Identity>(&[0xFF]).is_err());
+        let decoded = Identity::decode(&noncanonical[..]).unwrap();
+        assert!(reencode_len_differs(&decoded, &noncanonical));
+        // Malformed bytes fail the DECODE (the caller's Route decode), not
+        // the length compare — no false "unknown" from garbage.
+        assert!(Identity::decode(&[0xFF][..]).is_err());
     }
 
     /// Fuzz entry point (#100): arbitrary bytes must never panic the
@@ -664,7 +635,9 @@ mod tests {
                 let _ = wire_clean(&buf);
                 let _ = length_delimited_fields(&buf, 1);
                 let _ = count_fields_capped(&buf, 1, 64);
-                let _ = has_unknown_content::<Identity>(&buf);
+                if let Ok(id) = Identity::decode(&buf[..]) {
+                    let _ = reencode_len_differs(&id, &buf);
+                }
                 let _ = decode_header(&buf, MAX_FRAME_PAYLOAD);
                 let _ = decode_data_frame(&buf, MAX_FRAME_PAYLOAD);
                 let _ = crate::control::proto::decode_message(0x20, &buf);

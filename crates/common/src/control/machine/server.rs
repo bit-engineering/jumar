@@ -439,18 +439,17 @@ impl ServerMachine {
                 reject("duplicate_identity", &mut malformed);
                 continue;
             }
-            // Unknown-content check on the raw identity bytes.
+            // Unknown-content check (#91 §6) on the raw identity bytes.
+            // #241: decode-once — the Identity was already decoded with the
+            // Route above (exactly one occurrence, checked before), so the
+            // check re-encodes THAT value instead of decoding the raw bytes
+            // again. (The old decode-based check's Err arm was unreachable
+            // here: a nested Identity that failed to decode would have
+            // failed the Route decode already.)
             if let Some(raw) = identity_raw.first() {
-                match frame::has_unknown_content::<proto::Identity>(raw) {
-                    Ok(true) => {
-                        reject("unknown_identity_content", &mut malformed);
-                        continue;
-                    }
-                    Ok(false) => {}
-                    Err(_) => {
-                        reject("malformed_identity", &mut malformed);
-                        continue;
-                    }
+                if frame::reencode_len_differs(&identity, raw) {
+                    reject("unknown_identity_content", &mut malformed);
+                    continue;
                 }
             }
             match identity.to_key() {
