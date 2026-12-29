@@ -358,7 +358,7 @@ pub struct FailureTracker {
 }
 
 struct FailWindow {
-    count: u32,
+    count: usize,
     start: Instant,
 }
 
@@ -371,6 +371,13 @@ impl FailureTracker {
         }
     }
 
+    /// Threshold for one hierarchy level (#227): usize throughout via the
+    /// saturating level_cap helper — the old `(threshold × mult) as u32`
+    /// cast truncated large configured thresholds.
+    fn level_threshold(&self, level: usize) -> usize {
+        level_cap(self.threshold as usize, level)
+    }
+
     /// Record a failure at every hierarchy level; returns true when ANY
     /// level is over its (multiplied) threshold (#176 step 2).
     pub fn record(&self, ip: IpAddr) -> bool {
@@ -380,7 +387,7 @@ impl FailureTracker {
         let now = Instant::now();
         let mut over = false;
         for (level, key) in keys.iter().enumerate() {
-            let threshold = (self.threshold as usize).saturating_mul(LEVEL_MULT[level]) as u32;
+            let threshold = self.level_threshold(level);
             let w = inner.entry(*key).or_insert_with(|| FailWindow {
                 count: 0,
                 start: now,
@@ -389,7 +396,9 @@ impl FailureTracker {
                 w.count = 0;
                 w.start = now;
             }
-            w.count += 1;
+            // #227: saturating — the old u32 `count += 1` panicked in
+            // debug and wrapped in release at the ceiling.
+            w.count = w.count.saturating_add(1);
             if w.count > threshold {
                 over = true;
             }
@@ -483,6 +492,37 @@ mod tests {
         assert!(!tracker.record(ip(1)));
         // Other IPs are unaffected.
         assert!(!tracker.record(ip(2)));
+    }
+
+    #[test]
+    fn failure_tracker_threshold_does_not_truncate() {
+        // #227: the level threshold is computed in usize via level_cap —
+        // the old `(threshold × mult) as u32` cast truncated large
+        // configured thresholds (u32::MAX × 16 wrapped mod 2^32).
+        let tracker = FailureTracker::new(u32::MAX, Duration::from_secs(60));
+        assert_eq!(tracker.level_threshold(0), u32::MAX as usize);
+        assert_eq!(tracker.level_threshold(1), 4 * u32::MAX as usize);
+        assert_eq!(tracker.level_threshold(2), 16 * u32::MAX as usize);
+    }
+
+    #[test]
+    fn failure_tracker_counter_saturates_instead_of_overflowing() {
+        // #227 regression: white-box — pin the counter at the old u32
+        // ceiling and record once more. The old u32 `count += 1` panicked
+        // in debug and wrapped in release; usize + saturating_add must not.
+        let tracker = FailureTracker::new(5, Duration::from_secs(60));
+        {
+            let mut inner = tracker.inner.lock();
+            let key = hier_keys(ip(1))[0];
+            inner.insert(
+                key,
+                FailWindow {
+                    count: u32::MAX as usize,
+                    start: Instant::now(),
+                },
+            );
+        }
+        assert!(tracker.record(ip(1)), "far over threshold -> 429");
     }
 
     #[test]
