@@ -1406,14 +1406,22 @@ async fn main() {
     // task owns only the aggregator, not Shared, and flushes final partial
     // windows even when the flood stops.
     let edge_log = shared.edge_log.clone();
-    tokio::spawn(async move {
-        let mut tick =
-            tokio::time::interval_at(tokio::time::Instant::now() + FLUSH_INTERVAL, FLUSH_INTERVAL);
-        loop {
-            tick.tick().await;
-            edge_log.flush();
-        }
-    });
+    // #225: supervise — a dead flusher silently stops all edge rejection
+    // logging; log it (non-critical, no exit).
+    jumar_common::startup::supervise(
+        "edge-log-flusher",
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + FLUSH_INTERVAL,
+                FLUSH_INTERVAL,
+            );
+            loop {
+                tick.tick().await;
+                edge_log.flush();
+            }
+        }),
+        jumar_common::startup::SupervisePolicy::LogOnly,
+    );
 
     info!("jumar-server");
     for l in &config.listeners {
@@ -1455,9 +1463,16 @@ async fn main() {
         let mode = l.mode;
         let port = l.port;
         let admission = l.admission;
-        tokio::spawn(async move {
-            accept_loop(tcp, mode, port, admission, shared, tls_config).await;
-        });
+        // #225: supervise — a panicked accept loop currently kills that
+        // listener silently while main parks forever; exit so the
+        // operator's supervisor restarts the server.
+        jumar_common::startup::supervise(
+            format!("accept-loop:{port}"),
+            tokio::spawn(async move {
+                accept_loop(tcp, mode, port, admission, shared, tls_config).await;
+            }),
+            jumar_common::startup::SupervisePolicy::ExitProcess,
+        );
     }
 
     info!("listening.");

@@ -96,7 +96,15 @@ impl Arbiter {
     /// Spawn the actor task owning a fresh `Arbitrator` built from `cfg`.
     pub fn spawn(cfg: &machine::Config) -> Self {
         let (tx, rx) = mpsc::channel(MAILBOX_CAP);
-        tokio::spawn(actor(Arbitrator::new(cfg), rx));
+        // #225: supervise — a dead arbiter currently answers every
+        // registration_allowed with false (misleading "arbitration or
+        // claim already in progress"); exit loudly so the operator's
+        // supervisor restarts the server.
+        jumar_common::startup::supervise(
+            "arbiter",
+            tokio::spawn(actor(Arbitrator::new(cfg), rx)),
+            jumar_common::startup::SupervisePolicy::ExitProcess,
+        );
         Self { tx }
     }
 

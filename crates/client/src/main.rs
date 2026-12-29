@@ -294,13 +294,19 @@ async fn main() {
         }
         None => None,
     };
-    reload::spawn_config_watcher(
-        std::path::PathBuf::from(&path),
-        config.clone(),
-        raw_config.into_bytes(),
-        initial_ca,
-        reload_tx,
-        acked.clone(),
+    // #225: supervise the watcher — #224 exits when its sender drops;
+    // this additionally logs a panic itself before the exit.
+    jumar_common::startup::supervise(
+        "config-watcher",
+        reload::spawn_config_watcher(
+            std::path::PathBuf::from(&path),
+            config.clone(),
+            raw_config.into_bytes(),
+            initial_ca,
+            reload_tx,
+            acked.clone(),
+        ),
+        jumar_common::startup::SupervisePolicy::ExitProcess,
     );
 
     let mut routes = Arc::new(config.routes.clone());
@@ -333,7 +339,15 @@ async fn main() {
         let t = task.as_mut().expect("task set above");
         tokio::select! {
             res = t => {
-                let (was_connected, retry_after) = res.unwrap_or((false, None));
+                let (was_connected, retry_after) = match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // #225: a panicked connection task was silently
+                        // treated as an ordinary failed dial.
+                        error!("connection task failed: {e}");
+                        (false, None)
+                    }
+                };
                 task = None;
                 cmd_tx = None;
                 if was_connected {

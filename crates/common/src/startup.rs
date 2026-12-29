@@ -5,7 +5,7 @@
 
 use serde::de::DeserializeOwned;
 
-use crate::logging::warn;
+use crate::logging::{error, warn};
 use crate::self_update::{breaking_refusal_message, self_update, UpdateOutcome};
 use crate::VERSION;
 
@@ -133,9 +133,84 @@ pub fn load_config_str<T: DeserializeOwned>(raw: &str, source: &str) -> Result<T
     })
 }
 
+/// How a supervised long-running task's termination is handled (#225).
+pub enum SupervisePolicy {
+    /// Log and exit(1) so the operator's supervisor (systemd/Docker)
+    /// restarts the process — for critical singletons whose silent death
+    /// degrades the service (arbiter, accept loops, config watcher).
+    ExitProcess,
+    /// Log only — for non-critical background tasks (edge-log flusher).
+    LogOnly,
+}
+
+/// Classification of a joined task's end (#225) — pure so it is testable.
+pub enum TaskEnd {
+    Returned,
+    Panicked(String),
+    Cancelled,
+}
+
+pub fn classify_task_end(result: Result<(), tokio::task::JoinError>) -> TaskEnd {
+    match result {
+        Ok(()) => TaskEnd::Returned,
+        Err(e) if e.is_panic() => TaskEnd::Panicked(e.to_string()),
+        Err(_) => TaskEnd::Cancelled,
+    }
+}
+
+/// Supervise a long-running spawned task (#225). For these tasks ANY
+/// termination is abnormal: without supervision a panic degrades silently
+/// (dead arbiter → misleading "arbitration in progress" errors, dead
+/// accept loop → silent listener, dead watcher → the #224 CPU spin).
+/// Panics and unexpected returns are logged at error level; with
+/// ExitProcess the process also exits(1) so systemd/Docker restarts it.
+/// Cancellation is the normal runtime-shutdown path and stays silent.
+pub fn supervise(
+    name: impl Into<String>,
+    handle: tokio::task::JoinHandle<()>,
+    policy: SupervisePolicy,
+) {
+    let name = name.into();
+    tokio::spawn(async move {
+        let msg = match classify_task_end(handle.await) {
+            TaskEnd::Returned => format!("supervised task {name} returned unexpectedly"),
+            TaskEnd::Panicked(m) => format!("supervised task {name} panicked: {m}"),
+            TaskEnd::Cancelled => return,
+        };
+        error!("{msg}");
+        if matches!(policy, SupervisePolicy::ExitProcess) {
+            std::process::exit(1);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_task_end_distinguishes_return_panic_cancel() {
+        // #225: the supervision decision logic, driven with real JoinErrors.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let h = rt.spawn(async {});
+        assert!(matches!(
+            classify_task_end(rt.block_on(h)),
+            TaskEnd::Returned
+        ));
+        let h = rt.spawn(async {
+            panic!("boom");
+        });
+        let err = rt.block_on(h).unwrap_err();
+        assert!(matches!(classify_task_end(Err(err)), TaskEnd::Panicked(_)));
+        let h = rt.spawn(async {
+            std::future::pending::<()>().await;
+        });
+        h.abort();
+        let err = rt.block_on(h).unwrap_err();
+        assert!(matches!(classify_task_end(Err(err)), TaskEnd::Cancelled));
+    }
 
     #[test]
     fn version_flag_exits() {
