@@ -13,7 +13,7 @@ mod connection;
 mod handshake;
 mod reload;
 
-use jumar_common::logging::{info, warn};
+use jumar_common::logging::{error, info, warn};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -136,6 +136,24 @@ fn dedupe_ca_notice(notice: &mut reload::ReloadNotice, last_acted: &mut u64, ack
         notice.ca_content_changed = false;
     } else {
         *last_acted = notice.ca_generation;
+    }
+}
+
+/// Result of polling the config-watcher channel. A gone watcher is a
+/// first-class state (#224): once the watch sender is dropped,
+/// `watch::Receiver::changed()` returns `Err` immediately on every poll,
+/// so treating `Err` as "no notice" spins the supervisor select loop at
+/// 100% CPU. Both poll paths must handle `Gone` explicitly (exit loudly
+/// so the supervisor — Docker/systemd — restarts the client).
+enum WatchPoll {
+    Notice,
+    Gone,
+}
+
+fn classify_watch_poll(res: Result<(), tokio::sync::watch::error::RecvError>) -> WatchPoll {
+    match res {
+        Ok(()) => WatchPoll::Notice,
+        Err(_) => WatchPoll::Gone,
     }
 }
 
@@ -343,8 +361,8 @@ async fn main() {
                     tokio::select! {
                         _ = tokio::time::sleep(remaining) => break,
                         res = reload_rx.changed() => {
-                            match res {
-                                Ok(()) => {
+                            match classify_watch_poll(res) {
+                                WatchPoll::Notice => {
                                     let mut notice = reload_rx.borrow_and_update().clone();
                                     // #207/#156: dedupe + echo the ack.
                                     dedupe_ca_notice(
@@ -364,10 +382,13 @@ async fn main() {
                                     }
                                     info!("config reloaded during backoff — applied, backoff continues (#120)");
                                 }
-                                Err(_) => {
-                                    // Watcher gone: sleep out the remainder.
-                                    tokio::time::sleep(remaining).await;
-                                    break;
+                                WatchPoll::Gone => {
+                                    // #224: watcher gone — exit loudly so the
+                                    // supervisor restarts the client (same
+                                    // policy as the connected path); silently
+                                    // sleeping on would leave reload dead.
+                                    error!("config watcher gone — exiting so the supervisor restarts the client");
+                                    std::process::exit(1);
                                 }
                             }
                         }
@@ -380,7 +401,7 @@ async fn main() {
                 };
             }
             res = reload_rx.changed() => {
-                if res.is_ok() {
+                if let WatchPoll::Notice = classify_watch_poll(res) {
                     let mut notice = reload_rx.borrow_and_update().clone();
                     // #207/#156: dedupe already-acted CA generations and
                     // echo the ack.
@@ -429,6 +450,13 @@ async fn main() {
                             let _ = tx.send(ConnCommand::PushRoutes(routes.clone())).await;
                         }
                     }
+                } else {
+                    // #224: a dead watcher makes changed() return Err
+                    // immediately forever — without this arm the select loop
+                    // spins at 100% CPU. Exit loudly so the supervisor
+                    // (Docker/systemd) restarts the client and the watcher.
+                    error!("config watcher gone — exiting so the supervisor restarts the client");
+                    std::process::exit(1);
                 }
             }
         }
@@ -461,6 +489,28 @@ mod tests {
             ca_content_changed: false,
             ca_generation: 0,
         }
+    }
+
+    #[test]
+    fn watcher_gone_is_a_first_class_state_not_a_no_op() {
+        // #224 regression: once the watch sender is dropped, changed()
+        // returns Err immediately on EVERY poll — treating that as "no
+        // notice" spins the supervisor select loop at 100% CPU. The poll
+        // paths must classify it as Gone (exit loudly), never ignore it.
+        let (tx, mut rx) = tokio::sync::watch::channel(0u32);
+        drop(tx);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for _ in 0..3 {
+            let res = rt.block_on(rx.changed());
+            assert!(matches!(classify_watch_poll(res), WatchPoll::Gone));
+        }
+        // A live sender with an unseen value still classifies as Notice.
+        let (tx2, mut rx2) = tokio::sync::watch::channel(0u32);
+        tx2.send(1).unwrap();
+        let res = rt.block_on(rx2.changed());
+        assert!(matches!(classify_watch_poll(res), WatchPoll::Notice));
     }
 
     #[test]
