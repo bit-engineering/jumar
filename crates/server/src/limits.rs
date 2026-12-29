@@ -134,49 +134,41 @@ fn level_cap(base: usize, level: usize) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// Per-source stream budget within one client connection (#201)
+// Hierarchical per-source counter (#176 step 2)
 // ---------------------------------------------------------------------------
 
-/// #201: per-source-IP stream budget WITHIN one client connection. The
-/// per-client stream pool (`max_streams_per_client`) is shared by ALL of
-/// the client's routes — without a per-source cap, a few addresses
-/// holding idle (passthrough) streams fill the pool and starve every
-/// other route of that client (round-5 external review M1: 4 IPs × 64
-/// connections took down a whole mail client via its SMTP port).
-///
-/// Keyed hierarchically (#176 step 2): IPv6 sources occupy three level
-/// entries (/64, /56, /48) and must have budget at every level. The
-/// count map only holds sources with live streams and entries are
-/// removed when the count returns to zero, so address rotation cannot
-/// grow it without bound. `limit == 0` disables the budget (every
-/// acquire succeeds, nothing is counted).
-pub struct IpStreamBudget {
+/// Shared hierarchical per-source counter. One acquire checks every level
+/// (IPv6 sources occupy /64, /56 and /48) and increments only when all
+/// levels have budget; the permit releases on drop and removes zeroed
+/// entries, so address rotation cannot grow the map without bound — an
+/// entry exists only while a slot is held. `limit == 0` disables the
+/// counter (every acquire succeeds, nothing is counted).
+pub struct HierCounter {
     limit: usize,
     counts: Mutex<HashMap<LevelKey, usize>>,
 }
 
-/// A held per-source stream slot; releases on drop.
-pub struct IpStreamPermit {
-    budget: Arc<IpStreamBudget>,
+/// A held slot; releases on drop.
+pub struct HierPermit {
+    counter: Arc<HierCounter>,
     keys: Vec<LevelKey>,
     armed: bool,
 }
 
-impl IpStreamBudget {
+impl HierCounter {
     pub fn new(limit: usize) -> Self {
-        IpStreamBudget {
+        HierCounter {
             limit,
             counts: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Acquire one stream slot for `ip`. Returns None when this source
-    /// (at ANY hierarchy level) already holds its level's cap of streams
-    /// on this client connection.
-    pub fn acquire(self: &Arc<Self>, ip: IpAddr) -> Option<IpStreamPermit> {
+    /// Acquire one slot for `ip`. Returns None when this source (at ANY
+    /// hierarchy level) already holds its level's cap.
+    pub fn acquire(self: &Arc<Self>, ip: IpAddr) -> Option<HierPermit> {
         if self.limit == 0 {
-            return Some(IpStreamPermit {
-                budget: Arc::clone(self),
+            return Some(HierPermit {
+                counter: Arc::clone(self),
                 keys: Vec::new(),
                 armed: false,
             });
@@ -193,8 +185,8 @@ impl IpStreamBudget {
             *counts.entry(*key).or_insert(0) += 1;
         }
         drop(counts);
-        Some(IpStreamPermit {
-            budget: Arc::clone(self),
+        Some(HierPermit {
+            counter: Arc::clone(self),
             keys,
             armed: true,
         })
@@ -208,12 +200,12 @@ impl IpStreamBudget {
     }
 }
 
-impl Drop for IpStreamPermit {
+impl Drop for HierPermit {
     fn drop(&mut self) {
         if !self.armed {
             return;
         }
-        let mut counts = self.budget.counts.lock();
+        let mut counts = self.counter.counts.lock();
         for key in &self.keys {
             if let Some(count) = counts.get_mut(key) {
                 *count -= 1;
@@ -222,6 +214,50 @@ impl Drop for IpStreamPermit {
                 }
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-source stream budget within one client connection (#201)
+// ---------------------------------------------------------------------------
+
+/// #201: per-source-IP stream budget WITHIN one client connection. The
+/// per-client stream pool (`max_streams_per_client`) is shared by ALL of
+/// the client's routes — without a per-source cap, a few addresses
+/// holding idle (passthrough) streams fill the pool and starve every
+/// other route of that client (round-5 external review M1: 4 IPs × 64
+/// connections took down a whole mail client via its SMTP port).
+///
+/// Implemented on the shared `HierCounter`; `limit == 0` disables the
+/// budget (every acquire succeeds, nothing is counted).
+pub struct IpStreamBudget {
+    inner: Arc<HierCounter>,
+}
+
+/// A held per-source stream slot; releases on drop.
+pub struct IpStreamPermit {
+    _permit: HierPermit,
+}
+
+impl IpStreamBudget {
+    pub fn new(limit: usize) -> Self {
+        IpStreamBudget {
+            inner: Arc::new(HierCounter::new(limit)),
+        }
+    }
+
+    /// Acquire one stream slot for `ip`. Returns None when this source
+    /// (at ANY hierarchy level) already holds its level's cap of streams
+    /// on this client connection.
+    pub fn acquire(self: &Arc<Self>, ip: IpAddr) -> Option<IpStreamPermit> {
+        self.inner
+            .acquire(ip)
+            .map(|permit| IpStreamPermit { _permit: permit })
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.inner.tracked()
     }
 }
 
@@ -232,27 +268,26 @@ impl Drop for IpStreamPermit {
 /// Per-source-IP concurrent connection limit. The guard decrements on drop,
 /// so a connection slot is held for exactly the connection's lifetime.
 ///
-/// #82/C7: unlike the rate/failure maps, `counts` deliberately has NO
+/// #82/C7: unlike the rate/failure maps, the count map deliberately has NO
 /// MAX_TRACKED_IPS bound — an entry exists only while a connection is
 /// open (guards self-remove on drop), so the map is bounded by actual
 /// open connections (each already holding a socket and a task), not by
 /// history. A cap here would evict live accounting and corrupt the
 /// per-IP counts, protecting nothing.
+///
+/// Implemented on the shared `HierCounter`.
 pub struct ConnLimiter {
-    max: usize,
-    counts: Mutex<HashMap<LevelKey, usize>>,
+    inner: Arc<HierCounter>,
 }
 
 pub struct ConnGuard {
-    keys: Vec<LevelKey>,
-    limiter: Arc<ConnLimiter>,
+    _permit: HierPermit,
 }
 
 impl ConnLimiter {
     pub fn new(max: usize) -> Self {
         Self {
-            max,
-            counts: Mutex::new(HashMap::new()),
+            inner: Arc::new(HierCounter::new(max)),
         }
     }
 
@@ -261,35 +296,14 @@ impl ConnLimiter {
     /// source needs room at /64, /56 and /48 simultaneously (#176
     /// step 2). IPv4 keeps its single-level behavior.
     pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
-        let keys = hier_keys(ip);
-        let mut counts = self.counts.lock();
-        for (level, key) in keys.iter().enumerate() {
-            if counts.get(key).copied().unwrap_or(0) >= level_cap(self.max, level) {
-                return None;
-            }
-        }
-        for key in &keys {
-            *counts.entry(*key).or_insert(0) += 1;
-        }
-        drop(counts);
-        Some(ConnGuard {
-            keys,
-            limiter: Arc::clone(self),
-        })
+        self.inner
+            .acquire(ip)
+            .map(|permit| ConnGuard { _permit: permit })
     }
-}
 
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        let mut counts = self.limiter.counts.lock();
-        for key in &self.keys {
-            if let Some(count) = counts.get_mut(key) {
-                *count -= 1;
-                if *count == 0 {
-                    counts.remove(key);
-                }
-            }
-        }
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.inner.tracked()
     }
 }
 
@@ -452,7 +466,7 @@ mod tests {
         let limiter = Arc::new(ConnLimiter::new(1));
         let g = limiter.try_acquire(ip(1)).unwrap();
         drop(g);
-        assert!(limiter.counts.lock().is_empty());
+        assert_eq!(limiter.tracked(), 0);
     }
 
     #[test]
