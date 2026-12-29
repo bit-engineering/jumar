@@ -1177,22 +1177,10 @@ async fn drive_control_v4(
     // arbitration (incumbent keeps everything), not leave it running to
     // the deadline, where it would purge a possibly-live incumbent.
     if let Some(owner) = driver.hello_owner.clone() {
-        let msgs = shared
-            .arbiter
-            .handle(
-                ArbEvent::Closed {
-                    key: owner.key(),
-                    conn: conn_id,
-                },
-                conn_id,
-            )
-            .await;
-        for m in msgs {
-            // Already tearing down; a teardown request is moot.
-            if let Some(reason) = driver.on_arb_msg(m).await {
-                warn!("control {peer}: {reason}");
-            }
-        }
+        // #235: specialized cleanup notification — the caller is dead and
+        // has no reply channel; nothing is routed back into the
+        // tearing-down driver (remote Aborted/ContenderWon still route).
+        shared.arbiter.closed(owner.key(), conn_id).await;
     }
 
     // #109/#186: bound the generations map — prune the entry when no live

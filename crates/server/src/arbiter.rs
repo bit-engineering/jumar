@@ -141,6 +141,23 @@ impl Arbiter {
         let _ = self.tx.send(ArbRequest::Tell(event)).await;
     }
 
+    /// #235: cleanup notification for a dead connection. Round-trip like
+    /// `handle` (so a subsequent in_progress check observes the processed
+    /// event), but the caller is dead and has NO reply channel: any
+    /// caller-targeted messages are discarded by contract instead of
+    /// being routed into a tearing-down driver (the old cleanup loop fed
+    /// them to driver.on_arb_msg — a re-entrancy hazard that could
+    /// mutate registration state during teardown). Remote actions
+    /// (Aborted/ContenderWon to other connections) are still routed by
+    /// the actor.
+    pub async fn closed(&self, key: OwnerKey, conn: ConnId) {
+        let msgs = self.handle(ArbEvent::Closed { key, conn }, conn).await;
+        debug_assert!(
+            msgs.is_empty(),
+            "ArbEvent::Closed must not produce caller-targeted messages"
+        );
+    }
+
     /// Register a connection's arbitration channel with the actor (D5).
     /// Called at driver start, before the driver can become an
     /// arbitration target: mailbox FIFO orders this before any later
@@ -492,6 +509,45 @@ mod tests {
         ));
         assert!(arbiter.in_progress(&key("a")).await);
         assert!(!arbiter.registration_allowed(&key("a")).await);
+    }
+
+    #[tokio::test]
+    async fn closed_routes_remote_abort_and_no_caller_reply() {
+        // #235: the cleanup notification must not route anything back into
+        // the dead driver (debug_assert in closed() pins the contract),
+        // while remote routing still happens.
+        let arbiter = Arbiter::spawn(&machine::Config::default());
+        let mut incumbent_rx = register(&arbiter, 1).await;
+        let _contender_rx = register(&arbiter, 2).await;
+
+        let reply = arbiter
+            .handle(
+                ArbEvent::DuplicateHello {
+                    key: key("a"),
+                    incumbent: 1,
+                    contender: 2,
+                    hello_seq: 7,
+                    now: Instant::now(),
+                },
+                2,
+            )
+            .await;
+        assert_eq!(reply.len(), 1); // WaitHint to the contender (caller)
+        let probe = incumbent_rx.try_recv().expect("probe routed to incumbent");
+        assert!(matches!(
+            probe,
+            DriverMsg::Event(machine::Event::Probe { .. })
+        ));
+
+        // The contender dies during cleanup: closed() round-trips (a later
+        // in_progress check observes it) and returns no caller messages.
+        arbiter.closed(key("a"), 2).await;
+        let msg = incumbent_rx.try_recv().expect("abort routed to incumbent");
+        assert!(matches!(
+            msg,
+            DriverMsg::Event(machine::Event::ProbeAborted { .. })
+        ));
+        assert!(!arbiter.in_progress(&key("a")).await);
     }
 
     #[tokio::test]
