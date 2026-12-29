@@ -715,11 +715,13 @@ impl ControlDriver {
                 .push_back(machine::Event::SnapshotDropped { seq });
             return;
         };
+        // #247: borrowed policy — no per-snapshot deep clones of the
+        // grants or the listener table.
         let policy = register::RoutePolicy {
-            allowed_hostnames: self.principal.allowed_hostnames.clone(),
-            allowed_tcp_ports: self.principal.allowed_tcp_ports.clone(),
-            listener_modes: self.shared.listener_modes.clone(),
-            control_only_ports: self.shared.control_only_ports.clone(),
+            allowed_hostnames: &self.principal.allowed_hostnames,
+            allowed_tcp_ports: &self.principal.allowed_tcp_ports,
+            listener_modes: &self.shared.listener_modes,
+            control_only_ports: &self.shared.control_only_ports,
             max_routes: self.shared.limits.max_routes_per_snapshot(),
         };
         // Lock order: conns → routes (register.rs contract).

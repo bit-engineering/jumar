@@ -26,8 +26,30 @@ fn key(host: &str, port: u16) -> RouteKey {
     }
 }
 
-fn policy() -> RoutePolicy {
-    RoutePolicy {
+/// Owned test fixture; `as_policy()` lends the borrowed RoutePolicy
+/// (#247) the validation functions take.
+struct TestPolicy {
+    allowed_hostnames: Vec<String>,
+    allowed_tcp_ports: Vec<u16>,
+    listener_modes: HashMap<u16, ListenerMode>,
+    control_only_ports: HashSet<u16>,
+    max_routes: usize,
+}
+
+impl TestPolicy {
+    fn as_policy(&self) -> RoutePolicy<'_> {
+        RoutePolicy {
+            allowed_hostnames: &self.allowed_hostnames,
+            allowed_tcp_ports: &self.allowed_tcp_ports,
+            listener_modes: &self.listener_modes,
+            control_only_ports: &self.control_only_ports,
+            max_routes: self.max_routes,
+        }
+    }
+}
+
+fn policy() -> TestPolicy {
+    TestPolicy {
         allowed_hostnames: vec!["*.example.com".into()],
         allowed_tcp_ports: vec![25],
         listener_modes: HashMap::from([
@@ -86,7 +108,7 @@ fn validate_rejects_routes_on_control_only_ports() {
     p.control_only_ports = HashSet::from([443]);
     let routes = HashMap::new();
     let (accepted, rejected) = validate_snapshot(
-        &p,
+        &p.as_policy(),
         &owner("p", "a"),
         &[key("app.example.com", 443), key("app.example.com", 8443)],
         &routes,
@@ -102,7 +124,7 @@ fn validate_rejects_routes_on_control_only_ports() {
 fn validate_accepts_granted_routes_and_normalizes() {
     let routes = HashMap::new();
     let (accepted, rejected) = validate_snapshot(
-        &policy(),
+        &policy().as_policy(),
         &owner("p", "a"),
         &[key("ToolB.Example.COM", 443), key("", 25)],
         &routes,
@@ -154,7 +176,7 @@ fn validate_rejection_reasons_and_codes() {
     ];
     for (k, code, detail) in cases {
         let (accepted, rejected) =
-            validate_snapshot(&policy(), &o, std::slice::from_ref(&k), &routes);
+            validate_snapshot(&policy().as_policy(), &o, std::slice::from_ref(&k), &routes);
         assert!(accepted.is_empty(), "{k:?} must not be accepted");
         assert_eq!(rejected.len(), 1, "{k:?}");
         assert_eq!(rejected[0].code, Some(code), "{k:?}");
@@ -181,7 +203,8 @@ fn validate_unauthorized_probes_get_uniform_not_authorized() {
         key("evil.other.com", 443),
         key("evil.other.com", 8443),
     ] {
-        let (accepted, rejected) = validate_snapshot(&p, &o, std::slice::from_ref(&k), &routes);
+        let (accepted, rejected) =
+            validate_snapshot(&p.as_policy(), &o, std::slice::from_ref(&k), &routes);
         assert!(accepted.is_empty(), "{k:?} must not be accepted");
         assert_eq!(rejected.len(), 1, "{k:?}");
         assert_eq!(rejected[0].code, Some(ErrorCode::GrantMissing), "{k:?}");
@@ -190,7 +213,8 @@ fn validate_unauthorized_probes_get_uniform_not_authorized() {
     // Port-only routes on ports outside allowed_tcp_ports: unconfigured,
     // SNI, other-passthrough, control_only — all indistinguishable.
     for k in [key("", 9999), key("", 443), key("", 2525), key("", 8443)] {
-        let (accepted, rejected) = validate_snapshot(&p, &o, std::slice::from_ref(&k), &routes);
+        let (accepted, rejected) =
+            validate_snapshot(&p.as_policy(), &o, std::slice::from_ref(&k), &routes);
         assert!(accepted.is_empty(), "{k:?} must not be accepted");
         assert_eq!(rejected.len(), 1, "{k:?}");
         assert_eq!(rejected[0].code, Some(ErrorCode::GrantMissing), "{k:?}");
@@ -207,15 +231,17 @@ fn validate_listener_details_only_for_granted_routes() {
     let routes = HashMap::new();
     let o = owner("p", "a");
     // Port-only route on a granted host-routed port → mode_sni.
-    let (_a, rejected) = validate_snapshot(&p, &o, &[key("", 443)], &routes);
+    let (_a, rejected) = validate_snapshot(&p.as_policy(), &o, &[key("", 443)], &routes);
     assert_eq!(rejected[0].code, Some(ErrorCode::IdentityUnsupported));
     assert_eq!(rejected[0].detail, "mode_sni");
     // Granted hostname on an unconfigured port → no_listener.
-    let (_a, rejected) = validate_snapshot(&p, &o, &[key("a.example.com", 9999)], &routes);
+    let (_a, rejected) =
+        validate_snapshot(&p.as_policy(), &o, &[key("a.example.com", 9999)], &routes);
     assert_eq!(rejected[0].detail, "no_listener");
     // Granted hostname on a control_only port → port_not_routable.
     p.control_only_ports = HashSet::from([443]);
-    let (_a, rejected) = validate_snapshot(&p, &o, &[key("a.example.com", 443)], &routes);
+    let (_a, rejected) =
+        validate_snapshot(&p.as_policy(), &o, &[key("a.example.com", 443)], &routes);
     assert_eq!(rejected[0].code, Some(ErrorCode::PortNotRoutable));
     assert_eq!(rejected[0].detail, "port_not_routable");
 }
@@ -229,15 +255,23 @@ fn validate_conflict_only_against_other_owners() {
     routes.insert(key("b.example.com", 443), route_entry(&o));
 
     // Same key owned by a different owner → conflict.
-    let (accepted, rejected) =
-        validate_snapshot(&policy(), &o, &[key("a.example.com", 443)], &routes);
+    let (accepted, rejected) = validate_snapshot(
+        &policy().as_policy(),
+        &o,
+        &[key("a.example.com", 443)],
+        &routes,
+    );
     assert!(accepted.is_empty());
     assert_eq!(rejected[0].code, Some(ErrorCode::OwnerConflict));
     assert_eq!(rejected[0].detail, "conflict");
 
     // The owner's OWN previous route does not conflict (it is replaced).
-    let (accepted, rejected) =
-        validate_snapshot(&policy(), &o, &[key("b.example.com", 443)], &routes);
+    let (accepted, rejected) = validate_snapshot(
+        &policy().as_policy(),
+        &o,
+        &[key("b.example.com", 443)],
+        &routes,
+    );
     assert!(rejected.is_empty());
     assert_eq!(accepted, vec![key("b.example.com", 443)]);
 
@@ -250,8 +284,12 @@ fn validate_conflict_only_against_other_owners() {
             dest: Dest::Control,
         },
     );
-    let (_accepted, rejected) =
-        validate_snapshot(&policy(), &o, &[key("jumar.example.com", 443)], &routes2);
+    let (_accepted, rejected) = validate_snapshot(
+        &policy().as_policy(),
+        &o,
+        &[key("jumar.example.com", 443)],
+        &routes2,
+    );
     assert_eq!(rejected[0].detail, "conflict");
 }
 
@@ -264,7 +302,7 @@ fn validate_caps_routes_per_snapshot() {
         key("b.example.com", 443),
         key("c.example.com", 443),
     ];
-    let (accepted, rejected) = validate_snapshot(&policy(), &o, &requested, &routes);
+    let (accepted, rejected) = validate_snapshot(&policy().as_policy(), &o, &requested, &routes);
     assert_eq!(accepted.len(), 2, "max_routes = 2");
     assert_eq!(rejected.len(), 1);
     assert_eq!(rejected[0].code, Some(ErrorCode::RouteLimit));

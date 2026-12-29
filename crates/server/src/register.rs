@@ -21,20 +21,21 @@ use jumar_common::{is_authorized, is_valid_hostname, ListenerMode, RouteKey};
 use crate::state::{ClientDest, ConnEntry, ConnHandle, Dest, Owner, RouteEntry};
 
 /// Operator policy for snapshot validation (#62/#66): the principal's
-/// grants, the server's listener table and the limits. Owned so tests
-/// construct it trivially; the driver builds it from the authenticated
-/// principal and the shared listener table.
-#[derive(Debug, Clone)]
-pub struct RoutePolicy {
-    pub allowed_hostnames: Vec<String>,
+/// grants, the server's listener table and the limits. Borrowed (#247)
+/// so validating a snapshot never deep-clones the grants or the listener
+/// table; the driver builds it from the authenticated principal and the
+/// shared listener table.
+#[derive(Debug)]
+pub struct RoutePolicy<'a> {
+    pub allowed_hostnames: &'a [String],
     /// Port-only (passthrough) ports the principal may register (strict
     /// allowlist).
-    pub allowed_tcp_ports: Vec<u16>,
+    pub allowed_tcp_ports: &'a [u16],
     /// port → configured listener mode, from [[listeners]].
-    pub listener_modes: HashMap<u16, ListenerMode>,
+    pub listener_modes: &'a HashMap<u16, ListenerMode>,
     /// #174: ports whose admission is control_only — routes on them can
     /// never serve visitors and are rejected as `port_not_routable`.
-    pub control_only_ports: std::collections::HashSet<u16>,
+    pub control_only_ports: &'a std::collections::HashSet<u16>,
     /// Max routes accepted per snapshot (#70); excess are rejected
     /// per-route as `too_many_routes` (ErrorCode::RouteLimit).
     pub max_routes: usize,
@@ -86,7 +87,7 @@ pub fn validate_snapshot(
                     );
                     continue;
                 }
-                if !is_authorized(&policy.allowed_hostnames, host) {
+                if !is_authorized(policy.allowed_hostnames, host) {
                     reject(ErrorCode::GrantMissing, "not_authorized", &mut rejected);
                     continue;
                 }
