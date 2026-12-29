@@ -32,7 +32,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Mutex, Notify, Semaphore};
 
-use admission::Phase;
+use admission::PreAuthBudget;
 use arbiter::Arbiter;
 use config::validate_config;
 use edge_log::{EdgeLog, EdgeRejectReason, FLUSH_INTERVAL};
@@ -80,10 +80,10 @@ async fn handle_control(
     // gets only the REMAINING budget, so a slowloris drip cannot get
     // 2× the time by splitting across phases.
     pre_auth_deadline: tokio::time::Instant,
-    // #176 step 1: the connection's phase budget, acquired at accept in
-    // the admission module. PreAuth on entry; the post-auth swap below
-    // moves it to Authed — every permit/guard transition lives there.
-    phase: Phase,
+    // #176 step 1/#242: the connection's pre-auth budget, acquired at
+    // accept in the admission module; the post-auth swap below moves it
+    // to the authed budget — every permit/guard transition lives there.
+    budget: PreAuthBudget,
 ) {
     // #16: canonicalize (::ffff:a.b.c.d → a.b.c.d) so IPv4 visitors on a
     // dual-stack listener appear as plain IPv4 — in logs.
@@ -205,7 +205,7 @@ async fn handle_control(
     // permit is secured FIRST, then the pre-auth permit is released, so
     // the connection never holds neither. Both rejections answer the same
     // 429; the specific reason is recorded inside admission::authed.
-    let Ok(phase) = admission::authed(&shared, &principal.id, ip, phase) else {
+    let Ok(authed) = budget.into_authed(&shared, &principal.id, ip) else {
         send_simple(
             &mut tls,
             "429 Too Many Requests",
@@ -215,9 +215,9 @@ async fn handle_control(
         .await;
         return;
     };
-    // The Authed budget (conn guard + principal guard + control permit)
+    // The authed budget (conn guard + principal guard + control permit)
     // is held across the 101 write and the whole driver await below.
-    let _authed = phase;
+    let _authed = authed;
 
     // 101: echo the negotiated version so the client can verify it. No
     // route results here anymore — registration moved into the control
@@ -1485,7 +1485,7 @@ async fn accept_loop(
                 // acquired in ONE place; the data permit follows only at
                 // visitor dispatch (post-SNI), the control permit only
                 // post-auth.
-                let Ok(phase) = admission::accept(&shared, ip, admission) else {
+                let Ok(budget) = admission::accept(&shared, ip, admission) else {
                     continue;
                 };
                 // TCP keepalive so silently dead control/data connections
@@ -1510,12 +1510,12 @@ async fn accept_loop(
                         // control_only policy here means control_only on a
                         // passthrough listener — config validation rejects
                         // it, the admission module defends anyway (#169).
-                        match admission::visitor(phase, &shared, ip, None) {
-                            Ok(phase) => {
-                                edge::handle_passthrough(stream, shared, peer_addr, port, phase)
+                        match budget.into_visitor(&shared, ip, None) {
+                            Ok(visitor) => {
+                                edge::handle_passthrough(stream, shared, peer_addr, port, visitor)
                                     .await
                             }
-                            Err(()) => return,
+                            Err(_) => return,
                         }
                         return;
                     }
@@ -1553,13 +1553,13 @@ async fn accept_loop(
                         };
                     // #83: single TLS-terminating mode — SNI routing, no
                     // visitor HTTP parsing on data routes.
-                    // #176 step 3/4: the phase budget moves into handle_sni
-                    // together with the pre-auth deadline, which passes
-                    // both to handle_control on the control dispatch
-                    // (PreAuth; the handshake guards are released only
-                    // post-auth) or into the visitor phase on visitor
-                    // routes (data permit swap, post-SNI).
-                    edge::handle_sni(tls, shared, peer_addr, port, pre_auth_deadline, phase).await;
+                    // #176 step 3/4/#242: the accept budget moves into
+                    // handle_sni together with the pre-auth deadline,
+                    // which passes both to handle_control on the control
+                    // dispatch (pre-auth; the handshake guards are
+                    // released only post-auth) or into the visitor budget
+                    // on visitor routes (data permit swap, post-SNI).
+                    edge::handle_sni(tls, shared, peer_addr, port, pre_auth_deadline, budget).await;
                 });
             }
             Err(e) => {

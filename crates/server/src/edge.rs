@@ -22,7 +22,7 @@ use jumar_common::control::proto::StreamOpenV4;
 use jumar_common::{is_valid_hostname, normalize_hostname, RouteKey};
 use prost::Message as _;
 
-use crate::admission::{self, Phase};
+use crate::admission::{self, AcceptBudget, VisitorBudget};
 use crate::edge_log::EdgeRejectReason;
 use crate::http::{RESP_502, RESP_503};
 use crate::state::{ClientDest, Dest, Shared};
@@ -217,8 +217,8 @@ impl DispatchReject {
 /// stream budget, stream open, open frame, then the pipe. Rejections
 /// are aggregate-logged here (with the SNI host when known); the caller
 /// only decides how to respond (HTTP status on sni, bare close on
-/// passthrough). The visitor phase budget must already be constructed
-/// (admission::visitor) by the caller.
+/// passthrough). The visitor budget must already be constructed
+/// (AcceptBudget::into_visitor) by the caller.
 async fn dispatch<S>(
     io: &mut S,
     dest: &ClientDest,
@@ -226,7 +226,7 @@ async fn dispatch<S>(
     peer_addr: SocketAddr,
     port: u16,
     transport: VisitorTransport<'_>,
-    phase: Phase,
+    visitor: VisitorBudget,
 ) -> Result<(), DispatchReject>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -277,9 +277,9 @@ where
             .record_opt(EdgeRejectReason::SendOpenFrameFailed, ip, host);
         return Err(DispatchReject::SendOpenFrameFailed);
     }
-    // #176: the Streaming phase holds visitor + ip-stream + stream
+    // #176/#242: the streaming budget holds visitor + ip-stream + stream
     // permits across the pipe.
-    let _phase = admission::streaming(phase, ip_permit, stream_permit);
+    let _stream = visitor.into_streaming(ip_permit, stream_permit);
     // Pipe raw from the first byte — the edge read nothing (#83).
     // Idle timeout (#22, default 300 s since #72; 0 opts out).
     let _ = pipe_with_owner_shutdown(
@@ -312,9 +312,9 @@ pub async fn handle_sni(
     // dispatch. Visitor routes never read headers, so it is unused on
     // the visitor path.
     pre_auth_deadline: tokio::time::Instant,
-    // #176 step 1: the connection's phase budget from the admission
-    // module (Accepted on entry).
-    phase: Phase,
+    // #176 step 1/#242: the connection's accept budget from the
+    // admission module.
+    budget: AcceptBudget,
 ) {
     let sni = tls.get_ref().1.server_name().map(str::to_owned);
     let Some(sni) = sni else {
@@ -344,20 +344,17 @@ pub async fn handle_sni(
         Some(Dest::Control) => {
             // Reachable only on the control route's configured port (#83:
             // dispatch by SNI, not by Host header).
-            // #176 step 3: NO permit release at dispatch — the budget
-            // moves into handle_control (PreAuth phase), which releases
+            // #176 step 3/#242: NO permit release at dispatch — the
+            // budget moves into handle_control (pre-auth), which releases
             // the handshake guards only after auth succeeded and the
             // control permit is secured, so pre-auth handshakes stay
             // globally bounded. Control never touches the data cap.
-            let Phase::Accepted(budget) = phase else {
-                return;
-            };
             crate::handle_control(
                 tls,
                 shared,
                 peer_addr,
                 pre_auth_deadline,
-                Phase::PreAuth(budget),
+                budget.into_pre_auth(),
             )
             .await;
         }
@@ -367,7 +364,7 @@ pub async fn handle_sni(
             // the post-SNI swap of the handshake guards for the data
             // permit (#130: a data-cap flood can no longer drop client
             // reconnects).
-            let Ok(phase) = admission::visitor(phase, &shared, peer_addr.ip(), Some(&host)) else {
+            let Ok(visitor) = budget.into_visitor(&shared, peer_addr.ip(), Some(&host)) else {
                 return;
             };
             // #247: one dispatch implementation for both visitor
@@ -383,7 +380,7 @@ pub async fn handle_sni(
                     host: Some(&host),
                     tls_terminated: true,
                 },
-                phase,
+                visitor,
             )
             .await
             {
@@ -403,10 +400,10 @@ pub async fn handle_passthrough(
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
     port: u16,
-    // #176 step 1: the visitor phase budget from the admission module
+    // #176 step 1/#242: the visitor budget from the admission module
     // (constructed by the accept loop, which never dispatches
     // passthrough to the control route).
-    phase: Phase,
+    budget: VisitorBudget,
 ) {
     let key = RouteKey {
         port,
@@ -435,7 +432,7 @@ pub async fn handle_passthrough(
             host: None,
             tls_terminated: false,
         },
-        phase,
+        budget,
     )
     .await;
 }
