@@ -481,13 +481,6 @@ impl ControlDriver {
                         }
                     }
                 }
-                machine::Action::PeerDead => {
-                    warn!(
-                        "control {}: peer dead (no Pong within {:?})",
-                        self.peer, self.cfg.liveness_timeout
-                    );
-                    return false;
-                }
                 machine::Action::ResultReceived {
                     code,
                     detail,
@@ -527,9 +520,7 @@ impl ControlDriver {
                     }
                 }
                 // Client-only actions — unreachable on a server machine.
-                machine::Action::ReadyForSnapshot
-                | machine::Action::SnapshotApplied { .. }
-                | machine::Action::WaitExpired => {
+                machine::Action::ReadyForSnapshot | machine::Action::SnapshotApplied { .. } => {
                     warn!("control {}: unexpected client-side action", self.peer);
                     return false;
                 }

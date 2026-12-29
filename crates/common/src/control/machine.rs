@@ -217,11 +217,6 @@ pub enum Action {
     /// race 2: under queue backlog the two differ, and the arbitrator
     /// must compare arrival against the deadline).
     PongMatched { nonce: u64, at: Instant },
-    /// Liveness deadline missed — the adapter tears down (server: purge;
-    /// client: reconnect).
-    PeerDead,
-    /// Client: arbitration wait cap expired without a final answer.
-    WaitExpired,
     /// Unknown message type skipped via its length prefix (counted/logged
     /// by the adapter).
     UnknownTypeSkipped { msg_type: u8, seq: u32, len: usize },
@@ -901,9 +896,11 @@ impl Machine {
             }
         }
         // Liveness: the oldest unanswered ping older than the timeout → dead.
+        // #230: ONE termination action — Close carries the reason; the old
+        // duplicate PeerDead action made adapters return before the Close
+        // was ever processed (two sources of truth, dead logging arms).
         if let Some((_, sent)) = self.outstanding_pings.front() {
             if now.saturating_duration_since(*sent) > self.cfg.liveness_timeout {
-                actions.push(Action::PeerDead);
                 actions.push(Action::Close(CloseReason::PeerDead));
                 self.state = State::Closed;
                 return;
@@ -927,7 +924,6 @@ impl Machine {
         if self.state == State::AwaitFinalAck {
             if let Some(d) = self.wait_deadline {
                 if now >= d {
-                    actions.push(Action::WaitExpired);
                     actions.push(Action::Close(CloseReason::WaitExpired));
                     self.state = State::Closed;
                 }

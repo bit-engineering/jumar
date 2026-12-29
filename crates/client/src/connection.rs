@@ -699,14 +699,6 @@ async fn process(
             machine::Action::PongMatched { .. } => {
                 // Liveness proof — nothing to do client-side.
             }
-            machine::Action::PeerDead => {
-                warn!("connection to {host}:{port}: server dead (no Pong within timeout)");
-                return false;
-            }
-            machine::Action::WaitExpired => {
-                warn!("connection to {host}:{port}: arbitration wait expired");
-                return false;
-            }
             machine::Action::UnknownTypeSkipped { msg_type, seq, len } => {
                 *unknown_types += 1;
                 if *unknown_types == 1 || (*unknown_types).is_multiple_of(64) {

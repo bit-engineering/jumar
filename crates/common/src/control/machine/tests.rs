@@ -159,11 +159,10 @@ fn client_deferred_flow_and_wait_cap() {
     let actions = m.handle(Event::Tick {
         now: now + Duration::from_secs(14),
     });
-    assert!(!actions.contains(&Action::WaitExpired));
+    assert!(!closes(&actions).contains(&CloseReason::WaitExpired));
     let actions = m.handle(Event::Tick {
         now: now + Duration::from_secs(16),
     });
-    assert!(actions.contains(&Action::WaitExpired));
     assert!(closes(&actions).contains(&CloseReason::WaitExpired));
 
     // Hint above the effective 4× local-timeout cap is clamped to 60 s.
@@ -172,11 +171,11 @@ fn client_deferred_flow_and_wait_cap() {
     let actions = m2.handle(Event::Tick {
         now: now + Duration::from_secs(59),
     });
-    assert!(!actions.contains(&Action::WaitExpired));
+    assert!(!closes(&actions).contains(&CloseReason::WaitExpired));
     let actions = m2.handle(Event::Tick {
         now: now + Duration::from_secs(61),
     });
-    assert!(actions.contains(&Action::WaitExpired));
+    assert!(closes(&actions).contains(&CloseReason::WaitExpired));
 }
 
 #[test]
@@ -609,7 +608,6 @@ fn liveness_deadline_declares_the_peer_dead() {
     let actions = m.handle(Event::Tick {
         now: now + Duration::from_secs(21),
     });
-    assert!(actions.contains(&Action::PeerDead));
     assert!(closes(&actions).contains(&CloseReason::PeerDead));
     assert!(m.is_closed());
 }
@@ -648,7 +646,7 @@ fn pongs_keep_the_connection_alive() {
     let actions = m.handle(Event::Tick {
         now: now + Duration::from_secs(21),
     });
-    assert!(!actions.contains(&Action::PeerDead));
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
 }
 
 #[test]
@@ -690,7 +688,7 @@ fn probe_sent_enables_matching_without_generic_peer_dead() {
     let actions = m.handle(Event::Tick {
         now: now + Duration::from_secs(20),
     });
-    assert!(!actions.contains(&Action::PeerDead));
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
 
     let sent_at = now + Duration::from_secs(20);
     m.handle(Event::ProbeSent { nonce });
@@ -699,7 +697,7 @@ fn probe_sent_enables_matching_without_generic_peer_dead() {
     let actions = m.handle(Event::Tick {
         now: sent_at + Duration::from_secs(16),
     });
-    assert!(!actions.contains(&Action::PeerDead));
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
 }
 
 #[test]
@@ -716,7 +714,7 @@ fn abort_before_send_feedback_retracts_the_queued_probe() {
     let actions = m.handle(Event::Tick {
         now: now + Duration::from_secs(16),
     });
-    assert!(!actions.contains(&Action::PeerDead));
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
 }
 
 #[test]
@@ -734,7 +732,7 @@ fn abort_after_send_feedback_removes_the_outstanding_probe() {
     let actions = m.handle(Event::Tick {
         now: now + Duration::from_secs(16),
     });
-    assert!(!actions.contains(&Action::PeerDead));
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
 }
 
 #[test]
@@ -756,7 +754,7 @@ fn abort_then_stale_probe_and_sent_is_inert() {
     let actions = m.handle(Event::Tick {
         now: now + Duration::from_secs(100),
     });
-    assert!(!actions.contains(&Action::PeerDead));
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
 }
 
 // ---------------------------------------------------------------------------
@@ -1591,14 +1589,14 @@ fn liveness_timeout_retunes_on_a_live_machine() {
     let actions = m.handle(Event::Tick {
         now: now + Duration::from_secs(12),
     });
-    assert!(!actions.contains(&Action::PeerDead));
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
     // Lower the timeout to 6 s on the live machine: the same ping
     // (age 7 s at +12) now exceeds it → dead on the next tick.
     m.set_liveness_timeout(Duration::from_secs(6), now + Duration::from_secs(12));
     let actions = m.handle(Event::Tick {
         now: now + Duration::from_secs(13),
     });
-    assert!(actions.contains(&Action::PeerDead));
+    assert!(closes(&actions).contains(&CloseReason::PeerDead));
 }
 
 #[test]
