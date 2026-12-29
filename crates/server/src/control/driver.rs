@@ -17,7 +17,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Instant;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
 
@@ -26,7 +25,7 @@ use crate::state::{
 };
 use jumar_common::control::arbitration::{AskEvent, ConnId, TellEvent};
 use jumar_common::control::proto::{msg_type, ErrorCode, Liveness, Message};
-use jumar_common::control::{frame, machine, Teardown};
+use jumar_common::control::{channel, machine, Teardown};
 use jumar_common::prefixed::PrefixedStream;
 use jumar_common::{format_edge, RouteKey};
 use prost::Message as _;
@@ -157,8 +156,6 @@ impl ControlDriver {
                         }
                         _ => None,
                     };
-                    let mut buf = Vec::with_capacity(frame::HEADER_LEN + payload.len());
-                    frame::encode_frame(msg.type_id(), seq, &payload, &mut buf);
                     if let Some((nonce, key)) = &probe {
                         // #177 step 4: round-trip (this arm can emit
                         // ProbeDeliveryTimeout); self-targeted parts come
@@ -190,26 +187,32 @@ impl ControlDriver {
                         warn!("control {}: send before control stream open", self.peer);
                         return false;
                     };
-                    // #106: a peer that stops reading exhausts the yamux
-                    // send window; poll_write then pends on a waker that
-                    // only the connection poll — this same task — can
-                    // fire: a permanent deadlock that also stops liveness
-                    // ticks and strands the semaphore permit. Bound the
-                    // stall by a full liveness timeout, then tear down.
-                    match tokio::time::timeout(self.cfg.liveness_timeout, w.write_all(&buf)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            warn!("control {}: control stream write failed: {e}", self.peer);
-                            return false;
-                        }
-                        Err(_) => {
-                            warn!(
+                    // #246: shared bounded write (cap backstop + #106
+                    // stall bound); the log text stays role-specific.
+                    if let Err(e) = channel::write_frame(
+                        w,
+                        msg.type_id(),
+                        seq,
+                        &payload,
+                        self.cfg.max_frame_payload,
+                        self.cfg.liveness_timeout,
+                    )
+                    .await
+                    {
+                        match e {
+                            channel::WriteError::CapExceeded(len) => warn!(
+                                "control {}: outbound {} B frame exceeds the cap — closing (internal error)",
+                                self.peer, len
+                            ),
+                            channel::WriteError::Io(e) => {
+                                warn!("control {}: control stream write failed: {e}", self.peer)
+                            }
+                            channel::WriteError::Stalled => warn!(
                                 "control {}: control stream write stalled for {:?} (peer not reading) — closing (#106)",
-                                self.peer,
-                                self.cfg.liveness_timeout
-                            );
-                            return false;
+                                self.peer, self.cfg.liveness_timeout
+                            ),
                         }
+                        return false;
                     }
                     if let Some((nonce, key)) = probe {
                         // #181: only a successful write arms the arbitration
@@ -655,8 +658,63 @@ impl ControlDriver {
 /// Read control-stream frames and turn them into machine events. Frame-
 /// level errors (bad version, oversized frame) become protocol-error
 /// closes; EOF/error ends the connection.
+/// Server reader sink (#246): maps the shared reader's outcomes to
+/// `ReaderMsg` and records Pong arrivals at READ time (#163).
+struct ServerFrameSink {
+    tx: mpsc::Sender<ReaderMsg>,
+    shared: Arc<Shared>,
+    conn_id: ConnId,
+}
+
+impl channel::FrameSink for ServerFrameSink {
+    async fn on_frame(&mut self, frame: channel::InboundFrame) -> bool {
+        // #105: bounded channel — a flooding peer backs up here (TCP
+        // backpressure) instead of growing the queue without bound.
+        self.tx
+            .send(ReaderMsg::Event(machine::Event::Frame {
+                now: frame.at,
+                msg_type: frame.msg_type,
+                seq: frame.seq,
+                payload: frame.payload,
+            }))
+            .await
+            .is_ok()
+    }
+
+    async fn on_read_hook(&mut self, msg_type: u8, payload: &[u8]) {
+        // #163: record Pong arrivals at the arbitrator at READ time
+        // (before the frame queues in the driver channel). Decode
+        // failure → skip the record; the machine still validates the
+        // frame and protocol-errors on malformed payloads.
+        // #177 step 2: fire-and-forget `tell` — no round-trip await on
+        // the read path; the arrival timestamp is stamped here and
+        // mailbox FIFO orders this record before the driver-processed
+        // Pong that depends on it (#163/#180).
+        if msg_type == msg_type::PONG {
+            if let Ok(l) = Liveness::decode(payload) {
+                self.shared
+                    .arbiter
+                    .tell(TellEvent::PongArrived {
+                        conn: self.conn_id,
+                        nonce: l.nonce,
+                        at: Instant::now(),
+                    })
+                    .await;
+            }
+        }
+    }
+
+    async fn on_eof(&mut self) {
+        let _ = self.tx.send(ReaderMsg::ControlStreamEof).await;
+    }
+
+    async fn on_protocol_error(&mut self, err: String) {
+        let _ = self.tx.send(ReaderMsg::ProtocolError(err)).await;
+    }
+}
+
 fn spawn_control_reader(
-    mut rd: tokio::io::ReadHalf<tokio_util::compat::Compat<yamux::Stream>>,
+    rd: tokio::io::ReadHalf<tokio_util::compat::Compat<yamux::Stream>>,
     tx: mpsc::Sender<ReaderMsg>,
     max_frame_payload: u32,
     // #163: the reader records Pong arrivals at the arbitrator at READ
@@ -665,75 +723,15 @@ fn spawn_control_reader(
     shared: Arc<Shared>,
     conn_id: ConnId,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        // #148/#153: one token bucket over ALL incoming control-channel
-        // frames (flat cost 1, burst 64, refill 10/s) — a flooding peer
-        // is closed as a protocol error instead of starving the driver's
-        // tick/out_rx branches or driving unthrottled snapshot work.
-        let mut rate = frame::FrameRateLimit::new();
-        loop {
-            let mut hdr = [0u8; frame::HEADER_LEN];
-            if rd.read_exact(&mut hdr).await.is_err() {
-                let _ = tx.send(ReaderMsg::ControlStreamEof).await;
-                return;
-            }
-            let h = match frame::decode_header(&hdr, max_frame_payload) {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = tx.send(ReaderMsg::ProtocolError(e.to_string())).await;
-                    return;
-                }
-            };
-            if !rate.charge() {
-                let _ = tx
-                    .send(ReaderMsg::ProtocolError(
-                        "control frame rate limit exceeded (#148/#153)".to_string(),
-                    ))
-                    .await;
-                return;
-            }
-            let mut payload = vec![0u8; h.payload_len as usize];
-            if rd.read_exact(&mut payload).await.is_err() {
-                let _ = tx.send(ReaderMsg::ControlStreamEof).await;
-                return;
-            }
-            // #163: record Pong arrivals at the arbitrator at read time
-            // (before the frame queues in the driver channel). Decode
-            // failure → skip the record; the machine still validates the
-            // frame and protocol-errors on malformed payloads.
-            // #177 step 2: fire-and-forget `tell` — no round-trip await
-            // on the read path; the arrival timestamp is stamped here and
-            // mailbox FIFO orders this record before the driver-processed
-            // Pong that depends on it (#163/#180).
-            if h.msg_type == msg_type::PONG {
-                if let Ok(l) = Liveness::decode(payload.as_slice()) {
-                    let at = Instant::now();
-                    shared
-                        .arbiter
-                        .tell(TellEvent::PongArrived {
-                            conn: conn_id,
-                            nonce: l.nonce,
-                            at,
-                        })
-                        .await;
-                }
-            }
-            // #105: bounded channel — a flooding peer backs up here (TCP
-            // backpressure) instead of growing the queue without bound.
-            if tx
-                .send(ReaderMsg::Event(machine::Event::Frame {
-                    now: Instant::now(),
-                    msg_type: h.msg_type,
-                    seq: h.seq,
-                    payload,
-                }))
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
-    })
+    channel::spawn_reader(
+        rd,
+        max_frame_payload,
+        ServerFrameSink {
+            tx,
+            shared,
+            conn_id,
+        },
+    )
 }
 
 /// Drive one v4 control connection until it ends, then clean up

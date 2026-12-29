@@ -2,6 +2,8 @@
 //!
 //! - [`proto`]: protobuf messages (hand-written prost structs; the
 //!   `.proto` reference lives in `crates/common/proto/`).
+//! - [`channel`]: the shared frame reader task and bounded frame write
+//!   used by both adapters (#246).
 //! - [`frame`]: wire framing — the 10-byte control header and the minimal
 //!   data-frame prefix, plus the raw-bytes protobuf walker used for
 //!   unknown-identity-content detection.
@@ -11,6 +13,7 @@
 //!   (probe-first takeover, serialized per owner key).
 
 pub mod arbitration;
+pub mod channel;
 pub mod frame;
 pub mod machine;
 pub mod proto;

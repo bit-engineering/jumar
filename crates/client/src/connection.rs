@@ -9,12 +9,12 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use jumar_common::control::{frame, machine, Teardown};
+use jumar_common::control::{channel, frame, machine, Teardown};
 use jumar_common::headers::{read_headers, HeaderReadError};
 use jumar_common::{parse_server_addr, ClientConfig, RouteConfig, CONTROL_PROTOCOL_V4};
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use std::net::IpAddr;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Semaphore};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
@@ -102,59 +102,42 @@ async fn tls_connector(
 
 /// Read control-stream frames and turn them into machine events. Same
 /// shape as the server's reader (#100: thin adapter).
+/// Client reader sink (#246): maps the shared reader's outcomes to
+/// `CtrlMsg`. No read-time hook — the client has no arbitration record.
+struct ClientFrameSink {
+    tx: mpsc::Sender<CtrlMsg>,
+}
+
+impl channel::FrameSink for ClientFrameSink {
+    async fn on_frame(&mut self, frame: channel::InboundFrame) -> bool {
+        // #105: bounded channel — a flooding server backs up here (TCP
+        // backpressure) instead of growing the queue without bound.
+        self.tx
+            .send(CtrlMsg::Event(machine::Event::Frame {
+                now: frame.at,
+                msg_type: frame.msg_type,
+                seq: frame.seq,
+                payload: frame.payload,
+            }))
+            .await
+            .is_ok()
+    }
+
+    async fn on_eof(&mut self) {
+        let _ = self.tx.send(CtrlMsg::Eof).await;
+    }
+
+    async fn on_protocol_error(&mut self, err: String) {
+        let _ = self.tx.send(CtrlMsg::ProtocolError(err)).await;
+    }
+}
+
 fn spawn_control_reader(
-    mut rd: tokio::io::ReadHalf<tokio_util::compat::Compat<yamux::Stream>>,
+    rd: tokio::io::ReadHalf<tokio_util::compat::Compat<yamux::Stream>>,
     tx: mpsc::Sender<CtrlMsg>,
     max_frame_payload: u32,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        // #148/#153: one token bucket over ALL incoming control-channel
-        // frames (flat cost 1, burst 64, refill 10/s) — a flooding server
-        // is closed as a protocol error instead of starving the driver's
-        // tick/out_rx branches. Same limit as the server's reader.
-        let mut rate = frame::FrameRateLimit::new();
-        loop {
-            let mut hdr = [0u8; frame::HEADER_LEN];
-            if rd.read_exact(&mut hdr).await.is_err() {
-                let _ = tx.send(CtrlMsg::Eof).await;
-                return;
-            }
-            let h = match frame::decode_header(&hdr, max_frame_payload) {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = tx.send(CtrlMsg::ProtocolError(e.to_string())).await;
-                    return;
-                }
-            };
-            if !rate.charge() {
-                let _ = tx
-                    .send(CtrlMsg::ProtocolError(
-                        "control frame rate limit exceeded (#148/#153)".to_string(),
-                    ))
-                    .await;
-                return;
-            }
-            let mut payload = vec![0u8; h.payload_len as usize];
-            if rd.read_exact(&mut payload).await.is_err() {
-                let _ = tx.send(CtrlMsg::Eof).await;
-                return;
-            }
-            // #105: bounded channel — a flooding server backs up here
-            // (TCP backpressure) instead of growing the queue without bound.
-            if tx
-                .send(CtrlMsg::Event(machine::Event::Frame {
-                    now: std::time::Instant::now(),
-                    msg_type: h.msg_type,
-                    seq: h.seq,
-                    payload,
-                }))
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
-    })
+    channel::spawn_reader(rd, max_frame_payload, ClientFrameSink { tx })
 }
 
 /// One connection attempt. Returns (was_connected, server_retry_after):
@@ -568,33 +551,32 @@ async fn write_actions(
     for a in actions {
         if let machine::Action::Send { seq, msg } = a {
             let payload = msg.encode();
-            // #104: never emit a frame beyond the protocol cap.
-            if payload.len() > cfg.max_frame_payload as usize {
-                warn!(
-                    "control stream to {host}:{port}: outbound {} B frame exceeds the cap — closing (internal error)",
-                    payload.len()
-                );
-                return false;
-            }
-            let mut buf = Vec::with_capacity(frame::HEADER_LEN + payload.len());
-            frame::encode_frame(msg.type_id(), seq, &payload, &mut buf);
-            // #106: same backpressure-deadlock guard as the server — a
-            // peer that stops reading must not stall this task forever
-            // (yamux poll_write pends on a waker only the connection poll
-            // can fire). Bound the stall by a full liveness timeout.
-            match tokio::time::timeout(cfg.liveness_timeout, w.write_all(&buf)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    warn!("control stream to {host}:{port}: write failed: {e}");
-                    return false;
-                }
-                Err(_) => {
-                    warn!(
+            // #246: shared bounded write (#104 cap + #106 stall bound);
+            // the log text stays role-specific.
+            if let Err(e) = channel::write_frame(
+                w,
+                msg.type_id(),
+                seq,
+                &payload,
+                cfg.max_frame_payload,
+                cfg.liveness_timeout,
+            )
+            .await
+            {
+                match e {
+                    channel::WriteError::CapExceeded(len) => warn!(
+                        "control stream to {host}:{port}: outbound {} B frame exceeds the cap — closing (internal error)",
+                        len
+                    ),
+                    channel::WriteError::Io(e) => {
+                        warn!("control stream to {host}:{port}: write failed: {e}")
+                    }
+                    channel::WriteError::Stalled => warn!(
                         "control stream to {host}:{port}: write stalled for {:?} (peer not reading) — reconnecting (#106)",
                         cfg.liveness_timeout
-                    );
-                    return false;
+                    ),
                 }
+                return false;
             }
         }
     }
