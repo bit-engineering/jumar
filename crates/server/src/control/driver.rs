@@ -236,7 +236,8 @@ impl ControlDriver {
                                 now: sent_at,
                             })
                             .await;
-                        self.pending.push_back(machine::ServerEvent::ProbeSent { nonce });
+                        self.pending
+                            .push_back(machine::ServerEvent::ProbeSent { nonce });
                     }
                 }
                 machine::ServerAction::Close(reason) => {
@@ -617,11 +618,12 @@ impl ControlDriver {
             rejected.len(),
             rejected_log
         );
-        self.pending.push_back(machine::ServerEvent::SnapshotDecision {
-            seq,
-            accepted,
-            rejected,
-        });
+        self.pending
+            .push_back(machine::ServerEvent::SnapshotDecision {
+                seq,
+                accepted,
+                rejected,
+            });
     }
 
     /// Process one arbitration-channel message — from the actor's
@@ -641,9 +643,10 @@ impl ControlDriver {
                 if !self.claim_after_arbitration_win(incumbent).await {
                     return Some(Teardown::ArbitrationClaimFailed);
                 }
-                self.pending.push_back(machine::ServerEvent::ArbitrationResolved {
-                    outcome: machine::ArbitrationOutcome::Accept,
-                });
+                self.pending
+                    .push_back(machine::ServerEvent::ArbitrationResolved {
+                        outcome: machine::ArbitrationOutcome::Accept,
+                    });
                 None
             }
         }

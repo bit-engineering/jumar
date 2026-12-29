@@ -509,7 +509,10 @@ mod tests {
         ));
         // Remote part: the Probe went straight to the incumbent's channel.
         let msg = incumbent_rx.try_recv().expect("probe routed to incumbent");
-        assert!(matches!(msg, ArbMsg::Event(machine::ServerEvent::Probe { .. })));
+        assert!(matches!(
+            msg,
+            ArbMsg::Event(machine::ServerEvent::Probe { .. })
+        ));
         assert!(arbiter.in_progress(&key("a")).await);
         assert!(!arbiter.registration_allowed(&key("a")).await);
     }
@@ -537,7 +540,10 @@ mod tests {
             .await;
         assert_eq!(reply.len(), 1); // WaitHint to the contender (caller)
         let probe = incumbent_rx.try_recv().expect("probe routed to incumbent");
-        assert!(matches!(probe, ArbMsg::Event(machine::ServerEvent::Probe { .. })));
+        assert!(matches!(
+            probe,
+            ArbMsg::Event(machine::ServerEvent::Probe { .. })
+        ));
 
         // The contender dies during cleanup: closed() round-trips (a later
         // in_progress check observes it) and returns no caller messages.
