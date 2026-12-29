@@ -190,6 +190,21 @@ fn classify_watch_poll(res: Result<(), tokio::sync::watch::error::RecvError>) ->
     }
 }
 
+/// Supervisor state (#243): "no task" meant both the initial dial and
+/// the post-backoff redial, and the backoff slept inline inside the
+/// task-completed arm. One enum makes the three states explicit.
+enum Supervisor {
+    /// No connection task: dial now (initial or post-backoff).
+    Dial,
+    /// Sleeping before the redial; reloads still apply (#120).
+    Backoff { deadline: std::time::Instant },
+    /// Connection task live.
+    Connected {
+        task: tokio::task::JoinHandle<(bool, Option<Duration>)>,
+        cmd_tx: tokio::sync::mpsc::Sender<ConnCommand>,
+    },
+}
+
 #[tokio::main]
 async fn main() {
     // Process-level rustls provider (ring) — also used by ureq for the
@@ -335,148 +350,158 @@ async fn main() {
 
     let mut routes = Arc::new(config.routes.clone());
     let mut backoff = MIN_BACKOFF;
-    let mut cmd_tx: Option<tokio::sync::mpsc::Sender<ConnCommand>> = None;
-    let mut task: Option<tokio::task::JoinHandle<(bool, Option<Duration>)>> = None;
+    let mut state = Supervisor::Dial;
     loop {
-        // No live connection: (re)dial with the current config.
-        if task.is_none() {
-            // Pick up reloads that arrived while backing off.
-            if reload_rx.has_changed().unwrap_or(false) {
-                let mut notice = reload_rx.borrow_and_update().clone();
-                // #207/#156: dedupe already-acted CA generations and
-                // echo the ack.
-                dedupe_ca_notice(&mut notice, &mut last_acted_ca_generation, &acked);
-                // #194: classify + warn consistently with the connected
-                // path — a logging-only change must not pass silently
-                // here either.
-                let _ = pickup_reload(&notice, &mut config, &mut routes);
-                backoff = MIN_BACKOFF;
-            }
-            let (tx, rx) = tokio::sync::mpsc::channel(8);
-            cmd_tx = Some(tx);
-            task = Some(tokio::spawn(run_connection(
-                config.clone(),
-                routes.clone(),
-                rx,
-            )));
-        }
-        let t = task.as_mut().expect("task set above");
-        tokio::select! {
-            res = t => {
-                let (was_connected, retry_after) = match res {
-                    Ok(v) => v,
-                    Err(e) => {
-                        // #225: a panicked connection task was silently
-                        // treated as an ordinary failed dial.
-                        error!("connection task failed: {e}");
-                        (false, None)
-                    }
-                };
-                task = None;
-                cmd_tx = None;
-                if was_connected {
-                    backoff = MIN_BACKOFF; // reset after a successful connection
-                }
-                // #21: a server-directed Retry-After wins over the exponential
-                // backoff (clamped to a sane range); otherwise back off exponentially.
-                let delay = match retry_after {
-                    Some(d) => d.clamp(MIN_BACKOFF, MAX_RETRY_AFTER),
-                    None => backoff,
-                };
-                info!("reconnecting in {delay:?}");
-                // #120: pick up reloads during the backoff sleep. An
-                // IDENTITY change (corrected token/CA/server/label)
-                // interrupts it — the operator must not wait out up to
-                // MAX_RETRY_AFTER for a credential fix; routes-only
-                // changes apply without defeating the backoff.
-                let sleep_start = std::time::Instant::now();
-                let mut interrupted = false;
-                loop {
-                    let remaining = delay.saturating_sub(sleep_start.elapsed());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    tokio::select! {
-                        _ = tokio::time::sleep(remaining) => break,
-                        res = reload_rx.changed() => {
-                            match classify_watch_poll(res) {
-                                WatchPoll::Notice => {
-                                    let mut notice = reload_rx.borrow_and_update().clone();
-                                    // #207/#156: dedupe + echo the ack.
-                                    dedupe_ca_notice(
-                                        &mut notice,
-                                        &mut last_acted_ca_generation,
-                                        &acked,
-                                    );
-                                    // #194: same classification as the
-                                    // connected path — a logging-only
-                                    // change must not be reported as an
-                                    // applied routes reload.
-                                    let impact = pickup_reload(&notice, &mut config, &mut routes);
-                                    if impact.identity_changed {
-                                        info!("identity config reloaded during backoff — reconnecting immediately (#120)");
-                                        interrupted = true;
-                                        break;
-                                    }
-                                    info!("config reloaded during backoff — applied, backoff continues (#120)");
-                                }
-                                WatchPoll::Gone => {
-                                    // #224: watcher gone — exit loudly so the
-                                    // supervisor restarts the client (same
-                                    // policy as the connected path); silently
-                                    // sleeping on would leave reload dead.
-                                    error!("config watcher gone — exiting so the supervisor restarts the client");
-                                    std::process::exit(1);
-                                }
-                            }
-                        }
-                    }
-                }
-                backoff = if interrupted || retry_after.is_some() {
-                    MIN_BACKOFF
-                } else {
-                    std::cmp::min(backoff * 2, MAX_BACKOFF)
-                };
-            }
-            res = reload_rx.changed() => {
-                if let WatchPoll::Notice = classify_watch_poll(res) {
+        match std::mem::replace(&mut state, Supervisor::Dial) {
+            // No live connection: (re)dial with the current config.
+            Supervisor::Dial => {
+                // Pick up reloads that arrived while backing off.
+                if reload_rx.has_changed().unwrap_or(false) {
                     let mut notice = reload_rx.borrow_and_update().clone();
                     // #207/#156: dedupe already-acted CA generations and
                     // echo the ack.
                     dedupe_ca_notice(&mut notice, &mut last_acted_ca_generation, &acked);
-                    // #121/#151/#194: classify the reload before the
-                    // config assignment below (the shared helper also
-                    // warns about logging changes, #172).
-                    let impact = classify_reload(&notice, &config);
-                    config = notice.config;
-                    routes = Arc::new(config.routes.clone());
-                    // #247: one explicit plan — a timing- or logging-only
-                    // reload must not push an identical route snapshot.
-                    match impact.plan() {
-                        ReloadPlan::Reconnect { identity_changed } => {
-                            // Tear down first, then redial (#91 amendment): a
-                            // live old connection would win arbitration against
-                            // the new one, and a new label is a new owner key
-                            // whose old routes would leak (#88 class).
-                            if identity_changed {
-                                info!("config reloaded with new identity — tearing down and redialing");
+                    // #194: classify + warn consistently with the connected
+                    // path — a logging-only change must not pass silently
+                    // here either.
+                    let _ = pickup_reload(&notice, &mut config, &mut routes);
+                    backoff = MIN_BACKOFF;
+                }
+                let (tx, rx) = tokio::sync::mpsc::channel(8);
+                let task = tokio::spawn(run_connection(config.clone(), routes.clone(), rx));
+                state = Supervisor::Connected { task, cmd_tx: tx };
+            }
+            // #120: sleeping before the redial; reloads still apply. An
+            // IDENTITY change (corrected token/CA/server/label) interrupts
+            // the backoff — the operator must not wait out up to
+            // MAX_RETRY_AFTER for a credential fix; routes-only changes
+            // apply without defeating the backoff.
+            Supervisor::Backoff { deadline } => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    state = Supervisor::Dial;
+                    continue;
+                }
+                // Record which branch fired; handle after the select.
+                let mut reload_fired: Option<Result<(), tokio::sync::watch::error::RecvError>> =
+                    None;
+                tokio::select! {
+                    _ = tokio::time::sleep(remaining) => {}
+                    res = reload_rx.changed() => { reload_fired = Some(res); }
+                }
+                match reload_fired {
+                    None => state = Supervisor::Dial,
+                    Some(res) => match classify_watch_poll(res) {
+                        WatchPoll::Notice => {
+                            let mut notice = reload_rx.borrow_and_update().clone();
+                            // #207/#156: dedupe + echo the ack.
+                            dedupe_ca_notice(&mut notice, &mut last_acted_ca_generation, &acked);
+                            // #194: same classification as the connected
+                            // path — a logging-only change must not be
+                            // reported as an applied routes reload.
+                            let impact = pickup_reload(&notice, &mut config, &mut routes);
+                            if impact.identity_changed {
+                                info!("identity config reloaded during backoff — reconnecting immediately (#120)");
+                                backoff = MIN_BACKOFF;
+                                state = Supervisor::Dial;
                             } else {
-                                info!(
-                                    "expected_visitors_per_client changed — tearing down and redialing (#151)"
-                                );
+                                info!("config reloaded during backoff — applied, backoff continues (#120)");
+                                state = Supervisor::Backoff { deadline };
                             }
-                            if let Some(tx) = &cmd_tx {
-                                let _ = tx.send(ConnCommand::Shutdown).await;
-                            }
-                            backoff = MIN_BACKOFF;
                         }
-                        ReloadPlan::Apply {
-                            update_timing,
-                            push_routes,
-                        } => {
-                            if update_timing {
-                                if let Some(tx) = &cmd_tx {
-                                    let _ = tx
+                        WatchPoll::Gone => {
+                            // #224: watcher gone — exit loudly so the
+                            // supervisor restarts the client (same policy
+                            // as the connected path); silently sleeping on
+                            // would leave reload dead.
+                            error!("config watcher gone — exiting so the supervisor restarts the client");
+                            std::process::exit(1);
+                        }
+                    },
+                }
+            }
+            Supervisor::Connected { mut task, cmd_tx } => {
+                // Record which branch fired; handle after the select so
+                // the task/cmd_tx borrows are released before they move
+                // back into the state.
+                let mut task_done: Option<
+                    Result<(bool, Option<Duration>), tokio::task::JoinError>,
+                > = None;
+                let mut reload_fired: Option<Result<(), tokio::sync::watch::error::RecvError>> =
+                    None;
+                tokio::select! {
+                    res = &mut task => { task_done = Some(res); }
+                    res = reload_rx.changed() => { reload_fired = Some(res); }
+                }
+                if let Some(res) = task_done {
+                    let (was_connected, retry_after) = match res {
+                        Ok(v) => v,
+                        Err(e) => {
+                            // #225: a panicked connection task was silently
+                            // treated as an ordinary failed dial.
+                            error!("connection task failed: {e}");
+                            (false, None)
+                        }
+                    };
+                    if was_connected {
+                        backoff = MIN_BACKOFF; // reset after a successful connection
+                    }
+                    // #21: a server-directed Retry-After wins over the
+                    // exponential backoff (clamped to a sane range);
+                    // otherwise back off exponentially.
+                    let delay = match retry_after {
+                        Some(d) => d.clamp(MIN_BACKOFF, MAX_RETRY_AFTER),
+                        None => backoff,
+                    };
+                    info!("reconnecting in {delay:?}");
+                    // #243: the next backoff value is fixed now; an
+                    // identity reload during the Backoff state resets it
+                    // to MIN_BACKOFF there (the old `interrupted` flag).
+                    backoff = if retry_after.is_some() {
+                        MIN_BACKOFF
+                    } else {
+                        std::cmp::min(backoff * 2, MAX_BACKOFF)
+                    };
+                    state = Supervisor::Backoff {
+                        deadline: std::time::Instant::now() + delay,
+                    };
+                } else if let Some(res) = reload_fired {
+                    if let WatchPoll::Notice = classify_watch_poll(res) {
+                        let mut notice = reload_rx.borrow_and_update().clone();
+                        // #207/#156: dedupe already-acted CA generations and
+                        // echo the ack.
+                        dedupe_ca_notice(&mut notice, &mut last_acted_ca_generation, &acked);
+                        // #121/#151/#194: classify the reload before the
+                        // config assignment below (the shared helper also
+                        // warns about logging changes, #172).
+                        let impact = classify_reload(&notice, &config);
+                        config = notice.config;
+                        routes = Arc::new(config.routes.clone());
+                        // #247: one explicit plan — a timing- or logging-only
+                        // reload must not push an identical route snapshot.
+                        match impact.plan() {
+                            ReloadPlan::Reconnect { identity_changed } => {
+                                // Tear down first, then redial (#91 amendment):
+                                // a live old connection would win arbitration
+                                // against the new one, and a new label is a new
+                                // owner key whose old routes would leak (#88
+                                // class).
+                                if identity_changed {
+                                    info!("config reloaded with new identity — tearing down and redialing");
+                                } else {
+                                    info!(
+                                        "expected_visitors_per_client changed — tearing down and redialing (#151)"
+                                    );
+                                }
+                                let _ = cmd_tx.send(ConnCommand::Shutdown).await;
+                                backoff = MIN_BACKOFF;
+                            }
+                            ReloadPlan::Apply {
+                                update_timing,
+                                push_routes,
+                            } => {
+                                if update_timing {
+                                    let _ = cmd_tx
                                         .send(ConnCommand::UpdateTiming {
                                             backend_connect_timeout_secs: config
                                                 .backend_connect_timeout_secs,
@@ -486,31 +511,34 @@ async fn main() {
                                         })
                                         .await;
                                 }
-                            }
-                            if push_routes {
-                                // Push a snapshot on the live control stream
-                                // — no reconnect, no routing gap. (If no
-                                // connection is live, the redial picks the
-                                // new routes up.)
-                                info!("config reloaded — pushing new route snapshot (#91)");
-                                if let Some(tx) = &cmd_tx {
-                                    let _ = tx.send(ConnCommand::PushRoutes(routes.clone())).await;
+                                if push_routes {
+                                    // Push a snapshot on the live control
+                                    // stream — no reconnect, no routing gap.
+                                    // (If no connection is live, the redial
+                                    // picks the new routes up.)
+                                    info!("config reloaded — pushing new route snapshot (#91)");
+                                    let _ =
+                                        cmd_tx.send(ConnCommand::PushRoutes(routes.clone())).await;
+                                } else if !update_timing {
+                                    // Logging-only (or no effective) change:
+                                    // the classification already warned about
+                                    // the logging part; nothing to do live.
+                                    info!("config reloaded — no live-connection change needed");
                                 }
-                            } else if !update_timing {
-                                // Logging-only (or no effective) change: the
-                                // classification already warned about the
-                                // logging part; nothing to do live.
-                                info!("config reloaded — no live-connection change needed");
                             }
                         }
+                    } else {
+                        // #224: a dead watcher makes changed() return Err
+                        // immediately forever — without this arm the select
+                        // loop spins at 100% CPU. Exit loudly so the
+                        // supervisor (Docker/systemd) restarts the client
+                        // and the watcher.
+                        error!(
+                            "config watcher gone — exiting so the supervisor restarts the client"
+                        );
+                        std::process::exit(1);
                     }
-                } else {
-                    // #224: a dead watcher makes changed() return Err
-                    // immediately forever — without this arm the select loop
-                    // spins at 100% CPU. Exit loudly so the supervisor
-                    // (Docker/systemd) restarts the client and the watcher.
-                    error!("config watcher gone — exiting so the supervisor restarts the client");
-                    std::process::exit(1);
+                    state = Supervisor::Connected { task, cmd_tx };
                 }
             }
         }
