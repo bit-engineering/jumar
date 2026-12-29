@@ -15,7 +15,6 @@ mod handshake;
 mod reload;
 
 use jumar_common::logging::{error, info, warn};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -149,46 +148,80 @@ fn pickup_reload(
     impact
 }
 
-/// #207: dedupe CA-change notices by generation and echo the ack.
-///
-/// The watcher re-samples the ack immediately before emitting, but a
-/// notice can still arrive for a generation main ALREADY acted on (the
-/// ack landed between the watcher's re-sample and its send). Such a
-/// duplicate must apply its config but NOT tear the connection down
-/// again — without this dedupe every CA change could produce one extra
-/// identity reconnect per poll interval. Generations are monotonic, so
-/// `ca_generation <= last_acted` means "already acted".
-fn dedupe_ca_notice(notice: &mut reload::ReloadNotice, last_acted: &mut u64, acked: &AtomicU64) {
-    if !notice.ca_content_changed || notice.ca_generation == 0 {
-        return;
+/// #245: fold a drained batch of watcher events into the single
+/// ReloadNotice main classifies — drain-and-fold coalescing replaces
+/// the watch channel's latest-value semantics. The LAST event's config
+/// wins (a save storm must not apply intermediate configs) and the CA
+/// flag is OR-ed (any CaChanged in the batch means one identity
+/// teardown — exactly one per drained batch, never one per event).
+fn fold_reload_events(events: Vec<reload::ReloadEvent>) -> reload::ReloadNotice {
+    let mut config: Option<ClientConfig> = None;
+    let mut ca_content_changed = false;
+    for event in events {
+        match event {
+            reload::ReloadEvent::Config(cfg) => config = Some(cfg),
+            reload::ReloadEvent::CaChanged(cfg) => {
+                config = Some(cfg);
+                ca_content_changed = true;
+            }
+        }
     }
-    // #156: echo the generation so a stale ack cannot clear a newer
-    // unconsumed change.
-    acked.fetch_max(notice.ca_generation, Ordering::Relaxed);
-    if notice.ca_generation <= *last_acted {
-        // Already acted on this generation — duplicate emit (#207).
-        notice.ca_content_changed = false;
-    } else {
-        *last_acted = notice.ca_generation;
+    reload::ReloadNotice {
+        config: config.expect("fold_reload_events folds a non-empty batch"),
+        ca_content_changed,
     }
 }
 
-/// Result of polling the config-watcher channel. A gone watcher is a
-/// first-class state (#224): once the watch sender is dropped,
-/// `watch::Receiver::changed()` returns `Err` immediately on every poll,
-/// so treating `Err` as "no notice" spins the supervisor select loop at
-/// 100% CPU. Both poll paths must handle `Gone` explicitly (exit loudly
-/// so the supervisor — Docker/systemd — restarts the client).
-enum WatchPoll {
-    Notice,
-    Gone,
+/// #224/#245: marker for "the config watcher is gone" (all senders
+/// dropped). Every supervisor path treats it identically: log loudly
+/// and exit(1) so the operator's supervisor (Docker/systemd) restarts
+/// the client — a dead watcher must never spin the select loop or
+/// silently disable reloads. Exiting without applying still-queued
+/// events loses nothing: the restart re-reads the config and CA bytes
+/// from disk at startup (#152 seeding) and every dial re-reads the CA
+/// file, so the restarted client converges on the on-disk state.
+#[derive(Debug)]
+struct WatcherGone;
+
+/// #245: drain every event queued after `first` and fold the whole
+/// batch into one notice. Returns Err(WatcherGone) when the queue is
+/// fully drained and all senders are gone (#224).
+fn fold_drained(
+    first: reload::ReloadEvent,
+    rx: &mut tokio::sync::mpsc::Receiver<reload::ReloadEvent>,
+) -> Result<reload::ReloadNotice, WatcherGone> {
+    let mut events = vec![first];
+    loop {
+        match rx.try_recv() {
+            Ok(event) => events.push(event),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                return Ok(fold_reload_events(events));
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                return Err(WatcherGone);
+            }
+        }
+    }
 }
 
-fn classify_watch_poll(res: Result<(), tokio::sync::watch::error::RecvError>) -> WatchPoll {
-    match res {
-        Ok(()) => WatchPoll::Notice,
-        Err(_) => WatchPoll::Gone,
+/// #245: non-blocking drain of the whole reload queue (the Dial state,
+/// which has no received event to start from). `None` = nothing queued
+/// right now.
+fn drain_reload_queue(
+    rx: &mut tokio::sync::mpsc::Receiver<reload::ReloadEvent>,
+) -> Option<Result<reload::ReloadNotice, WatcherGone>> {
+    match rx.try_recv() {
+        Ok(event) => Some(fold_drained(event, rx)),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => Some(Err(WatcherGone)),
     }
+}
+
+/// #224: the watcher is gone — exit loudly so the supervisor restarts
+/// the client (and with it the watcher).
+fn exit_watcher_gone() -> ! {
+    error!("config watcher gone — exiting so the supervisor restarts the client");
+    std::process::exit(1);
 }
 
 /// Supervisor state (#243): "no task" meant both the initial dial and
@@ -291,32 +324,16 @@ async fn main() {
         );
     }
 
-    // #6/#91: live config reload. The watcher pushes validated new configs
-    // on the watch channel. Routes-only changes are pushed as a
-    // RouteSnapshot on the LIVE control stream (no reconnect, #91);
-    // identity changes (token/label/server/CA) tear the connection down
-    // first and redial — a live old connection would win probe-first
-    // arbitration or leak its routes under a new label (#91 amendment).
-    let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(reload::ReloadNotice {
-        config: config.clone(),
-        ca_content_changed: false,
-        ca_generation: 0,
-    });
-    // #132/#156/#195: main acknowledges consumed CA-change notices
-    // (echoing the generation) so the watcher clears its sticky state —
-    // the watch channel keeps only the latest value; without the ack a
-    // true notice could be overwritten by a later false one before main
-    // polls, and a stale ack must not clear a newer unconsumed change.
-    // The ack is an AtomicU64 (fetch_max), not a queue: only the LATEST
-    // ack is meaningful (ack(gen) clears only an exactly-matching
-    // pending generation), so no acknowledgement can ever be dropped —
-    // the old capacity-1 try_send channel could lose one when two
-    // notices landed between watcher drains (#195).
-    let acked = Arc::new(AtomicU64::new(0));
-    // #207: latest CA-change generation main actually acted on — a
-    // notice carrying an already-acted generation applies its config
-    // but does not tear the connection down again.
-    let mut last_acted_ca_generation = 0u64;
+    // #6/#91/#245: live config reload. The watcher pushes validated new
+    // configs as events on a BOUNDED mpsc queue; main drains each batch
+    // and folds it into one notice (last config wins, CA flag OR-ed) — a
+    // save storm coalesces instead of causing redundant reconnects.
+    // Routes-only changes are pushed as a RouteSnapshot on the LIVE
+    // control stream (no reconnect, #91); identity changes
+    // (token/label/server/CA) tear the connection down first and redial —
+    // a live old connection would win probe-first arbitration or leak its
+    // routes under a new label (#91 amendment).
+    let (reload_tx, mut reload_rx) = tokio::sync::mpsc::channel::<reload::ReloadEvent>(8);
     // #152: the CA bytes this startup loaded seed the watcher's CA
     // baseline — a change racing the watcher startup is detected as an
     // identity change instead of being latched as already-applied.
@@ -344,7 +361,6 @@ async fn main() {
             raw_config.into_bytes(),
             initial_ca,
             reload_tx,
-            acked.clone(),
         ),
         jumar_common::startup::SupervisePolicy::ExitProcess,
     );
@@ -356,17 +372,22 @@ async fn main() {
         match std::mem::replace(&mut state, Supervisor::Dial) {
             // No live connection: (re)dial with the current config.
             Supervisor::Dial => {
-                // Pick up reloads that arrived while backing off.
-                if reload_rx.has_changed().unwrap_or(false) {
-                    let mut notice = reload_rx.borrow_and_update().clone();
-                    // #207/#156: dedupe already-acted CA generations and
-                    // echo the ack.
-                    dedupe_ca_notice(&mut notice, &mut last_acted_ca_generation, &acked);
-                    // #194: classify + warn consistently with the connected
-                    // path — a logging-only change must not pass silently
-                    // here either.
-                    let _ = pickup_reload(&notice, &mut config, &mut routes);
-                    backoff = MIN_BACKOFF;
+                // #245: pick up reloads queued while backing off —
+                // non-blocking drain-and-fold (the mpsc replacement for
+                // the watch channel's has_changed/borrow_and_update).
+                // Unlike the old Dial path (which silently ignored a gone
+                // watcher via has_changed().unwrap_or(false)), a gone
+                // watcher is loud here too (#224).
+                match drain_reload_queue(&mut reload_rx) {
+                    None => {}
+                    Some(Err(WatcherGone)) => exit_watcher_gone(),
+                    Some(Ok(notice)) => {
+                        // #194: classify + warn consistently with the
+                        // connected path — a logging-only change must not
+                        // pass silently here either.
+                        let _ = pickup_reload(&notice, &mut config, &mut routes);
+                        backoff = MIN_BACKOFF;
+                    }
                 }
                 let (tx, rx) = tokio::sync::mpsc::channel(8);
                 let task = tokio::spawn(run_connection(config.clone(), routes.clone(), rx));
@@ -384,19 +405,20 @@ async fn main() {
                     continue;
                 }
                 // Record which branch fired; handle after the select.
-                let mut reload_fired: Option<Result<(), tokio::sync::watch::error::RecvError>> =
-                    None;
+                let mut reload_fired: Option<Option<reload::ReloadEvent>> = None;
                 tokio::select! {
                     _ = tokio::time::sleep(remaining) => {}
-                    res = reload_rx.changed() => { reload_fired = Some(res); }
+                    res = reload_rx.recv() => { reload_fired = Some(res); }
                 }
                 match reload_fired {
                     None => state = Supervisor::Dial,
-                    Some(res) => match classify_watch_poll(res) {
-                        WatchPoll::Notice => {
-                            let mut notice = reload_rx.borrow_and_update().clone();
-                            // #207/#156: dedupe + echo the ack.
-                            dedupe_ca_notice(&mut notice, &mut last_acted_ca_generation, &acked);
+                    // #224: all senders dropped — exit loudly so the
+                    // supervisor restarts the client (silently sleeping on
+                    // would leave reload dead).
+                    Some(None) => exit_watcher_gone(),
+                    Some(Some(event)) => match fold_drained(event, &mut reload_rx) {
+                        Err(WatcherGone) => exit_watcher_gone(),
+                        Ok(notice) => {
                             // #194: same classification as the connected
                             // path — a logging-only change must not be
                             // reported as an applied routes reload.
@@ -410,14 +432,6 @@ async fn main() {
                                 state = Supervisor::Backoff { deadline };
                             }
                         }
-                        WatchPoll::Gone => {
-                            // #224: watcher gone — exit loudly so the
-                            // supervisor restarts the client (same policy
-                            // as the connected path); silently sleeping on
-                            // would leave reload dead.
-                            error!("config watcher gone — exiting so the supervisor restarts the client");
-                            std::process::exit(1);
-                        }
                     },
                 }
             }
@@ -428,11 +442,10 @@ async fn main() {
                 let mut task_done: Option<
                     Result<(bool, Option<Duration>), tokio::task::JoinError>,
                 > = None;
-                let mut reload_fired: Option<Result<(), tokio::sync::watch::error::RecvError>> =
-                    None;
+                let mut reload_fired: Option<Option<reload::ReloadEvent>> = None;
                 tokio::select! {
                     res = &mut task => { task_done = Some(res); }
-                    res = reload_rx.changed() => { reload_fired = Some(res); }
+                    res = reload_rx.recv() => { reload_fired = Some(res); }
                 }
                 if let Some(res) = task_done {
                     let (was_connected, retry_after) = match res {
@@ -467,79 +480,86 @@ async fn main() {
                         deadline: std::time::Instant::now() + delay,
                     };
                 } else if let Some(res) = reload_fired {
-                    if let WatchPoll::Notice = classify_watch_poll(res) {
-                        let mut notice = reload_rx.borrow_and_update().clone();
-                        // #207/#156: dedupe already-acted CA generations and
-                        // echo the ack.
-                        dedupe_ca_notice(&mut notice, &mut last_acted_ca_generation, &acked);
-                        // #121/#151/#194: classify the reload before the
-                        // config assignment below (the shared helper also
-                        // warns about logging changes, #172).
-                        let impact = classify_reload(&notice, &config);
-                        config = notice.config;
-                        routes = Arc::new(config.routes.clone());
-                        // #247: one explicit plan — a timing- or logging-only
-                        // reload must not push an identical route snapshot.
-                        match impact.plan() {
-                            ReloadPlan::Reconnect { identity_changed } => {
-                                // Tear down first, then redial (#91 amendment):
-                                // a live old connection would win arbitration
-                                // against the new one, and a new label is a new
-                                // owner key whose old routes would leak (#88
-                                // class).
-                                if identity_changed {
-                                    info!("config reloaded with new identity — tearing down and redialing");
-                                } else {
-                                    info!(
-                                        "expected_visitors_per_client changed — tearing down and redialing (#151)"
-                                    );
+                    match res {
+                        // #224: all senders dropped — a dead watcher would
+                        // otherwise make recv() return None immediately
+                        // forever and spin the select loop at 100% CPU.
+                        None => exit_watcher_gone(),
+                        Some(event) => match fold_drained(event, &mut reload_rx) {
+                            Err(WatcherGone) => exit_watcher_gone(),
+                            Ok(notice) => {
+                                // #121/#151/#194: classify the reload before
+                                // the config assignment below (the shared
+                                // helper also warns about logging changes,
+                                // #172).
+                                let impact = classify_reload(&notice, &config);
+                                config = notice.config;
+                                routes = Arc::new(config.routes.clone());
+                                // #247: one explicit plan — a timing- or
+                                // logging-only reload must not push an
+                                // identical route snapshot.
+                                match impact.plan() {
+                                    ReloadPlan::Reconnect { identity_changed } => {
+                                        // Tear down first, then redial (#91
+                                        // amendment): a live old connection
+                                        // would win arbitration against the
+                                        // new one, and a new label is a new
+                                        // owner key whose old routes would
+                                        // leak (#88 class).
+                                        if identity_changed {
+                                            info!("config reloaded with new identity — tearing down and redialing");
+                                        } else {
+                                            info!(
+                                                "expected_visitors_per_client changed — tearing down and redialing (#151)"
+                                            );
+                                        }
+                                        let _ = cmd_tx.send(ConnCommand::Shutdown).await;
+                                        backoff = MIN_BACKOFF;
+                                    }
+                                    ReloadPlan::Apply {
+                                        update_timing,
+                                        push_routes,
+                                    } => {
+                                        if update_timing {
+                                            let _ = cmd_tx
+                                                .send(ConnCommand::UpdateTiming {
+                                                    backend_connect_timeout_secs: config
+                                                        .backend_connect_timeout_secs,
+                                                    liveness_timeout_secs: config
+                                                        .liveness_timeout_secs,
+                                                    stream_idle_timeout_secs: config
+                                                        .stream_idle_timeout_secs,
+                                                })
+                                                .await;
+                                        }
+                                        if push_routes {
+                                            // Push a snapshot on the live
+                                            // control stream — no reconnect,
+                                            // no routing gap. (If no
+                                            // connection is live, the redial
+                                            // picks the new routes up.)
+                                            info!(
+                                                "config reloaded — pushing new route snapshot (#91)"
+                                            );
+                                            let _ = cmd_tx
+                                                .send(ConnCommand::PushRoutes(routes.clone()))
+                                                .await;
+                                        } else if !update_timing {
+                                            // Logging-only (or no effective)
+                                            // change: the classification
+                                            // already warned about the
+                                            // logging part; nothing to do
+                                            // live.
+                                            info!(
+                                                "config reloaded — no live-connection change needed"
+                                            );
+                                        }
+                                    }
                                 }
-                                let _ = cmd_tx.send(ConnCommand::Shutdown).await;
-                                backoff = MIN_BACKOFF;
+                                state = Supervisor::Connected { task, cmd_tx };
                             }
-                            ReloadPlan::Apply {
-                                update_timing,
-                                push_routes,
-                            } => {
-                                if update_timing {
-                                    let _ = cmd_tx
-                                        .send(ConnCommand::UpdateTiming {
-                                            backend_connect_timeout_secs: config
-                                                .backend_connect_timeout_secs,
-                                            liveness_timeout_secs: config.liveness_timeout_secs,
-                                            stream_idle_timeout_secs: config
-                                                .stream_idle_timeout_secs,
-                                        })
-                                        .await;
-                                }
-                                if push_routes {
-                                    // Push a snapshot on the live control
-                                    // stream — no reconnect, no routing gap.
-                                    // (If no connection is live, the redial
-                                    // picks the new routes up.)
-                                    info!("config reloaded — pushing new route snapshot (#91)");
-                                    let _ =
-                                        cmd_tx.send(ConnCommand::PushRoutes(routes.clone())).await;
-                                } else if !update_timing {
-                                    // Logging-only (or no effective) change:
-                                    // the classification already warned about
-                                    // the logging part; nothing to do live.
-                                    info!("config reloaded — no live-connection change needed");
-                                }
-                            }
-                        }
-                    } else {
-                        // #224: a dead watcher makes changed() return Err
-                        // immediately forever — without this arm the select
-                        // loop spins at 100% CPU. Exit loudly so the
-                        // supervisor (Docker/systemd) restarts the client
-                        // and the watcher.
-                        error!(
-                            "config watcher gone — exiting so the supervisor restarts the client"
-                        );
-                        std::process::exit(1);
+                        },
                     }
-                    state = Supervisor::Connected { task, cmd_tx };
                 }
             }
         }
@@ -570,71 +590,101 @@ mod tests {
         reload::ReloadNotice {
             config,
             ca_content_changed: false,
-            ca_generation: 0,
         }
     }
 
     #[test]
     fn watcher_gone_is_a_first_class_state_not_a_no_op() {
-        // #224 regression: once the watch sender is dropped, changed()
-        // returns Err immediately on EVERY poll — treating that as "no
-        // notice" spins the supervisor select loop at 100% CPU. The poll
-        // paths must classify it as Gone (exit loudly), never ignore it.
-        let (tx, mut rx) = tokio::sync::watch::channel(0u32);
+        // #224/#245 regression: once all senders are dropped, recv()
+        // returns None and try_recv() returns Disconnected immediately on
+        // EVERY poll — treating that as "no notice" spins the supervisor
+        // select loop at 100% CPU. Every drain path must classify it as
+        // Gone (exit loudly), never ignore it — including the Dial path,
+        // which the watch-channel design silently ignored.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<reload::ReloadEvent>(8);
         drop(tx);
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         for _ in 0..3 {
-            let res = rt.block_on(rx.changed());
-            assert!(matches!(classify_watch_poll(res), WatchPoll::Gone));
+            assert!(rt.block_on(rx.recv()).is_none());
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+            ));
+            assert!(matches!(
+                drain_reload_queue(&mut rx),
+                Some(Err(WatcherGone))
+            ));
         }
-        // A live sender with an unseen value still classifies as Notice.
-        let (tx2, mut rx2) = tokio::sync::watch::channel(0u32);
-        tx2.send(1).unwrap();
-        let res = rt.block_on(rx2.changed());
-        assert!(matches!(classify_watch_poll(res), WatchPoll::Notice));
+        // A live sender with a queued event still drains as a notice.
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel::<reload::ReloadEvent>(8);
+        tx2.try_send(reload::ReloadEvent::Config(base_config()))
+            .unwrap();
+        match drain_reload_queue(&mut rx2) {
+            Some(Ok(notice)) => assert!(!notice.ca_content_changed),
+            other => panic!("expected a folded notice, got {other:?}"),
+        }
     }
 
     #[test]
-    fn ca_notice_dedupe_skips_already_acted_generations() {
-        // #207: a duplicate notice for an already-acted generation must
-        // not trigger another identity teardown; a newer generation must.
-        let acked = AtomicU64::new(0);
-        let mut last_acted = 0u64;
-        let cfg = base_config();
+    fn fold_reload_events_coalesces_a_batch() {
+        // #245: a drained batch folds into ONE notice — the last config
+        // wins (the watch channel's latest-value semantics) and the CA
+        // flag is OR-ed, so a save storm causes one classification and at
+        // most one teardown.
+        let mut a = base_config();
+        a.client_id = "a".to_string();
+        let mut b = base_config();
+        b.client_id = "b".to_string();
+        let mut c = base_config();
+        c.client_id = "c".to_string();
 
-        // First notice for generation 1: acted on, ack echoed.
-        let mut n1 = notice(cfg.clone());
-        n1.ca_content_changed = true;
-        n1.ca_generation = 1;
-        dedupe_ca_notice(&mut n1, &mut last_acted, &acked);
-        assert!(n1.ca_content_changed);
-        assert_eq!(last_acted, 1);
-        assert_eq!(acked.load(Ordering::Relaxed), 1);
+        // Config, CaChanged, Config → last config wins, CA flag set.
+        let notice = fold_reload_events(vec![
+            reload::ReloadEvent::Config(a.clone()),
+            reload::ReloadEvent::CaChanged(b.clone()),
+            reload::ReloadEvent::Config(c.clone()),
+        ]);
+        assert_eq!(notice.config.client_id, "c");
+        assert!(notice.ca_content_changed);
 
-        // Duplicate of generation 1: flag cleared, no new teardown.
-        let mut n1dup = notice(cfg.clone());
-        n1dup.ca_content_changed = true;
-        n1dup.ca_generation = 1;
-        dedupe_ca_notice(&mut n1dup, &mut last_acted, &acked);
-        assert!(!n1dup.ca_content_changed);
-        assert_eq!(last_acted, 1);
+        // No CaChanged in the batch → flag false, last config wins.
+        let notice = fold_reload_events(vec![
+            reload::ReloadEvent::Config(a.clone()),
+            reload::ReloadEvent::Config(b.clone()),
+        ]);
+        assert_eq!(notice.config.client_id, "b");
+        assert!(!notice.ca_content_changed);
 
-        // Generation 2 is new: acted on, ack advanced.
-        let mut n2 = notice(cfg.clone());
-        n2.ca_content_changed = true;
-        n2.ca_generation = 2;
-        dedupe_ca_notice(&mut n2, &mut last_acted, &acked);
-        assert!(n2.ca_content_changed);
-        assert_eq!(last_acted, 2);
-        assert_eq!(acked.load(Ordering::Relaxed), 2);
+        // A single CaChanged carries its config and sets the flag.
+        let notice = fold_reload_events(vec![reload::ReloadEvent::CaChanged(a.clone())]);
+        assert_eq!(notice.config.client_id, "a");
+        assert!(notice.ca_content_changed);
+    }
 
-        // Routes-only notices pass through untouched.
-        let mut n3 = notice(cfg.clone());
-        dedupe_ca_notice(&mut n3, &mut last_acted, &acked);
-        assert!(!n3.ca_content_changed);
-        assert_eq!(last_acted, 2);
+    #[test]
+    fn drain_reload_queue_coalesces_queued_events_into_one_notice() {
+        // #245: several events queued before main drains (a save storm)
+        // come out of one drain call as a single folded notice, and the
+        // queue is empty afterwards.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<reload::ReloadEvent>(8);
+        let mut a = base_config();
+        a.client_id = "a".to_string();
+        let mut b = base_config();
+        b.client_id = "b".to_string();
+        tx.try_send(reload::ReloadEvent::Config(a)).unwrap();
+        tx.try_send(reload::ReloadEvent::CaChanged(b.clone()))
+            .unwrap();
+        tx.try_send(reload::ReloadEvent::Config(b)).unwrap();
+        match drain_reload_queue(&mut rx) {
+            Some(Ok(notice)) => {
+                assert_eq!(notice.config.client_id, "b", "last config wins");
+                assert!(notice.ca_content_changed, "CA flag is OR-ed");
+            }
+            other => panic!("expected a folded notice, got {other:?}"),
+        }
+        assert!(drain_reload_queue(&mut rx).is_none());
     }
 
     #[test]
