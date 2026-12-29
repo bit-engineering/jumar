@@ -115,6 +115,35 @@ fn client_handshake_flow() {
 }
 
 #[test]
+fn push_snapshot_contract_drop_until_established_then_latest_wins() {
+    // #229: PushSnapshot is DROPPED unless Established (the old comment
+    // claimed "held"). The client adapter re-sends the current routes on
+    // ReadyForSnapshot at establishment, so the latest desired state wins.
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+
+    // Before any HelloAck: dropped.
+    let actions = m.handle(Event::PushSnapshot {
+        routes: vec![key("early.example.com", 443)],
+    });
+    assert!(sends(&actions).is_empty(), "dropped pre-Established");
+
+    // Establishment emits ReadyForSnapshot → the adapter re-sends the
+    // CURRENT routes (here: the latest desired state, not the dropped one).
+    let actions = m.handle(frame(now, 1, &hello_ack(0)));
+    assert!(actions.contains(&Action::ReadyForSnapshot));
+    let actions = m.handle(Event::PushSnapshot {
+        routes: vec![key("latest.example.com", 443)],
+    });
+    let sent = sends(&actions);
+    assert_eq!(sent.len(), 1);
+    assert!(
+        matches!(&sent[0].1, Message::RouteSnapshot(s) if s.routes.len() == 1),
+        "the re-sent snapshot carries the latest routes"
+    );
+}
+
+#[test]
 fn arbitration_wait_cap_scales_with_liveness_and_keeps_absolute_cap() {
     // #181: default 15 s → 60 s; non-default 30 s → 120 s. The separate
     // absolute cap still wins when lower, and huge server hints cannot
@@ -153,7 +182,10 @@ fn client_deferred_flow_and_wait_cap() {
     let actions = m.handle(Event::PushSnapshot {
         routes: vec![key("a.example.com", 443)],
     });
-    assert!(sends(&actions).is_empty(), "held while deferred");
+    assert!(
+        sends(&actions).is_empty(),
+        "dropped while deferred — the adapter re-sends on ReadyForSnapshot (#229)"
+    );
 
     // Wait cap: hint 15 < max 60 → deadline at +15 s.
     let actions = m.handle(Event::Tick {
@@ -936,10 +968,11 @@ fn snapshot_ack_without_outstanding_is_a_protocol_error() {
 }
 
 #[test]
-fn push_snapshot_is_held_until_established() {
+fn push_snapshot_is_dropped_until_established() {
+    // #229: dropped, not "held" — the adapter re-sends on ReadyForSnapshot.
     let now = t0();
     let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
-    // Before the HelloAck: held.
+    // Before the HelloAck: dropped.
     let actions = m.handle(Event::PushSnapshot {
         routes: vec![key("a.example.com", 443)],
     });

@@ -150,7 +150,10 @@ pub enum Event {
     /// and the client's arbitration wait cap.
     Tick { now: Instant },
     /// Client adapter: local desired state changed → push a snapshot.
-    /// Ignored until the connection is Established (held while deferred).
+    /// DROPPED unless the connection is Established (not "held", #229) —
+    /// the client adapter re-sends the current routes when it receives
+    /// ReadyForSnapshot at establishment, so the latest desired state
+    /// always wins and nothing is lost.
     PushSnapshot { routes: Vec<RouteKey> },
     /// Server adapter: decision for a received Hello.
     HelloDecision { seq: u32, decision: HelloDecision },
@@ -936,7 +939,9 @@ impl Machine {
     // ------------------------------------------------------------------
 
     fn on_push_snapshot(&mut self, routes: Vec<RouteKey>, actions: &mut Vec<Action>) {
-        // Held until registered (deferred contenders keep their snapshot).
+        // #229: dropped unless Established — the adapter re-sends the
+        // current routes on ReadyForSnapshot, so a deferred contender's
+        // newer desired state is picked up at establishment.
         if self.role != Role::Client || self.state != State::Established {
             return;
         }
