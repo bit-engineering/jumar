@@ -57,6 +57,11 @@ impl std::fmt::Display for FrameError {
     }
 }
 
+/// #249: FrameError keeps its manual Display (message texts unchanged)
+/// and additionally implements std::error::Error, so it can be used as an
+/// error source / boxed error like the other layer enums.
+impl std::error::Error for FrameError {}
+
 /// Per-connection inbound control-frame rate limit (#148/#153): ONE token
 /// bucket over ALL incoming control-channel frames, flat cost 1 per frame
 /// — no per-type weighting (KISS). Burst 64, sustained refill 10 tokens/s;

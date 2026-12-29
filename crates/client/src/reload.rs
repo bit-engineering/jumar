@@ -4,6 +4,7 @@
 //! (server/token/label/CA) tear the connection down first and redial —
 //! there is no soft-drain in v4.
 
+use jumar_common::config::ConfigError;
 use jumar_common::logging::{info, warn};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -71,7 +72,7 @@ struct WatchState {
 enum WatchOutcome {
     Unchanged,
     Reload(ClientConfig),
-    Invalid(String),
+    Invalid(ConfigError),
 }
 
 /// #193/#205/#206: read the config file with a bounded wait, a
@@ -105,7 +106,10 @@ async fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
             return WatchOutcome::Unchanged;
         }
         state.read_error_latched = true;
-        return WatchOutcome::Invalid(format!("cannot read config {}", path.display()));
+        return WatchOutcome::Invalid(ConfigError::Read(format!(
+            "cannot read config {}",
+            path.display()
+        )));
     }
     state.read_error_latched = false;
     if content == state.last_ok || content == state.last_failed {
@@ -117,14 +121,17 @@ async fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
     // parsed, so the settled file could stay unapplied indefinitely.
     let loaded = match &content {
         Some(bytes) => String::from_utf8(bytes.clone())
-            .map_err(|e| format!("config is not UTF-8: {e}"))
+            .map_err(|e| ConfigError::Read(format!("config is not UTF-8: {e}")))
             .and_then(|raw| {
                 jumar_common::startup::load_config_str::<ClientConfig>(
                     &raw,
                     &path.to_string_lossy(),
                 )
             }),
-        None => Err(format!("cannot read config {}", path.display())),
+        None => Err(ConfigError::Read(format!(
+            "cannot read config {}",
+            path.display()
+        ))),
     }
     .and_then(|cfg| {
         crate::config::validate_client_config(&cfg)?;
@@ -507,6 +514,9 @@ backend = "127.0.0.1:3000"
         std::fs::write(&path, invalid).unwrap();
         match poll_config(&path, &mut state).await {
             WatchOutcome::Invalid(error) => {
+                // #249: the failure class is matchable, the text unchanged.
+                assert!(matches!(error, ConfigError::Validation(_)));
+                let error = error.to_string();
                 assert!(error.contains("expected_visitors_per_client"), "{error}");
                 assert!(error.contains("Tokio semaphore maximum"), "{error}");
             }
@@ -713,7 +723,10 @@ backend = "127.0.0.1:3000"
         // the read failure...
         std::fs::remove_file(&path).unwrap();
         match poll_config(&path, &mut state).await {
-            WatchOutcome::Invalid(e) => assert!(e.contains("cannot read config")),
+            WatchOutcome::Invalid(e) => {
+                assert!(matches!(e, ConfigError::Read(_)));
+                assert!(e.to_string().contains("cannot read config"));
+            }
             other => panic!("expected Invalid, got {other:?}"),
         }
         // ...and a persistent failure is not re-logged every poll.

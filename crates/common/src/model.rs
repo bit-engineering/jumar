@@ -5,6 +5,8 @@
 
 use serde::Deserialize;
 
+use crate::config::ConfigError;
+
 /// Max length of a client-chosen ownership label (#70): bounds the
 /// per-connection memory an authenticated client can pin on the server.
 pub const MAX_CLIENT_LABEL_LEN: usize = 128;
@@ -69,10 +71,10 @@ pub const DEFAULT_ROUTE_PORT: u16 = 443;
 ///
 /// Syntactic only — hostname validity is checked by config/registration
 /// validation. Errors are clear and fail fast.
-pub fn parse_edge(value: &str) -> Result<RouteKey, String> {
+pub fn parse_edge(value: &str) -> Result<RouteKey, ConfigError> {
     let value = value.trim();
     if value.is_empty() {
-        return Err("empty route value".to_string());
+        return Err(ConfigError::Parse("empty route value".to_string()));
     }
     match value.rsplit_once(':') {
         None => Ok(RouteKey {
@@ -81,13 +83,17 @@ pub fn parse_edge(value: &str) -> Result<RouteKey, String> {
         }),
         Some((host, port)) => {
             if port.is_empty() {
-                return Err(format!("missing port after ':' in {value:?}"));
+                return Err(ConfigError::Parse(format!(
+                    "missing port after ':' in {value:?}"
+                )));
             }
             let port: u16 = port
                 .parse()
-                .map_err(|_| format!("invalid port {port:?} in {value:?}"))?;
+                .map_err(|_| ConfigError::Parse(format!("invalid port {port:?} in {value:?}")))?;
             if port == 0 {
-                return Err(format!("port must be 1-65535 in {value:?}"));
+                return Err(ConfigError::Parse(format!(
+                    "port must be 1-65535 in {value:?}"
+                )));
             }
             let hostname = if host.is_empty() {
                 None
@@ -143,14 +149,18 @@ pub fn is_valid_hostname(host: &str) -> bool {
 
 /// Validate an `allowed_hostnames` grant pattern: either an exact hostname
 /// or a single-level wildcard `*.zone`. Anything else is a config error.
-pub fn validate_pattern(pattern: &str) -> Result<(), String> {
+pub fn validate_pattern(pattern: &str) -> Result<(), ConfigError> {
     let p = normalize_hostname(pattern);
     if let Some(zone) = p.strip_prefix("*.") {
         if !is_valid_hostname(zone) {
-            return Err(format!("invalid wildcard zone in pattern {pattern:?}"));
+            return Err(ConfigError::Validation(format!(
+                "invalid wildcard zone in pattern {pattern:?}"
+            )));
         }
     } else if !is_valid_hostname(&p) {
-        return Err(format!("invalid hostname pattern {pattern:?}"));
+        return Err(ConfigError::Validation(format!(
+            "invalid hostname pattern {pattern:?}"
+        )));
     }
     Ok(())
 }

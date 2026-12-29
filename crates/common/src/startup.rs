@@ -5,6 +5,7 @@
 
 use serde::de::DeserializeOwned;
 
+use crate::config::ConfigError;
 use crate::logging::{error, info, warn};
 use crate::self_update::{breaking_refusal_message, self_update, UpdateOutcome};
 use crate::VERSION;
@@ -109,9 +110,9 @@ pub fn warn_if_config_exposed(path: &str) {
 /// `token = "..."` line would otherwise print the token to stderr
 /// (journald / docker logs). The message + line number are kept for
 /// diagnosability (#76); the source text is not.
-pub fn load_config<T: DeserializeOwned>(path: &str) -> Result<T, String> {
-    let raw =
-        std::fs::read_to_string(path).map_err(|e| format!("cannot read config {path}: {e}"))?;
+pub fn load_config<T: DeserializeOwned>(path: &str) -> Result<T, ConfigError> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| ConfigError::Read(format!("cannot read config {path}: {e}")))?;
     load_config_str(&raw, path)
 }
 
@@ -120,15 +121,18 @@ pub fn load_config<T: DeserializeOwned>(path: &str) -> Result<T, String> {
 /// compared — re-reading the path could see different bytes than the
 /// comparison saw, latching an unapplied config after a write race).
 /// `source` names the origin in error messages (usually the path).
-pub fn load_config_str<T: DeserializeOwned>(raw: &str, source: &str) -> Result<T, String> {
+pub fn load_config_str<T: DeserializeOwned>(raw: &str, source: &str) -> Result<T, ConfigError> {
     toml::from_str(raw).map_err(|e| {
         let line = e
             .span()
             .and_then(|s| raw.get(..s.start))
             .map(|prefix| prefix.matches('\n').count() + 1);
         match line {
-            Some(l) => format!("invalid config {source}: line {l}: {}", e.message()),
-            None => format!("invalid config {source}: {}", e.message()),
+            Some(l) => ConfigError::Parse(format!(
+                "invalid config {source}: line {l}: {}",
+                e.message()
+            )),
+            None => ConfigError::Parse(format!("invalid config {source}: {}", e.message())),
         }
     })
 }
@@ -334,8 +338,10 @@ mod tests {
     #[test]
     fn load_config_errors_carry_context() {
         let err = load_config::<serde_json::Value>("/nonexistent/jumar.toml").unwrap_err();
+        assert!(matches!(err, ConfigError::Read(_)));
         assert!(
-            err.starts_with("cannot read config /nonexistent/jumar.toml:"),
+            err.to_string()
+                .starts_with("cannot read config /nonexistent/jumar.toml:"),
             "{err}"
         );
 
@@ -343,7 +349,8 @@ mod tests {
             std::env::temp_dir().join(format!("jumar-startup-bad-{}.toml", std::process::id()));
         std::fs::write(&path, "not = [valid").unwrap();
         let err = load_config::<serde_json::Value>(path.to_str().unwrap()).unwrap_err();
-        assert!(err.starts_with("invalid config"), "{err}");
+        assert!(matches!(err, ConfigError::Parse(_)));
+        assert!(err.to_string().starts_with("invalid config"), "{err}");
         std::fs::remove_file(&path).ok();
     }
 
@@ -361,11 +368,11 @@ mod tests {
         std::fs::write(&path, "token \"sup3r-s3cret-value\"\n").unwrap();
         let err = load_config::<C>(path.to_str().unwrap()).unwrap_err();
         assert!(
-            !err.contains("sup3r-s3cret-value"),
+            !err.to_string().contains("sup3r-s3cret-value"),
             "error echoes the source line: {err}"
         );
         // Diagnosability is kept: message + line number (#76).
-        assert!(err.contains("line 1"), "{err}");
+        assert!(err.to_string().contains("line 1"), "{err}");
         std::fs::remove_file(&path).ok();
     }
 }

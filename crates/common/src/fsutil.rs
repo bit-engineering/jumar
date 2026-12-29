@@ -36,13 +36,32 @@ pub const MAX_CONFIG_BYTES: u64 = 1 << 20;
 /// must not park the async task awaiting the read indefinitely.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Failure classes of the capped-read layer (#249): callers can match on
+/// the variant instead of matching error strings. Display renders the
+/// EXACT message text the layer always produced, so log output and
+/// existing string assertions are unchanged.
+#[derive(Debug, thiserror::Error)]
+pub enum FsError {
+    /// An I/O-class failure: open, fstat, read, or the read deadline
+    /// elapsing (a timeout is an I/O-class failure, mirroring
+    /// `io::ErrorKind::TimedOut`).
+    #[error("{0}")]
+    Io(String),
+    /// The path opened but is not a regular file (#205).
+    #[error("{0}")]
+    NotRegularFile(String),
+    /// The file exceeds the configured size cap (#161/#171/#206).
+    #[error("{0}")]
+    TooLarge(String),
+}
+
 /// Open `path` for reading without ever blocking on a FIFO (#205).
 /// On unix O_NONBLOCK makes opening a FIFO succeed immediately (reads
 /// would return EAGAIN, but non-regular files are rejected via fstat
 /// before any read); for regular files the flag is ignored. On non-unix
 /// targets there is no O_NONBLOCK; the caller falls back to a metadata
 /// pre-check on the path (remaining TOCTOU window accepted there).
-fn open_nonblocking(path: &str) -> Result<std::fs::File, String> {
+fn open_nonblocking(path: &str) -> Result<std::fs::File, FsError> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -51,16 +70,18 @@ fn open_nonblocking(path: &str) -> Result<std::fs::File, String> {
         opts.custom_flags(libc::O_NONBLOCK);
     }
     opts.open(path)
-        .map_err(|e| format!("cannot open {path}: {e}"))
+        .map_err(|e| FsError::Io(format!("cannot open {path}: {e}")))
 }
 
 /// fstat on the OPENED descriptor: the authoritative type check (#205).
-fn opened_file_type(f: &std::fs::File, path: &str) -> Result<(), String> {
+fn opened_file_type(f: &std::fs::File, path: &str) -> Result<(), FsError> {
     let meta = f
         .metadata()
-        .map_err(|e| format!("cannot fstat {path}: {e}"))?;
+        .map_err(|e| FsError::Io(format!("cannot fstat {path}: {e}")))?;
     if !meta.is_file() {
-        return Err(format!("{path} is not a regular file"));
+        return Err(FsError::NotRegularFile(format!(
+            "{path} is not a regular file"
+        )));
     }
     Ok(())
 }
@@ -72,15 +93,17 @@ fn opened_file_type(f: &std::fs::File, path: &str) -> Result<(), String> {
 /// #205: non-regular files (FIFO, socket, device) are rejected via fstat
 /// on the opened descriptor after a nonblocking open — no path-metadata
 /// TOCTOU window, and opening a FIFO never blocks.
-pub fn read_file_capped(path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+pub fn read_file_capped(path: &str, max_bytes: u64) -> Result<Vec<u8>, FsError> {
     let f = open_nonblocking(path)?;
     opened_file_type(&f, path)?;
     let mut buf = Vec::new();
     f.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|e| format!("cannot read {path}: {e}"))?;
+        .map_err(|e| FsError::Io(format!("cannot read {path}: {e}")))?;
     if buf.len() as u64 > max_bytes {
-        return Err(format!("{path} exceeds the {max_bytes}-byte size cap"));
+        return Err(FsError::TooLarge(format!(
+            "{path} exceeds the {max_bytes}-byte size cap"
+        )));
     }
     Ok(buf)
 }
@@ -90,7 +113,7 @@ pub fn read_file_capped(path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
 /// descriptor, capped read — runs inside ONE `READ_TIMEOUT` deadline, so
 /// a stalled filesystem returns an error instead of parking the awaiting
 /// task and subsequent revocation polls keep running.
-pub async fn read_file_capped_async(path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+pub async fn read_file_capped_async(path: &str, max_bytes: u64) -> Result<Vec<u8>, FsError> {
     use tokio::io::AsyncReadExt as _;
     let read = async {
         let mut opts = tokio::fs::OpenOptions::new();
@@ -100,28 +123,32 @@ pub async fn read_file_capped_async(path: &str, max_bytes: u64) -> Result<Vec<u8
         let f = opts
             .open(path)
             .await
-            .map_err(|e| format!("cannot open {path}: {e}"))?;
+            .map_err(|e| FsError::Io(format!("cannot open {path}: {e}")))?;
         // fstat on the OPENED descriptor (#205): the type check cannot be
         // raced by swapping the path after a metadata call.
         let meta = f
             .metadata()
             .await
-            .map_err(|e| format!("cannot fstat {path}: {e}"))?;
+            .map_err(|e| FsError::Io(format!("cannot fstat {path}: {e}")))?;
         if !meta.is_file() {
-            return Err(format!("{path} is not a regular file"));
+            return Err(FsError::NotRegularFile(format!(
+                "{path} is not a regular file"
+            )));
         }
         let mut buf = Vec::new();
         f.take(max_bytes.saturating_add(1))
             .read_to_end(&mut buf)
             .await
-            .map_err(|e| format!("cannot read {path}: {e}"))?;
-        Ok::<Vec<u8>, String>(buf)
+            .map_err(|e| FsError::Io(format!("cannot read {path}: {e}")))?;
+        Ok::<Vec<u8>, FsError>(buf)
     };
     let buf = tokio::time::timeout(READ_TIMEOUT, read)
         .await
-        .map_err(|_| format!("reading {path} timed out after {READ_TIMEOUT:?}"))??;
+        .map_err(|_| FsError::Io(format!("reading {path} timed out after {READ_TIMEOUT:?}")))??;
     if buf.len() as u64 > max_bytes {
-        return Err(format!("{path} exceeds the {max_bytes}-byte size cap"));
+        return Err(FsError::TooLarge(format!(
+            "{path} exceeds the {max_bytes}-byte size cap"
+        )));
     }
     Ok(buf)
 }
@@ -154,7 +181,10 @@ mod tests {
             start.elapsed() < Duration::from_secs(5),
             "FIFO open blocked"
         );
-        assert!(result.unwrap_err().contains("not a regular file"));
+        let err = result.unwrap_err();
+        // #249: the failure class is matchable, the text unchanged.
+        assert!(matches!(err, FsError::NotRegularFile(_)));
+        assert!(err.to_string().contains("not a regular file"));
         let _ = std::fs::remove_file(&fifo);
         let _ = std::fs::remove_dir(&dir);
     }
@@ -173,7 +203,9 @@ mod tests {
         assert!(status.success());
         let path = fifo.to_string_lossy().into_owned();
         let result = read_file_capped_async(&path, MAX_PEM_BYTES).await;
-        assert!(result.unwrap_err().contains("not a regular file"));
+        let err = result.unwrap_err();
+        assert!(matches!(err, FsError::NotRegularFile(_)));
+        assert!(err.to_string().contains("not a regular file"));
         let _ = std::fs::remove_file(&fifo);
         let _ = std::fs::remove_dir(&dir);
     }

@@ -3,6 +3,7 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 
+use jumar_common::config::ConfigError;
 use jumar_common::{
     host_matches, is_valid_hostname, normalize_hostname, validate_pattern, RouteKey,
 };
@@ -380,49 +381,55 @@ pub fn principal_id(rule: &AuthRule, index: usize) -> String {
 // Config validation
 // ---------------------------------------------------------------------------
 
-pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
+pub fn validate_config(config: &ServerConfig) -> Result<(), ConfigError> {
     // #62/#83: listener table — one entry per port, at least one sni-mode
     // listener (the control channel lives on it).
     if config.listeners.is_empty() {
-        return Err("at least one [[listeners]] entry is required".into());
+        return Err(ConfigError::Validation(
+            "at least one [[listeners]] entry is required".into(),
+        ));
     }
     let mut listener_modes: HashMap<u16, ListenerMode> = HashMap::new();
     for l in &config.listeners {
         if l.port == 0 {
-            return Err("listener port must be between 1 and 65535".into());
-        }
-        if l.address.trim().is_empty() {
-            return Err(format!(
-                "listener port {} has an empty bind address",
-                l.port
+            return Err(ConfigError::Validation(
+                "listener port must be between 1 and 65535".into(),
             ));
         }
+        if l.address.trim().is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "listener port {} has an empty bind address",
+                l.port
+            )));
+        }
         if let Some(existing) = listener_modes.insert(l.port, l.mode) {
-            return Err(format!(
+            return Err(ConfigError::Validation(format!(
                 "duplicate listener port {} (modes {} and {})",
                 l.port,
                 existing.as_str(),
                 l.mode.as_str()
-            ));
+            )));
         }
         // #147/#149: a control_only listener never dispatches visitor
         // routes, which only passthrough/sni data paths serve — and
         // passthrough never dispatches to the control route at all.
         if l.admission == AdmissionPolicy::ControlOnly && l.mode != ListenerMode::Sni {
-            return Err(format!(
+            return Err(ConfigError::Validation(format!(
                 "listener port {} has admission = \"control_only\" but mode is {} (control_only requires an sni-mode listener)",
                 l.port,
                 l.mode.as_str()
-            ));
+            )));
         }
     }
     if !config.listeners.iter().any(|l| l.mode == ListenerMode::Sni) {
-        return Err(
+        return Err(ConfigError::Validation(
             "at least one sni-mode listener is required (the control channel lives on it)".into(),
-        );
+        ));
     }
     if config.certificates.is_empty() {
-        return Err("at least one [[certificates]] entry is required".into());
+        return Err(ConfigError::Validation(
+            "at least one [[certificates]] entry is required".into(),
+        ));
     }
     let mut zones = std::collections::HashSet::new();
     for c in &config.certificates {
@@ -430,7 +437,10 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
         // Reject duplicate zones (SNI picks the first match, so
         // duplicates would silently shadow).
         if !zones.insert(normalize_hostname(&c.zone)) {
-            return Err(format!("duplicate certificate zone {:?}", c.zone));
+            return Err(ConfigError::Validation(format!(
+                "duplicate certificate zone {:?}",
+                c.zone
+            )));
         }
     }
     // #117: distinct zones can still overlap — an exact host covered by
@@ -448,9 +458,9 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
     for (i, a) in normalized.iter().enumerate() {
         for b in &normalized[i + 1..] {
             if host_matches(a, b) || host_matches(b, a) {
-                return Err(format!(
+                return Err(ConfigError::Validation(format!(
                     "certificate zones {a:?} and {b:?} overlap — SNI picks the first match, so one certificate would silently shadow the other"
-                ));
+                )));
             }
         }
     }
@@ -458,25 +468,29 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
     // mandatory, port default 443 — and its port must be an sni-mode
     // listener (the only TLS-terminating mode).
     let Some(control_host) = config.control.hostname.as_deref() else {
-        return Err("control requires a hostname, e.g. \"jumar.example.com:443\"".into());
+        return Err(ConfigError::Validation(
+            "control requires a hostname, e.g. \"jumar.example.com:443\"".into(),
+        ));
     };
     let control = normalize_hostname(control_host);
     if !is_valid_hostname(&control) {
-        return Err(format!("invalid control hostname {control_host:?}"));
+        return Err(ConfigError::Validation(format!(
+            "invalid control hostname {control_host:?}"
+        )));
     }
     match listener_modes.get(&config.control.port) {
         None => {
-            return Err(format!(
+            return Err(ConfigError::Validation(format!(
                 "control port {} has no configured listener",
                 config.control.port
-            ));
+            )));
         }
         Some(m) if *m != ListenerMode::Sni => {
-            return Err(format!(
+            return Err(ConfigError::Validation(format!(
                 "control port {} is {} mode; the control channel requires an sni-mode listener",
                 config.control.port,
                 m.as_str()
-            ));
+            )));
         }
         _ => {}
     }
@@ -485,9 +499,9 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
         .iter()
         .any(|c| host_matches(&c.zone, &control))
     {
-        return Err(format!(
+        return Err(ConfigError::Validation(format!(
             "control hostname {control:?} is not covered by any certificate zone"
-        ));
+        )));
     }
     // #58: principal ids must be unique across rules — the explicit `id`
     // or, when absent, the rule's array position. Two rules sharing a
@@ -497,13 +511,15 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
     for (i, rule) in config.auth.iter().enumerate() {
         let pid = principal_id(rule, i);
         if !principal_ids.insert(pid.clone()) {
-            return Err(format!(
+            return Err(ConfigError::Validation(format!(
                 "duplicate principal id {pid:?} (explicit id or array position)"
-            ));
+            )));
         }
         if let Some(id) = &rule.id {
             if id.is_empty() || id.chars().any(|c| c.is_control()) {
-                return Err(format!("auth rule with invalid id {id:?}"));
+                return Err(ConfigError::Validation(format!(
+                    "auth rule with invalid id {id:?}"
+                )));
             }
         }
         // #211: exactly one of `token` / `token_sha256` must be set; the
@@ -511,20 +527,20 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
         // plaintext (the server never needs the plaintext at runtime).
         let key = match (&rule.token_sha256, rule.token.is_empty()) {
             (Some(_), false) => {
-                return Err(format!(
+                return Err(ConfigError::Validation(format!(
                     "auth rule {pid:?} sets both token and token_sha256 (#211): set exactly one"
-                ))
+                )))
             }
             (None, true) => {
-                return Err(format!(
+                return Err(ConfigError::Validation(format!(
                     "auth rule {pid:?} with empty token (#211): set token or token_sha256"
-                ))
+                )))
             }
             (Some(h), true) => {
                 if h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
-                    return Err(format!(
+                    return Err(ConfigError::Validation(format!(
                         "auth rule {pid:?} token_sha256 must be 64 hex characters (print with `openssl dgst -sha256`)"
-                    ));
+                    )));
                 }
                 rule.lookup_key()
             }
@@ -535,27 +551,27 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
                 // rules). Reject at validation, fail fast. The token itself is
                 // never echoed in the error (#115: tokens never logged).
                 if rule.token.trim() != rule.token {
-                    return Err(format!(
+                    return Err(ConfigError::Validation(format!(
                         "auth rule {pid:?} token has leading/trailing whitespace"
-                    ));
+                    )));
                 }
                 // #31: short tokens are brute-forceable within the rate limits.
                 // #124: the minimum is 32 BYTES (UTF-8), not characters — the
                 // message must say bytes (THREAT-MODEL aligned in the docs pass).
                 if rule.token.len() < 32 {
-                    return Err(format!(
+                    return Err(ConfigError::Validation(format!(
                         "auth rule token too short ({} bytes, minimum 32 bytes)",
                         rule.token.len()
-                    ));
+                    )));
                 }
                 rule.lookup_key()
             }
         };
         if rule.allowed_hostnames.is_empty() && rule.allowed_tcp_ports.is_empty() {
-            return Err(
+            return Err(ConfigError::Validation(
                 "auth rule with no grants (allowed_hostnames and allowed_tcp_ports are both empty)"
                     .into(),
-            );
+            ));
         }
         for p in &rule.allowed_hostnames {
             validate_pattern(p)?;
@@ -564,19 +580,21 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
         // configured passthrough listener.
         for p in &rule.allowed_tcp_ports {
             if *p == 0 {
-                return Err(format!("auth rule grants invalid tcp port {p}"));
+                return Err(ConfigError::Validation(format!(
+                    "auth rule grants invalid tcp port {p}"
+                )));
             }
             match listener_modes.get(p) {
                 None => {
-                    return Err(format!(
+                    return Err(ConfigError::Validation(format!(
                         "auth rule grants tcp port {p} but no listener is configured for it"
-                    ));
+                    )));
                 }
                 Some(m) if *m != ListenerMode::Passthrough => {
-                    return Err(format!(
+                    return Err(ConfigError::Validation(format!(
                         "auth rule grants tcp port {p} but its listener mode is {} (only passthrough ports accept TCP routes)",
                         m.as_str()
-                    ));
+                    )));
                 }
                 _ => {}
             }
@@ -590,7 +608,9 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
         // (#211), so a plaintext rule and a hash rule of the same token
         // collide too.
         if !tokens.insert(key) {
-            return Err("duplicate token in [[auth]] rules".to_string());
+            return Err(ConfigError::Validation(
+                "duplicate token in [[auth]] rules".to_string(),
+            ));
         }
     }
     // Limits of zero would lock the edge down completely — reject them as
@@ -601,25 +621,27 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
         ("liveness_timeout_secs", l.liveness_timeout_secs),
     ] {
         if v == 0 {
-            return Err(format!("limits.{name} must be > 0"));
+            return Err(ConfigError::Validation(format!(
+                "limits.{name} must be > 0"
+            )));
         }
         // #208: upper bound — an overflowing duration would panic
         // Instant arithmetic in connection tasks (see
         // jumar_common::config::MAX_CONFIG_DURATION_SECS).
         if v > jumar_common::config::MAX_CONFIG_DURATION_SECS {
-            return Err(format!(
+            return Err(ConfigError::Validation(format!(
                 "limits.{name} must be <= {} (31 days)",
                 jumar_common::config::MAX_CONFIG_DURATION_SECS
-            ));
+            )));
         }
     }
     // #208: stream_idle_timeout_secs may be 0 (explicit opt-out for
     // long-lived streams), so only the upper bound applies.
     if l.stream_idle_timeout_secs > jumar_common::config::MAX_CONFIG_DURATION_SECS {
-        return Err(format!(
+        return Err(ConfigError::Validation(format!(
             "limits.stream_idle_timeout_secs must be <= {} (31 days)",
             jumar_common::config::MAX_CONFIG_DURATION_SECS
-        ));
+        )));
     }
     // #176 step 4: the three base knobs must be positive (0 would derive
     // zero caps and lock the edge down completely).
@@ -632,7 +654,9 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
         ("expected_routes_per_client", l.expected_routes_per_client),
     ] {
         if v == 0 {
-            return Err(format!("limits.{name} must be > 0"));
+            return Err(ConfigError::Validation(format!(
+                "limits.{name} must be > 0"
+            )));
         }
     }
     // #185: every DERIVED value used to size a Tokio semaphore must fit
@@ -650,17 +674,19 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
     // would truncate in the adapter instead of silently changing the hard
     // cap (2^32 used to become zero and fall back to the minimum 256).
     if l.max_routes_per_snapshot() > u32::MAX as usize {
-        return Err(format!(
+        return Err(ConfigError::Validation(format!(
             "limits.expected_routes_per_client (derived max_routes_per_snapshot = 4×) must be <= {}",
             u32::MAX / 4
-        ));
+        )));
     }
     for (name, v) in [
         ("control_rate_per_min", l.control_rate_per_min),
         ("conn_rate_per_sec", l.conn_rate_per_sec),
     ] {
         if v == 0 {
-            return Err(format!("limits.{name} must be > 0"));
+            return Err(ConfigError::Validation(format!(
+                "limits.{name} must be > 0"
+            )));
         }
     }
     Ok(())
@@ -688,7 +714,9 @@ allowed_hostnames = ["*.example.com"]
 "#;
 
     fn check(toml: &str) -> Result<(), String> {
-        validate_config(&toml::from_str(toml).unwrap())
+        // Test-local helper: string assertions below stay unchanged (#249);
+        // the production callers match on ConfigError variants directly.
+        validate_config(&toml::from_str(toml).unwrap()).map_err(|e| e.to_string())
     }
 
     #[test]
@@ -730,7 +758,10 @@ allowed_hostnames = ["*.example.com"]
         // `certificates` is a required TOML field, so clear it after parsing.
         let mut cfg: ServerConfig = toml::from_str(VALID).unwrap();
         cfg.certificates.clear();
-        assert!(validate_config(&cfg).unwrap_err().contains("certificates"));
+        assert!(validate_config(&cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("certificates"));
     }
 
     #[test]
@@ -938,6 +969,7 @@ allowed_hostnames = ["*.example.com"]
         cfg.limits.expected_routes_per_client = 0;
         assert!(validate_config(&cfg)
             .unwrap_err()
+            .to_string()
             .contains("expected_routes_per_client must be > 0"));
 
         cfg.limits.expected_routes_per_client = (u32::MAX / 4) as usize;
@@ -948,6 +980,7 @@ allowed_hostnames = ["*.example.com"]
             cfg.limits.expected_routes_per_client = (u32::MAX / 4 + 1) as usize;
             assert!(validate_config(&cfg)
                 .unwrap_err()
+                .to_string()
                 .contains("expected_routes_per_client"));
         }
     }
@@ -968,6 +1001,8 @@ allowed_hostnames = ["*.example.com"]
         assert!(validate_config(&cfg).is_ok(), "16×C×V maximum must pass");
         cfg.limits.expected_visitors_per_client = max / 16 + 1;
         let error = validate_config(&cfg).unwrap_err();
+        assert!(matches!(error, ConfigError::Validation(_)));
+        let error = error.to_string();
         assert!(error.contains("expected_visitors_per_client"), "{error}");
         assert!(error.contains("Tokio semaphore maximum"), "{error}");
         // C boundary via the handshake backstop (V=1): 256×C == MAX passes.
@@ -977,6 +1012,8 @@ allowed_hostnames = ["*.example.com"]
         assert!(validate_config(&cfg).is_ok(), "256×C maximum must pass");
         cfg.limits.expected_clients = max / 256 + 1;
         let error = validate_config(&cfg).unwrap_err();
+        assert!(matches!(error, ConfigError::Validation(_)));
+        let error = error.to_string();
         assert!(error.contains("expected_clients"), "{error}");
         assert!(error.contains("Tokio semaphore maximum"), "{error}");
     }
@@ -1029,7 +1066,10 @@ allowed_hostnames = ["*.example.com"]
     fn requires_at_least_one_listener() {
         let mut cfg: ServerConfig = toml::from_str(VALID).unwrap();
         cfg.listeners.clear();
-        assert!(validate_config(&cfg).unwrap_err().contains("listeners"));
+        assert!(validate_config(&cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("listeners"));
     }
 
     #[test]

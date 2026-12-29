@@ -2,13 +2,32 @@
 //! startup validation relies on. Role-specific validation lives in the
 //! owning crates (server/src/config.rs, client/src/config.rs).
 
+/// Failure classes of the config/startup/parse layer (#249): callers can
+/// match on the variant instead of matching error strings. Display
+/// renders the EXACT message text the layer always produced, so log
+/// output and existing string assertions are unchanged.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// Semantic validation failure (the `validate_*` functions).
+    #[error("{0}")]
+    Validation(String),
+    /// Syntactic parse failure (the `parse_*` functions, TOML decoding).
+    #[error("{0}")]
+    Parse(String),
+    /// The config source could not be read.
+    #[error("{0}")]
+    Read(String),
+}
+
 /// #185: validate a value used as `tokio::sync::Semaphore::new` permits.
 /// Tokio panics above MAX_PERMITS; centralize the bound so startup and
 /// reload reject the named knob instead of crashing or crash-looping.
-pub fn validate_semaphore_permits(name: &str, value: usize) -> Result<(), String> {
+pub fn validate_semaphore_permits(name: &str, value: usize) -> Result<(), ConfigError> {
     let max = tokio::sync::Semaphore::MAX_PERMITS;
     if value > max {
-        return Err(format!("{name} must be <= {max} (Tokio semaphore maximum)"));
+        return Err(ConfigError::Validation(format!(
+            "{name} must be <= {max} (Tokio semaphore maximum)"
+        )));
     }
     Ok(())
 }
@@ -39,6 +58,10 @@ mod tests {
         assert!(validate_semaphore_permits("test", tokio::sync::Semaphore::MAX_PERMITS).is_ok());
         let error = validate_semaphore_permits("test", tokio::sync::Semaphore::MAX_PERMITS + 1)
             .unwrap_err();
-        assert!(error.contains("Tokio semaphore maximum"), "{error}");
+        assert!(matches!(error, ConfigError::Validation(_)));
+        assert!(
+            error.to_string().contains("Tokio semaphore maximum"),
+            "{error}"
+        );
     }
 }

@@ -48,24 +48,47 @@ pub enum UpdateOutcome {
     },
 }
 
+/// Failure classes of the self-update layer (#249): callers can match on
+/// the variant instead of matching error strings. Display renders the
+/// EXACT message text the layer always produced, so the caller's output
+/// (`self-update failed: {e}`) is unchanged.
+#[derive(Debug, thiserror::Error)]
+pub enum UpdateError {
+    /// No release binaries are published for this platform.
+    #[error("{0}")]
+    UnsupportedPlatform(String),
+    /// Network fetch/parse failure (release JSON, asset download).
+    #[error("{0}")]
+    Network(String),
+    /// The release response was malformed (missing tag/assets/asset URL).
+    #[error("{0}")]
+    Release(String),
+    /// Checksum verification failed or the checksum file was malformed.
+    #[error("{0}")]
+    Checksum(String),
+    /// Writing/replacing the local binary failed.
+    #[error("{0}")]
+    Install(String),
+}
+
 /// Fetch the latest release and replace the own executable if it is newer.
 /// `binary` is the release asset prefix, "jumar-server" or "jumar-client".
 /// The new binary takes effect on the next start. `force` permits crossing
 /// a breaking line (#57); without it the update is refused.
-pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, String> {
+pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, UpdateError> {
     let triple = target_triple().ok_or_else(|| {
-        format!(
+        UpdateError::UnsupportedPlatform(format!(
             "no release binaries for {}-{}",
             std::env::consts::OS,
             std::env::consts::ARCH
-        )
+        ))
     })?;
     let release = get_json(&format!(
         "https://api.github.com/repos/{REPO}/releases/latest"
     ))?;
     let tag = release["tag_name"]
         .as_str()
-        .ok_or("release response has no tag_name")?;
+        .ok_or_else(|| UpdateError::Release("release response has no tag_name".to_string()))?;
     let latest = tag.strip_prefix('v').unwrap_or(tag);
     let url = release["html_url"]
         .as_str()
@@ -88,30 +111,30 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, String> {
     let asset_name = format!("{binary}-{triple}");
     let assets = release["assets"]
         .as_array()
-        .ok_or("release response has no assets")?;
-    let find_url = |name: &str| -> Result<String, String> {
+        .ok_or_else(|| UpdateError::Release("release response has no assets".to_string()))?;
+    let find_url = |name: &str| -> Result<String, UpdateError> {
         assets
             .iter()
             .find(|a| a["name"].as_str() == Some(name))
             .and_then(|a| a["browser_download_url"].as_str())
             .map(str::to_string)
-            .ok_or_else(|| format!("release {tag} has no asset {name}"))
+            .ok_or_else(|| UpdateError::Release(format!("release {tag} has no asset {name}")))
     };
     let asset_url = find_url(&asset_name)?;
     let checksums_url = find_url(&format!("{asset_name}.sha256"))?;
 
     let bytes = download(&asset_url)?;
     let checksums = String::from_utf8(download(&checksums_url)?)
-        .map_err(|e| format!("{asset_name}.sha256 is not UTF-8: {e}"))?;
+        .map_err(|e| UpdateError::Checksum(format!("{asset_name}.sha256 is not UTF-8: {e}")))?;
     let expected = checksums
         .split_whitespace()
         .next()
-        .ok_or_else(|| format!("{asset_name}.sha256 is empty"))?;
+        .ok_or_else(|| UpdateError::Checksum(format!("{asset_name}.sha256 is empty")))?;
     let actual = hex(&sha2::Sha256::digest(&bytes));
     if actual != expected {
-        return Err(format!(
+        return Err(UpdateError::Checksum(format!(
             "checksum mismatch for {asset_name}: expected {expected}, got {actual}"
-        ));
+        )));
     }
 
     // Atomic replace: write next to the own executable (same filesystem),
@@ -130,13 +153,14 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, String> {
     // mitigation (the checksum here comes from the same release as the
     // binary). The result is verified to be a regular file before the
     // rename.
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate own executable: {e}"))?;
+    let exe = std::env::current_exe()
+        .map_err(|e| UpdateError::Install(format!("cannot locate own executable: {e}")))?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
     let tmp = exe.with_extension(format!("jumar-new-{}-{nanos}", std::process::id()));
-    let write_result = (|| -> Result<(), String> {
+    let write_result = (|| -> Result<(), UpdateError> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         // #170: create 0600 regardless of umask — under a permissive
@@ -151,22 +175,27 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, String> {
         }
         let mut file = opts
             .open(&tmp)
-            .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
+            .map_err(|e| UpdateError::Install(format!("cannot create {}: {e}", tmp.display())))?;
         file.write_all(&bytes)
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+            .map_err(|e| UpdateError::Install(format!("cannot write {}: {e}", tmp.display())))?;
         // #170: final permissions through the OPEN descriptor, before it
         // is dropped — there is no window with umask-derived permissions.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("cannot chmod {}: {e}", tmp.display()))?;
+                .map_err(|e| {
+                    UpdateError::Install(format!("cannot chmod {}: {e}", tmp.display()))
+                })?;
         }
         drop(file);
         let meta = std::fs::symlink_metadata(&tmp)
-            .map_err(|e| format!("cannot stat {}: {e}", tmp.display()))?;
+            .map_err(|e| UpdateError::Install(format!("cannot stat {}: {e}", tmp.display())))?;
         if !meta.file_type().is_file() {
-            return Err(format!("{} is not a regular file", tmp.display()));
+            return Err(UpdateError::Install(format!(
+                "{} is not a regular file",
+                tmp.display()
+            )));
         }
         Ok(())
     })();
@@ -174,7 +203,8 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::rename(&tmp, &exe).map_err(|e| format!("cannot replace {}: {e}", exe.display()))?;
+    std::fs::rename(&tmp, &exe)
+        .map_err(|e| UpdateError::Install(format!("cannot replace {}: {e}", exe.display())))?;
     Ok(UpdateOutcome::Updated {
         from: VERSION.to_string(),
         to: latest.to_string(),
@@ -248,12 +278,13 @@ pub fn breaking_refusal_message(app: &str, from: &str, to: &str, url: &str) -> S
     )
 }
 
-fn get_json(url: &str) -> Result<serde_json::Value, String> {
+fn get_json(url: &str) -> Result<serde_json::Value, UpdateError> {
     let bytes = download(url)?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("cannot parse {url}: {e}"))
+    serde_json::from_slice(&bytes)
+        .map_err(|e| UpdateError::Network(format!("cannot parse {url}: {e}")))
 }
 
-fn download(url: &str) -> Result<Vec<u8>, String> {
+fn download(url: &str) -> Result<Vec<u8>, UpdateError> {
     // Explicit end-to-end timeout (DNS lookup to finished body read): a
     // hung connection or slow-drip server must fail, not hang
     // --self-update indefinitely. Generous enough for the 128 MiB cap.
@@ -265,14 +296,14 @@ fn download(url: &str) -> Result<Vec<u8>, String> {
         .get(url)
         .header("User-Agent", concat!("jumar/", env!("CARGO_PKG_VERSION")))
         .call()
-        .map_err(|e| format!("GET {url}: {e}"))?;
+        .map_err(|e| UpdateError::Network(format!("GET {url}: {e}")))?;
     let mut bytes = Vec::new();
     response
         .body_mut()
         .as_reader()
         .take(MAX_DOWNLOAD)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("reading {url}: {e}"))?;
+        .map_err(|e| UpdateError::Network(format!("reading {url}: {e}")))?;
     Ok(bytes)
 }
 

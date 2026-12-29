@@ -91,7 +91,10 @@ pub async fn tls_connector(
         // the dial task.
         let pem =
             jumar_common::fsutil::read_file_capped_async(path, jumar_common::fsutil::MAX_PEM_BYTES)
-                .await?;
+                .await
+                // #249: FsError's Display is the exact message this
+                // function always returned; the dial path only logs it.
+                .map_err(|e| e.to_string())?;
         // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile (#42).
         let certs: Vec<_> = CertificateDer::pem_slice_iter(&pem)
             .collect::<Result<_, _>>()
@@ -220,10 +223,11 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, ConnectFail
         }
         Err(msg) => {
             // #115: msg can embed the server-controlled X-Jumar-Error
-            // header — sanitize before logging.
+            // header — sanitize before logging. #249: HandshakeError's
+            // Display is the exact message the parse always produced.
             warn!(
                 "handshake with {host}:{port} failed: {}",
-                sanitize_log_field(&msg, 256)
+                sanitize_log_field(&msg.to_string(), 256)
             );
             return Err(ConnectFailed::dial());
         }

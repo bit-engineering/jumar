@@ -17,6 +17,38 @@ mod reload;
 use reload::read_pair;
 pub use reload::{spawn_pem_watcher, PendingReload};
 
+/// Failure classes of the server TLS layer (#249): domain errors are no
+/// longer packed into `std::io::Error` (InvalidData/InvalidInput/other);
+/// callers can match on the variant instead. Display renders the EXACT
+/// message text the layer always produced, so log output is unchanged.
+///
+/// Genuine OS I/O errors never arise inside this layer — every file read
+/// goes through `jumar_common::fsutil` and fails closed into `Option`
+/// before this code runs — so there is no io::Error source to keep; if one
+/// ever does arise it must stay an io::Error source variant here rather
+/// than being packed into a domain message.
+#[derive(Debug, thiserror::Error)]
+pub enum TlsError {
+    /// Operator-config problems: invalid zone pattern, incomplete
+    /// cert_file/key_file pair, no certificates configured.
+    #[error("{0}")]
+    Config(String),
+    /// The certificate/key pair could not be read from disk.
+    #[error("{0}")]
+    Read(String),
+    /// Structural pair failures: unparseable PEM, empty chain,
+    /// unsupported key, key/cert mismatch (#24/#55).
+    #[error("{0}")]
+    Certificate(String),
+    /// #199 leaf content refusal: unparseable, not-yet-valid, expired.
+    #[error("{0}")]
+    Leaf(String),
+    /// The rustls config builder rejected the stack setup (e.g. no safe
+    /// protocol versions) — not operator-fixable config.
+    #[error("{0}")]
+    Builder(String),
+}
+
 // ---------------------------------------------------------------------------
 // TLS: certificate selection by SNI
 // ---------------------------------------------------------------------------
@@ -142,37 +174,31 @@ fn load_certified_key(
     key_pem: &[u8],
     cert_file: &str,
     key_file: &str,
-) -> std::io::Result<Arc<CertifiedKey>> {
+) -> Result<Arc<CertifiedKey>, TlsError> {
     // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile (#42).
     // #139: load from the exact bytes the caller read — the watcher
     // compares CONTENT, so the loaded pair and the comparison baseline
     // must be the same bytes.
     let certs: Vec<CertificateDer> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<_, _>>()
-        .map_err(std::io::Error::other)?;
+        .map_err(|e| TlsError::Certificate(e.to_string()))?;
     if certs.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("no certificates in {cert_file}"),
-        ));
+        return Err(TlsError::Certificate(format!(
+            "no certificates in {cert_file}"
+        )));
     }
     let key: PrivateKeyDer =
-        PrivateKeyDer::from_pem_slice(key_pem).map_err(std::io::Error::other)?;
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("unsupported key: {e}"),
-        )
-    })?;
+        PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| TlsError::Certificate(e.to_string()))?;
+    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
+        .map_err(|e| TlsError::Certificate(format!("unsupported key: {e}")))?;
     let ck = CertifiedKey::new(certs, signing_key);
     // #24/#55: never load a pair whose private key does not match the leaf
     // certificate. At startup this fails fast; at reload time the caller
     // keeps the previous certificate (see poll_pem_slot).
     ck.keys_match().map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("private key {key_file} does not match certificate {cert_file}: {e}"),
-        )
+        TlsError::Certificate(format!(
+            "private key {key_file} does not match certificate {cert_file}: {e}"
+        ))
     })?;
     Ok(Arc::new(ck))
 }
@@ -198,23 +224,23 @@ struct LeafWarnings {
 /// covering the configured zone (the strict SNI resolver matches the
 /// configured zone, so clients would reject the cert) and expiry
 /// within EXPIRY_WARN_DAYS.
-fn check_leaf_at(leaf: &CertificateDer, zone: &str, now_ts: i64) -> Result<LeafWarnings, String> {
+fn check_leaf_at(leaf: &CertificateDer, zone: &str, now_ts: i64) -> Result<LeafWarnings, TlsError> {
     let (_, cert) = x509_parser::parse_x509_certificate(leaf.as_ref())
-        .map_err(|e| format!("cannot parse leaf certificate: {e}"))?;
+        .map_err(|e| TlsError::Leaf(format!("cannot parse leaf certificate: {e}")))?;
     let validity = cert.validity();
     let not_before = validity.not_before.timestamp();
     let not_after = validity.not_after.timestamp();
     if now_ts < not_before {
-        return Err(format!(
+        return Err(TlsError::Leaf(format!(
             "certificate is not yet valid (notBefore {})",
             validity.not_before
-        ));
+        )));
     }
     if now_ts > not_after {
-        return Err(format!(
+        return Err(TlsError::Leaf(format!(
             "certificate is expired (notAfter {})",
             validity.not_after
-        ));
+        )));
     }
     let sans: Vec<String> = cert
         .subject_alternative_name()
@@ -255,9 +281,9 @@ fn san_covers_zone(sans: &[String], zone: &str) -> bool {
     }
 }
 
-/// #199: io wrapper around `check_leaf_at` — hard refusals become
-/// InvalidData errors (startup fails fast; reload keeps the previous
-/// certificate), warnings are logged.
+/// #199: hard refusals from `check_leaf_at` become `LeafStatus::Invalid`
+/// carrying the message (startup serves with a loud warning per #203;
+/// reload keeps the previous certificate), warnings are logged.
 /// #203: outcome of the #199 leaf check. Callers apply their own policy
 /// (decision A, #203): startup serves an `Invalid` leaf with a loud
 /// warning, reload refuses it and keeps the previous certificate.
@@ -296,13 +322,11 @@ fn check_leaf_certificate(leaf: &CertificateDer, zone: &str, cert_file: &str) ->
 
 pub async fn build_tls_config(
     config: &ServerConfig,
-) -> std::io::Result<(RustlsConfig, Vec<PendingReload>)> {
+) -> Result<(RustlsConfig, Vec<PendingReload>), TlsError> {
     let mut slots = Vec::new();
     let mut reloads: Vec<PendingReload> = Vec::new();
     for c in &config.certificates {
-        validate_pattern(&c.zone).map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("zone: {e}"))
-        })?;
+        validate_pattern(&c.zone).map_err(|e| TlsError::Config(format!("zone: {e}")))?;
         let key: Arc<RwLock<Arc<CertifiedKey>>> = match (&c.cert_file, &c.key_file) {
             (Some(cf), Some(kf)) => {
                 // #118/#139: read the pair BEFORE loading and carry the
@@ -315,10 +339,9 @@ pub async fn build_tls_config(
                 // reload on the next poll rather than a missed one.
                 let loaded_content = read_pair(cf, kf);
                 let (Some(cert_pem), Some(key_pem)) = (&loaded_content.0, &loaded_content.1) else {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("cannot read certificate pair {cf} / {kf}"),
-                    ));
+                    return Err(TlsError::Read(format!(
+                        "cannot read certificate pair {cf} / {kf}"
+                    )));
                 };
                 let key = load_certified_key(cert_pem, key_pem, cf, kf)?;
                 // #203 (decision A): at startup a leaf failing only the
@@ -345,13 +368,10 @@ pub async fn build_tls_config(
                 slot
             }
             _ => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "certificate {}: set both cert_file and key_file (PEM pair)",
-                        c.zone
-                    ),
-                ))
+                return Err(TlsError::Config(format!(
+                    "certificate {}: set both cert_file and key_file (PEM pair)",
+                    c.zone
+                )))
             }
         };
         slots.push(CertSlot {
@@ -360,16 +380,13 @@ pub async fn build_tls_config(
         });
     }
     if slots.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "no certificates configured",
-        ));
+        return Err(TlsError::Config("no certificates configured".to_string()));
     }
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = RustlsConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+        .map_err(|e| TlsError::Builder(e.to_string()))?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(SniResolver::new(slots)));
     // #89: no ALPN advertisement. The edge serves a single protocol and
@@ -528,7 +545,9 @@ mod tests {
         );
         let pem = std::fs::read(&expired).unwrap();
         let err = check_leaf_at(&leaf_of(&pem), "a.test", NOW_TS).unwrap_err();
-        assert!(err.contains("expired"), "{err}");
+        // #249: the failure class is matchable, the text unchanged.
+        assert!(matches!(err, TlsError::Leaf(_)));
+        assert!(err.to_string().contains("expired"), "{err}");
         let (future, _) = gen_pair_dates(
             &dir,
             "fut",
@@ -538,7 +557,8 @@ mod tests {
         );
         let pem = std::fs::read(&future).unwrap();
         let err = check_leaf_at(&leaf_of(&pem), "a.test", NOW_TS).unwrap_err();
-        assert!(err.contains("not yet valid"), "{err}");
+        assert!(matches!(err, TlsError::Leaf(_)));
+        assert!(err.to_string().contains("not yet valid"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

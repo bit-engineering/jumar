@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use jumar_common::config::{validate_semaphore_permits, MAX_CONFIG_DURATION_SECS};
+use jumar_common::config::{validate_semaphore_permits, ConfigError, MAX_CONFIG_DURATION_SECS};
 use jumar_common::logging::LogConfig;
 use jumar_common::{
     format_edge, is_valid_client_label, is_valid_hostname, RouteKey, MAX_CLIENT_LABEL_LEN,
@@ -151,12 +151,16 @@ impl ClientConfig {
 }
 /// Parse a numeric port string; must be 1-65535. `addr` is the full
 /// address, used for the error message.
-fn parse_port(addr: &str, port: &str) -> Result<u16, String> {
+fn parse_port(addr: &str, port: &str) -> Result<u16, ConfigError> {
     if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("invalid address {addr:?}: port must be numeric"));
+        return Err(ConfigError::Parse(format!(
+            "invalid address {addr:?}: port must be numeric"
+        )));
     }
     match port.parse::<u16>() {
-        Ok(0) | Err(_) => Err(format!("invalid address {addr:?}: port must be 1-65535")),
+        Ok(0) | Err(_) => Err(ConfigError::Parse(format!(
+            "invalid address {addr:?}: port must be 1-65535"
+        ))),
         Ok(p) => Ok(p),
     }
 }
@@ -169,14 +173,18 @@ fn parse_port(addr: &str, port: &str) -> Result<u16, String> {
 /// IPv6 literals use the bracket form (#80): `[::1]:443` → `("::1", 443)`,
 /// `[::1]` → `("::1", 443)`. A bare IPv6 address is rejected with a clear
 /// message — its colons make host/port splitting ambiguous.
-pub fn parse_server_addr(addr: &str) -> Result<(String, u16), String> {
+pub fn parse_server_addr(addr: &str) -> Result<(String, u16), ConfigError> {
     if let Some(rest) = addr.strip_prefix('[') {
         let Some(end) = rest.find(']') else {
-            return Err(format!("invalid server_addr {addr:?}: missing ']'"));
+            return Err(ConfigError::Parse(format!(
+                "invalid server_addr {addr:?}: missing ']'"
+            )));
         };
         let host = &rest[..end];
         if host.is_empty() {
-            return Err(format!("invalid server_addr {addr:?}: empty host"));
+            return Err(ConfigError::Parse(format!(
+                "invalid server_addr {addr:?}: empty host"
+            )));
         }
         let after = &rest[end + 1..];
         let port = if after.is_empty() {
@@ -184,27 +192,31 @@ pub fn parse_server_addr(addr: &str) -> Result<(String, u16), String> {
         } else if let Some(p) = after.strip_prefix(':') {
             parse_port(addr, p)?
         } else {
-            return Err(format!(
+            return Err(ConfigError::Parse(format!(
                 "invalid server_addr {addr:?}: expected ':port' after ']'"
-            ));
+            )));
         };
         return Ok((host.to_string(), port));
     }
     if addr.matches(':').count() > 1 {
-        return Err(format!(
+        return Err(ConfigError::Parse(format!(
             "invalid server_addr {addr:?}: IPv6 addresses must be bracketed, e.g. [::1]:443"
-        ));
+        )));
     }
     match addr.rsplit_once(':') {
         Some((host, port)) => {
             if host.is_empty() {
-                return Err(format!("invalid server_addr {addr:?}: empty host"));
+                return Err(ConfigError::Parse(format!(
+                    "invalid server_addr {addr:?}: empty host"
+                )));
             }
             Ok((host.to_string(), parse_port(addr, port)?))
         }
         None => {
             if addr.is_empty() {
-                return Err("invalid server_addr: empty address".to_string());
+                return Err(ConfigError::Parse(
+                    "invalid server_addr: empty address".to_string(),
+                ));
             }
             Ok((addr.to_string(), 443))
         }
@@ -285,7 +297,7 @@ impl Serialize for ProxyMode {
         })
     }
 }
-fn validate_backend(backend: &str) -> Result<(), String> {
+fn validate_backend(backend: &str) -> Result<(), ConfigError> {
     match backend.rsplit_once(':') {
         Some((host, port)) => {
             let host = host
@@ -293,24 +305,28 @@ fn validate_backend(backend: &str) -> Result<(), String> {
                 .and_then(|h| h.strip_suffix(']'))
                 .unwrap_or(host);
             if host.is_empty() {
-                return Err(format!("invalid backend {backend:?}: empty host"));
+                return Err(ConfigError::Validation(format!(
+                    "invalid backend {backend:?}: empty host"
+                )));
             }
             parse_port(backend, port)?;
             Ok(())
         }
-        None => Err(format!("invalid backend {backend:?}: expected host:port")),
+        None => Err(ConfigError::Validation(format!(
+            "invalid backend {backend:?}: expected host:port"
+        ))),
     }
 }
 
-pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
+pub fn validate_client_config(config: &ClientConfig) -> Result<(), ConfigError> {
     // Strict address parsing: a typo'd port fails here, not after
     // reconnecting forever.
     parse_server_addr(&config.server_addr)?;
     if !is_valid_client_label(&config.client_id) {
-        return Err(format!(
+        return Err(ConfigError::Validation(format!(
             "invalid client_id {:?}: must be 1-{} bytes and free of control characters",
             config.client_id, MAX_CLIENT_LABEL_LEN
-        ));
+        )));
     }
     // #77: the token is interpolated raw into the Authorization header —
     // control characters would be header injection (self-harm via one's
@@ -318,28 +334,38 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
     // server-side too; the client should fail at startup with a clear
     // message instead of looping on a confusing 401.
     if config.token.is_empty() || config.token.chars().any(|c| c.is_control()) {
-        return Err("auth token must be non-empty and free of control characters".to_string());
+        return Err(ConfigError::Validation(
+            "auth token must be non-empty and free of control characters".to_string(),
+        ));
     }
     if config.token.len() < 32 {
-        return Err(format!(
+        return Err(ConfigError::Validation(format!(
             "auth token too short ({} bytes, minimum 32 bytes)",
             config.token.len()
-        ));
+        )));
     }
     // #212: ca_cert_only without ca_cert would trust nothing at all —
     // every dial would fail. Fail fast at startup instead.
     if config.ca_cert_only && config.ca_cert.is_none() {
-        return Err("ca_cert_only requires ca_cert (#212)".to_string());
+        return Err(ConfigError::Validation(
+            "ca_cert_only requires ca_cert (#212)".to_string(),
+        ));
     }
     if config.routes.is_empty() {
-        return Err("at least one [[routes]] entry is required".to_string());
+        return Err(ConfigError::Validation(
+            "at least one [[routes]] entry is required".to_string(),
+        ));
     }
     if config.backend_connect_timeout_secs == 0 {
-        return Err("backend_connect_timeout_secs must be > 0".to_string());
+        return Err(ConfigError::Validation(
+            "backend_connect_timeout_secs must be > 0".to_string(),
+        ));
     }
     // #114: the client's liveness timeout is configurable now.
     if config.liveness_timeout_secs == 0 {
-        return Err("liveness_timeout_secs must be > 0".to_string());
+        return Err(ConfigError::Validation(
+            "liveness_timeout_secs must be > 0".to_string(),
+        ));
     }
     // #208: upper bounds on every config-derived duration — an
     // overflowing value would panic Instant arithmetic in connection
@@ -354,16 +380,18 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
         ("stream_idle_timeout_secs", config.stream_idle_timeout_secs),
     ] {
         if v > MAX_CONFIG_DURATION_SECS {
-            return Err(format!(
+            return Err(ConfigError::Validation(format!(
                 "{name} must be <= {MAX_CONFIG_DURATION_SECS} (31 days)"
-            ));
+            )));
         }
     }
     // #137/#176 step 4: the base knob must be positive (0 would derive
     // a zero inbound cap and drop every visitor stream silently), and
     // the DERIVED cap must fit Tokio's semaphore permit bound.
     if config.expected_visitors_per_client == 0 {
-        return Err("expected_visitors_per_client must be > 0".to_string());
+        return Err(ConfigError::Validation(
+            "expected_visitors_per_client must be > 0".to_string(),
+        ));
     }
     validate_semaphore_permits(
         "expected_visitors_per_client (derived max_inbound_streams = 4×)",
@@ -375,10 +403,10 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
     // documented "burst allowance equals max_inbound_streams()". Validate
     // the consumer bound explicitly (mirroring #184).
     if config.max_inbound_streams() > u32::MAX as usize {
-        return Err(format!(
+        return Err(ConfigError::Validation(format!(
             "expected_visitors_per_client must be <= {} (derived max_inbound_streams = 4×V must fit its u32 consumer)",
             u32::MAX as usize / 4
-        ));
+        )));
     }
     // #66: unified routes — hostname (if present) must be valid, route
     // keys must be unique, backends must parse. (Server-side listener and
@@ -387,14 +415,19 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
     for r in &config.routes {
         if let Some(host) = &r.edge.hostname {
             if !is_valid_hostname(host) {
-                return Err(format!("invalid route hostname {host:?}"));
+                return Err(ConfigError::Validation(format!(
+                    "invalid route hostname {host:?}"
+                )));
             }
         }
         // #142: compare NORMALIZED keys — case/trailing-dot variants of the
         // same host must not pass as distinct routes (lookups, conflicts and
         // backend resolution all use the normalized canonical form).
         if !keys.insert(r.edge.normalized()) {
-            return Err(format!("duplicate route edge {:?}", format_edge(&r.edge)));
+            return Err(ConfigError::Validation(format!(
+                "duplicate route edge {:?}",
+                format_edge(&r.edge)
+            )));
         }
         validate_backend(&r.backend)?;
     }
@@ -444,6 +477,7 @@ mod tests {
         c.expected_visitors_per_client = 0;
         assert!(validate_client_config(&c)
             .unwrap_err()
+            .to_string()
             .contains("expected_visitors_per_client must be > 0"));
     }
 
@@ -456,6 +490,9 @@ mod tests {
         assert!(validate_client_config(&c).is_ok());
         c.expected_visitors_per_client = u32::MAX as usize / 4 + 1;
         let error = validate_client_config(&c).unwrap_err();
+        // #249: callers can match the failure CLASS, not the string.
+        assert!(matches!(error, ConfigError::Validation(_)));
+        let error = error.to_string();
         assert!(error.contains("expected_visitors_per_client"), "{error}");
         assert!(error.contains("u32"), "{error}");
     }
@@ -485,11 +522,15 @@ mod tests {
         c.client_id = String::new();
         assert!(validate_client_config(&c)
             .unwrap_err()
+            .to_string()
             .contains("client_id"));
 
         let mut c = valid();
         c.token = String::new();
-        assert!(validate_client_config(&c).unwrap_err().contains("token"));
+        assert!(validate_client_config(&c)
+            .unwrap_err()
+            .to_string()
+            .contains("token"));
     }
 
     #[test]
@@ -500,6 +541,7 @@ mod tests {
         c.token = "0123456789abcdef0123456789ab\r\nX-Evil: 1".to_string();
         assert!(validate_client_config(&c)
             .unwrap_err()
+            .to_string()
             .contains("control characters"));
     }
 
@@ -511,6 +553,7 @@ mod tests {
         c.token = "short".to_string();
         assert!(validate_client_config(&c)
             .unwrap_err()
+            .to_string()
             .contains("too short"));
     }
 
@@ -521,6 +564,7 @@ mod tests {
         c.ca_cert_only = true;
         assert!(validate_client_config(&c)
             .unwrap_err()
+            .to_string()
             .contains("ca_cert_only requires ca_cert"));
         // With a CA set it validates.
         c.ca_cert = Some("certs/ca.pem".to_string());
@@ -534,6 +578,7 @@ mod tests {
         c.liveness_timeout_secs = 0;
         assert!(validate_client_config(&c)
             .unwrap_err()
+            .to_string()
             .contains("liveness_timeout_secs"));
     }
 
@@ -556,7 +601,7 @@ mod tests {
         ] {
             let mut c = valid();
             set(&mut c);
-            let err = validate_client_config(&c).unwrap_err();
+            let err = validate_client_config(&c).unwrap_err().to_string();
             assert!(
                 err.contains(name) && err.contains("31 days"),
                 "unexpected error for {name}: {err}"
@@ -587,7 +632,10 @@ mod tests {
     fn rejects_empty_routes() {
         let mut c = valid();
         c.routes.clear();
-        assert!(validate_client_config(&c).unwrap_err().contains("routes"));
+        assert!(validate_client_config(&c)
+            .unwrap_err()
+            .to_string()
+            .contains("routes"));
     }
 
     #[test]
@@ -596,6 +644,7 @@ mod tests {
         c.backend_connect_timeout_secs = 0;
         assert!(validate_client_config(&c)
             .unwrap_err()
+            .to_string()
             .contains("backend_connect_timeout_secs"));
     }
 
@@ -682,7 +731,10 @@ backend = "127.0.0.1:3000"
         // Syntactically parseable, but not a valid hostname — validation
         // catches it, not the grammar parser.
         c.routes[0].edge = jumar_common::parse_edge("bad host!").unwrap();
-        assert!(validate_client_config(&c).unwrap_err().contains("hostname"));
+        assert!(validate_client_config(&c)
+            .unwrap_err()
+            .to_string()
+            .contains("hostname"));
     }
 
     #[test]
@@ -728,6 +780,7 @@ backend = "127.0.0.1:3000"
         });
         assert!(validate_client_config(&c)
             .unwrap_err()
+            .to_string()
             .contains("duplicate route edge"));
         // Duplicate port-only key.
         let mut c = valid();
@@ -740,6 +793,7 @@ backend = "127.0.0.1:3000"
         }
         assert!(validate_client_config(&c)
             .unwrap_err()
+            .to_string()
             .contains("duplicate route edge"));
         // #142: semantically identical keys (case / trailing-dot variants)
         // must also be rejected — they normalize to the same RouteKey.
@@ -751,6 +805,7 @@ backend = "127.0.0.1:3000"
         });
         assert!(validate_client_config(&c)
             .unwrap_err()
+            .to_string()
             .contains("duplicate route edge"));
     }
 
@@ -803,18 +858,25 @@ backend = "127.0.0.1:3000"
             ("2001:db8::1".to_string(), 443)
         );
         // Bare IPv6 is rejected with a clear message, not misparsed.
-        assert!(parse_server_addr("::1").unwrap_err().contains("bracketed"));
+        let err = parse_server_addr("::1").unwrap_err();
+        // #249: a parse-class failure, matchable without string matching.
+        assert!(matches!(err, ConfigError::Parse(_)));
+        assert!(err.to_string().contains("bracketed"));
         assert!(parse_server_addr("::1:443")
             .unwrap_err()
+            .to_string()
             .contains("bracketed"));
         assert!(parse_server_addr("[::1")
             .unwrap_err()
+            .to_string()
             .contains("missing ']'"));
         assert!(parse_server_addr("[]:443")
             .unwrap_err()
+            .to_string()
             .contains("empty host"));
         assert!(parse_server_addr("[::1]x")
             .unwrap_err()
+            .to_string()
             .contains("expected ':port'"));
     }
 
