@@ -1,28 +1,39 @@
 # jumar — repo notes for coding agents
 
-**Binding: read [docs/CODING-STYLE.md](docs/CODING-STYLE.md) before writing or reviewing code, before committing, and before filing or closing issues — all rules and conventions live there. Not sure which doc you need? [docs/README.md](docs/README.md) is the router.**
+<!-- conventions-sync: 2c4534558558df15ef84899f07e5d25813b71130 -->
+<!-- conventions-version: v0.1.0 -->
 
-## Layout
+Binding: read [docs/CODING-STYLE.md](docs/CODING-STYLE.md) before writing or reviewing code, before committing, before pushing, and before filing or closing issues. Not sure which doc you need? [docs/README.md](docs/README.md) is the router.
 
-- Rust 2021 workspace: `crates/common` (wire protocol v4, config, logging, self-update, pipe), `crates/server` (edge), `crates/client` (tunnel client). Protocol v4 = yamux + hand-written protobuf structs (no protoc at build time; `crates/common/proto/*.proto` is the reference). Deep dive: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+workflow: dev-main
 
-## Build & test
+Task-triggered pointers (binding — agents don't auto-load pointed-to files):
+- Before writing or reviewing Rust code, read [docs/lang/rust.md](docs/lang/rust.md) and follow it.
+- Before running any tests, read [docs/TESTING.md](docs/TESTING.md) and follow it.
+- Before a release, read [docs/RELEASE.md](docs/RELEASE.md) and follow it.
+- Before checking or adopting conventions updates, read [.vibe/skills/conventions-sync/SKILL.md](.vibe/skills/conventions-sync/SKILL.md) and follow it.
 
-- `cargo build --workspace` · `cargo test --workspace` · `cargo clippy --workspace --all-targets` (CI runs clippy with `-D warnings` — zero warnings required).
-- Formatting rules: [docs/CODING-STYLE.md](docs/CODING-STYLE.md), "Formatting" — binding.
-- **Before running any tests, read [docs/TESTING.md](docs/TESTING.md) and follow it** (unit gates, e2e procedure, hard rules).
+## Synced from conventions (diffed by scripts/conventions-sync.sh, patch suggested)
 
-## CI (GitHub Actions)
+- [sync] docs/CODING-STYLE.md
+- [sync] docs/TESTING.md
+- [sync] docs/RELEASE.md
+- [sync] docs/README.md
+- [sync] docs/workflows/dev-main.md
+- [sync] docs/lang/rust.md
+- [sync] .vibe/skills/
+- [sync] scripts/conventions-sync.sh
 
-- Workflows: `ci.yml` (test/audit/e2e/build), `release.yml` (build/gate/publish). **Before a release, read [docs/RELEASE.md](docs/RELEASE.md) and follow it.**
-- Judge CI by JOB-LEVEL conclusions, not workflow status: `gh api repos/bit-engineering/jumar/commits/<sha>/check-runs?per_page=100` (jq is NOT installed — use python3).
-- GitHub skips dependents of SKIPPED jobs unless `if: always() && needs.X.result == ...` — a green-looking workflow can hide a non-publishing job.
+## Project files (never touched by the sync script)
 
-## gh CLI gotchas (verified the hard way)
-
-- Post issue bodies/comments with `gh api ... -F body=@file` — `-f body=@file` posts the LITERAL string "@file". Always re-read the stored body/comment afterwards to verify.
-- `gh issue view` is unreliable here — use `gh api repos/bit-engineering/jumar/issues/<N>`.
-- Close an issue: POST a comment naming the commit hash (`-F body=@file`), then `gh api -X PATCH repos/bit-engineering/jumar/issues/<N> -f state=closed`, then verify state via GET. (The close *discipline* — when closing is allowed — is in CODING-STYLE.md, "Issues & workflow".)
-- Issue and PR numbers share one space (dependabot PRs included) — check the newest number before filing.
-- Milestone numbers: look up via `gh api repos/bit-engineering/jumar/milestones`.
-- Merging: strategy rules in [docs/CODING-STYLE.md](docs/CODING-STYLE.md), "Branches" (merge commit by default, FF when merging locally, never rebase/force-push main or dev, no squash — decided in #219). Command: `gh pr merge <N> --merge`.
+- [project] docs/PROJECT.md — layout, build & test, CI and gh CLI gotchas
+- [project] README.md — project overview, install, configuration
+- [project] docs/ARCHITECTURE.md — components and data flow
+- [project] docs/PROTOCOL.md — wire protocol v4 specification
+- [project] docs/THREAT-MODEL.md — assets, attackers, accepted residuals
+- [project] docs/LIMITS.md — limit & knob catalog
+- [project] docs/MAIL-SERVER.md — mail server deployment example
+- [project] docs/ROADMAP.md — direction and planned slices
+- [project] docs/DEPENDENCIES.md — dependency policy
+- [project] docs/diagrams/ — architecture diagrams
+- [project] tests/e2e/ — e2e suites
