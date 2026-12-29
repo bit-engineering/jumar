@@ -53,11 +53,17 @@ fn is_identity_change(notice: &reload::ReloadNotice, config: &ClientConfig) -> b
 ///   new values immediately (the idle timeout is read per spawn from the
 ///   live config); existing streams keep their spawn-time idle timeout;
 ///   no visitor stream is dropped
-/// - otherwise → routes-only snapshot push on the live control stream
+/// - route list change → snapshot push on the live control stream
+/// - logging-only change → nothing on the live connection (the warning
+///   was already emitted by classification)
 struct ReloadImpact {
     identity_changed: bool,
     inbound_limit_changed: bool,
+    /// #247: the route list itself changed — only then is a snapshot
+    /// push warranted (a timing- or logging-only reload must not push
+    /// an identical snapshot and claim a routes reload).
     timing_changed: bool,
+    routes_changed: bool,
     /// #172: logging (level/format) is installed ONCE at startup — a
     /// live reload cannot apply it, so it is classified separately and
     /// warned about instead of being misreported as a routes-only
@@ -65,9 +71,35 @@ struct ReloadImpact {
     logging_changed: bool,
 }
 
+/// What a reload requires on the LIVE connection (#247): one explicit
+/// plan derived from the impact, so a timing- or logging-only change
+/// cannot fall through to an unconditional route push.
+enum ReloadPlan {
+    /// Tear down and redial (identity or inbound-limit change).
+    Reconnect { identity_changed: bool },
+    /// Keep the connection; apply what changed.
+    Apply {
+        update_timing: bool,
+        push_routes: bool,
+    },
+}
+
 impl ReloadImpact {
     fn reconnect(&self) -> bool {
         self.identity_changed || self.inbound_limit_changed
+    }
+
+    fn plan(&self) -> ReloadPlan {
+        if self.reconnect() {
+            ReloadPlan::Reconnect {
+                identity_changed: self.identity_changed,
+            }
+        } else {
+            ReloadPlan::Apply {
+                update_timing: self.timing_changed,
+                push_routes: self.routes_changed,
+            }
+        }
     }
 }
 
@@ -80,6 +112,7 @@ fn reload_impact(notice: &reload::ReloadNotice, config: &ClientConfig) -> Reload
         timing_changed: new.backend_connect_timeout_secs != config.backend_connect_timeout_secs
             || new.liveness_timeout_secs != config.liveness_timeout_secs
             || new.stream_idle_timeout_secs != config.stream_idle_timeout_secs,
+        routes_changed: new.routes != config.routes,
         logging_changed: new.log != config.log,
     }
 }
@@ -417,42 +450,58 @@ async fn main() {
                     let impact = classify_reload(&notice, &config);
                     config = notice.config;
                     routes = Arc::new(config.routes.clone());
-                    if impact.reconnect() {
-                        // Tear down first, then redial (#91 amendment): a
-                        // live old connection would win arbitration against
-                        // the new one, and a new label is a new owner key
-                        // whose old routes would leak (#88 class).
-                        if impact.identity_changed {
-                            info!("config reloaded with new identity — tearing down and redialing");
-                        } else {
-                            info!(
-                                "expected_visitors_per_client changed — tearing down and redialing (#151)"
-                            );
-                        }
-                        if let Some(tx) = &cmd_tx {
-                            let _ = tx.send(ConnCommand::Shutdown).await;
-                        }
-                        backoff = MIN_BACKOFF;
-                    } else {
-                        if impact.timing_changed {
-                            if let Some(tx) = &cmd_tx {
-                                let _ = tx
-                                    .send(ConnCommand::UpdateTiming {
-                                        backend_connect_timeout_secs: config
-                                            .backend_connect_timeout_secs,
-                                        liveness_timeout_secs: config.liveness_timeout_secs,
-                                        stream_idle_timeout_secs: config.stream_idle_timeout_secs,
-                                    })
-                                    .await;
+                    // #247: one explicit plan — a timing- or logging-only
+                    // reload must not push an identical route snapshot.
+                    match impact.plan() {
+                        ReloadPlan::Reconnect { identity_changed } => {
+                            // Tear down first, then redial (#91 amendment): a
+                            // live old connection would win arbitration against
+                            // the new one, and a new label is a new owner key
+                            // whose old routes would leak (#88 class).
+                            if identity_changed {
+                                info!("config reloaded with new identity — tearing down and redialing");
+                            } else {
+                                info!(
+                                    "expected_visitors_per_client changed — tearing down and redialing (#151)"
+                                );
                             }
+                            if let Some(tx) = &cmd_tx {
+                                let _ = tx.send(ConnCommand::Shutdown).await;
+                            }
+                            backoff = MIN_BACKOFF;
                         }
-                        // Routes-only change: push a snapshot on the live
-                        // control stream — no reconnect, no routing gap.
-                        // (If no connection is live, the redial above picks
-                        // the new routes up.)
-                        info!("config reloaded — pushing new route snapshot (#91)");
-                        if let Some(tx) = &cmd_tx {
-                            let _ = tx.send(ConnCommand::PushRoutes(routes.clone())).await;
+                        ReloadPlan::Apply {
+                            update_timing,
+                            push_routes,
+                        } => {
+                            if update_timing {
+                                if let Some(tx) = &cmd_tx {
+                                    let _ = tx
+                                        .send(ConnCommand::UpdateTiming {
+                                            backend_connect_timeout_secs: config
+                                                .backend_connect_timeout_secs,
+                                            liveness_timeout_secs: config.liveness_timeout_secs,
+                                            stream_idle_timeout_secs: config
+                                                .stream_idle_timeout_secs,
+                                        })
+                                        .await;
+                                }
+                            }
+                            if push_routes {
+                                // Push a snapshot on the live control stream
+                                // — no reconnect, no routing gap. (If no
+                                // connection is live, the redial picks the
+                                // new routes up.)
+                                info!("config reloaded — pushing new route snapshot (#91)");
+                                if let Some(tx) = &cmd_tx {
+                                    let _ = tx.send(ConnCommand::PushRoutes(routes.clone())).await;
+                                }
+                            } else if !update_timing {
+                                // Logging-only (or no effective) change: the
+                                // classification already warned about the
+                                // logging part; nothing to do live.
+                                info!("config reloaded — no live-connection change needed");
+                            }
                         }
                     }
                 } else {
@@ -623,6 +672,81 @@ mod tests {
         assert!(!impact.reconnect());
         assert!(!impact.timing_changed);
         assert!(impact.logging_changed);
+    }
+
+    #[test]
+    fn reload_plan_timing_only_change_does_not_push_routes() {
+        // #247: a timing-only reload updates timing on the live task but
+        // must NOT push an identical route snapshot.
+        let cfg = base_config();
+        let mut new = base_config();
+        new.stream_idle_timeout_secs = 60;
+        let impact = reload_impact(&notice(new), &cfg);
+        assert!(impact.timing_changed);
+        assert!(!impact.routes_changed);
+        match impact.plan() {
+            ReloadPlan::Apply {
+                update_timing,
+                push_routes,
+            } => {
+                assert!(update_timing);
+                assert!(!push_routes, "timing-only change must not push routes");
+            }
+            ReloadPlan::Reconnect { .. } => panic!("timing change must not reconnect"),
+        }
+    }
+
+    #[test]
+    fn reload_plan_logging_only_change_needs_no_live_action() {
+        // #247: a logging-only reload warns (restart required) and does
+        // nothing on the live connection — in particular no route push.
+        let cfg = base_config();
+        let mut new = base_config();
+        new.log.level = jumar_common::logging::LogLevel::Debug;
+        let impact = reload_impact(&notice(new), &cfg);
+        match impact.plan() {
+            ReloadPlan::Apply {
+                update_timing,
+                push_routes,
+            } => {
+                assert!(!update_timing);
+                assert!(!push_routes, "logging-only change must not push routes");
+            }
+            ReloadPlan::Reconnect { .. } => panic!("logging change must not reconnect"),
+        }
+    }
+
+    #[test]
+    fn reload_plan_routes_only_change_pushes_snapshot() {
+        // #247: a routes-only reload pushes exactly one snapshot and
+        // touches neither timing nor the connection.
+        let cfg = base_config();
+        let mut new = base_config();
+        new.routes = vec![route("app.example.com", "127.0.0.1:3000")];
+        let impact = reload_impact(&notice(new), &cfg);
+        assert!(impact.routes_changed);
+        match impact.plan() {
+            ReloadPlan::Apply {
+                update_timing,
+                push_routes,
+            } => {
+                assert!(!update_timing);
+                assert!(push_routes);
+            }
+            ReloadPlan::Reconnect { .. } => panic!("routes change must not reconnect"),
+        }
+    }
+
+    #[test]
+    fn reload_plan_identity_change_reconnects() {
+        let cfg = base_config();
+        let mut new = base_config();
+        new.client_id = "other".to_string();
+        let impact = reload_impact(&notice(new), &cfg);
+        match impact.plan() {
+            ReloadPlan::Reconnect { identity_changed } => assert!(identity_changed),
+            ReloadPlan::Apply { .. } => panic!("identity change must reconnect"),
+        }
     }
 
     #[test]

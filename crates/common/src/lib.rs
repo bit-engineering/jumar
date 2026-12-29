@@ -604,7 +604,7 @@ pub fn parse_server_addr(addr: &str) -> Result<(String, u16), String> {
 /// the client's config. The same `[[routes]]` list covers host routes
 /// (`edge = "toolb.example.com:443"`) and port-only passthrough routes
 /// (`edge = ":25"`).
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RouteConfig {
     /// Edge-side address of this route: `host`, `host:port` or `:port`
