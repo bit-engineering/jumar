@@ -1,0 +1,309 @@
+//! The role-independent channel mechanics (#244): seq enforcement, the
+//! ping schedule, the liveness deadline and the bounded send path. Both
+//! role machines own one `ChannelCore`; everything role-specific lives
+//! in the machines themselves ([`super::client`], [`super::server`]).
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use prost::Message as _;
+
+use crate::control::frame;
+use crate::control::proto::{self, ErrorCode, Liveness, Message, ResultMsg};
+
+use super::{CloseReason, Config, CoreAction};
+
+/// The outcome of the shared frame prelude.
+pub(crate) enum Prelude {
+    /// A decoded message for the role machine to dispatch.
+    Decoded(Message),
+    /// Already handled (unknown type skipped) — the caller returns.
+    Handled,
+    /// Protocol error, connection closed — the caller returns.
+    Closed,
+}
+
+/// Seq numbers, ordinary pings and the liveness schedule — the state
+/// both roles share. Fields are pub(crate) so the role machines' unit
+/// tests can assert on them.
+pub(crate) struct ChannelCore {
+    pub(crate) cfg: Config,
+    /// Next seq to assign (senders start at 1).
+    pub(crate) seq_send: u32,
+    /// Next seq expected from the peer (strict +1 per frame).
+    pub(crate) seq_recv: u32,
+    pub(crate) outstanding_pings: VecDeque<(u64, Instant)>,
+    pub(crate) next_ping_at: Instant,
+    nonce_counter: u64,
+    closed: bool,
+}
+
+impl ChannelCore {
+    pub(crate) fn new(cfg: Config, now: Instant) -> Self {
+        let ping_interval = cfg.ping_interval();
+        Self {
+            cfg,
+            seq_send: 1,
+            seq_recv: 1,
+            outstanding_pings: VecDeque::new(),
+            next_ping_at: now + ping_interval,
+            nonce_counter: 0,
+            closed: false,
+        }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.closed = true;
+    }
+
+    /// Enqueue a message send, assigning the next seq. When the next seq
+    /// would exceed the threshold, send the SEQ_EXHAUSTED farewell instead
+    /// (with that next seq) and close gracefully (#91 §5).
+    pub(crate) fn send<A: From<CoreAction>>(&mut self, msg: Message, actions: &mut Vec<A>) {
+        if self.closed {
+            return;
+        }
+        if self.seq_send > self.cfg.seq_close_threshold {
+            let seq = self.seq_send;
+            self.seq_send = self.seq_send.wrapping_add(1);
+            actions.push(
+                CoreAction::Send {
+                    seq,
+                    msg: Message::Result(ResultMsg {
+                        in_reply_to: 0,
+                        code: ErrorCode::SeqExhausted as i32,
+                        detail: "sequence space exhausted — reconnect".into(),
+                    }),
+                }
+                .into(),
+            );
+            actions.push(CoreAction::Close(CloseReason::SeqExhausted).into());
+            self.closed = true;
+            return;
+        }
+        let seq = self.seq_send;
+        self.seq_send += 1;
+        actions.push(CoreAction::Send { seq, msg }.into());
+    }
+
+    pub(crate) fn send_result<A: From<CoreAction>>(
+        &mut self,
+        code: ErrorCode,
+        detail: String,
+        in_reply_to: u32,
+        actions: &mut Vec<A>,
+    ) {
+        self.send(
+            Message::Result(ResultMsg {
+                in_reply_to,
+                code: code as i32,
+                detail,
+            }),
+            actions,
+        );
+    }
+
+    pub(crate) fn protocol_error<A: From<CoreAction>>(
+        &mut self,
+        actions: &mut Vec<A>,
+        msg: String,
+    ) {
+        actions.push(CoreAction::Close(CloseReason::ProtocolError(msg)).into());
+        self.closed = true;
+    }
+
+    pub(crate) fn fresh_nonce(&mut self) -> u64 {
+        self.nonce_counter += 1;
+        self.nonce_counter
+    }
+
+    /// The shared frame prelude: the closed check, strict +1 seq
+    /// enforcement, the receiver-side seq-exhaustion rule (#112), the raw
+    /// snapshot hard cap BEFORE decoding (#104/#164), the role's
+    /// wrong-direction rejection by header (#164) and the decode itself.
+    /// `forbidden_types` is the role's wrong-direction list.
+    pub(crate) fn frame_prelude<A: From<CoreAction>>(
+        &mut self,
+        msg_type: u8,
+        seq: u32,
+        payload: &[u8],
+        forbidden_types: &[u8],
+        actions: &mut Vec<A>,
+    ) -> Prelude {
+        if self.closed {
+            return Prelude::Closed;
+        }
+        // Strict +1 per frame (known or unknown type). A gap, a replay, or
+        // a wrap without prior SEQ_EXHAUSTED notice → protocol-error close.
+        if seq != self.seq_recv {
+            self.protocol_error(
+                actions,
+                format!("seq mismatch: expected {}, got {seq}", self.seq_recv),
+            );
+            return Prelude::Closed;
+        }
+        self.seq_recv = self.seq_recv.wrapping_add(1);
+
+        // #112: receiver-side seq-exhaustion enforcement, symmetric with
+        // the sender (#91 §5): beyond the close threshold the only
+        // acceptable frame is the SEQ_EXHAUSTED farewell (unsolicited
+        // Result, in_reply_to == 0). Anything else — including a wrapped
+        // seq — is a protocol error. With this check seq_recv can never
+        // advance past the threshold, so the wrap case is unreachable by
+        // construction.
+        if seq > self.cfg.seq_close_threshold {
+            let is_farewell = msg_type == proto::msg_type::RESULT
+                && proto::ResultMsg::decode(payload)
+                    .map(|r| r.code == ErrorCode::SeqExhausted as i32 && r.in_reply_to == 0)
+                    .unwrap_or(false);
+            if !is_farewell {
+                self.protocol_error(
+                    actions,
+                    format!(
+                        "seq {seq} beyond the exhaustion threshold without a SEQ_EXHAUSTED farewell"
+                    ),
+                );
+                return Prelude::Closed;
+            }
+        }
+
+        // #104/#164: bound the work an adversarial snapshot message can
+        // force BEFORE decoding — count repeated elements on the raw
+        // bytes with an early bail, for BOTH snapshot types and BOTH
+        // roles. Hard cap: 4× the soft cap, min 256; SnapshotAck counts
+        // accepted (tag 1) + rejected (tag 2) COLLECTIVELY.
+        let hard = (self.cfg.max_snapshot_routes as usize)
+            .saturating_mul(4)
+            .max(256);
+        match msg_type {
+            proto::msg_type::ROUTE_SNAPSHOT => {
+                if frame::count_fields_capped(payload, 1, hard).is_none() {
+                    self.protocol_error(
+                        actions,
+                        format!("snapshot exceeds the hard route cap ({hard})"),
+                    );
+                    return Prelude::Closed;
+                }
+            }
+            proto::msg_type::SNAPSHOT_ACK => {
+                let Some(accepted) = frame::count_fields_capped(payload, 1, hard) else {
+                    self.protocol_error(
+                        actions,
+                        format!("snapshot ack exceeds the hard route cap ({hard})"),
+                    );
+                    return Prelude::Closed;
+                };
+                if frame::count_fields_capped(payload, 2, hard.saturating_sub(accepted)).is_none() {
+                    self.protocol_error(
+                        actions,
+                        format!("snapshot ack exceeds the hard route cap ({hard})"),
+                    );
+                    return Prelude::Closed;
+                }
+            }
+            _ => {}
+        }
+
+        // #164: reject known wrong-direction message types by header
+        // BEFORE payload decode — same external behavior as the
+        // role/state match (protocol-error close) without the
+        // allocation.
+        if forbidden_types.contains(&msg_type) {
+            self.protocol_error(
+                actions,
+                format!("wrong-direction message type {msg_type:#04x}"),
+            );
+            return Prelude::Closed;
+        }
+
+        match proto::decode_message(msg_type, payload) {
+            Ok(Some(m)) => Prelude::Decoded(m),
+            Ok(None) => {
+                actions.push(
+                    CoreAction::UnknownTypeSkipped {
+                        msg_type,
+                        seq,
+                        len: payload.len(),
+                    }
+                    .into(),
+                );
+                Prelude::Handled
+            }
+            Err(_) => {
+                self.protocol_error(actions, format!("malformed message type {msg_type:#04x}"));
+                Prelude::Closed
+            }
+        }
+    }
+
+    /// Answer a Ping with a Pong carrying the same nonce (every state,
+    /// both roles). Pong is never answered.
+    pub(crate) fn answer_ping<A: From<CoreAction>>(&mut self, l: &Liveness, actions: &mut Vec<A>) {
+        self.send(Message::Pong(l.clone()), actions);
+    }
+
+    /// Remove a matching ordinary ping; true when one matched. An
+    /// unmatched/late Pong is ignored by the caller, never answered.
+    pub(crate) fn match_ping(&mut self, nonce: u64) -> bool {
+        if let Some(pos) = self.outstanding_pings.iter().position(|(n, _)| *n == nonce) {
+            self.outstanding_pings.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The shared tick mechanics: the ping schedule and the liveness
+    /// deadline. Returns false when the connection closed — the caller
+    /// stops processing the tick.
+    pub(crate) fn on_tick<A: From<CoreAction>>(
+        &mut self,
+        now: Instant,
+        actions: &mut Vec<A>,
+    ) -> bool {
+        if self.closed {
+            return false;
+        }
+        // Ping schedule: interval = liveness_timeout/3, both directions.
+        if now >= self.next_ping_at {
+            self.next_ping_at = now + self.cfg.ping_interval();
+            let nonce = self.fresh_nonce();
+            self.outstanding_pings.push_back((nonce, now));
+            self.send(Message::Ping(Liveness { nonce }), actions);
+            if self.closed {
+                return false; // the seq-exhaustion farewell closed us
+            }
+        }
+        // Liveness: the oldest unanswered ping older than the timeout → dead.
+        // #230: ONE termination action — Close carries the reason.
+        if let Some((_, sent)) = self.outstanding_pings.front() {
+            if now.saturating_duration_since(*sent) > self.cfg.liveness_timeout {
+                actions.push(CoreAction::Close(CloseReason::PeerDead).into());
+                self.closed = true;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// #121/#166: update the liveness timeout on a LIVE machine. Outstanding
+    /// pings keep their send timestamps; the new value applies to subsequent
+    /// deadline checks immediately. #166: the ping SCHEDULE is rescheduled
+    /// too — previously next_ping_at stayed on the old interval, so a lowered
+    /// timeout was silently inactive until the old schedule fired. When no
+    /// ping is outstanding, a probe is armed at once so the new timeout is
+    /// enforced from now. Role machines wrap this with their own deadline
+    /// recomputation (the client's arbitration wait, #181).
+    pub(crate) fn set_liveness_timeout(&mut self, timeout: Duration, now: Instant) {
+        self.cfg.liveness_timeout = timeout;
+        let interval = self.cfg.ping_interval();
+        self.next_ping_at = self.next_ping_at.min(now + interval);
+        if self.outstanding_pings.is_empty() {
+            self.next_ping_at = now;
+        }
+    }
+}

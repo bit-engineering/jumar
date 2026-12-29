@@ -42,7 +42,7 @@ pub enum ConnCommand {
 
 /// Messages from the control-stream reader task.
 pub enum CtrlMsg {
-    Event(machine::Event),
+    Event(machine::ClientEvent),
     Eof,
     ProtocolError(String),
 }
@@ -58,7 +58,7 @@ impl channel::FrameSink for ClientFrameSink {
         // #105: bounded channel — a flooding server backs up here (TCP
         // backpressure) instead of growing the queue without bound.
         self.tx
-            .send(CtrlMsg::Event(machine::Event::Frame {
+            .send(CtrlMsg::Event(machine::ClientEvent::Frame {
                 now: frame.at,
                 msg_type: frame.msg_type,
                 seq: frame.seq,
@@ -93,10 +93,10 @@ pub struct ClientDriver<W> {
     config: ClientConfig,
     host: String,
     port: u16,
-    machine: machine::Machine,
+    machine: machine::ClientMachine,
     cfg: machine::Config,
     ctrl_w: W,
-    pending: VecDeque<machine::Event>,
+    pending: VecDeque<machine::ClientEvent>,
     routes: Arc<Vec<RouteConfig>>,
     inbound: InboundGate,
     unknown_logs: LogBudget,
@@ -115,7 +115,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
         host: String,
         port: u16,
         edge_ip: Option<IpAddr>,
-        machine: machine::Machine,
+        machine: machine::ClientMachine,
         cfg: machine::Config,
         ctrl_w: W,
     ) -> Self {
@@ -141,11 +141,11 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
 
     /// Write Send actions to the control stream. Returns false on write
     /// failure.
-    pub async fn write_actions(&mut self, actions: Vec<machine::Action>) -> bool {
+    pub async fn write_actions(&mut self, actions: Vec<machine::ClientAction>) -> bool {
         let host = self.host.clone();
         let port = self.port;
         for a in actions {
-            if let machine::Action::Send { seq, msg } = a {
+            if let machine::ClientAction::Send { seq, msg } = a {
                 let payload = msg.encode();
                 // #246: shared bounded write (#104 cap + #106 stall bound);
                 // the log text stays role-specific.
@@ -182,18 +182,18 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
     /// Feed one event to the machine and drain the actions. Returns false
     /// when the connection must be torn down. Self-targeted feedback
     /// (ReadyForSnapshot) goes back into `pending`.
-    pub async fn process(&mut self, event: machine::Event) -> bool {
+    pub async fn process(&mut self, event: machine::ClientEvent) -> bool {
         let host = self.host.clone();
         let port = self.port;
         let actions = self.machine.handle(event);
         for action in actions {
             match action {
-                send @ machine::Action::Send { .. } => {
+                send @ machine::ClientAction::Send { .. } => {
                     if !self.write_actions(vec![send]).await {
                         return false;
                     }
                 }
-                machine::Action::Close(reason) => {
+                machine::ClientAction::Close(reason) => {
                     match &reason {
                         machine::CloseReason::ProtocolError(e) => {
                             warn!("connection to {host}:{port}: protocol error: {e}")
@@ -223,12 +223,12 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                     }
                     return false;
                 }
-                machine::Action::ReadyForSnapshot => {
-                    self.pending.push_back(machine::Event::PushSnapshot {
+                machine::ClientAction::ReadyForSnapshot => {
+                    self.pending.push_back(machine::ClientEvent::PushSnapshot {
                         routes: self.routes.iter().map(|r| r.edge.normalized()).collect(),
                     });
                 }
-                machine::Action::SnapshotApplied { accepted, rejected } => {
+                machine::ClientAction::SnapshotApplied { accepted, rejected } => {
                     if !accepted.is_empty() {
                         // #115: the ack echoes come from the server — a
                         // malicious server controls these strings, so the
@@ -253,7 +253,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                         warn!("rejected routes: {}", sanitize_log_field(&joined, 512));
                     }
                 }
-                machine::Action::ResultReceived {
+                machine::ClientAction::ResultReceived {
                     code,
                     detail,
                     in_reply_to,
@@ -277,10 +277,10 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                         LogDecision::Silent => {}
                     }
                 }
-                machine::Action::PongMatched { .. } => {
+                machine::ClientAction::PongMatched { .. } => {
                     // Liveness proof — nothing to do client-side.
                 }
-                machine::Action::UnknownTypeSkipped { msg_type, seq, len } => {
+                machine::ClientAction::UnknownTypeSkipped { msg_type, seq, len } => {
                     if let LogDecision::Log { count } = self.unknown_logs.check() {
                         warn!(
                             "connection to {host}:{port}: skipped unknown message type {msg_type:#04x} (seq {seq}, {len} B){}",
@@ -291,12 +291,6 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                             }
                         );
                     }
-                }
-                // Server-only actions — unreachable on a client machine.
-                machine::Action::HelloReceived { .. }
-                | machine::Action::SnapshotReceived { .. } => {
-                    warn!("connection to {host}:{port}: unexpected server-side action");
-                    return false;
                 }
             }
         }
@@ -313,7 +307,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                 );
                 self.routes = new_routes;
                 self.inbound.set_routes(self.routes.clone());
-                self.pending.push_back(machine::Event::PushSnapshot {
+                self.pending.push_back(machine::ClientEvent::PushSnapshot {
                     routes: self.routes.iter().map(|r| r.edge.normalized()).collect(),
                 });
             }
@@ -394,7 +388,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                 }
                 _ = tick.tick() => {
                     self.pending
-                        .push_back(machine::Event::Tick { now: Instant::now() });
+                        .push_back(machine::ClientEvent::Tick { now: Instant::now() });
                     // #128: reap finished request tasks so the set does not
                     // grow for the whole connection lifetime.
                     self.inbound.reap();
@@ -438,7 +432,7 @@ mod tests {
     fn driver() -> (
         ClientDriver<tokio::io::DuplexStream>,
         tokio::io::DuplexStream,
-        Vec<machine::Action>,
+        Vec<machine::ClientAction>,
     ) {
         let config = base_config();
         let cfg = machine::Config {
@@ -446,7 +440,7 @@ mod tests {
             ..machine::Config::default()
         };
         let (machine, initial) =
-            machine::Machine::new_client(cfg.clone(), Instant::now(), config.client_id.clone(), 0);
+            machine::ClientMachine::new(cfg.clone(), Instant::now(), config.client_id.clone(), 0);
         let (w, reader) = tokio::io::duplex(4096);
         (
             ClientDriver::new(
@@ -495,7 +489,7 @@ mod tests {
         assert!(Arc::ptr_eq(d.inbound.data_plane_routes(), &new_routes));
         assert!(matches!(
             d.pending.pop_front(),
-            Some(machine::Event::PushSnapshot { .. })
+            Some(machine::ClientEvent::PushSnapshot { .. })
         ));
     }
 

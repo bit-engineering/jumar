@@ -92,12 +92,12 @@ struct ControlDriver {
     peer: String,
     conn_id: ConnId,
     cfg: machine::Config,
-    machine: machine::Machine,
+    machine: machine::ServerMachine,
     /// Control-stream state (#243).
     stream: ControlStream,
     /// Self-targeted feedback events (domain decisions, arbitration
     /// resolutions) — processed at the top of the driver loop.
-    pending: VecDeque<machine::Event>,
+    pending: VecDeque<machine::ServerEvent>,
     /// Registration state (#243): one enum instead of the
     /// owner/hello_owner/generation field combination.
     registration: Registration,
@@ -116,17 +116,17 @@ struct ControlDriver {
 impl ControlDriver {
     /// Feed one event to the machine and drain the resulting actions.
     /// Returns false when the connection must be torn down.
-    async fn process(&mut self, event: machine::Event) -> bool {
+    async fn process(&mut self, event: machine::ServerEvent) -> bool {
         let actions = self.machine.handle(event);
         self.drain(actions).await
     }
 
     /// Drain machine actions: write sends, apply domain actions, push
     /// self-targeted feedback into `pending`, report closes.
-    async fn drain(&mut self, actions: Vec<machine::Action>) -> bool {
+    async fn drain(&mut self, actions: Vec<machine::ServerAction>) -> bool {
         for action in actions {
             match action {
-                machine::Action::Send { seq, msg } => {
+                machine::ServerAction::Send { seq, msg } => {
                     let payload = msg.encode();
                     // #104: never emit a frame beyond the protocol cap —
                     // the peer would protocol-error us anyway. This is an
@@ -236,10 +236,10 @@ impl ControlDriver {
                                 now: sent_at,
                             })
                             .await;
-                        self.pending.push_back(machine::Event::ProbeSent { nonce });
+                        self.pending.push_back(machine::ServerEvent::ProbeSent { nonce });
                     }
                 }
-                machine::Action::Close(reason) => {
+                machine::ServerAction::Close(reason) => {
                     match &reason {
                         machine::CloseReason::ProtocolError(e) => {
                             warn!("control {}: protocol error: {e}", self.peer)
@@ -269,7 +269,7 @@ impl ControlDriver {
                     }
                     return false;
                 }
-                machine::Action::HelloReceived {
+                machine::ServerAction::HelloReceived {
                     seq,
                     client_id,
                     capabilities: _,
@@ -279,7 +279,7 @@ impl ControlDriver {
                         return false;
                     }
                 }
-                machine::Action::SnapshotReceived {
+                machine::ServerAction::SnapshotReceived {
                     seq,
                     routes,
                     malformed,
@@ -289,7 +289,7 @@ impl ControlDriver {
                         return false;
                     }
                 }
-                machine::Action::PongMatched { nonce, at } => {
+                machine::ServerAction::PongMatched { nonce, at } => {
                     if let Some((owner, _)) = self.registration.registered() {
                         // #110 race 2: the arbitrator compares the Pong's
                         // ARRIVAL time (carried from the reader's frame
@@ -317,7 +317,7 @@ impl ControlDriver {
                         }
                     }
                 }
-                machine::Action::ResultReceived {
+                machine::ServerAction::ResultReceived {
                     code,
                     detail,
                     in_reply_to,
@@ -342,7 +342,7 @@ impl ControlDriver {
                         LogDecision::Silent => {}
                     }
                 }
-                machine::Action::UnknownTypeSkipped { msg_type, seq, len } => {
+                machine::ServerAction::UnknownTypeSkipped { msg_type, seq, len } => {
                     // Rate-limited warn log (#91 amendment §12: metrics
                     // remain a non-goal).
                     if let LogDecision::Log { count } = self.unknown_logs.check() {
@@ -356,11 +356,6 @@ impl ControlDriver {
                             }
                         );
                     }
-                }
-                // Client-only actions — unreachable on a server machine.
-                machine::Action::ReadyForSnapshot | machine::Action::SnapshotApplied { .. } => {
-                    warn!("control {}: unexpected client-side action", self.peer);
-                    return false;
                 }
             }
         }
@@ -427,7 +422,7 @@ impl ControlDriver {
         // arbitration cannot be inserted between this check and registration.
         if !self.shared.arbiter.registration_allowed(&owner.key()).await {
             drop(conns);
-            self.pending.push_back(machine::Event::HelloDecision {
+            self.pending.push_back(machine::ServerEvent::HelloDecision {
                 seq,
                 decision: machine::HelloDecision::Reject {
                     code: ErrorCode::OwnerConflict,
@@ -458,7 +453,7 @@ impl ControlDriver {
             "control {}: principal {} label {:?} registered (conn {}, gen {})",
             self.peer, owner.principal, owner.label, self.conn_id, g
         );
-        self.pending.push_back(machine::Event::HelloDecision {
+        self.pending.push_back(machine::ServerEvent::HelloDecision {
             seq,
             decision: machine::HelloDecision::Accept,
         });
@@ -559,7 +554,7 @@ impl ControlDriver {
             // defensive. #231: drop the correlation entry either way.
             warn!("control {}: snapshot before registration", self.peer);
             self.pending
-                .push_back(machine::Event::SnapshotDropped { seq });
+                .push_back(machine::ServerEvent::SnapshotDropped { seq });
             return;
         };
         // #247: borrowed policy — no per-snapshot deep clones of the
@@ -597,7 +592,7 @@ impl ControlDriver {
                 self.peer, self.conn_id
             );
             self.pending
-                .push_back(machine::Event::SnapshotDropped { seq });
+                .push_back(machine::ServerEvent::SnapshotDropped { seq });
             return;
         }
         // #133: cap + sanitize the echoed rejected list — the keys and
@@ -622,7 +617,7 @@ impl ControlDriver {
             rejected.len(),
             rejected_log
         );
-        self.pending.push_back(machine::Event::SnapshotDecision {
+        self.pending.push_back(machine::ServerEvent::SnapshotDecision {
             seq,
             accepted,
             rejected,
@@ -646,7 +641,7 @@ impl ControlDriver {
                 if !self.claim_after_arbitration_win(incumbent).await {
                     return Some(Teardown::ArbitrationClaimFailed);
                 }
-                self.pending.push_back(machine::Event::ArbitrationResolved {
+                self.pending.push_back(machine::ServerEvent::ArbitrationResolved {
                     outcome: machine::ArbitrationOutcome::Accept,
                 });
                 None
@@ -671,7 +666,7 @@ impl channel::FrameSink for ServerFrameSink {
         // #105: bounded channel — a flooding peer backs up here (TCP
         // backpressure) instead of growing the queue without bound.
         self.tx
-            .send(ReaderMsg::Event(machine::Event::Frame {
+            .send(ReaderMsg::Event(machine::ServerEvent::Frame {
                 now: frame.at,
                 msg_type: frame.msg_type,
                 seq: frame.seq,
@@ -791,7 +786,7 @@ pub(crate) async fn drive_control_v4(
         peer: peer.clone(),
         conn_id,
         cfg: cfg.clone(),
-        machine: machine::Machine::new_server(cfg.clone(), Instant::now()),
+        machine: machine::ServerMachine::new(cfg.clone(), Instant::now()),
         stream: ControlStream::Awaiting,
         pending: VecDeque::new(),
         registration: Registration::None,
@@ -875,7 +870,7 @@ pub(crate) async fn drive_control_v4(
                 // (500 ms interval, MissedTickBehavior::Skip) — drivers
                 // no longer send ArbEvent::Tick.
                 let now = Instant::now();
-                driver.pending.push_back(machine::Event::Tick { now });
+                driver.pending.push_back(machine::ServerEvent::Tick { now });
             }
             req = out_rx.recv() => {
                 match req {

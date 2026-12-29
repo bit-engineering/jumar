@@ -1,0 +1,931 @@
+//! Tests for the server-role sans-I/O machine (#100 required tests:
+//! unknown types/fields, malformed frames, arbitration-adjacent flows,
+//! stale seq, snapshot identity rule, seq exhaustion), rewritten from the
+//! pre-split shared suite against the ServerMachine/ServerEvent/
+//! ServerAction API (#244). Same scenarios, same assertions. All times
+//! are manual — the machine never reads a clock.
+
+use std::time::{Duration, Instant};
+
+use prost::Message as _;
+
+use super::super::testutil::*;
+use super::super::{CloseReason, Config};
+use super::{ArbitrationOutcome, HelloDecision, ServerAction, ServerEvent, ServerMachine};
+use crate::control::proto::{
+    self, msg_type, ErrorCode, Hello, HelloAck, Liveness, Message, ResultMsg, Route, RouteSnapshot,
+};
+
+/// Build a Frame event from a message.
+fn frame(now: Instant, seq: u32, msg: &Message) -> ServerEvent {
+    ServerEvent::Frame {
+        now,
+        msg_type: msg.type_id(),
+        seq,
+        payload: msg.encode(),
+    }
+}
+
+fn sends(actions: &[ServerAction]) -> Vec<(u32, Message)> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            ServerAction::Send { seq, msg } => Some((*seq, msg.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn closes(actions: &[ServerAction]) -> Vec<CloseReason> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            ServerAction::Close(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn server_ready() -> (ServerMachine, Instant) {
+    let now = t0();
+    let mut m = ServerMachine::new(cfg(), now);
+    m.handle(frame(now, 1, &hello("stack-a")));
+    m.handle(ServerEvent::HelloDecision {
+        seq: 1,
+        decision: HelloDecision::Accept,
+    });
+    (m, now)
+}
+
+// ---------------------------------------------------------------------------
+// handshake choreography
+// ---------------------------------------------------------------------------
+
+#[test]
+fn server_handshake_flow() {
+    let now = t0();
+    let mut m = ServerMachine::new(cfg(), now);
+
+    // Client Hello (seq 1) → HelloReceived; state awaits the decision.
+    let actions = m.handle(frame(now, 1, &hello("stack-a")));
+    assert!(actions.contains(&ServerAction::HelloReceived {
+        seq: 1,
+        client_id: "stack-a".into(),
+        capabilities: 0
+    }));
+
+    // A repeated Hello before the decision is a protocol error.
+    let mut m_dup = ServerMachine::new(cfg(), now);
+    m_dup.handle(frame(now, 1, &hello("stack-a")));
+    let actions = m_dup.handle(frame(now, 2, &hello("stack-a")));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(_)]
+    ));
+
+    // Accept → HelloAck{wait:0} (server's seq 1).
+    let actions = m.handle(ServerEvent::HelloDecision {
+        seq: 1,
+        decision: HelloDecision::Accept,
+    });
+    assert_eq!(sends(&actions), vec![(1, hello_ack(0))]);
+
+    // First snapshot (client's seq 2) → SnapshotReceived.
+    let snap = Message::RouteSnapshot(RouteSnapshot {
+        routes: vec![Route::from_key(&key("a.example.com", 443))],
+    });
+    let actions = m.handle(frame(now, 2, &snap));
+    match actions.as_slice() {
+        [ServerAction::SnapshotReceived {
+            seq: 2,
+            routes,
+            malformed,
+        }] => {
+            assert_eq!(routes, &vec![key("a.example.com", 443)]);
+            assert!(malformed.is_empty());
+        }
+        other => panic!("expected SnapshotReceived, got {other:?}"),
+    }
+
+    // Decision → SnapshotAck (server's seq 2), connection Established.
+    let actions = m.handle(ServerEvent::SnapshotDecision {
+        seq: 2,
+        accepted: vec![key("a.example.com", 443)],
+        rejected: vec![],
+    });
+    assert!(matches!(
+        sends(&actions).as_slice(),
+        [(2, Message::SnapshotAck(_))]
+    ));
+
+    // Further snapshots flow in Established (pipelining allowed).
+    let actions = m.handle(frame(now, 3, &snap));
+    assert!(matches!(
+        actions.as_slice(),
+        [ServerAction::SnapshotReceived { seq: 3, .. }]
+    ));
+}
+
+#[test]
+fn server_rejects_invalid_label() {
+    let now = t0();
+    let mut m = ServerMachine::new(cfg(), now);
+    let actions = m.handle(frame(now, 1, &hello("")));
+    let sent = sends(&actions);
+    assert!(matches!(
+        sent.as_slice(),
+        [(1, Message::Result(ResultMsg {
+            in_reply_to: 1,
+            code,
+            ..
+        }))] if *code == ErrorCode::LabelInvalid as i32
+    ));
+    assert!(closes(&actions).contains(&CloseReason::Rejected {
+        code: ErrorCode::LabelInvalid,
+        detail: "invalid client_id".into()
+    }));
+}
+
+#[test]
+fn server_hello_decision_reject() {
+    let now = t0();
+    let mut m = ServerMachine::new(cfg(), now);
+    m.handle(frame(now, 1, &hello("stack-a")));
+    let actions = m.handle(ServerEvent::HelloDecision {
+        seq: 1,
+        decision: HelloDecision::Reject {
+            code: ErrorCode::OwnerCapExceeded,
+            detail: "owner cap".into(),
+        },
+    });
+    assert!(matches!(
+        sends(&actions).as_slice(),
+        [(1, Message::Result(ResultMsg {
+            in_reply_to: 1,
+            code,
+            ..
+        }))] if *code == ErrorCode::OwnerCapExceeded as i32
+    ));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::Rejected {
+            code: ErrorCode::OwnerCapExceeded,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn server_deferred_flow() {
+    let now = t0();
+    let mut m = ServerMachine::new(cfg(), now);
+    m.handle(frame(now, 1, &hello("stack-a")));
+    let actions = m.handle(ServerEvent::HelloDecision {
+        seq: 1,
+        decision: HelloDecision::Wait { hint_secs: 15 },
+    });
+    assert_eq!(
+        sends(&actions),
+        vec![(
+            1,
+            Message::HelloAck(HelloAck {
+                capabilities: 0,
+                wait_hint_secs: 15
+            })
+        )]
+    );
+
+    // A snapshot while deferred violates the hold → protocol error.
+    let mut m2 = ServerMachine::new(cfg(), now);
+    m2.handle(frame(now, 1, &hello("stack-a")));
+    m2.handle(ServerEvent::HelloDecision {
+        seq: 1,
+        decision: HelloDecision::Wait { hint_secs: 15 },
+    });
+    let snap = Message::RouteSnapshot(RouteSnapshot {
+        routes: vec![Route::from_key(&key("a.example.com", 443))],
+    });
+    let actions = m2.handle(frame(now, 2, &snap));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(_)]
+    ));
+
+    // Incumbent lost → final HelloAck{wait:0} (server's seq 2).
+    let actions = m.handle(ServerEvent::ArbitrationResolved {
+        outcome: ArbitrationOutcome::Accept,
+    });
+    assert_eq!(sends(&actions), vec![(2, hello_ack(0))]);
+
+    // Incumbent won → Result{SUPERSEDED} correlated to the Hello's seq.
+    let mut m3 = ServerMachine::new(cfg(), now);
+    m3.handle(frame(now, 1, &hello("stack-a")));
+    m3.handle(ServerEvent::HelloDecision {
+        seq: 1,
+        decision: HelloDecision::Wait { hint_secs: 15 },
+    });
+    let actions = m3.handle(ServerEvent::ArbitrationResolved {
+        outcome: ArbitrationOutcome::Superseded,
+    });
+    assert!(matches!(
+        sends(&actions).as_slice(),
+        [(2, Message::Result(ResultMsg {
+            in_reply_to: 1,
+            code,
+            ..
+        }))] if *code == ErrorCode::Superseded as i32
+    ));
+    assert!(closes(&actions).contains(&CloseReason::Superseded));
+}
+
+#[test]
+fn capabilities_intersection() {
+    let now = t0();
+    let cfg = Config {
+        local_capabilities: 0b101,
+        ..cfg()
+    };
+    let mut m = ServerMachine::new(cfg, now);
+    let actions = m.handle(frame(
+        now,
+        1,
+        &Message::Hello(Hello {
+            capabilities: 0b111,
+            client_id: "stack-a".into(),
+        }),
+    ));
+    assert!(matches!(
+        actions.as_slice(),
+        [ServerAction::HelloReceived {
+            capabilities: 0b111,
+            ..
+        }]
+    ));
+    let actions = m.handle(ServerEvent::HelloDecision {
+        seq: 1,
+        decision: HelloDecision::Accept,
+    });
+    assert_eq!(
+        sends(&actions),
+        vec![(
+            1,
+            Message::HelloAck(HelloAck {
+                capabilities: 0b101,
+                wait_hint_secs: 0
+            })
+        )],
+        "HelloAck carries the intersection"
+    );
+}
+
+#[test]
+fn unexpected_message_in_state_is_a_protocol_error() {
+    // Server half of the old shared test: the server receives HelloAck
+    // (a server→client message).
+    let now = t0();
+    let mut m = ServerMachine::new(cfg(), now);
+    let actions = m.handle(frame(now, 1, &hello_ack(0)));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(_)]
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// ping/pong liveness + arbitration probes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn probe_event_sends_ping_with_the_given_nonce() {
+    let now = t0();
+    let mut m = ServerMachine::new(cfg(), now);
+    let probe_nonce = (1u64 << 63) | 7;
+    let actions = m.handle(ServerEvent::Probe { nonce: probe_nonce });
+    assert_eq!(
+        sends(&actions),
+        vec![(1, Message::Ping(Liveness { nonce: probe_nonce }))]
+    );
+    m.handle(ServerEvent::ProbeSent { nonce: probe_nonce });
+    // The Pong for it is surfaced as PongMatched (adapter → arbitrator),
+    // carrying the frame-arrival time (#110).
+    let actions = m.handle(frame(
+        now,
+        1,
+        &Message::Pong(Liveness { nonce: probe_nonce }),
+    ));
+    assert_eq!(
+        actions,
+        vec![ServerAction::PongMatched {
+            nonce: probe_nonce,
+            at: now,
+        }]
+    );
+}
+
+#[test]
+fn probe_sent_enables_matching_without_generic_peer_dead() {
+    // #181: queueing does not age a probe. ProbeSent enables Pong matching,
+    // but ONLY the arbitrator owns the transmission deadline and expiry.
+    let now = t0();
+    let mut m = ServerMachine::new(cfg(), now);
+    m.core.next_ping_at = now + Duration::from_secs(3600);
+    let nonce = (1u64 << 63) | 7;
+    m.handle(ServerEvent::Probe { nonce });
+    let actions = m.handle(ServerEvent::Tick {
+        now: now + Duration::from_secs(20),
+    });
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
+
+    let sent_at = now + Duration::from_secs(20);
+    m.handle(ServerEvent::ProbeSent { nonce });
+    assert_eq!(m.outstanding_probes.front(), Some(&nonce));
+    assert!(m.core.outstanding_pings.is_empty());
+    let actions = m.handle(ServerEvent::Tick {
+        now: sent_at + Duration::from_secs(16),
+    });
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
+}
+
+#[test]
+fn abort_before_send_feedback_retracts_the_queued_probe() {
+    let now = t0();
+    let mut m = ServerMachine::new(cfg(), now);
+    m.core.next_ping_at = now + Duration::from_secs(3600);
+    let nonce = (1u64 << 63) | 7;
+    m.handle(ServerEvent::Probe { nonce });
+    m.handle(ServerEvent::ProbeAborted { nonce });
+    m.handle(ServerEvent::ProbeSent { nonce });
+    assert!(m.probes_awaiting_send.is_empty());
+    assert!(m.outstanding_probes.is_empty());
+    let actions = m.handle(ServerEvent::Tick {
+        now: now + Duration::from_secs(16),
+    });
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
+}
+
+#[test]
+fn abort_after_send_feedback_removes_the_outstanding_probe() {
+    let now = t0();
+    let mut m = ServerMachine::new(cfg(), now);
+    m.core.next_ping_at = now + Duration::from_secs(3600);
+    let nonce = (1u64 << 63) | 7;
+    m.handle(ServerEvent::Probe { nonce });
+    m.handle(ServerEvent::ProbeSent { nonce });
+    assert_eq!(m.outstanding_probes.len(), 1);
+
+    m.handle(ServerEvent::ProbeAborted { nonce });
+    assert!(m.outstanding_probes.is_empty());
+    let actions = m.handle(ServerEvent::Tick {
+        now: now + Duration::from_secs(16),
+    });
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
+}
+
+#[test]
+fn abort_then_stale_probe_and_sent_is_inert() {
+    // #181: adapter cross-driver ordering can deliver Abort before the
+    // stale Probe. The nonce floor rejects both later events in constant
+    // memory; even without it, no generic PeerDead or arbitrator deadline
+    // could result.
+    let now = t0();
+    let mut m = ServerMachine::new(cfg(), now);
+    m.core.next_ping_at = now + Duration::from_secs(3600);
+    let nonce = (1u64 << 63) | 7;
+    m.handle(ServerEvent::ProbeAborted { nonce });
+    let actions = m.handle(ServerEvent::Probe { nonce });
+    assert!(sends(&actions).is_empty());
+    m.handle(ServerEvent::ProbeSent { nonce });
+    assert!(m.probes_awaiting_send.is_empty());
+    assert!(m.outstanding_probes.is_empty());
+    let actions = m.handle(ServerEvent::Tick {
+        now: now + Duration::from_secs(100),
+    });
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
+}
+
+#[test]
+fn outstanding_probes_cap_holds_without_evicting_ordinary_pings() {
+    // #163/#181: probe matching state is capped independently. A probe
+    // flood can neither grow it without bound nor evict ordinary liveness.
+    //
+    // #244 role note: the old role-parameterized machine accepted Probe
+    // events on a client-role machine (its probe handlers had no role
+    // check); since the split, probes are server-only events, so this
+    // test drives a ServerMachine. The scenario (one ordinary outstanding
+    // ping + a 70-probe flood) and every assertion are unchanged.
+    let now = t0();
+    let mut m = ServerMachine::new(cfg(), now);
+    m.core.next_ping_at = now;
+    m.handle(ServerEvent::Tick { now }); // one ordinary outstanding ping
+    assert_eq!(m.core.outstanding_pings.len(), 1);
+    for i in 0..70u64 {
+        let nonce = (1 << 63) | i; // probe nonces carry the top bit
+        m.handle(ServerEvent::Probe { nonce });
+        m.handle(ServerEvent::ProbeSent { nonce });
+    }
+    assert!(
+        m.outstanding_probes.len() <= 64,
+        "cap must hold, got {}",
+        m.outstanding_probes.len()
+    );
+    assert_eq!(m.core.outstanding_pings.len(), 1);
+    assert!(!m.is_closed(), "probe flood must not close the machine");
+}
+
+// ---------------------------------------------------------------------------
+// snapshot identity rule (#100: unknown fields / identity content)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn snapshot_dropped_removes_correlation_entry() {
+    // #231: a deliberately dropped snapshot must not leave its seq in
+    // awaiting_decision — a later decision for it is uncorrelated.
+    let (mut m, now) = server_ready();
+    let snap = Message::RouteSnapshot(RouteSnapshot {
+        routes: vec![Route::from_key(&key("a.example.com", 443))],
+    });
+    let actions = m.handle(frame(now, 2, &snap));
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, ServerAction::SnapshotReceived { seq: 2, .. })));
+    m.handle(ServerEvent::SnapshotDropped { seq: 2 });
+    let actions = m.handle(ServerEvent::SnapshotDecision {
+        seq: 2,
+        accepted: vec![],
+        rejected: vec![],
+    });
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        ServerAction::Close(CloseReason::ProtocolError(e)) if e.contains("uncorrelated")
+    )));
+}
+
+#[test]
+fn snapshot_identity_rule() {
+    let (mut m, now) = server_ready();
+
+    let good_identity = proto::Identity {
+        listen_match: "a.example.com".into(),
+        listen_port: 443,
+    }
+    .encode_to_vec();
+    // Unknown field 15 (varint) appended inside the identity.
+    let mut unknown_identity = good_identity.clone();
+    unknown_identity.extend_from_slice(&varint(15 << 3));
+    unknown_identity.push(1);
+    let bad_port_identity = proto::Identity {
+        listen_match: "b.example.com".into(),
+        listen_port: 0,
+    }
+    .encode_to_vec();
+
+    let payload = snapshot_payload(vec![
+        ld_field(1, &good_identity),     // valid route
+        ld_field(1, &unknown_identity),  // unknown identity content
+        ld_field(1, &bad_port_identity), // invalid port
+        Vec::new(),                      // route without identity
+    ]);
+    let actions = m.handle(ServerEvent::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    match actions.as_slice() {
+        [ServerAction::SnapshotReceived {
+            routes, malformed, ..
+        }] => {
+            assert_eq!(routes, &vec![key("a.example.com", 443)]);
+            assert_eq!(malformed.len(), 3);
+            assert_eq!(malformed[0].detail, "unknown_identity_content");
+            assert_eq!(malformed[0].code, Some(ErrorCode::IdentityUnsupported));
+            assert_eq!(malformed[0].key, key("a.example.com", 443));
+            assert_eq!(malformed[1].detail, "invalid_port");
+            assert_eq!(malformed[2].detail, "missing_identity");
+        }
+        other => panic!("expected SnapshotReceived, got {other:?}"),
+    }
+}
+
+#[test]
+fn snapshot_malformed_wire_is_a_protocol_error() {
+    let (mut m, now) = server_ready();
+    let actions = m.handle(ServerEvent::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload: vec![0xFF],
+    });
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(_)]
+    ));
+}
+
+#[test]
+fn unknown_fields_in_hello_are_ignored() {
+    // Tier-1 additive: a newer client's Hello with an extra field still
+    // works against this binary.
+    let now = t0();
+    let mut m = ServerMachine::new(cfg(), now);
+    let mut payload = Hello {
+        capabilities: 0,
+        client_id: "stack-a".into(),
+    }
+    .encode_to_vec();
+    payload.extend_from_slice(&varint(99 << 3)); // unknown field 99, varint
+    payload.push(1);
+    let actions = m.handle(ServerEvent::Frame {
+        now,
+        msg_type: msg_type::HELLO,
+        seq: 1,
+        payload,
+    });
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        ServerAction::HelloReceived { client_id, .. } if client_id == "stack-a"
+    )));
+}
+
+#[test]
+fn snapshot_hard_cap_closes_on_abuse_before_decoding() {
+    // #104: beyond the hard cap (4× the soft cap, min 256) the connection
+    // closes on the raw byte count — bounded work for an adversarial
+    // snapshot, no 300-route decode.
+    let (mut m, now) = server_ready();
+    let payload = snapshot_payload(vec![ld_field(1, &[]); 300]);
+    let actions = m.handle(ServerEvent::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    assert!(m.is_closed());
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        ServerAction::Close(CloseReason::ProtocolError(e)) if e.contains("hard route cap")
+    )));
+}
+
+#[test]
+fn snapshot_between_soft_and_hard_cap_is_processed_normally() {
+    // #104: between the soft cap (64) and the hard cap (256) the normal
+    // per-route rejection path applies — no connection close.
+    let (mut m, now) = server_ready();
+    let payload = snapshot_payload(vec![ld_field(1, &[]); 100]);
+    let actions = m.handle(ServerEvent::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    assert!(!m.is_closed());
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        ServerAction::SnapshotReceived { malformed, .. } if malformed.len() == 100
+    )));
+}
+
+#[test]
+fn snapshot_ack_over_hard_cap_is_rejected_before_decoding() {
+    // #164: SnapshotAck's repeated fields are unbounded in prost — the
+    // raw element cap must fire BEFORE decode on both roles. Server
+    // receives a wrong-direction SnapshotAck with 300 empty Rejected
+    // elements (each `0x12 0x00`): closed on the raw count, no
+    // 300-struct allocation.
+    let (mut m, now) = server_ready();
+    let payload = [0x12, 0x00].repeat(300);
+    let actions = m.handle(ServerEvent::Frame {
+        now,
+        msg_type: msg_type::SNAPSHOT_ACK,
+        seq: 2,
+        payload,
+    });
+    assert!(m.is_closed());
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        ServerAction::Close(CloseReason::ProtocolError(e)) if e.contains("hard route cap")
+    )));
+}
+
+#[test]
+fn snapshot_ack_cap_counts_accepted_and_rejected_collectively() {
+    // #164: 200 accepted + 100 rejected are each under the 256 hard cap
+    // but 300 together — the collective count must close the connection.
+    let (mut m, now) = server_ready();
+    let mut payload = [0x0a, 0x00].repeat(200); // tag 1 (accepted)
+    payload.extend([0x12, 0x00].repeat(100)); // tag 2 (rejected)
+    let actions = m.handle(ServerEvent::Frame {
+        now,
+        msg_type: msg_type::SNAPSHOT_ACK,
+        seq: 2,
+        payload,
+    });
+    assert!(m.is_closed());
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        ServerAction::Close(CloseReason::ProtocolError(e)) if e.contains("hard route cap")
+    )));
+}
+
+#[test]
+fn snapshot_group_prefix_cannot_bypass_hard_cap() {
+    // #179: the raw walker used to stop at this unknown empty group and
+    // return Some(0); prost skipped it and decoded all 300 following routes.
+    let (mut m, now) = server_ready();
+    let mut payload = vec![0x7b, 0x7c]; // field 15, empty group
+    payload.extend([0x0a, 0x00].repeat(300));
+    let actions = m.handle(ServerEvent::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    assert!(m.is_closed());
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        ServerAction::Close(CloseReason::ProtocolError(e)) if e.contains("hard route cap")
+    )));
+}
+
+#[test]
+fn wrong_direction_types_are_rejected_by_header_before_decode() {
+    // Server half of the old shared test (#164): known wrong-direction
+    // types close on the header alone — same external behavior as the
+    // role/state match, no allocation.
+    let (mut m, now) = server_ready();
+    let actions = m.handle(frame(now, 2, &hello_ack(0)));
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(e)] if e.contains("wrong-direction")
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// #113: correlation validation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn server_snapshot_decision_must_correlate() {
+    let (mut m, now) = server_ready();
+    let identity = proto::Identity {
+        listen_match: "a.example.com".into(),
+        listen_port: 443,
+    }
+    .encode_to_vec();
+    let payload = snapshot_payload(vec![ld_field(1, &identity)]);
+    let actions = m.handle(ServerEvent::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, ServerAction::SnapshotReceived { seq: 2, .. })));
+    // A decision for a seq we never received a snapshot for → protocol error.
+    let actions = m.handle(ServerEvent::SnapshotDecision {
+        seq: 99,
+        accepted: vec![],
+        rejected: vec![],
+    });
+    assert!(matches!(
+        closes(&actions).as_slice(),
+        [CloseReason::ProtocolError(e)] if e.contains("uncorrelated seq")
+    ));
+}
+
+#[test]
+fn server_snapshot_decision_correlated_sends_ack() {
+    let (mut m, now) = server_ready();
+    let identity = proto::Identity {
+        listen_match: "a.example.com".into(),
+        listen_port: 443,
+    }
+    .encode_to_vec();
+    let payload = snapshot_payload(vec![ld_field(1, &identity)]);
+    m.handle(ServerEvent::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    let actions = m.handle(ServerEvent::SnapshotDecision {
+        seq: 2,
+        accepted: vec![key("a.example.com", 443)],
+        rejected: vec![],
+    });
+    assert!(!m.is_closed());
+    assert!(sends(&actions)
+        .iter()
+        .any(|(_, msg)| matches!(msg, Message::SnapshotAck(_))));
+}
+
+// ---------------------------------------------------------------------------
+// #108: duplicate Identity occurrences are rejected outright
+// ---------------------------------------------------------------------------
+
+#[test]
+fn duplicate_identity_occurrences_are_rejected() {
+    let (mut m, now) = server_ready();
+    let first = proto::Identity {
+        listen_match: "a.example.com".into(),
+        listen_port: 443,
+    }
+    .encode_to_vec();
+    // Second occurrence carries unknown content (field 15) — prost would
+    // merge it into the decoded identity; the first occurrence alone
+    // looks canonical.
+    let mut second = proto::Identity {
+        listen_match: String::new(),
+        listen_port: 0,
+    }
+    .encode_to_vec();
+    second.extend_from_slice(&varint(15 << 3));
+    second.push(1);
+    // One Route with TWO field-1 Identity occurrences.
+    let mut route = ld_field(1, &first);
+    route.extend_from_slice(&ld_field(1, &second));
+    let payload = snapshot_payload(vec![route]);
+    let actions = m.handle(ServerEvent::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    match actions.as_slice() {
+        [ServerAction::SnapshotReceived {
+            routes, malformed, ..
+        }] => {
+            assert!(routes.is_empty(), "duplicate identity must not be accepted");
+            assert_eq!(malformed.len(), 1);
+            assert_eq!(malformed[0].detail, "duplicate_identity");
+            assert_eq!(malformed[0].code, Some(ErrorCode::IdentityUnsupported));
+        }
+        other => panic!("expected SnapshotReceived, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #204: nested groups must not bypass the identity checks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nested_groups_cannot_bypass_identity_checks() {
+    // A group inside the Route bytes used to break the raw walk early
+    // (partial results), so prost decoded past it and the
+    // duplicate/unknown-content checks never ran. The walk is now
+    // fail-closed: group-carrying routes are rejected as malformed_route.
+    let (mut m, now) = server_ready();
+    let good = proto::Identity {
+        listen_match: "a.example.com".into(),
+        listen_port: 443,
+    }
+    .encode_to_vec();
+    // Unknown content (field 15) hidden in a second identity occurrence.
+    let mut sneaky = proto::Identity {
+        listen_match: String::new(),
+        listen_port: 0,
+    }
+    .encode_to_vec();
+    sneaky.extend_from_slice(&varint(15 << 3));
+    sneaky.push(1);
+
+    // Route 1: empty group (field 2, wire 3+4) BEFORE the identity.
+    let mut r1 = vec![0x13, 0x14];
+    r1.extend_from_slice(&ld_field(1, &good));
+    // Route 2: identity, then a group, then a second identity carrying
+    // unknown content — the group used to hide the duplicate.
+    let mut r2 = ld_field(1, &good);
+    r2.extend_from_slice(&[0x13, 0x14]);
+    r2.extend_from_slice(&ld_field(1, &sneaky));
+    // Route 3: clean, must still be accepted (per-route rejection).
+    let r3 = ld_field(1, &good);
+
+    let payload = snapshot_payload(vec![r1, r2, r3]);
+    let actions = m.handle(ServerEvent::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    match actions.as_slice() {
+        [ServerAction::SnapshotReceived {
+            routes, malformed, ..
+        }] => {
+            assert_eq!(
+                routes,
+                &vec![key("a.example.com", 443)],
+                "only the clean route is accepted"
+            );
+            assert_eq!(malformed.len(), 2);
+            assert!(
+                malformed.iter().all(|r| r.detail == "malformed_route"),
+                "group-carrying routes are rejected as malformed: {malformed:?}"
+            );
+            assert!(
+                malformed
+                    .iter()
+                    .all(|r| r.code == Some(ErrorCode::IdentityUnsupported)),
+                "{malformed:?}"
+            );
+        }
+        other => panic!("expected SnapshotReceived, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #123: invalid-port echo must not truncate into a wrong port
+// ---------------------------------------------------------------------------
+
+#[test]
+fn invalid_port_echo_does_not_truncate() {
+    let (mut m, now) = server_ready();
+    // Port 65537 does not fit u16; the old `as u16` cast echoed port 1.
+    let identity = proto::Identity {
+        listen_match: "a.example.com".into(),
+        listen_port: 65537,
+    }
+    .encode_to_vec();
+    let payload = snapshot_payload(vec![ld_field(1, &identity)]);
+    let actions = m.handle(ServerEvent::Frame {
+        now,
+        msg_type: msg_type::ROUTE_SNAPSHOT,
+        seq: 2,
+        payload,
+    });
+    match actions.as_slice() {
+        [ServerAction::SnapshotReceived {
+            routes, malformed, ..
+        }] => {
+            assert!(routes.is_empty());
+            assert_eq!(malformed.len(), 1);
+            assert_eq!(malformed[0].detail, "invalid_port");
+            assert_eq!(
+                malformed[0].key.port, 0,
+                "out-of-range port must echo as 0 (clearly invalid), not a truncated value"
+            );
+            assert_eq!(malformed[0].key.hostname, Some("a.example.com".into()));
+        }
+        other => panic!("expected SnapshotReceived, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #129: the pre-Hello deadline
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hello_deadline_closes_pre_hello_connection() {
+    // #129: a server connection whose control stream opened but never
+    // received a Hello must be closed at the deadline — even though it
+    // answers every ping (pre-Hello connections must not hold permits
+    // indefinitely).
+    let mut m = ServerMachine::new(cfg(), t0());
+    let start = t0();
+    m.arm_hello_deadline(start);
+    // Before the deadline: ticks (with answered pings) keep it alive.
+    let mut now = start;
+    for _ in 0..5 {
+        now += Duration::from_secs(1);
+        let actions = m.handle(ServerEvent::Tick { now });
+        // Answer every ping so liveness never fires.
+        for a in actions {
+            if let ServerAction::Send {
+                seq,
+                msg: Message::Ping(l),
+            } = a
+            {
+                let _ = m.handle(frame(now, seq, &Message::Pong(l)));
+            }
+        }
+        assert!(!m.is_closed(), "alive before the hello deadline");
+    }
+    // Past the deadline (default hello_timeout = 10 s): protocol-error close.
+    now = start + Duration::from_secs(11);
+    let actions = m.handle(ServerEvent::Tick { now });
+    assert!(m.is_closed());
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, ServerAction::Close(CloseReason::ProtocolError(_)))));
+}
+
+#[test]
+fn hello_deadline_disarms_once_hello_arrives() {
+    // #129: once the Hello is received the deadline no longer applies —
+    // the connection moves to AwaitHelloDecision/AwaitSnapshot.
+    let mut m = ServerMachine::new(cfg(), t0());
+    let start = t0();
+    m.arm_hello_deadline(start);
+    let actions = m.handle(frame(start, 1, &hello("stack-a")));
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, ServerAction::HelloReceived { .. })));
+    // Well past the deadline: no close from the hello deadline.
+    let later = start + Duration::from_secs(3600);
+    let actions = m.handle(ServerEvent::Tick { now: later });
+    assert!(!m.is_closed());
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a, ServerAction::Close(CloseReason::ProtocolError(_)))));
+}

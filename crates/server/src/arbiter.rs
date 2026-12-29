@@ -326,7 +326,7 @@ fn route_action(
                 caller,
                 reply,
                 incumbent,
-                ArbMsg::Event(machine::Event::Probe { nonce }),
+                ArbMsg::Event(machine::ServerEvent::Probe { nonce }),
             );
             if !delivered {
                 // #110 race 1, structural (D5): the incumbent's driver is
@@ -349,7 +349,7 @@ fn route_action(
                 caller,
                 reply,
                 contender,
-                ArbMsg::Event(machine::Event::HelloDecision {
+                ArbMsg::Event(machine::ServerEvent::HelloDecision {
                     seq,
                     decision: machine::HelloDecision::Wait { hint_secs },
                 }),
@@ -362,7 +362,7 @@ fn route_action(
                 caller,
                 reply,
                 contender,
-                ArbMsg::Event(machine::Event::ArbitrationResolved {
+                ArbMsg::Event(machine::ServerEvent::ArbitrationResolved {
                     outcome: machine::ArbitrationOutcome::Superseded,
                 }),
             );
@@ -380,14 +380,14 @@ fn route_action(
                 caller,
                 reply,
                 incumbent,
-                ArbMsg::Event(machine::Event::ProbeAborted { nonce }),
+                ArbMsg::Event(machine::ServerEvent::ProbeAborted { nonce }),
             );
             deliver(
                 registry,
                 caller,
                 reply,
                 contender,
-                ArbMsg::Event(machine::Event::ArbitrationResolved {
+                ArbMsg::Event(machine::ServerEvent::ArbitrationResolved {
                     outcome: machine::ArbitrationOutcome::Superseded,
                 }),
             );
@@ -431,7 +431,7 @@ fn route_action(
                 caller,
                 reply,
                 contender,
-                ArbMsg::Event(machine::Event::HelloDecision {
+                ArbMsg::Event(machine::ServerEvent::HelloDecision {
                     seq,
                     decision: machine::HelloDecision::Reject { code, detail },
                 }),
@@ -452,7 +452,7 @@ fn route_action(
                 caller,
                 reply,
                 incumbent,
-                ArbMsg::Event(machine::Event::ProbeAborted { nonce }),
+                ArbMsg::Event(machine::ServerEvent::ProbeAborted { nonce }),
             );
         }
     }
@@ -502,14 +502,14 @@ mod tests {
         assert_eq!(reply.len(), 1);
         assert!(matches!(
             reply[0],
-            ArbMsg::Event(machine::Event::HelloDecision {
+            ArbMsg::Event(machine::ServerEvent::HelloDecision {
                 seq: 7,
                 decision: machine::HelloDecision::Wait { .. },
             })
         ));
         // Remote part: the Probe went straight to the incumbent's channel.
         let msg = incumbent_rx.try_recv().expect("probe routed to incumbent");
-        assert!(matches!(msg, ArbMsg::Event(machine::Event::Probe { .. })));
+        assert!(matches!(msg, ArbMsg::Event(machine::ServerEvent::Probe { .. })));
         assert!(arbiter.in_progress(&key("a")).await);
         assert!(!arbiter.registration_allowed(&key("a")).await);
     }
@@ -537,7 +537,7 @@ mod tests {
             .await;
         assert_eq!(reply.len(), 1); // WaitHint to the contender (caller)
         let probe = incumbent_rx.try_recv().expect("probe routed to incumbent");
-        assert!(matches!(probe, ArbMsg::Event(machine::Event::Probe { .. })));
+        assert!(matches!(probe, ArbMsg::Event(machine::ServerEvent::Probe { .. })));
 
         // The contender dies during cleanup: closed() round-trips (a later
         // in_progress check observes it) and returns no caller messages.
@@ -545,7 +545,7 @@ mod tests {
         let msg = incumbent_rx.try_recv().expect("abort routed to incumbent");
         assert!(matches!(
             msg,
-            ArbMsg::Event(machine::Event::ProbeAborted { .. })
+            ArbMsg::Event(machine::ServerEvent::ProbeAborted { .. })
         ));
         assert!(!arbiter.in_progress(&key("a")).await);
     }
@@ -621,7 +621,7 @@ mod tests {
         let msg = incumbent_rx.try_recv().expect("ProbeAborted routed");
         assert!(matches!(
             msg,
-            ArbMsg::Event(machine::Event::ProbeAborted { .. })
+            ArbMsg::Event(machine::ServerEvent::ProbeAborted { .. })
         ));
         assert!(!arbiter.in_progress(&key("a")).await);
         assert!(arbiter.registration_allowed(&key("a")).await);
@@ -673,7 +673,7 @@ mod tests {
             .await;
         assert_eq!(reply.len(), 1, "WaitHint to the caller");
         let nonce = match incumbent_rx.try_recv().expect("probe routed") {
-            ArbMsg::Event(machine::Event::Probe { nonce }) => nonce,
+            ArbMsg::Event(machine::ServerEvent::Probe { nonce }) => nonce,
             _ => panic!("expected Probe on the incumbent channel"),
         };
         // Probe write starts at t0+1s; response deadline = start + 15s.
@@ -726,7 +726,7 @@ mod tests {
             .expect("Superseded routed to contender");
         assert!(matches!(
             msg,
-            ArbMsg::Event(machine::Event::ArbitrationResolved {
+            ArbMsg::Event(machine::ServerEvent::ArbitrationResolved {
                 outcome: machine::ArbitrationOutcome::Superseded,
             })
         ));

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify, Semaphore};
 
 use jumar_common::control::arbitration::{ConnId, OwnerKey};
-use jumar_common::control::machine::Event as MachineEvent;
+use jumar_common::control::machine::ServerEvent as MachineEvent;
 use jumar_common::{LimitsConfig, ListenerMode, RouteKey};
 
 use crate::arbiter::Arbiter;
