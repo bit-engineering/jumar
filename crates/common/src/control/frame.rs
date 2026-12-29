@@ -105,7 +105,10 @@ impl FrameRateLimit {
         self.charge_at(std::time::Instant::now())
     }
 
-    fn charge_at(&mut self, now: std::time::Instant) -> bool {
+    /// Charge one frame at an injected time (#248: injected-time API
+    /// matching the machine paradigm — tests drive the clock instead of
+    /// sleeping or mutating private fields).
+    pub fn charge_at(&mut self, now: std::time::Instant) -> bool {
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         self.last = now;
         self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.burst);
@@ -382,23 +385,26 @@ mod tests {
     #[test]
     fn rate_limit_refills_sustained_rate() {
         // #148/#153: 10 tokens/s — after exhausting the burst, 100 ms
-        // buys exactly one more frame, not two.
+        // buys exactly one more frame, not two. #248: injected time
+        // (charge_at), no real sleeps, no private-field mutation.
+        let t0 = std::time::Instant::now();
         let mut l = FrameRateLimit::new();
         for _ in 0..FrameRateLimit::BURST {
-            assert!(l.charge());
+            assert!(l.charge_at(t0));
         }
-        assert!(!l.charge());
-        // Pretend 100 ms passed since the last charge (in-module field
-        // access; real elapsed time in between is negligible).
-        l.last = std::time::Instant::now() - std::time::Duration::from_millis(100);
-        assert!(l.charge(), "100 ms refills one token at 10/s");
-        assert!(!l.charge(), "the refilled token is spent");
-        // A full second refills ten tokens.
-        l.last = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        assert!(!l.charge_at(t0));
+        let after_100ms = t0 + std::time::Duration::from_millis(100);
+        assert!(l.charge_at(after_100ms), "100 ms refills one token at 10/s");
+        assert!(!l.charge_at(after_100ms), "the refilled token is spent");
+        // A full second since the last charge refills ten tokens.
+        let after_1s = after_100ms + std::time::Duration::from_secs(1);
         for _ in 0..10 {
-            assert!(l.charge(), "1 s refills ten tokens at 10/s");
+            assert!(l.charge_at(after_1s), "1 s refills ten tokens at 10/s");
         }
-        assert!(!l.charge(), "eleven frames in one second is a flood");
+        assert!(
+            !l.charge_at(after_1s),
+            "eleven frames in one second is a flood"
+        );
     }
 
     #[test]

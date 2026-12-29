@@ -335,10 +335,15 @@ impl RateLimiter {
     /// levels are refilled and checked first; tokens are consumed only
     /// when EVERY level passes, so a rejected request consumes nothing.
     pub fn allow(&self, ip: IpAddr) -> bool {
+        self.allow_at(ip, Instant::now())
+    }
+
+    /// `allow` at an injected time (#248: injected-time API matching the
+    /// machine paradigm — tests drive the clock instead of sleeping).
+    pub fn allow_at(&self, ip: IpAddr, now: Instant) -> bool {
         let keys = hier_keys(ip);
         let mut buckets = self.buckets.lock();
         evict_oldest(&mut buckets, |b| b.last);
-        let now = Instant::now();
         for (level, key) in keys.iter().enumerate() {
             let mult = LEVEL_MULT[level] as f64;
             let burst = self.burst * mult;
@@ -395,10 +400,15 @@ impl FailureTracker {
     /// Record a failure at every hierarchy level; returns true when ANY
     /// level is over its (multiplied) threshold (#176 step 2).
     pub fn record(&self, ip: IpAddr) -> bool {
+        self.record_at(ip, Instant::now())
+    }
+
+    /// `record` at an injected time (#248: injected-time API matching the
+    /// machine paradigm — tests drive the clock instead of sleeping).
+    pub fn record_at(&self, ip: IpAddr, now: Instant) -> bool {
         let keys = hier_keys(ip);
         let mut inner = self.inner.lock();
         evict_oldest(&mut inner, |w| w.start);
-        let now = Instant::now();
         let mut over = false;
         for (level, key) in keys.iter().enumerate() {
             let threshold = self.level_threshold(level);
@@ -406,7 +416,7 @@ impl FailureTracker {
                 count: 0,
                 start: now,
             });
-            if w.start.elapsed() > self.window {
+            if now.saturating_duration_since(w.start) > self.window {
                 w.count = 0;
                 w.start = now;
             }
@@ -483,15 +493,20 @@ mod tests {
 
     #[test]
     fn rate_limiter_refills_over_time() {
-        // 1 token/sec -> burst = max(5, 1*10) = 10.
+        // 1 token/sec -> burst = max(5, 1*10) = 10. #248: injected time
+        // (allow_at), no real sleeps.
+        let t0 = Instant::now();
         let limiter = RateLimiter::new(1.0);
         for _ in 0..10 {
-            assert!(limiter.allow(ip(1)));
+            assert!(limiter.allow_at(ip(1), t0));
         }
-        assert!(!limiter.allow(ip(1)));
-        std::thread::sleep(Duration::from_millis(1100));
-        assert!(limiter.allow(ip(1)), "one token refilled after ~1s");
-        assert!(!limiter.allow(ip(1)));
+        assert!(!limiter.allow_at(ip(1), t0));
+        let after_1s = t0 + Duration::from_secs(1);
+        assert!(
+            limiter.allow_at(ip(1), after_1s),
+            "one token refilled after 1s"
+        );
+        assert!(!limiter.allow_at(ip(1), after_1s));
     }
 
     #[test]
@@ -541,11 +556,16 @@ mod tests {
 
     #[test]
     fn failure_tracker_window_expires() {
+        // #248: injected time (record_at), no real sleeps.
+        let t0 = Instant::now();
         let tracker = FailureTracker::new(1, Duration::from_millis(50));
-        assert!(!tracker.record(ip(1)));
-        assert!(tracker.record(ip(1)));
-        std::thread::sleep(Duration::from_millis(60));
-        assert!(!tracker.record(ip(1)), "window expired -> counter reset");
+        assert!(!tracker.record_at(ip(1), t0));
+        assert!(tracker.record_at(ip(1), t0));
+        let after_window = t0 + Duration::from_millis(60);
+        assert!(
+            !tracker.record_at(ip(1), after_window),
+            "window expired -> counter reset"
+        );
     }
 
     #[test]
