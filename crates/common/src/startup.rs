@@ -5,7 +5,7 @@
 
 use serde::de::DeserializeOwned;
 
-use crate::logging::{error, warn};
+use crate::logging::{error, info, warn};
 use crate::self_update::{breaking_refusal_message, self_update, UpdateOutcome};
 use crate::VERSION;
 
@@ -131,6 +131,26 @@ pub fn load_config_str<T: DeserializeOwned>(raw: &str, source: &str) -> Result<T
             None => format!("invalid config {source}: {}", e.message()),
         }
     })
+}
+
+/// #247 item 4: one shared SIGTERM/SIGINT handler for both binaries.
+/// Installed early so `docker stop` does not wait out the SIGKILL grace
+/// period (the client usually runs as PID 1, where the kernel delivers
+/// signals only to PID 1 when a handler is installed). Direct exit is
+/// fine: the server's routing table is in-memory (clients re-register on
+/// reconnect) and the client is stateless (redials on next start).
+#[cfg(unix)]
+pub fn spawn_exit_on_signal() {
+    tokio::spawn(async {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("cannot install SIGTERM handler");
+        let mut int = signal(SignalKind::interrupt()).expect("cannot install SIGINT handler");
+        tokio::select! {
+            _ = term.recv() => info!("SIGTERM received, shutting down"),
+            _ = int.recv() => info!("SIGINT received, shutting down"),
+        }
+        std::process::exit(0);
+    });
 }
 
 /// How a supervised long-running task's termination is handled (#225).

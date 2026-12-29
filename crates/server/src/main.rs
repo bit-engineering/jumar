@@ -1236,16 +1236,7 @@ async fn main() {
     // Exiting directly is fine: the routing table is in-memory and
     // clients re-register on reconnect.
     #[cfg(unix)]
-    tokio::spawn(async {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut term = signal(SignalKind::terminate()).expect("cannot install SIGTERM handler");
-        let mut int = signal(SignalKind::interrupt()).expect("cannot install SIGINT handler");
-        tokio::select! {
-            _ = term.recv() => info!("SIGTERM received, shutting down"),
-            _ = int.recv() => info!("SIGINT received, shutting down"),
-        }
-        std::process::exit(0);
-    });
+    jumar_common::startup::spawn_exit_on_signal();
 
     // Certificate files may not be readable yet at startup (freshly mounted
     // volume, an external ACME client mid-renewal); retry with backoff

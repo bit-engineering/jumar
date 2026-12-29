@@ -230,16 +230,7 @@ async fn main() {
     // full SIGKILL grace period. Direct exit is fine: the client is
     // stateless and simply redials on the next start.
     #[cfg(unix)]
-    tokio::spawn(async {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut term = signal(SignalKind::terminate()).expect("cannot install SIGTERM handler");
-        let mut int = signal(SignalKind::interrupt()).expect("cannot install SIGINT handler");
-        tokio::select! {
-            _ = term.recv() => info!("SIGTERM received, shutting down"),
-            _ = int.recv() => info!("SIGINT received, shutting down"),
-        }
-        std::process::exit(0);
-    });
+    jumar_common::startup::spawn_exit_on_signal();
 
     info!("jumar-client");
     info!("  server   : {} ({})", config.server_addr, config.client_id);
