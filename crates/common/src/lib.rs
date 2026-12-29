@@ -154,6 +154,13 @@ impl AdmissionPolicy {
 /// here: the edge pipes raw bytes and routes per connection, so it
 /// never sees individual requests — that is the stack's reverse
 /// proxy job.
+/// #252 (decision 2): auth-failure throttling is a FIXED protocol
+/// constant, not a knob — bad-token failures per source IP before the
+/// response changes from 401 to 429.
+pub const AUTH_FAIL_THRESHOLD: u32 = 5;
+/// Window for auth-failure counting, in seconds (#252, decision 2).
+pub const AUTH_FAIL_WINDOW_SECS: u64 = 60;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LimitsConfig {
@@ -183,11 +190,6 @@ pub struct LimitsConfig {
     /// New edge connections allowed per source IP per second (token
     /// bucket). Explicit: abuse semantics, not capacity.
     pub conn_rate_per_sec: u32,
-    /// Bad-token failures per source IP within the window before the
-    /// response changes from 401 to 429. Explicit: abuse semantics.
-    pub auth_fail_threshold: u32,
-    /// Window for auth-failure counting, in seconds.
-    pub auth_fail_window_secs: u64,
     /// Idle timeout for piped streams: no traffic in either direction for
     /// this many seconds tears the pipe down (#22, default changed to 300
     /// in #72). 0 disables it explicitly — long-lived streams (WebSockets,
@@ -213,8 +215,6 @@ impl Default for LimitsConfig {
             expected_routes_per_client: 16,
             control_rate_per_min: 30,
             conn_rate_per_sec: 20,
-            auth_fail_threshold: 5,
-            auth_fail_window_secs: 60,
             stream_idle_timeout_secs: 300,
             liveness_timeout_secs: 15,
         }
@@ -288,9 +288,6 @@ impl LimitsConfig {
 
     pub fn handshake_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.handshake_timeout_secs)
-    }
-    pub fn auth_fail_window(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.auth_fail_window_secs)
     }
     pub fn stream_idle_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.stream_idle_timeout_secs)

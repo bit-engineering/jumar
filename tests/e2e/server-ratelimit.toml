@@ -36,5 +36,4 @@ expected_visitors_per_client = 64
 expected_routes_per_client = 16
 control_rate_per_min = 6 # 0.1/s, burst 5
 conn_rate_per_sec = 2    # burst 20
-auth_fail_threshold = 1000 # effectively off (tested on server-limits)
-auth_fail_window_secs = 60
+# auth-failure throttle is a fixed constant (5/60s) since #252

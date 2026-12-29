@@ -15,7 +15,7 @@ Run all three before every push.
 ## E2E suites (Docker)
 
 - `tests/e2e/run.sh` — main suite (57 tests): protocol v4, arbitration, resource bounds, PROXY protocol, routing.
-- `tests/e2e/run-limits.sh` — edge-limits suite (15 tests): slowloris, handshake/connection rate limits, stream budgets, auth throttling.
+- `tests/e2e/run-limits.sh` — edge-limits suite (18 tests): slowloris, handshake/connection rate limits, stream budgets, auth throttling.
 
 **Procedure:** from `tests/e2e`: `./run.sh`, then `./run-limits.sh`. Since #237 both
 scripts clean up after themselves (named compose projects `jumar-e2e-main` /

@@ -1353,7 +1353,10 @@ async fn main() {
         handshake_limiter: Arc::new(ConnLimiter::new(limits.max_handshakes_per_ip())),
         conn_rate: RateLimiter::new(limits.conn_rate_per_sec as f64),
         control_rate: RateLimiter::new(limits.control_rate_per_min as f64 / 60.0),
-        auth_failures: FailureTracker::new(limits.auth_fail_threshold, limits.auth_fail_window()),
+        auth_failures: FailureTracker::new(
+            jumar_common::AUTH_FAIL_THRESHOLD,
+            std::time::Duration::from_secs(jumar_common::AUTH_FAIL_WINDOW_SECS),
+        ),
         edge_log: Arc::new(EdgeLog::default()),
         limits,
     });

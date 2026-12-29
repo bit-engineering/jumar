@@ -159,16 +159,21 @@ code_503=$(grep -l 503 /tmp/jumar-lim-*.code 2>/dev/null | wc -l)
     || bad "per-source stream budget: ok=$ok_count 503=$code_503 (codes: $(cat /tmp/jumar-lim-*.code 2>/dev/null | tr '\n' ' '))"
 rm -f /tmp/jumar-lim-*.out /tmp/jumar-lim-*.code
 
-# E. Auth-failure throttling (threshold 2 / 300s): bad tokens get 401, 401,
-# then 429; a valid token is still processed normally (101).
-e1=$(handshake $LIM edge-limits.jumar.test wrong-token)
-e2=$(handshake $LIM edge-limits.jumar.test wrong-token)
-e3=$(handshake $LIM edge-limits.jumar.test wrong-token)
-case "$e1" in *401*) ok "bad token 1 -> 401";; *) bad "bad token 1: $e1";; esac
-case "$e2" in *401*) ok "bad token 2 -> 401";; *) bad "bad token 2: $e2";; esac
-case "$e3" in *429*) ok "bad token 3 over threshold -> 429";; *) bad "bad token 3: $e3";; esac
-e4=$(handshake $LIM edge-limits.jumar.test e2e-secret-a-0123456789abcdef0123456789)
-case "$e4" in *101*) ok "valid token unaffected by failure throttle (101)";; *) bad "valid token after failures: $e4";; esac
+# E. Auth-failure throttling (FIXED constants 5 failures / 60 s, #252):
+# five bad tokens get 401, the sixth is throttled to 429; a valid token
+# is still processed normally (101). The wrong-token handshake in the
+# connection-cap section above is dropped at accept BEFORE auth, so it
+# does not count toward the threshold.
+i=1
+while [ $i -le 5 ]; do
+    e=$(handshake $LIM edge-limits.jumar.test wrong-token)
+    case "$e" in *401*) ok "bad token $i -> 401";; *) bad "bad token $i: $e";; esac
+    i=$((i+1))
+done
+e6=$(handshake $LIM edge-limits.jumar.test wrong-token)
+case "$e6" in *429*) ok "bad token 6 over threshold -> 429";; *) bad "bad token 6: $e6";; esac
+e7=$(handshake $LIM edge-limits.jumar.test e2e-secret-a-0123456789abcdef0123456789)
+case "$e7" in *101*) ok "valid token unaffected by failure throttle (101)";; *) bad "valid token after failures: $e7";; esac
 
 echo "== assertions: server-ratelimit =="
 

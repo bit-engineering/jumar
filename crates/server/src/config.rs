@@ -229,7 +229,6 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
     let l = &config.limits;
     for (name, v) in [
         ("handshake_timeout_secs", l.handshake_timeout_secs),
-        ("auth_fail_window_secs", l.auth_fail_window_secs),
         ("liveness_timeout_secs", l.liveness_timeout_secs),
     ] {
         if v == 0 {
@@ -290,7 +289,6 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
     for (name, v) in [
         ("control_rate_per_min", l.control_rate_per_min),
         ("conn_rate_per_sec", l.conn_rate_per_sec),
-        ("auth_fail_threshold", l.auth_fail_threshold),
     ] {
         if v == 0 {
             return Err(format!("limits.{name} must be > 0"));
@@ -336,7 +334,6 @@ allowed_hostnames = ["*.example.com"]
         // arithmetic in connection tasks — validation must reject it.
         for knob in [
             "handshake_timeout_secs",
-            "auth_fail_window_secs",
             "liveness_timeout_secs",
             "stream_idle_timeout_secs",
         ] {

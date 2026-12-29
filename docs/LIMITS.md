@@ -38,7 +38,6 @@ Threats and accepted residuals: [THREAT-MODEL.md](THREAT-MODEL.md).
 | `stream_idle_timeout_secs` | 300 | silent-pipe teardown; 0 disables (the client has its own independent knob — set both to 0 for full opt-out, #155) |
 | `conn_rate_per_sec` | 20 | new edge connections per source IP (token bucket) |
 | `control_rate_per_min` | 30 | control handshakes per source IP (token bucket) |
-| `auth_fail_threshold` / `auth_fail_window_secs` | 5 / 60 | bad-token failures per source before 401→429 |
 
 ## Listener knobs (`[[listeners]]`)
 
@@ -63,9 +62,11 @@ Threats and accepted residuals: [THREAT-MODEL.md](THREAT-MODEL.md).
 
 ## Fixed caps (not knobs)
 
-- client label 128 B (#70); hostname 253 octets; frame payload 1 MiB;
-  stream-open frame 4 KiB (#191); 64 pending stream-open requests (#150);
-  64 outstanding arbitration probes (#163); edge-log 256 sources/reason
+- auth-failure throttle: fixed 5 failures / 60 s per source before 401→429
+  (not a knob, #252); client label 128 B (#70); hostname 253 octets; frame payload 1 MiB;
+  stream-open frame 4 KiB (#191); stream-open request channel capacity 64
+  (fixed, main.rs) AND pending-out queue cap 4×V (derived, default 256) —
+  two distinct mechanisms, #252; 64 outstanding arbitration probes (#163); edge-log 256 sources/reason
   (#183); per-IP tracker eviction threshold ~10k entries (#74 — rate/failure
   maps only; the connection limiter is bounded by live connections, #82).
 

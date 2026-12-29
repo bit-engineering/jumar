@@ -21,8 +21,9 @@ only at visitor dispatch (post-SNI), and knob derivation.
     `expected_visitors_per_client` (V, default 64),
     `expected_routes_per_client` (R, default 16). Removed:
     `max_connections_per_ip` (now 2×V), `max_streams_per_client`
-    (4×V), `max_streams_per_ip_per_client` (max(4, V/8)),
-    `max_routes_per_snapshot` (4×R), `max_owners_per_principal` (8×C),
+    (4×V), `max_streams_per_ip_per_client` (min(pool−1, max(4, V/8)), #228),
+    `max_routes_per_snapshot` (4×R), `max_owners_per_principal` (8×C;
+    the derived cap itself was later removed as unreachable, #252),
     `max_control_connections` (8×C),
     `max_control_connections_per_principal` (2×C),
     `max_data_connections` (16×C×V), `max_control_handshakes` (256×C).
@@ -55,6 +56,12 @@ only at visitor dispatch (post-SNI), and knob derivation.
   (multipliers [1, 4, 16]), so one allocation can no longer multiply
   its budget by its number of /64s (closes the #197 residual).
   Sources sharing a prefix share that level's budget.
+
+- **Auth-failure throttle is a fixed constant (#252).**
+  `auth_fail_threshold` / `auth_fail_window_secs` are removed from
+  `[limits]`; the 401→429 throttle is fixed at 5 bad-token failures per
+  60 s per source IP. Unknown keys are rejected at startup — delete the
+  old keys from your config.
 
 ### Other changes
 
