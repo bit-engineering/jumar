@@ -150,20 +150,36 @@ pub enum ArbAction {
     },
 }
 
+/// Arbitration phase (#243): the phase was encoded in independent
+/// Options (probe_started_at, deadline) plus the awaiting_claim bool,
+/// with resolution logic reading those combinations in several paths.
+/// One enum makes invalid combinations unrepresentable.
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    /// Probe emitted; the write has not started. Bounded by
+    /// created_at + liveness_timeout (the queue bound, #181).
+    Queued,
+    /// Write started; ProbeSent not yet processed (#181: valid Pong
+    /// proof must not predate the write start).
+    Sending { started_at: Instant },
+    /// Probe sent; the response deadline is armed (#181).
+    AwaitingPong {
+        started_at: Instant,
+        deadline: Instant,
+    },
+    /// ContenderWon was emitted; the owner key stays reserved until the
+    /// winner claims it or dies (#186). Tick/Pong/probe events are inert.
+    AwaitingClaim,
+}
+
 struct Arbitration {
     incumbent: ConnId,
     contender: ConnId,
     /// #181: Hello/arbitration creation bounds the time a probe may sit
     /// queued before its write starts.
     created_at: Instant,
-    /// #181: armed only after a successful probe write.
-    deadline: Option<Instant>,
-    /// #181: actual write start; valid Pong proof must not predate it.
-    probe_started_at: Option<Instant>,
     probe_nonce: u64,
-    /// #186: ContenderWon was emitted; keep the owner key reserved until
-    /// the winner claims it or dies. Tick/Pong/probe events are inert here.
-    awaiting_claim: bool,
+    phase: Phase,
     /// #182: reader-recorded arrival for THIS probe only. Keeping the
     /// timestamp here bounds arrival state by active arbitrations and
     /// gives unmatched/pre-probe Pongs nowhere to accumulate.
@@ -223,10 +239,10 @@ impl Arbitrator {
         let Some(arb) = self.in_progress.get_mut(key) else {
             return vec![];
         };
-        if arb.awaiting_claim {
+        if matches!(arb.phase, Phase::AwaitingClaim) {
             return vec![];
         }
-        arb.awaiting_claim = true;
+        arb.phase = Phase::AwaitingClaim;
         self.active_probes.remove(&(arb.incumbent, arb.probe_nonce));
         vec![ArbAction::ContenderWon {
             key: key.clone(),
@@ -294,10 +310,8 @@ impl Arbitrator {
                         incumbent,
                         contender,
                         created_at: now,
-                        deadline: None,
-                        probe_started_at: None,
                         probe_nonce: nonce,
-                        awaiting_claim: false,
+                        phase: Phase::Queued,
                         pong_arrival: None,
                     },
                 );
@@ -332,12 +346,17 @@ impl Arbitrator {
                 let Some(arb) = self.in_progress.get(&key) else {
                     return vec![];
                 };
-                if arb.awaiting_claim || conn != arb.incumbent || nonce != arb.probe_nonce {
+                if conn != arb.incumbent || nonce != arb.probe_nonce {
                     return vec![];
                 }
                 // #181: a Pong cannot resolve an arbitration before the
-                // probe was actually written.
-                let (Some(started), Some(deadline)) = (arb.probe_started_at, arb.deadline) else {
+                // probe was actually written and its deadline armed —
+                // only the AwaitingPong phase carries both.
+                let Phase::AwaitingPong {
+                    started_at: started,
+                    deadline,
+                } = arb.phase
+                else {
                     return vec![];
                 };
                 // #180: prefer the reader's arrival record over the later
@@ -369,7 +388,16 @@ impl Arbitrator {
                     return vec![];
                 };
                 if let Some(arb) = self.in_progress.get_mut(&key) {
-                    if arb.probe_started_at.is_some_and(|started| at >= started) {
+                    // Record only once transmission has begun (Sending or
+                    // AwaitingPong). In AwaitingClaim the record would be
+                    // write-only — every reader checks the phase first.
+                    let started = match arb.phase {
+                        Phase::Sending { started_at } | Phase::AwaitingPong { started_at, .. } => {
+                            Some(started_at)
+                        }
+                        Phase::Queued | Phase::AwaitingClaim => None,
+                    };
+                    if started.is_some_and(|started| at >= started) {
                         arb.pong_arrival = Some(arb.pong_arrival.map_or(at, |first| first.min(at)));
                     }
                 }
@@ -384,10 +412,9 @@ impl Arbitrator {
                 let Some(arb) = self.in_progress.get(&key) else {
                     return vec![];
                 };
-                if arb.awaiting_claim
-                    || arb.incumbent != conn
+                if arb.incumbent != conn
                     || arb.probe_nonce != nonce
-                    || arb.probe_started_at.is_some()
+                    || !matches!(arb.phase, Phase::Queued)
                 {
                     return vec![];
                 }
@@ -406,7 +433,7 @@ impl Arbitrator {
                     }];
                 }
                 if let Some(arb) = self.in_progress.get_mut(&key) {
-                    arb.probe_started_at = Some(now);
+                    arb.phase = Phase::Sending { started_at: now };
                 }
                 vec![]
             }
@@ -418,12 +445,17 @@ impl Arbitrator {
             } => {
                 let timeout = self.liveness_timeout;
                 if let Some(arb) = self.in_progress.get_mut(&key) {
-                    if !arb.awaiting_claim
-                        && arb.incumbent == conn
-                        && arb.probe_nonce == nonce
-                        && arb.probe_started_at.is_some()
-                    {
-                        arb.deadline = Some(now + timeout);
+                    if arb.incumbent == conn && arb.probe_nonce == nonce {
+                        // Arming from Sending; a duplicate ProbeSent in
+                        // AwaitingPong re-arms the deadline, as before.
+                        if let Phase::Sending { started_at }
+                        | Phase::AwaitingPong { started_at, .. } = arb.phase
+                        {
+                            arb.phase = Phase::AwaitingPong {
+                                started_at,
+                                deadline: now + timeout,
+                            };
+                        }
                     }
                 }
                 vec![]
@@ -432,7 +464,7 @@ impl Arbitrator {
                 let Some(arb) = self.in_progress.get(&key) else {
                     return vec![];
                 };
-                if arb.awaiting_claim {
+                if matches!(arb.phase, Phase::AwaitingClaim) {
                     // The incumbent is already gone. Only the winner's death
                     // releases the reservation; a duplicate incumbent close
                     // or an unrelated third connection must not do so.
@@ -459,7 +491,7 @@ impl Arbitrator {
                 let Some(arb) = self.in_progress.get(&key) else {
                     return vec![];
                 };
-                if arb.awaiting_claim && arb.contender == conn {
+                if matches!(arb.phase, Phase::AwaitingClaim) && arb.contender == conn {
                     self.remove_arbitration(&key);
                 }
                 vec![]
@@ -474,18 +506,15 @@ impl Arbitrator {
                 let expired: Vec<OwnerKey> = self
                     .in_progress
                     .iter()
-                    .filter(|(_, a)| {
-                        !a.awaiting_claim
-                            && match a.deadline {
-                                Some(deadline) => now > deadline,
-                                None => {
-                                    // #181: a probe that never started writing
-                                    // gets a bounded, fail-safe contender
-                                    // rejection. Once writing started, the
-                                    // bounded write/close path owns the outcome.
-                                    a.probe_started_at.is_none() && now > a.created_at + timeout
-                                }
-                            }
+                    .filter(|(_, a)| match a.phase {
+                        Phase::AwaitingClaim => false,
+                        Phase::AwaitingPong { deadline, .. } => now > deadline,
+                        // #181: a probe that never started writing gets a
+                        // bounded, fail-safe contender rejection. Once
+                        // writing started, the bounded write/close path owns
+                        // the outcome.
+                        Phase::Queued => now > a.created_at + timeout,
+                        Phase::Sending { .. } => false,
                     })
                     .map(|(k, _)| k.clone())
                     .collect();
@@ -494,7 +523,12 @@ impl Arbitrator {
                     let Some(arb) = self.in_progress.get(&key) else {
                         continue;
                     };
-                    let Some(deadline) = arb.deadline else {
+                    let Phase::AwaitingPong {
+                        started_at: started,
+                        deadline,
+                    } = arb.phase
+                    else {
+                        // Queued expiry: the probe never started writing.
                         let arb = self.remove_arbitration(&key);
                         actions.push(ArbAction::ProbeDeliveryTimeout {
                             contender: arb.contender,
@@ -506,9 +540,9 @@ impl Arbitrator {
                     // #163/#180/#181: a Pong that ARRIVED after write start
                     // and before the deadline wins even when driver
                     // processing lags past it (cross-driver tick race).
-                    let timely_pong = match (arb.probe_started_at, arb.pong_arrival) {
-                        (Some(started), Some(at)) => at >= started && at <= deadline,
-                        _ => false,
+                    let timely_pong = match arb.pong_arrival {
+                        Some(at) => at >= started && at <= deadline,
+                        None => false,
                     };
                     if timely_pong {
                         let arb = self.remove_arbitration(&key);
