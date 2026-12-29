@@ -47,11 +47,17 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
+    # #237: hard backstop — the suites poll with their own timeouts, this
+    # bounds the whole job if something still hangs.
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sh tests/e2e/run.sh
+      # #237: explicit down between suites (the scripts' EXIT traps already
+      # do this; belt and braces for CI).
+      - run: docker compose -p jumar-e2e-main down || true
       # #160: the edge-limits suite runs in CI too — it asserts the
       # connection/stream/deadline/rate-limit invariants (slowloris,
       # per-IP caps, per-client stream limits, auth throttling) that the

@@ -132,8 +132,10 @@ services:
     working_dir: /etc/jumar
     volumes:
       # rw (not ro): the #6 live-reload phase rewrites this file from the
-      # host and expects the client to pick it up.
-      - ./client-a.toml:/etc/jumar/client-a.toml
+      # host and expects the client to pick it up. #237: run.sh points
+      # CLIENT_A_TOML at a temp copy so the tracked fixture is never
+      # modified; the default keeps manual `docker compose up` working.
+      - ${CLIENT_A_TOML:-./client-a.toml}:/etc/jumar/client-a.toml
       - ./certs:/etc/jumar/certs:ro
     depends_on:
       - server

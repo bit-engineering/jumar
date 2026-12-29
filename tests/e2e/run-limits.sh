@@ -48,7 +48,14 @@ handshake() {
 }
 
 sh gen-certs.sh
-COMPOSE="docker compose -f docker-compose.limits.yml"
+# #237: named project + EXIT trap — interruption must not leave containers
+# or temp files behind.
+COMPOSE="docker compose -p jumar-e2e-limits -f docker-compose.limits.yml"
+cleanup() {
+    $COMPOSE down >/dev/null 2>&1
+    rm -f /tmp/jumar-lim-*.out /tmp/jumar-lim-*.code /tmp/jumar-req.* /tmp/jumar-hs.*
+}
+trap cleanup EXIT
 
 echo "== building and starting limits topology =="
 $COMPOSE down >/dev/null 2>&1

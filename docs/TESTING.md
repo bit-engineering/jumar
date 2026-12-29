@@ -2,7 +2,7 @@
 
 > **Audience:** anyone running tests — humans and coding agents. (decided in #218)
 
-**Never run the two e2e suites concurrently; `docker compose down` between runs.**
+**Never run the two e2e suites concurrently.**
 
 ## Unit tests & gates
 
@@ -17,7 +17,11 @@ Run all three before every push.
 - `tests/e2e/run.sh` — main suite (57 tests): protocol v4, arbitration, resource bounds, PROXY protocol, routing.
 - `tests/e2e/run-limits.sh` — edge-limits suite (15 tests): slowloris, handshake/connection rate limits, stream budgets, auth throttling.
 
-**Procedure:** from `tests/e2e`: `./run.sh`, then `docker compose down`, then `./run-limits.sh`, then `docker compose down`. CI runs both sequentially (since #160).
+**Procedure:** from `tests/e2e`: `./run.sh`, then `./run-limits.sh`. Since #237 both
+scripts clean up after themselves (named compose projects `jumar-e2e-main` /
+`jumar-e2e-limits`, EXIT traps, temp-copy client config) — no manual
+`docker compose down` needed between or after runs. CI runs both sequentially
+(since #160) with a job-level `timeout-minutes` backstop (#237).
 
 **Run both locally after behavior-changing fix batches**, especially when touching limits, permits or deadlines.
 
@@ -25,4 +29,8 @@ Run all three before every push.
 
 - Detached start from `tests/e2e`: `setsid nohup sh run.sh > /tmp/e2e-run.log 2>&1 < /dev/null & disown` (likewise `run-limits.sh > /tmp/e2e-limits.log`). Logs: `/tmp/e2e-run.log`, `/tmp/e2e-limits.log`.
 - Docker rewrites visitor source IPs to the bridge gateway on published ports — per-IP tests must account for this.
-- Stray containers after a run: the remedy is `docker compose down` in `tests/e2e`, not `kill`.
+- Stray containers after a run (should not happen since #237's traps): the
+  remedy is `docker compose -p jumar-e2e-main down` resp.
+  `docker compose -p jumar-e2e-limits -f docker-compose.limits.yml down` in
+  `tests/e2e`, not `kill`. Legacy default-project leftovers (`e2e-*` names)
+  from pre-#237 runs: `docker compose -p e2e -f docker-compose.limits.yml down`.
