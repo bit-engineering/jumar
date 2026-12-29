@@ -70,7 +70,8 @@ pub fn validate_snapshot(
         let reject = |code: ErrorCode, detail: &str, rejected: &mut Vec<RejectedRoute>| {
             rejected.push(RejectedRoute {
                 key: key.clone(),
-                code,
+                code: Some(code),
+                raw_code: code as i32,
                 detail: detail.to_string(),
             });
         };

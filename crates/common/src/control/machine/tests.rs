@@ -144,6 +144,37 @@ fn push_snapshot_contract_drop_until_established_then_latest_wins() {
 }
 
 #[test]
+fn snapshot_ack_unknown_reject_code_is_preserved_not_mapped_to_ok() {
+    // #232: a rejection code this binary does not know must stay unknown
+    // (code: None) with the raw value preserved — never misreported as Ok.
+    let now = t0();
+    let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
+    m.handle(frame(now, 1, &hello_ack(0)));
+    m.handle(Event::PushSnapshot {
+        routes: vec![key("a.example.com", 443)],
+    });
+    // Server's SnapshotAck (seq 2) rejecting with unknown code 99.
+    let ack = Message::SnapshotAck(SnapshotAck {
+        accepted: vec![],
+        rejected: vec![Rejected {
+            identity: Some(Route::from_key(&key("a.example.com", 443))),
+            code: 99,
+            detail: "future_reason".into(),
+        }],
+    });
+    let actions = m.handle(frame(now, 2, &ack));
+    match actions.as_slice() {
+        [Action::SnapshotApplied { rejected, .. }] => {
+            assert_eq!(rejected.len(), 1);
+            assert_eq!(rejected[0].code, None, "unknown code stays unknown");
+            assert_eq!(rejected[0].raw_code, 99, "raw code preserved");
+            assert_eq!(rejected[0].detail, "future_reason");
+        }
+        other => panic!("expected SnapshotApplied, got {other:?}"),
+    }
+}
+
+#[test]
 fn arbitration_wait_cap_scales_with_liveness_and_keeps_absolute_cap() {
     // #181: default 15 s → 60 s; non-default 30 s → 120 s. The separate
     // absolute cap still wins when lower, and huge server hints cannot
@@ -926,7 +957,7 @@ fn snapshot_identity_rule() {
             assert_eq!(routes, &vec![key("a.example.com", 443)]);
             assert_eq!(malformed.len(), 3);
             assert_eq!(malformed[0].detail, "unknown_identity_content");
-            assert_eq!(malformed[0].code, ErrorCode::IdentityUnsupported);
+            assert_eq!(malformed[0].code, Some(ErrorCode::IdentityUnsupported));
             assert_eq!(malformed[0].key, key("a.example.com", 443));
             assert_eq!(malformed[1].detail, "invalid_port");
             assert_eq!(malformed[2].detail, "missing_identity");
@@ -1495,7 +1526,7 @@ fn duplicate_identity_occurrences_are_rejected() {
             assert!(routes.is_empty(), "duplicate identity must not be accepted");
             assert_eq!(malformed.len(), 1);
             assert_eq!(malformed[0].detail, "duplicate_identity");
-            assert_eq!(malformed[0].code, ErrorCode::IdentityUnsupported);
+            assert_eq!(malformed[0].code, Some(ErrorCode::IdentityUnsupported));
         }
         other => panic!("expected SnapshotReceived, got {other:?}"),
     }
@@ -1561,7 +1592,7 @@ fn nested_groups_cannot_bypass_identity_checks() {
             assert!(
                 malformed
                     .iter()
-                    .all(|r| r.code == ErrorCode::IdentityUnsupported),
+                    .all(|r| r.code == Some(ErrorCode::IdentityUnsupported)),
                 "{malformed:?}"
             );
         }

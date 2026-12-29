@@ -94,7 +94,7 @@ fn validate_rejects_routes_on_control_only_ports() {
     assert_eq!(accepted, vec![key("app.example.com", 8443)]);
     assert_eq!(rejected.len(), 1);
     assert_eq!(rejected[0].key, key("app.example.com", 443));
-    assert_eq!(rejected[0].code, ErrorCode::PortNotRoutable);
+    assert_eq!(rejected[0].code, Some(ErrorCode::PortNotRoutable));
     assert_eq!(rejected[0].detail, "port_not_routable");
 }
 
@@ -157,7 +157,7 @@ fn validate_rejection_reasons_and_codes() {
             validate_snapshot(&policy(), &o, std::slice::from_ref(&k), &routes);
         assert!(accepted.is_empty(), "{k:?} must not be accepted");
         assert_eq!(rejected.len(), 1, "{k:?}");
-        assert_eq!(rejected[0].code, code, "{k:?}");
+        assert_eq!(rejected[0].code, Some(code), "{k:?}");
         assert_eq!(rejected[0].detail, detail, "{k:?}");
         assert_eq!(rejected[0].key, k.normalized(), "{k:?}");
     }
@@ -184,7 +184,7 @@ fn validate_unauthorized_probes_get_uniform_not_authorized() {
         let (accepted, rejected) = validate_snapshot(&p, &o, std::slice::from_ref(&k), &routes);
         assert!(accepted.is_empty(), "{k:?} must not be accepted");
         assert_eq!(rejected.len(), 1, "{k:?}");
-        assert_eq!(rejected[0].code, ErrorCode::GrantMissing, "{k:?}");
+        assert_eq!(rejected[0].code, Some(ErrorCode::GrantMissing), "{k:?}");
         assert_eq!(rejected[0].detail, "not_authorized", "{k:?}");
     }
     // Port-only routes on ports outside allowed_tcp_ports: unconfigured,
@@ -193,7 +193,7 @@ fn validate_unauthorized_probes_get_uniform_not_authorized() {
         let (accepted, rejected) = validate_snapshot(&p, &o, std::slice::from_ref(&k), &routes);
         assert!(accepted.is_empty(), "{k:?} must not be accepted");
         assert_eq!(rejected.len(), 1, "{k:?}");
-        assert_eq!(rejected[0].code, ErrorCode::GrantMissing, "{k:?}");
+        assert_eq!(rejected[0].code, Some(ErrorCode::GrantMissing), "{k:?}");
         assert_eq!(rejected[0].detail, "not_authorized", "{k:?}");
     }
 }
@@ -208,7 +208,7 @@ fn validate_listener_details_only_for_granted_routes() {
     let o = owner("p", "a");
     // Port-only route on a granted host-routed port → mode_sni.
     let (_a, rejected) = validate_snapshot(&p, &o, &[key("", 443)], &routes);
-    assert_eq!(rejected[0].code, ErrorCode::IdentityUnsupported);
+    assert_eq!(rejected[0].code, Some(ErrorCode::IdentityUnsupported));
     assert_eq!(rejected[0].detail, "mode_sni");
     // Granted hostname on an unconfigured port → no_listener.
     let (_a, rejected) = validate_snapshot(&p, &o, &[key("a.example.com", 9999)], &routes);
@@ -216,7 +216,7 @@ fn validate_listener_details_only_for_granted_routes() {
     // Granted hostname on a control_only port → port_not_routable.
     p.control_only_ports = HashSet::from([443]);
     let (_a, rejected) = validate_snapshot(&p, &o, &[key("a.example.com", 443)], &routes);
-    assert_eq!(rejected[0].code, ErrorCode::PortNotRoutable);
+    assert_eq!(rejected[0].code, Some(ErrorCode::PortNotRoutable));
     assert_eq!(rejected[0].detail, "port_not_routable");
 }
 
@@ -232,7 +232,7 @@ fn validate_conflict_only_against_other_owners() {
     let (accepted, rejected) =
         validate_snapshot(&policy(), &o, &[key("a.example.com", 443)], &routes);
     assert!(accepted.is_empty());
-    assert_eq!(rejected[0].code, ErrorCode::OwnerConflict);
+    assert_eq!(rejected[0].code, Some(ErrorCode::OwnerConflict));
     assert_eq!(rejected[0].detail, "conflict");
 
     // The owner's OWN previous route does not conflict (it is replaced).
@@ -267,7 +267,7 @@ fn validate_caps_routes_per_snapshot() {
     let (accepted, rejected) = validate_snapshot(&policy(), &o, &requested, &routes);
     assert_eq!(accepted.len(), 2, "max_routes = 2");
     assert_eq!(rejected.len(), 1);
-    assert_eq!(rejected[0].code, ErrorCode::RouteLimit);
+    assert_eq!(rejected[0].code, Some(ErrorCode::RouteLimit));
     assert_eq!(rejected[0].detail, "too_many_routes");
 }
 

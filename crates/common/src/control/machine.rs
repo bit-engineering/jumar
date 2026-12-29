@@ -131,7 +131,11 @@ pub enum ArbitrationOutcome {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RejectedRoute {
     pub key: RouteKey,
-    pub code: ErrorCode,
+    /// Parsed code — None when the peer sent a code this binary does not
+    /// know (#232: never substitute Ok for an unknown code).
+    pub code: Option<ErrorCode>,
+    /// Raw wire code, preserved so unknown codes round-trip unchanged.
+    pub raw_code: i32,
     /// Precise reason ("not_authorized", "no_listener", …).
     pub detail: String,
 }
@@ -831,7 +835,8 @@ impl Machine {
             let reject = |detail: &str, malformed: &mut Vec<RejectedRoute>| {
                 malformed.push(RejectedRoute {
                     key,
-                    code: ErrorCode::IdentityUnsupported,
+                    code: Some(ErrorCode::IdentityUnsupported),
+                    raw_code: ErrorCode::IdentityUnsupported as i32,
                     detail: detail.to_string(),
                 });
             };
@@ -1030,7 +1035,7 @@ impl Machine {
                 .iter()
                 .map(|r| Rejected {
                     identity: Some(Route::from_key(&r.key)),
-                    code: r.code as i32,
+                    code: r.raw_code,
                     detail: r.detail.clone(),
                 })
                 .collect(),
@@ -1132,7 +1137,10 @@ fn rejected_route(r: &Rejected) -> RejectedRoute {
             port: 0,
             hostname: None,
         }),
-        code: ErrorCode::from_raw(r.code).unwrap_or(ErrorCode::Ok),
+        // #232: unknown codes stay unknown (None) with the raw value
+        // preserved — never misreported as Ok.
+        code: ErrorCode::from_raw(r.code),
+        raw_code: r.code,
         detail: r.detail.clone(),
     }
 }
