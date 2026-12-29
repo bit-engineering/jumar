@@ -1,6 +1,6 @@
 # Workflow: dev-main (default)
 
-> **Audience:** everyone committing to a repo that states `workflow: dev-main` in its `AGENTS.md`. Decisions: conventions issue #1, #4 and #6.
+> **Audience:** everyone committing to a repo that states `workflow: dev-main` in its `AGENTS.md`. Decisions 1, 4, 6 (log: conventions issue #1).
 
 **Development happens directly on `dev`. `main` shows the released state only and moves exclusively at tags (ff-only). Published history is immutable.**
 

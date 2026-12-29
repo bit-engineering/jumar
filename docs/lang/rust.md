@@ -2,7 +2,9 @@
 
 > **Audience:** everyone writing or reviewing Rust code in a repo that points to this file via a `[sync]` pointer. Seed: jumar's rules.
 
-**Be fmt-clean before every push: run `cargo fmt --all`.** On an already-fmt-clean tree this is a no-op for untouched files — it only reformats what actually deviates; CI gates with `cargo fmt --check`. *(Local modification per jumar#253 D4 — upstream fix tracked in conventions#4; revert to the upstream wording at the first sync after conventions v0.1.1.)*
+**Be fmt-clean before every push: run `cargo fmt --all`. CI gates with `cargo fmt --check`.**
+
+On an already-fmt-clean tree, `cargo fmt --all` is a no-op for untouched files — it only reformats what actually deviates, so it does not obscure diffs. File-only `rustfmt --edition 2021 <file>` stays available for deliberate formatting of touched files, but the pre-push gate is workspace-wide.
 
 ## Gates (seed: jumar)
 

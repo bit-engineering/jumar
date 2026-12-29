@@ -36,15 +36,15 @@ Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
 
 ## Issues & workflow
 
-- **One issue per finding; assign a milestone** (in repos that use milestones).
+- **One issue per finding; assign a milestone** — milestones are version-shaped: one open milestone per planned release, named after the version; every issue is assigned to the milestone of the version that resolves it (decision 12).
 - **Design decisions: discuss one at a time in plain chat, then post the decision as an issue comment immediately.**
 - **Close an issue only after push + green CI on the head**; comment naming the commit; verify the closed state via API. **Exception: docs-only changes** (no code touched, previous head green) may close with CI still running — note the exception in the closing comment.
-- Audit-round findings follow the `audit-and-fix` skill's labeling scheme: category label exactly `audit`, priority from severity, `decision` label once a decision is posted.
+- **Org-wide labels: exactly `audit`, `refactoring`, `decision`** (decision 13) — `audit` = audit-round category, `refactoring` = maintainability-round category, `decision` = added once a decision is posted. Priority/effort are native issue fields, never label substitutes; project-specific labels stay per-repo. Round findings follow the skills' labeling schemes (`audit-and-fix`, `maintain-and-fix`).
 
 ## Documentation rules
 
 - **One home per rule:** a rule lives in exactly one file; `AGENTS.md` holds pointers, never copies.
-- **`AGENTS.md` = router + sync manifest:** task-triggered imperative pointers ("before X, read Y and follow it"), `[sync]`/`[project]` pointer types, and the sync line. Agents don't auto-load pointed-to files, so pointers are binding and task-triggered. Project-specific content lives in project files reached via `[project]` pointers.
+- **`AGENTS.md` = router + sync manifest:** task-triggered imperative pointers ("before X, read Y and follow it"), `[sync]`/`[project]` pointer types, and the sync line. Agents don't auto-load pointed-to files, so pointers are binding and task-triggered. Project-specific content lives in project files reached via `[project]` pointers; local modifications of synced files are allowed when they stay diff-friendly (additive; no rewrites of upstream lines).
 - **Hard rule first, explorative text below** — in this file and every task file.
 - **Living document:** every refactoring step updates the docs it touches (definition of done).
 - **Size:** split a file at ~150 lines of markdown text (images excluded) or when it covers two distinct tasks, whichever comes first. Images live as separate files, never inlined.
@@ -52,11 +52,11 @@ Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
 
 ## Jumar additions
 
-Project-specific rules — local additions per maintainer decision (jumar#253, D1; wording relaxation tracked upstream in conventions#5). Their decisions live in jumar's issues, not conventions#1.
+Project-specific rules — local additions per maintainer decision (jumar#253, D1), allowed upstream since conventions v0.1.1 (conventions#5). Their decisions live in jumar's issues, not conventions#1.
 
 - **Dependabot PRs** target `main` by default: retarget non-urgent bumps to `dev` (PATCH the pull's `base`) so they ship with the next feature release; security-urgent bumps go through the bug-fix release procedure from `main` (see [RELEASE.md](RELEASE.md)). **Never merge anything into `main` outside a tagged release.**
 - **Merge strategy:** merge commit by default (`gh pr merge --merge`); fast-forward when merging locally and possible. **No squash:** fixes propagated between main and dev must keep identical commit SHAs on both branches, or every later main↔dev merge sees duplicate changes and conflicts. (decided in #219)
-- **Issue labels:** non-audit issues keep the usual labels (security / bug / documentation / enhancement / refactoring); audit issues additionally carry the native Effort field, set at filing or after the decision.
+- **Issue labels:** org-wide category labels are exactly `audit` / `refactoring` / `decision` (see above); jumar's project-specific labels (security / bug / documentation / enhancement / …) stay per-repo. Priority and Effort are native issue fields — Effort set at filing or after the decision.
 - **Full security audit cycle: use the `audit-and-fix` skill** (`.vibe/skills/audit-and-fix`); maintainability rounds use `maintain-and-fix`.
 - **Attack surface and accepted residuals are defined in [THREAT-MODEL.md](THREAT-MODEL.md)** — binding for security work; do not re-report accepted residuals as findings.
 - **Doc-size boy-scout handling:** the ~150-line rule binds new files and any file you substantially edit; oversized existing files are split when next touched.

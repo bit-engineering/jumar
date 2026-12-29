@@ -1,6 +1,6 @@
 # Release
 
-> **Audience:** maintainers performing a release, and agents executing one. Decisions: conventions issue #1, #4, #6, #7.
+> **Audience:** maintainers performing a release, and agents executing one. Decisions 1, 4, 6, 7 (log: conventions issue #1).
 
 **Never tag a release before the steps below are complete. `main` only ever moves to a commit that is tagged AND published** — with one narrow exception for docs-only misinformation fixes (last section).
 

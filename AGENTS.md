@@ -1,7 +1,7 @@
 # jumar — repo notes for coding agents
 
-<!-- conventions-sync: 2c4534558558df15ef84899f07e5d25813b71130 -->
-<!-- conventions-version: v0.1.0 -->
+<!-- conventions-sync: a7439691c9c744175a61bc10f6650bdb39d39322 -->
+<!-- conventions-version: v0.1.1 -->
 
 Binding: read [docs/CODING-STYLE.md](docs/CODING-STYLE.md) before writing or reviewing code, before committing, before pushing, and before filing or closing issues. Not sure which doc you need? [docs/README.md](docs/README.md) is the router.
 
