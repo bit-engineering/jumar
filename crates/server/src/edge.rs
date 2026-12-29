@@ -349,7 +349,7 @@ pub async fn handle_sni(
             // the handshake guards only after auth succeeded and the
             // control permit is secured, so pre-auth handshakes stay
             // globally bounded. Control never touches the data cap.
-            crate::handle_control(
+            crate::control::handshake::handle_control(
                 tls,
                 shared,
                 peer_addr,

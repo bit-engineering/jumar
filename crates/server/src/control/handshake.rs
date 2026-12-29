@@ -1,0 +1,219 @@
+//! The control-channel HTTP Upgrade handshake (#91 amendment §2):
+//! Bearer-token auth, version negotiation, 101 — then the v4 driver.
+
+//! jumar server — edge component.
+//!
+//! Terminates TLS on the configured sni-mode listeners (one or more
+//! wildcard certificates, selected by SNI; unmatched SNI names are refused
+//! at the handshake, #73/#83). Listeners route exclusively by the SNI name
+//! under the (port, optional hostname) key (#66) — the edge never parses
+//! visitor HTTP (#83). The reserved `control` address dispatches to the
+//! v4 control channel (HTTP Upgrade with Bearer auth + version negotiation
+//! only; identity and routes move into the protobuf control stream, #91)
+//! on its configured port; passthrough listeners pipe raw TCP end-to-end.
+
+use jumar_common::logging::info;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::net::TcpStream;
+
+use crate::admission::PreAuthBudget;
+use crate::edge_log::EdgeRejectReason;
+use crate::http::{header, send_401, send_simple, RESP_400, RESP_431};
+use crate::state::Shared;
+use jumar_common::headers::{read_headers, HeaderReadError};
+use jumar_common::prefixed::PrefixedStream;
+use jumar_common::CONTROL_PROTOCOL_V4;
+use tokio_util::compat::TokioAsyncReadCompatExt;
+
+// ---------------------------------------------------------------------------
+// Control channel (v4, #91/#100)
+//
+// The HTTP Upgrade handshake carries ONLY transport auth (Bearer token)
+// and version negotiation (option A1, #91 amendment §2) — all pre-upgrade
+// hardening (rate limits, 401/429, auth-failure throttling, header
+// deadlines, the global connection cap) is unchanged. Identity moves into
+// the Hello message on the control stream; routes arrive as desired-state
+// RouteSnapshots. Registration happens at Hello-accept; duplicate owner
+// keys go through probe-first arbitration (#91 §5), replacing v3's
+// last-one-wins eviction and soft-drain.
+// ---------------------------------------------------------------------------
+
+/// Handle a request to the reserved control address: authenticate via
+/// Bearer token, negotiate jumar-control-v4, answer 101, then run the v4
+/// control channel. Dispatched by SNI (#83), so the handshake header
+/// block is read here.
+pub(crate) async fn handle_control(
+    mut tls: tokio_rustls::server::TlsStream<TcpStream>,
+    shared: Arc<Shared>,
+    peer_addr: SocketAddr,
+    // #176 step 4: ONE total deadline for the whole pre-auth handshake
+    // phase (TLS + headers), started at accept — the header read below
+    // gets only the REMAINING budget, so a slowloris drip cannot get
+    // 2× the time by splitting across phases.
+    pre_auth_deadline: tokio::time::Instant,
+    // #176 step 1/#242: the connection's pre-auth budget, acquired at
+    // accept in the admission module; the post-auth swap below moves it
+    // to the authed budget — every permit/guard transition lives there.
+    budget: PreAuthBudget,
+) {
+    // #16: canonicalize (::ffff:a.b.c.d → a.b.c.d) so IPv4 visitors on a
+    // dual-stack listener appear as plain IPv4 — in logs.
+    let peer = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port()).to_string();
+    let ip = peer_addr.ip();
+    // #165: deadline for every post-header handshake WRITE — a
+    // backpressured peer must not hold the task's permits indefinitely.
+    let write_timeout = shared.limits.handshake_timeout();
+
+    // #83: read the handshake header block here. Same caps as before: one
+    // total deadline (the REMAINING pre-auth budget, #176 step 4),
+    // 64 KiB, 64 headers.
+    let remaining = pre_auth_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let (buf, header_end) = match read_headers(&mut tls, remaining, 64 * 1024).await {
+        Ok(r) => r,
+        Err(HeaderReadError::Deadline) => {
+            shared
+                .edge_log
+                .record(EdgeRejectReason::ControlHeaderDeadline, ip);
+            return;
+        }
+        Err(HeaderReadError::TooLarge) => {
+            shared
+                .edge_log
+                .record(EdgeRejectReason::ControlHeaderTooLarge, ip);
+            let _ = crate::http::write_deadline(&mut tls, RESP_431, write_timeout).await;
+            return;
+        }
+        Err(HeaderReadError::Closed) => return,
+        // #208: local misconfiguration (validation rejects
+        // overflowing durations at startup) — fail closed.
+        Err(HeaderReadError::InvalidTimeout) => return,
+    };
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    {
+        let mut req = httparse::Request::new(&mut headers);
+        match req.parse(&buf) {
+            Ok(httparse::Status::Complete(_)) => {}
+            _ => {
+                shared
+                    .edge_log
+                    .record(EdgeRejectReason::ControlHeaderUnparseable, ip);
+                let _ = crate::http::write_deadline(&mut tls, RESP_400, write_timeout).await;
+                return;
+            }
+        }
+    }
+    let headers = &headers[..];
+
+    // #3: per-IP handshake rate limit, before any auth work.
+    if !shared.control_rate.allow(ip) {
+        shared
+            .edge_log
+            .record(EdgeRejectReason::ControlRateLimit, ip);
+        send_simple(
+            &mut tls,
+            "429 Too Many Requests",
+            "Retry-After: 60\r\n",
+            write_timeout,
+        )
+        .await;
+        return;
+    }
+
+    // Protocol version negotiation: v4 only since 0.4.0 (flag day, #91
+    // amendment §7) — pre-v4 clients get a clear 400 naming the version
+    // the server speaks, not a cryptic handshake failure.
+    match header(headers, "upgrade") {
+        Some(CONTROL_PROTOCOL_V4) => {}
+        other => {
+            // #165: fixed response without reflecting the offered value
+            // (backpressure permit-hold + log-forging vector), written
+            // under the handshake write deadline; the log field is
+            // sanitized and capped.
+            let _ = crate::http::write_deadline(
+                &mut tls,
+                crate::http::unsupported_version_response().as_bytes(),
+                write_timeout,
+            )
+            .await;
+            shared.edge_log.record_with_detail(
+                EdgeRejectReason::UnsupportedVersion,
+                ip,
+                &format!("{other:?}"),
+            );
+            return;
+        }
+    }
+
+    // Authenticate: SHA-256(token) lookup into the principal table (#58).
+    // The principal — not the client label — is what ownership binds to.
+    let principal = header(headers, "authorization")
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .and_then(|t| shared.principals.get(&jumar_common::token_key(t)).cloned());
+    let Some(principal) = principal else {
+        // #5: count bad-token failures per source IP; over the threshold
+        // the response changes from 401 to 429. Valid tokens are unaffected.
+        if shared.auth_failures.record(ip) {
+            shared.edge_log.record(EdgeRejectReason::AuthThrottled, ip);
+            send_simple(
+                &mut tls,
+                "429 Too Many Requests",
+                "Retry-After: 60\r\n",
+                write_timeout,
+            )
+            .await;
+        } else {
+            shared.edge_log.record(EdgeRejectReason::AuthFailed, ip);
+            send_401(&mut tls, "unauthorized", write_timeout).await;
+        }
+        return;
+    };
+    // Auth succeeded: reset the failure counter for this source IP.
+    shared.auth_failures.reset(ip);
+
+    // #176 step 1: the per-principal cap, the global control backstop and
+    // the POST-AUTH SWAP all live in the admission module — the control
+    // permit is secured FIRST, then the pre-auth permit is released, so
+    // the connection never holds neither. Both rejections answer the same
+    // 429; the specific reason is recorded inside crate::admission::authed.
+    let Ok(authed) = budget.into_authed(&shared, &principal.id, ip) else {
+        send_simple(
+            &mut tls,
+            "429 Too Many Requests",
+            "Retry-After: 60\r\n",
+            write_timeout,
+        )
+        .await;
+        return;
+    };
+    // The authed budget (conn guard + principal guard + control permit)
+    // is held across the 101 write and the whole driver await below.
+    let _authed = authed;
+
+    // 101: echo the negotiated version so the client can verify it. No
+    // route results here anymore — registration moved into the control
+    // stream (#91 amendment §2).
+    let resp = crate::http::switching_protocols_response(CONTROL_PROTOCOL_V4);
+    if !crate::http::write_deadline(&mut tls, resp.as_bytes(), write_timeout).await {
+        return;
+    }
+    info!(
+        "control {peer}: principal {} upgraded to {CONTROL_PROTOCOL_V4}",
+        principal.id
+    );
+
+    // Data plane: yamux over the TLS stream. The client opens exactly one
+    // stream — the control stream; the server opens one stream per
+    // incoming visitor connection.
+    // #190: a client may pipeline its first yamux bytes with the Upgrade
+    // request; read_headers can consume them past the terminator, so they
+    // are prepended to the stream yamux reads instead of being discarded
+    // (the client already does the same for the 101 response, #10).
+    let io = PrefixedStream {
+        prefix: std::io::Cursor::new(buf[header_end..].to_vec()),
+        inner: tls,
+    };
+    let conn = yamux::Connection::new(io.compat(), yamux::Config::default(), yamux::Mode::Server);
+    super::driver::drive_control_v4(conn, shared, principal, peer).await;
+}
