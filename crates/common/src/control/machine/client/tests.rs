@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::super::testutil::*;
 use super::super::{CloseReason, Config};
-use super::{ClientAction, ClientEvent, ClientMachine, ClientState};
+use super::{ClientAction, ClientEvent, ClientMachine};
 use crate::control::proto::{
     msg_type, ErrorCode, Liveness, Message, Rejected, ResultMsg, Route, RouteSnapshot, SnapshotAck,
 };
@@ -43,15 +43,6 @@ fn closes(actions: &[ClientAction]) -> Vec<CloseReason> {
             _ => None,
         })
         .collect()
-}
-
-/// The old `m.wait.map(|w| w.deadline)` — since #244 the wait lives
-/// inside the `AwaitFinalAck` state.
-fn wait_deadline(m: &ClientMachine) -> Option<Instant> {
-    match m.state {
-        ClientState::AwaitFinalAck { wait } => Some(wait.deadline),
-        _ => None,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -176,15 +167,52 @@ fn arbitration_wait_cap_scales_with_liveness_and_keeps_absolute_cap() {
 fn live_timing_reload_rescales_an_existing_arbitration_wait() {
     // #181: the deadline is not frozen when HelloAck arrives. Raising and
     // lowering the local timeout recomputes it from the ORIGINAL start.
+    // Asserted observably — the stored deadline is never read: a Tick at
+    // or after the (recomputed) deadline closes with WaitExpired, a Tick
+    // just before does not. Each checkpoint drives its own machine
+    // because the deadline-firing Tick closes the connection.
     let now = t0();
+
+    // Initial wait: default 15 s timeout → cap 60 s from the HelloAck.
     let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
     m.handle(frame(now, 1, &hello_ack(120)));
-    assert_eq!(wait_deadline(&m), Some(now + Duration::from_secs(60)));
+    let actions = m.handle(ClientEvent::Tick {
+        now: now + Duration::from_secs(59),
+    });
+    assert!(!closes(&actions).contains(&CloseReason::WaitExpired));
+    let actions = m.handle(ClientEvent::Tick {
+        now: now + Duration::from_secs(60),
+    });
+    assert!(closes(&actions).contains(&CloseReason::WaitExpired));
 
+    // Raising the timeout to 30 s at +10 s recomputes the deadline from
+    // the ORIGINAL start: cap 120 s → deadline at +120 (not +10+120).
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    m.handle(frame(now, 1, &hello_ack(120)));
     m.set_liveness_timeout(Duration::from_secs(30), now + Duration::from_secs(10));
-    assert_eq!(wait_deadline(&m), Some(now + Duration::from_secs(120)));
+    let actions = m.handle(ClientEvent::Tick {
+        now: now + Duration::from_secs(119),
+    });
+    assert!(!closes(&actions).contains(&CloseReason::WaitExpired));
+    let actions = m.handle(ClientEvent::Tick {
+        now: now + Duration::from_secs(120),
+    });
+    assert!(closes(&actions).contains(&CloseReason::WaitExpired));
+
+    // Lowering the timeout to 5 s at +20 s (after the raise) recomputes
+    // again from the original start: cap 20 s → deadline at +20.
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    m.handle(frame(now, 1, &hello_ack(120)));
+    m.set_liveness_timeout(Duration::from_secs(30), now + Duration::from_secs(10));
     m.set_liveness_timeout(Duration::from_secs(5), now + Duration::from_secs(20));
-    assert_eq!(wait_deadline(&m), Some(now + Duration::from_secs(20)));
+    let actions = m.handle(ClientEvent::Tick {
+        now: now + Duration::from_secs(19),
+    });
+    assert!(!closes(&actions).contains(&CloseReason::WaitExpired));
+    let actions = m.handle(ClientEvent::Tick {
+        now: now + Duration::from_secs(20),
+    });
+    assert!(closes(&actions).contains(&CloseReason::WaitExpired));
 }
 
 #[test]
@@ -627,40 +655,92 @@ fn client_route_snapshot_over_cap_is_rejected() {
 fn push_snapshot_self_tunes_the_ack_cap() {
     // #164: the client raises cfg.max_snapshot_routes from the snapshots
     // it sends, so legit acks for large route lists always fit the 4x
-    // hard cap.
+    // hard cap. Asserted observably (the cfg value is never read): with
+    // the default soft cap 64 the hard cap is 4×64 = 256, so a 300-route
+    // ack fits ONLY after the self-tune from a 300-route push.
     let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
-    m.handle(frame(now, 1, &hello_ack(0))); // → Established
-    let routes: Vec<RouteKey> = (0..100)
+    let routes: Vec<RouteKey> = (0..300)
         .map(|i| key(&format!("h{i}.example.com"), 443))
         .collect();
-    m.handle(ClientEvent::PushSnapshot { routes });
-    assert_eq!(m.core.cfg.max_snapshot_routes, 100);
-}
-
-#[test]
-fn legit_large_snapshot_ack_within_self_tuned_cap_is_applied() {
-    // #164: end-to-end — client sends a 100-route snapshot, receives the
-    // matching 100-element ack: applied, not closed (the self-tuned cap
-    // accommodates it with 4x margin).
-    let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
-    m.handle(frame(now, 1, &hello_ack(0))); // → Established
-    let routes: Vec<RouteKey> = (0..100)
-        .map(|i| key(&format!("h{i}.example.com"), 443))
-        .collect();
-    m.handle(ClientEvent::PushSnapshot {
-        routes: routes.clone(),
-    }); // client sends snapshot as its seq 2
     let ack = Message::SnapshotAck(SnapshotAck {
         accepted: routes.iter().map(Route::from_key).collect(),
         rejected: vec![],
     });
+
+    // Self-tuned machine: push the large snapshot, then its matching ack.
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    m.handle(frame(now, 1, &hello_ack(0))); // → Established
+    m.handle(ClientEvent::PushSnapshot {
+        routes: routes.clone(),
+    }); // client sends snapshot as its seq 2
     let actions = m.handle(frame(now, 2, &ack)); // server's seq 2
-    assert!(!m.is_closed());
+    assert!(!m.is_closed(), "self-tuned cap accommodates the legit ack");
     assert!(actions.iter().any(|a| matches!(
         a,
-        ClientAction::SnapshotApplied { accepted, .. } if accepted.len() == 100
+        ClientAction::SnapshotApplied { accepted, .. } if accepted.len() == 300
+    )));
+
+    // Control: the same ack without the self-tune (only a 1-route
+    // snapshot was pushed, so the cap stays at the default 64 → hard
+    // 256) is a protocol-error close on the raw element count.
+    let (mut c, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    c.handle(frame(now, 1, &hello_ack(0)));
+    c.handle(ClientEvent::PushSnapshot {
+        routes: vec![key("a.example.com", 443)],
+    });
+    let actions = c.handle(frame(now, 2, &ack));
+    assert!(c.is_closed());
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        ClientAction::Close(CloseReason::ProtocolError(e)) if e.contains("hard route cap")
+    )));
+}
+
+#[test]
+fn legit_large_snapshot_ack_within_self_tuned_cap_is_applied() {
+    // #164: end-to-end — client sends a 300-route snapshot, receives the
+    // matching 300-element ack: applied, not closed (the self-tuned cap
+    // accommodates it with 4x margin). 300 routes exceed the default
+    // hard cap (4×64 = 256), so without the self-tune the same ack would
+    // be a protocol-error close — pinned by the control machine below.
+    let now = t0();
+    let routes: Vec<RouteKey> = (0..300)
+        .map(|i| key(&format!("h{i}.example.com"), 443))
+        .collect();
+    let ack = Message::SnapshotAck(SnapshotAck {
+        accepted: routes.iter().map(Route::from_key).collect(),
+        rejected: vec![],
+    });
+
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    m.handle(frame(now, 1, &hello_ack(0))); // → Established
+    m.handle(ClientEvent::PushSnapshot {
+        routes: routes.clone(),
+    }); // client sends snapshot as its seq 2
+    let actions = m.handle(frame(now, 2, &ack)); // server's seq 2
+    assert!(!m.is_closed());
+    match actions.as_slice() {
+        [ClientAction::SnapshotApplied { accepted, rejected }] => {
+            assert_eq!(
+                accepted, &routes,
+                "the ack applies exactly the pushed routes"
+            );
+            assert!(rejected.is_empty());
+        }
+        other => panic!("expected SnapshotApplied, got {other:?}"),
+    }
+
+    // Control: without the self-tune (default cap) the same ack closes.
+    let (mut c, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    c.handle(frame(now, 1, &hello_ack(0)));
+    c.handle(ClientEvent::PushSnapshot {
+        routes: vec![key("a.example.com", 443)],
+    });
+    let actions = c.handle(frame(now, 2, &ack));
+    assert!(c.is_closed());
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        ClientAction::Close(CloseReason::ProtocolError(e)) if e.contains("hard route cap")
     )));
 }
 
@@ -668,21 +748,37 @@ fn legit_large_snapshot_ack_within_self_tuned_cap_is_applied() {
 fn liveness_timeout_update_reschedules_the_ping_schedule() {
     // #166: lowering the timeout on reload must take effect immediately —
     // previously next_ping_at stayed on the old schedule, delaying
-    // dead-peer detection by up to the old interval.
+    // dead-peer detection by up to the old interval. Asserted observably:
+    // the pings ticks emit at injected times, never the stored schedule.
     let now = t0();
     let cfg = Config {
         liveness_timeout: Duration::from_secs(3600),
         ..cfg()
     };
+    // The old schedule fires at now+1200 (interval 3600/3 = 1200 s): a
+    // tick just before sends nothing, the tick at it sends the first ping.
+    let (mut old, _) = ClientMachine::new(cfg.clone(), now, "stack-a".into(), 0);
+    let actions = old.handle(ClientEvent::Tick {
+        now: now + Duration::from_secs(1199),
+    });
+    assert!(
+        sends(&actions).is_empty(),
+        "no ping before the old interval"
+    );
+    let actions = old.handle(ClientEvent::Tick {
+        now: now + Duration::from_secs(1200),
+    });
+    assert!(sends(&actions)
+        .iter()
+        .any(|(_, msg)| matches!(msg, Message::Ping(_))));
+    // Operator lowers the timeout to 3 s (interval 1 s) at now+10 on a
+    // machine with no outstanding ping.
     let (mut m, _) = ClientMachine::new(cfg, now, "stack-a".into(), 0);
-    // Old schedule: ping interval 3600/3 = 1200 s.
-    assert_eq!(m.core.next_ping_at, now + Duration::from_secs(1200));
-    // Operator lowers the timeout to 3 s (interval 1 s) at now+10.
     let later = now + Duration::from_secs(10);
     m.set_liveness_timeout(Duration::from_secs(3), later);
-    // No ping outstanding → a probe is armed immediately.
-    assert_eq!(m.core.next_ping_at, later);
-    // The next tick sends the ping right away.
+    // No ping outstanding → a probe is armed immediately: the tick at the
+    // reload time itself already sends the ping — the old schedule would
+    // not fire until now+1200.
     let actions = m.handle(ClientEvent::Tick { now: later });
     assert!(sends(&actions)
         .iter()
@@ -693,22 +789,35 @@ fn liveness_timeout_update_reschedules_the_ping_schedule() {
 fn liveness_timeout_update_with_outstanding_ping_enforces_new_deadline() {
     // #166: with a ping outstanding, the new (smaller) timeout applies to
     // the deadline check at the next tick, and the schedule is pulled in
-    // to at most the new interval.
+    // to at most the new interval. Asserted observably: the pings the
+    // ticks emit and the closes they produce.
     let now = t0();
     let cfg = Config {
         liveness_timeout: Duration::from_secs(3600),
         ..cfg()
     };
     let (mut m, _) = ClientMachine::new(cfg, now, "stack-a".into(), 0);
-    // Force an outstanding ping at the old schedule time.
+    // An outstanding ping at the old schedule time — observed via the
+    // Send action, not the internal outstanding list.
     let ping_time = now + Duration::from_secs(1200);
-    m.handle(ClientEvent::Tick { now: ping_time });
-    assert_eq!(m.core.outstanding_pings.len(), 1);
+    let actions = m.handle(ClientEvent::Tick { now: ping_time });
+    let sent = sends(&actions);
+    assert_eq!(sent.len(), 1, "the tick emits exactly one ping");
+    assert!(matches!(sent[0].1, Message::Ping(_)));
     // Lower the timeout to 3 s one second after the ping was sent.
     let later = ping_time + Duration::from_secs(1);
     m.set_liveness_timeout(Duration::from_secs(3), later);
-    // Schedule pulled in to at most the new interval (1 s), not 1200 s.
-    assert!(m.core.next_ping_at <= later + Duration::from_secs(1));
+    // The schedule is pulled in to at most the new interval (1 s): a tick
+    // one second after the reload already emits the next ping — under the
+    // old schedule it would not fire for another ~1200 s. (The
+    // outstanding ping is 2 s old here, still within the new 3 s timeout.)
+    let actions = m.handle(ClientEvent::Tick {
+        now: later + Duration::from_secs(1),
+    });
+    assert!(sends(&actions)
+        .iter()
+        .any(|(_, msg)| matches!(msg, Message::Ping(_))));
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
     // Tick at sent+4 (> the new 3 s timeout) → peer declared dead.
     let actions = m.handle(ClientEvent::Tick {
         now: ping_time + Duration::from_secs(4),

@@ -46,6 +46,34 @@ fn closes(actions: &[ServerAction]) -> Vec<CloseReason> {
         .collect()
 }
 
+/// Answer every Ping send in `actions` with a Pong frame (client frame
+/// seqs increment from `next_seq`), keeping ordinary liveness green while
+/// a test drives ticks. Returns the answered nonces.
+fn answer_pings(
+    m: &mut ServerMachine,
+    now: Instant,
+    actions: &[ServerAction],
+    next_seq: &mut u32,
+) -> Vec<u64> {
+    let mut nonces = Vec::new();
+    for a in actions {
+        if let ServerAction::Send {
+            msg: Message::Ping(l),
+            ..
+        } = a
+        {
+            nonces.push(l.nonce);
+            let _ = m.handle(frame(
+                now,
+                *next_seq,
+                &Message::Pong(Liveness { nonce: l.nonce }),
+            ));
+            *next_seq += 1;
+        }
+    }
+    nonces
+}
+
 fn server_ready() -> (ServerMachine, Instant) {
     let now = t0();
     let mut m = ServerMachine::new(cfg(), now);
@@ -326,59 +354,119 @@ fn probe_event_sends_ping_with_the_given_nonce() {
 fn probe_sent_enables_matching_without_generic_peer_dead() {
     // #181: queueing does not age a probe. ProbeSent enables Pong matching,
     // but ONLY the arbitrator owns the transmission deadline and expiry.
+    // Asserted observably — Send/PongMatched actions and closes, never the
+    // internal probe/ping lists.
     let now = t0();
     let mut m = ServerMachine::new(cfg(), now);
-    m.core.next_ping_at = now + Duration::from_secs(3600);
     let nonce = (1u64 << 63) | 7;
-    m.handle(ServerEvent::Probe { nonce });
-    let actions = m.handle(ServerEvent::Tick {
-        now: now + Duration::from_secs(20),
-    });
-    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
+    let mut seq = 1u32; // client frame seq
 
-    let sent_at = now + Duration::from_secs(20);
-    m.handle(ServerEvent::ProbeSent { nonce });
-    assert_eq!(m.outstanding_probes.front(), Some(&nonce));
-    assert!(m.core.outstanding_pings.is_empty());
-    let actions = m.handle(ServerEvent::Tick {
-        now: sent_at + Duration::from_secs(16),
-    });
+    // Queueing the probe emits the wire Ping with the probe nonce.
+    let actions = m.handle(ServerEvent::Probe { nonce });
+    assert_eq!(
+        sends(&actions),
+        vec![(1, Message::Ping(Liveness { nonce }))]
+    );
+
+    // A tick past the liveness timeout: the queued probe has not aged into
+    // PeerDead (had its Ping entered the ordinary aging list at queue
+    // time, the tick would declare the peer dead). The tick's ordinary
+    // ping is answered so liveness itself stays green.
+    let t20 = now + Duration::from_secs(20);
+    let actions = m.handle(ServerEvent::Tick { now: t20 });
     assert!(!closes(&actions).contains(&CloseReason::PeerDead));
+    answer_pings(&mut m, t20, &actions, &mut seq);
+
+    // ProbeSent enables matching: a Pong for the probe nonce is surfaced
+    // as PongMatched (adapter → arbitrator), carrying the frame-arrival
+    // time (#110).
+    m.handle(ServerEvent::ProbeSent { nonce });
+    let actions = m.handle(frame(t20, seq, &Message::Pong(Liveness { nonce })));
+    seq += 1;
+    assert_eq!(actions, vec![ServerAction::PongMatched { nonce, at: t20 }]);
+
+    // 16 s after the send feedback (past the 15 s timeout): still no
+    // PeerDead — probe expiry belongs only to the arbitrator.
+    let t36 = t20 + Duration::from_secs(16);
+    let actions = m.handle(ServerEvent::Tick { now: t36 });
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
+    answer_pings(&mut m, t36, &actions, &mut seq);
 }
 
 #[test]
 fn abort_before_send_feedback_retracts_the_queued_probe() {
+    // #181: an abort before the send feedback retracts the queued probe;
+    // a late ProbeSent must not recreate matching state. Asserted
+    // observably: the retracted nonce no longer matches and never ages
+    // into PeerDead.
     let now = t0();
     let mut m = ServerMachine::new(cfg(), now);
-    m.core.next_ping_at = now + Duration::from_secs(3600);
     let nonce = (1u64 << 63) | 7;
+    let mut seq = 1u32; // client frame seq
+
     m.handle(ServerEvent::Probe { nonce });
     m.handle(ServerEvent::ProbeAborted { nonce });
-    m.handle(ServerEvent::ProbeSent { nonce });
+    m.handle(ServerEvent::ProbeSent { nonce }); // stale feedback
+                                                // The retracted probe must not match: a Pong for its nonce is ignored
+                                                // entirely (no PongMatched) — observably, no matching state remains.
+    let actions = m.handle(frame(now, seq, &Message::Pong(Liveness { nonce })));
+    seq += 1;
+    assert!(
+        actions.is_empty(),
+        "aborted probe must not match, got {actions:?}"
+    );
+    // PRIVATE-FIELD ASSERTION (justified): the abort's retraction of the
+    // nonce from `probes_awaiting_send` is genuinely unobservable through
+    // actions — the abort also raises the nonce floor, which makes every
+    // later Probe/ProbeSent for this nonce inert before the pending list
+    // is ever consulted. The read pins the memory-hygiene invariant (without
+    // the retraction, pending entries of aborted nonces would accumulate
+    // unboundedly, since the floor blocks their ProbeSent from removing
+    // them).
     assert!(m.probes_awaiting_send.is_empty());
-    assert!(m.outstanding_probes.is_empty());
-    let actions = m.handle(ServerEvent::Tick {
-        now: now + Duration::from_secs(16),
-    });
+    // And the retracted probe never ages into PeerDead.
+    let t16 = now + Duration::from_secs(16);
+    let actions = m.handle(ServerEvent::Tick { now: t16 });
     assert!(!closes(&actions).contains(&CloseReason::PeerDead));
+    answer_pings(&mut m, t16, &actions, &mut seq);
 }
 
 #[test]
 fn abort_after_send_feedback_removes_the_outstanding_probe() {
+    // #181: an abort after the send feedback removes the outstanding
+    // probe's matching state. Asserted observably with an A/B on the same
+    // nonce: while outstanding it matches (PongMatched); after the abort
+    // the same Pong is ignored.
     let now = t0();
     let mut m = ServerMachine::new(cfg(), now);
-    m.core.next_ping_at = now + Duration::from_secs(3600);
     let nonce = (1u64 << 63) | 7;
+    let mut seq = 1u32; // client frame seq
+
+    // A sent probe matches — the observable presence of the outstanding
+    // probe (the match consumes it).
     m.handle(ServerEvent::Probe { nonce });
     m.handle(ServerEvent::ProbeSent { nonce });
-    assert_eq!(m.outstanding_probes.len(), 1);
+    let actions = m.handle(frame(now, seq, &Message::Pong(Liveness { nonce })));
+    seq += 1;
+    assert_eq!(actions, vec![ServerAction::PongMatched { nonce, at: now }]);
 
+    // Re-queue the same nonce, then abort after the send feedback: the
+    // outstanding probe is removed — its Pong no longer matches.
+    m.handle(ServerEvent::Probe { nonce });
+    m.handle(ServerEvent::ProbeSent { nonce });
     m.handle(ServerEvent::ProbeAborted { nonce });
-    assert!(m.outstanding_probes.is_empty());
-    let actions = m.handle(ServerEvent::Tick {
-        now: now + Duration::from_secs(16),
-    });
+    let actions = m.handle(frame(now, seq, &Message::Pong(Liveness { nonce })));
+    seq += 1;
+    assert!(
+        actions.is_empty(),
+        "aborted probe must not match, got {actions:?}"
+    );
+
+    // The retracted probe never ages into PeerDead.
+    let t16 = now + Duration::from_secs(16);
+    let actions = m.handle(ServerEvent::Tick { now: t16 });
     assert!(!closes(&actions).contains(&CloseReason::PeerDead));
+    answer_pings(&mut m, t16, &actions, &mut seq);
 }
 
 #[test]
@@ -386,27 +474,43 @@ fn abort_then_stale_probe_and_sent_is_inert() {
     // #181: adapter cross-driver ordering can deliver Abort before the
     // stale Probe. The nonce floor rejects both later events in constant
     // memory; even without it, no generic PeerDead or arbitrator deadline
-    // could result.
+    // could result. Asserted observably: the stale Probe emits no Ping
+    // (which also proves no pending-send entry was created — the floor
+    // check returns before the insert), no matching state exists (a Pong
+    // for the nonce is ignored), and nothing ages into PeerDead.
     let now = t0();
     let mut m = ServerMachine::new(cfg(), now);
-    m.core.next_ping_at = now + Duration::from_secs(3600);
     let nonce = (1u64 << 63) | 7;
+    let mut seq = 1u32; // client frame seq
+
     m.handle(ServerEvent::ProbeAborted { nonce });
     let actions = m.handle(ServerEvent::Probe { nonce });
-    assert!(sends(&actions).is_empty());
+    assert!(
+        sends(&actions).is_empty(),
+        "stale Probe emits no Ping (floor check precedes the pending insert)"
+    );
     m.handle(ServerEvent::ProbeSent { nonce });
-    assert!(m.probes_awaiting_send.is_empty());
-    assert!(m.outstanding_probes.is_empty());
-    let actions = m.handle(ServerEvent::Tick {
-        now: now + Duration::from_secs(100),
-    });
+    // No matching state was recreated: a Pong for the nonce is ignored.
+    let actions = m.handle(frame(now, seq, &Message::Pong(Liveness { nonce })));
+    seq += 1;
+    assert!(
+        actions.is_empty(),
+        "stale probe must not match, got {actions:?}"
+    );
+    // And nothing ages into PeerDead.
+    let t100 = now + Duration::from_secs(100);
+    let actions = m.handle(ServerEvent::Tick { now: t100 });
     assert!(!closes(&actions).contains(&CloseReason::PeerDead));
+    answer_pings(&mut m, t100, &actions, &mut seq);
 }
 
 #[test]
 fn outstanding_probes_cap_holds_without_evicting_ordinary_pings() {
     // #163/#181: probe matching state is capped independently. A probe
     // flood can neither grow it without bound nor evict ordinary liveness.
+    // Asserted observably: after 70 probes (cap 64), a Pong for an early
+    // (evicted) nonce yields no PongMatched while a Pong for a recent
+    // nonce does, and the ordinary ping still matches (no PeerDead close).
     //
     // #244 role note: the old role-parameterized machine accepted Probe
     // events on a client-role machine (its probe handlers had no role
@@ -415,21 +519,69 @@ fn outstanding_probes_cap_holds_without_evicting_ordinary_pings() {
     // ping + a 70-probe flood) and every assertion are unchanged.
     let now = t0();
     let mut m = ServerMachine::new(cfg(), now);
-    m.core.next_ping_at = now;
-    m.handle(ServerEvent::Tick { now }); // one ordinary outstanding ping
-    assert_eq!(m.core.outstanding_pings.len(), 1);
+    let mut seq = 1u32; // client frame seq
+
+    // One ordinary outstanding ping, created by a tick at the first
+    // schedule slot (interval = 15/3 = 5 s) — observed via its Send action.
+    let t5 = now + Duration::from_secs(5);
+    let actions = m.handle(ServerEvent::Tick { now: t5 });
+    let ordinary: Vec<u64> = sends(&actions)
+        .iter()
+        .filter_map(|(_, msg)| match msg {
+            Message::Ping(l) => Some(l.nonce),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ordinary.len(), 1, "the tick emits one ordinary ping");
+
+    // Flood 70 probes (the matching cap is 64), each queued + sent.
     for i in 0..70u64 {
         let nonce = (1 << 63) | i; // probe nonces carry the top bit
         m.handle(ServerEvent::Probe { nonce });
         m.handle(ServerEvent::ProbeSent { nonce });
     }
+
+    // The cap evicted the early probes: a Pong for an early nonce no
+    // longer matches…
+    let actions = m.handle(frame(t5, seq, &Message::Pong(Liveness { nonce: 1 << 63 })));
+    seq += 1;
     assert!(
-        m.outstanding_probes.len() <= 64,
-        "cap must hold, got {}",
-        m.outstanding_probes.len()
+        actions.is_empty(),
+        "evicted probe nonce must not match, got {actions:?}"
     );
-    assert_eq!(m.core.outstanding_pings.len(), 1);
+    // …while a Pong for a recent nonce still does.
+    let recent = (1 << 63) | 69;
+    let actions = m.handle(frame(t5, seq, &Message::Pong(Liveness { nonce: recent })));
+    seq += 1;
+    assert_eq!(
+        actions,
+        vec![ServerAction::PongMatched {
+            nonce: recent,
+            at: t5
+        }]
+    );
+
+    // Ordinary pings are untouched by the flood: the outstanding ordinary
+    // ping still matches…
+    let actions = m.handle(frame(
+        t5,
+        seq,
+        &Message::Pong(Liveness { nonce: ordinary[0] }),
+    ));
+    seq += 1;
+    assert_eq!(
+        actions,
+        vec![ServerAction::PongMatched {
+            nonce: ordinary[0],
+            at: t5
+        }]
+    );
+    // …and no PeerDead close occurs.
+    let t16 = now + Duration::from_secs(16);
+    let actions = m.handle(ServerEvent::Tick { now: t16 });
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
     assert!(!m.is_closed(), "probe flood must not close the machine");
+    answer_pings(&mut m, t16, &actions, &mut seq);
 }
 
 // ---------------------------------------------------------------------------
