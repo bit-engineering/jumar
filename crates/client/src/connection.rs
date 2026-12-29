@@ -19,7 +19,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Semaphore};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
-use crate::backend::handle_request;
+use crate::backend::{handle_request, DataPlaneConfig, OPEN_FRAME_TIMEOUT};
 use crate::handshake::{build_handshake_request, parse_handshake_response, HandshakeOutcome};
 use jumar_common::prefixed::PrefixedStream;
 
@@ -347,6 +347,17 @@ pub async fn run_connection(
     // handle_request (a malicious server must not flood the client log
     // via repeated StreamOpenV4 frames on any warning path).
     let proxy_log_budget = Arc::new(LogTokens::new(8));
+    // #247: one data-plane config cloned into every inbound stream task;
+    // the open-frame bound is its own constant, decoupled from the
+    // control liveness knob (backend.rs::OPEN_FRAME_TIMEOUT).
+    let mut data_plane = DataPlaneConfig {
+        routes: routes.clone(),
+        edge_ip,
+        backend_connect_timeout: config.backend_connect_timeout(),
+        open_frame_timeout: OPEN_FRAME_TIMEOUT,
+        stream_idle_timeout: config.stream_idle_timeout(),
+        proxy_log_budget: proxy_log_budget.clone(),
+    };
     // #167/#176 step 4: data-plane stream-open RATE limit (token bucket;
     // derived 8×V per second, burst = max_inbound_streams()). The
     // semaphore bounds concurrency only — a malicious server could
@@ -366,7 +377,9 @@ pub async fn run_connection(
     // able to flood the client log with nonterminal Result frames.
     let mut result_logs = LogBudget::first_then_suppress(8);
     // #128: JoinHandles of the spawned request tasks, aborted at teardown.
-    let mut request_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    // #128/#247: a JoinSet reaps finished tasks itself (try_join_next on
+    // the tick) and aborts all remaining tasks on teardown/drop.
+    let mut request_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
     let reason: Teardown = 'drive: loop {
         while let Some(ev) = pending.pop_front() {
@@ -394,6 +407,7 @@ pub async fn run_connection(
                     Some(ConnCommand::PushRoutes(new_routes)) => {
                         info!("config reloaded — pushing route snapshot ({} routes)", new_routes.len());
                         routes = new_routes;
+                        data_plane.routes = routes.clone();
                         pending.push_back(machine::Event::PushSnapshot {
                             routes: routes.iter().map(|r| r.edge.normalized()).collect(),
                         });
@@ -408,15 +422,19 @@ pub async fn run_connection(
                     }) => {
                         // #121/#151: apply non-route timing changes to the live
                         // task — new inbound streams get the new backend
-                        // connect timeout, open-frame deadline and stream
-                        // idle timeout immediately (read per spawn from this
-                        // config); the machine's liveness timeout updates in
-                        // place (outstanding pings keep their send
-                        // timestamps). No visitor stream is dropped; existing
-                        // streams keep their spawn-time idle timeout.
+                        // connect timeout and stream idle timeout immediately
+                        // (read per spawn from this config); the machine's
+                        // liveness timeout updates in place (outstanding
+                        // pings keep their send timestamps). No visitor
+                        // stream is dropped; existing streams keep their
+                        // spawn-time idle timeout. #247: the open-frame
+                        // deadline is NOT live-mutable — it is the fixed
+                        // OPEN_FRAME_TIMEOUT, decoupled from liveness.
                         config.backend_connect_timeout_secs = backend_connect_timeout_secs;
                         config.liveness_timeout_secs = liveness_timeout_secs;
                         config.stream_idle_timeout_secs = stream_idle_timeout_secs;
+                        data_plane.backend_connect_timeout = config.backend_connect_timeout();
+                        data_plane.stream_idle_timeout = config.stream_idle_timeout();
                         cfg.liveness_timeout = config.liveness_timeout();
                         machine.set_liveness_timeout(cfg.liveness_timeout, Instant::now());
                         info!(
@@ -439,9 +457,9 @@ pub async fn run_connection(
             }
             _ = tick.tick() => {
                 pending.push_back(machine::Event::Tick { now: std::time::Instant::now() });
-                // #128: reap finished request-task handles so the tracker
-                // does not grow for the whole connection lifetime.
-                request_tasks.retain(|h| !h.is_finished());
+                // #128: reap finished request tasks so the set does not
+                // grow for the whole connection lifetime.
+                while request_tasks.try_join_next().is_some() {}
             }
             item = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)) => {
                 match item {
@@ -477,27 +495,21 @@ pub async fn run_connection(
                         }
                         // #107: acquire the inbound-stream permit BEFORE
                         // spawning — no task, no buffer, unless capacity
-                        // exists. The open-frame deadline (tied to the
-                        // liveness knob) bounds how long a permit can be
-                        // held by a stalled stream.
+                        // exists. The open-frame deadline (the fixed
+                        // OPEN_FRAME_TIMEOUT, #247) bounds how long a
+                        // permit can be held by a stalled stream.
                         match inbound_streams.clone().try_acquire_owned() {
                             Ok(permit) => {
-                                // #128: keep the JoinHandle — teardown
-                                // aborts all request tasks (yamux's Drop
-                                // does not wake parked streams in the
+                                // #128: the JoinSet holds the task —
+                                // teardown aborts all request tasks (yamux's
+                                // Drop does not wake parked streams in the
                                 // Closing state, so without this the tasks
                                 // would leak across reconnects).
-                                let handle = tokio::spawn(handle_request(
+                                request_tasks.spawn(handle_request(
                                     stream.compat(),
-                                    routes.clone(),
-                                    edge_ip,
-                                    config.backend_connect_timeout(),
-                                    cfg.liveness_timeout,
-                                    config.stream_idle_timeout(),
                                     permit,
-                                    proxy_log_budget.clone(),
+                                    data_plane.clone(),
                                 ));
-                                request_tasks.push(handle);
                             }
                             Err(_) => {
                                 stream_rejections = stream_rejections.saturating_add(1);
@@ -537,10 +549,9 @@ pub async fn run_connection(
     // #128: abort all request tasks — yamux's Drop for Connection does
     // not wake parked streams in the Closing/Closed states, so without
     // this the tasks (and their backend sockets/permits) would survive
-    // the teardown and leak across reconnects.
-    for handle in request_tasks {
-        handle.abort();
-    }
+    // the teardown and leak across reconnects. (JoinSet's own Drop would
+    // abort them too; explicit is clearer.)
+    request_tasks.abort_all();
     warn!("connection to {host}:{port} ended: {reason}");
     (true, None)
 }

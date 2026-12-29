@@ -76,33 +76,64 @@ fn check_peer(peer: &str, mode: ProxyMode) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// #247: the open-frame read bound is its own constant, DECOUPLED from
+/// the control-channel liveness knob — a malicious server that opens a
+/// stream and never sends the frame must not hold a permit and task for
+/// the whole (operator-configurable) liveness timeout, and a short
+/// liveness setting must not cut off slow-but-legitimate opens. The
+/// server writes the frame immediately after the yamux stream open, so
+/// 10 s is generous for real networks.
+pub const OPEN_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Per-connection data-plane parameters for [`handle_request`] (#247):
+/// one struct instead of nine arguments, so a new knob cannot be
+/// forgotten at a call site and the live-reload path updates exactly
+/// the fields that are live-mutable.
+#[derive(Clone)]
+pub struct DataPlaneConfig {
+    pub routes: Arc<Vec<RouteConfig>>,
+    /// Edge IP as connected (PROXY destination address; the destination
+    /// PORT comes from each stream frame).
+    pub edge_ip: Option<IpAddr>,
+    pub backend_connect_timeout: Duration,
+    /// Bound for reading the stream-open frame — OPEN_FRAME_TIMEOUT in
+    /// production; a field so tests can use small values.
+    pub open_frame_timeout: Duration,
+    pub stream_idle_timeout: Duration,
+    /// #168/#192: per-connection warning budget shared by all stream
+    /// tasks of this connection.
+    pub proxy_log_budget: Arc<LogTokens>,
+}
+
 /// One inbound stream: read the StreamOpenV4 frame, resolve the route by
 /// its exact (port, optional hostname) key (#66), dial the local backend,
 /// optionally prepend a PROXY header, then pipe raw bytes.
 ///
-/// #107: `open_frame_timeout` bounds the open-frame read (a malicious
-/// server must not pin a buffer + task by declaring a length and sending
-/// nothing); `_permit` is the inbound-stream semaphore permit, held for
-/// the whole stream lifetime. #128: `idle_timeout` bounds the pipe itself
-/// (0 disables) — without it a malicious server could park the task and
-/// its backend socket indefinitely. #168/#192: `proxy_log_budget` is the
+/// #107: the open-frame read is bounded (a malicious server must not pin
+/// a buffer + task by declaring a length and sending nothing); `_permit`
+/// is the inbound-stream semaphore permit, held for the whole stream
+/// lifetime. #128: the idle timeout bounds the pipe itself (0 disables) —
+/// without it a malicious server could park the task and its backend
+/// socket indefinitely. #168/#192: the proxy log budget is the
 /// per-connection warning budget — EVERY warning in this handler is
 /// gated by it, because every one is triggered by server-controlled
 /// stream-open frames (a compromised server must not flood the client
 /// log through any of these paths).
-#[allow(clippy::too_many_arguments)] // stream handler context; grouped args would obscure the data flow
 pub async fn handle_request<S>(
     mut stream: S,
-    routes: Arc<Vec<RouteConfig>>,
-    edge_ip: Option<IpAddr>,
-    connect_timeout: Duration,
-    open_frame_timeout: Duration,
-    idle_timeout: Duration,
     _permit: tokio::sync::OwnedSemaphorePermit,
-    proxy_log_budget: Arc<LogTokens>,
+    cfg: DataPlaneConfig,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    let DataPlaneConfig {
+        routes,
+        edge_ip,
+        backend_connect_timeout: connect_timeout,
+        open_frame_timeout,
+        stream_idle_timeout: idle_timeout,
+        proxy_log_budget,
+    } = cfg;
     let open = match tokio::time::timeout(open_frame_timeout, read_open_frame(&mut stream)).await {
         Ok(Ok(f)) => f,
         Ok(Err(e)) => {
@@ -746,13 +777,15 @@ mod tests {
             .unwrap();
         handle_request(
             a,
-            routes,
-            None,
-            Duration::from_millis(50),
-            open_frame_timeout,
-            Duration::ZERO,
             permit,
-            budget,
+            DataPlaneConfig {
+                routes,
+                edge_ip: None,
+                backend_connect_timeout: Duration::from_millis(50),
+                open_frame_timeout,
+                stream_idle_timeout: Duration::ZERO,
+                proxy_log_budget: budget,
+            },
         )
         .await;
     }
