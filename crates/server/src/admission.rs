@@ -153,31 +153,17 @@ pub fn visitor(
         return Err(());
     };
     if budget.policy == AdmissionPolicy::ControlOnly {
-        match host {
-            Some(h) => shared.edge_log.record_with_detail(
-                EdgeRejectReason::ControlOnlyMisconfiguration,
-                ip,
-                h,
-            ),
-            None => shared
-                .edge_log
-                .record(EdgeRejectReason::ControlOnlyMisconfiguration, ip),
-        }
+        shared
+            .edge_log
+            .record_opt(EdgeRejectReason::ControlOnlyMisconfiguration, ip, host);
         return Err(());
     }
     // Secure the data permit FIRST, then release the handshake guards —
     // the connection never holds neither budget.
     let Ok(data) = shared.data_semaphore.clone().try_acquire_owned() else {
-        match host {
-            Some(h) => {
-                shared
-                    .edge_log
-                    .record_with_detail(EdgeRejectReason::DataConnectionLimit, ip, h)
-            }
-            None => shared
-                .edge_log
-                .record(EdgeRejectReason::DataConnectionLimit, ip),
-        }
+        shared
+            .edge_log
+            .record_opt(EdgeRejectReason::DataConnectionLimit, ip, host);
         return Err(());
     };
     let AcceptBudget {
@@ -201,16 +187,9 @@ pub fn ip_stream_permit(
     match dest.ip_streams.acquire(ip) {
         Some(p) => Ok(p),
         None => {
-            match host {
-                Some(h) => {
-                    shared
-                        .edge_log
-                        .record_with_detail(EdgeRejectReason::StreamLimitPerIp, ip, h)
-                }
-                None => shared
-                    .edge_log
-                    .record(EdgeRejectReason::StreamLimitPerIp, ip),
-            }
+            shared
+                .edge_log
+                .record_opt(EdgeRejectReason::StreamLimitPerIp, ip, host);
             Err(())
         }
     }

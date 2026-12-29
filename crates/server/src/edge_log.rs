@@ -241,6 +241,12 @@ impl EdgeLog {
         self.record_inner(reason, ip, Instant::now(), Some(detail));
     }
 
+    /// Record with an optional diagnostic value, so callers with an
+    /// `Option<&str>` host don't repeat a Some/None match at each site.
+    pub fn record_opt(&self, reason: EdgeRejectReason, ip: IpAddr, detail: Option<&str>) {
+        self.record_inner(reason, ip, Instant::now(), detail);
+    }
+
     #[cfg(test)]
     fn record_at(&self, reason: EdgeRejectReason, ip: IpAddr, now: Instant) {
         self.record_inner(reason, ip, now, None);
