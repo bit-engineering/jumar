@@ -51,7 +51,7 @@ capacity expectations instead of ~20 individual caps:
   splitting across phases cannot double the budget.
 - **Concurrent connections per IP** (derived `2×V`) and **concurrent
   streams per client connection** (derived `4×V`, plus a per-source
-  budget `max(4, V/8)` within each client, #201) — a visitor opening
+  budget `min(pool−1, max(4, V/8))` within each client, #201/#228) — a visitor opening
   idle connections cannot exhaust a stack's yamux streams; excess gets
   `503` on sni listeners, a plain close on passthrough (#157).
 - **Token-bucket rate limits** for new edge connections and for control

@@ -20,7 +20,7 @@ Threats and accepted residuals: [THREAT-MODEL.md](THREAT-MODEL.md).
 |---|---|---|---|
 | connections per IP | 2×V | 128 | concurrent edge connections per source |
 | streams per client | 4×V | 256 | concurrent visitor streams per control connection |
-| streams per source within a client | max(4, V/8) | 8 | one source's share of the client pool (#201) |
+| streams per source within a client | min(pool−1, max(4, V/8)) | 8 | one source's share of the client pool (#201, #228: at V=1 capped to 3 of 4) |
 | routes per snapshot (soft) | 4×R | 64 | accepted routes per snapshot; excess → `too_many_routes` |
 | raw snapshot hard cap | 4× soft, min 256 | 256 | pre-decode route count; excess → protocol-error close (#104/#164) |
 | owners per principal | 8×C | 256 | distinct labels per principal; excess → `OwnerCapExceeded` |

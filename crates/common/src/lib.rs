@@ -235,11 +235,15 @@ impl LimitsConfig {
         self.expected_visitors_per_client.saturating_mul(4)
     }
     /// #201: max concurrent streams per source IP WITHIN one client
-    /// connection: max(4, V/8) — one source can never fill the shared
-    /// per-client pool alone, so idle passthrough streams cannot
-    /// starve the client's other routes.
+    /// connection: max(4, V/8), capped at pool−1 (#228) — one source can
+    /// never fill the shared per-client pool alone, so idle passthrough
+    /// streams cannot starve the client's other routes. At V=1 the raw
+    /// max(4, V/8) equalled the whole 4×V pool; the cap restores the
+    /// invariant there (per-source 3 of 4). All other V are unchanged.
     pub fn max_streams_per_ip_per_client(&self) -> usize {
-        (self.expected_visitors_per_client / 8).max(4)
+        (self.expected_visitors_per_client / 8)
+            .max(4)
+            .min(self.max_streams_per_client().saturating_sub(1))
     }
     /// Max routes accepted per RouteSnapshot: 4×R. Excess routes are
     /// rejected per-route as `too_many_routes` (ErrorCode::RouteLimit).

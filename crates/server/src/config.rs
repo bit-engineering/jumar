@@ -643,6 +643,21 @@ allowed_hostnames = ["*.example.com"]
         assert_eq!(cfg.limits.max_streams_per_client(), 12);
         assert_eq!(cfg.limits.max_streams_per_ip_per_client(), 4); // max(4, 3/8)
         assert_eq!(cfg.limits.max_routes_per_snapshot(), 20);
+
+        // #228: at V=1 the raw max(4, V/8) equalled the whole 4×V pool —
+        // the pool−1 cap restores "one source can never fill the pool".
+        let cfg: ServerConfig = toml::from_str(&format!(
+            "{VALID}\n[limits]\nexpected_visitors_per_client = 1\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.limits.max_streams_per_client(), 4);
+        assert_eq!(cfg.limits.max_streams_per_ip_per_client(), 3);
+        let cfg: ServerConfig = toml::from_str(&format!(
+            "{VALID}\n[limits]\nexpected_visitors_per_client = 2\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.limits.max_streams_per_client(), 8);
+        assert_eq!(cfg.limits.max_streams_per_ip_per_client(), 4); // unchanged
     }
 
     #[test]
