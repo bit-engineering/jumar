@@ -263,7 +263,9 @@ mod tests {
 
     #[test]
     fn error_code_raw_roundtrip_and_unknown() {
-        for v in 0..=8 {
+        // #233: through PortNotRoutable = 9 — the newest variant must not
+        // be left out of the roundtrip again.
+        for v in 0..=9 {
             let c = ErrorCode::from_raw(v).unwrap();
             assert_eq!(c as i32, v);
         }
