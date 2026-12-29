@@ -1,5 +1,6 @@
 //! TLS: certificate slots, SNI-based selection, and config building.
 
+use jumar_common::fsutil::{self, MAX_PEM_BYTES};
 use jumar_common::logging::{info, warn};
 use std::sync::Arc;
 use std::time::Duration;
@@ -334,25 +335,15 @@ struct PemSlot {
 /// read it fully (memory + CPU on the blocking thread, retried forever
 /// on parse failure). Larger files are treated as unreadable — a failed
 /// reload that keeps the previous certificate serving.
-const MAX_PEM_BYTES: u64 = 1 << 20; // 1 MiB
-
-/// Read one PEM file, capped at MAX_PEM_BYTES (#161). None when
-/// unreadable or larger than the cap.
-fn read_pem_capped(path: &str) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-    let f = std::fs::File::open(path).ok()?;
-    let mut buf = Vec::new();
-    f.take(MAX_PEM_BYTES + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > MAX_PEM_BYTES {
-        return None;
-    }
-    Some(buf)
-}
-
 /// Read the current content of a cert/key pair (None when unreadable or
-/// over the size cap, #161).
+/// over the size cap, #161). #247: uses the shared capped reader, which
+/// additionally rejects non-regular files (#205) — strictly stronger
+/// than the old local plain-open reader.
 fn read_pair(cert_file: &str, key_file: &str) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-    (read_pem_capped(cert_file), read_pem_capped(key_file))
+    (
+        fsutil::read_file_capped(cert_file, MAX_PEM_BYTES).ok(),
+        fsutil::read_file_capped(key_file, MAX_PEM_BYTES).ok(),
+    )
 }
 
 impl PemSlot {
@@ -553,23 +544,30 @@ mod tests {
         let small = dir.join("small.pem");
         std::fs::write(&small, "x".repeat(1024)).unwrap();
         assert_eq!(
-            read_pem_capped(small.to_str().unwrap()).unwrap().len(),
+            fsutil::read_file_capped(small.to_str().unwrap(), MAX_PEM_BYTES)
+                .unwrap()
+                .len(),
             1024
         );
 
         let exact = dir.join("exact.pem");
         std::fs::write(&exact, "x".repeat(MAX_PEM_BYTES as usize)).unwrap();
         assert_eq!(
-            read_pem_capped(exact.to_str().unwrap()).unwrap().len(),
+            fsutil::read_file_capped(exact.to_str().unwrap(), MAX_PEM_BYTES)
+                .unwrap()
+                .len(),
             MAX_PEM_BYTES as usize
         );
 
         let huge = dir.join("huge.pem");
         std::fs::write(&huge, "x".repeat(MAX_PEM_BYTES as usize + 1)).unwrap();
-        assert!(read_pem_capped(huge.to_str().unwrap()).is_none());
+        assert!(fsutil::read_file_capped(huge.to_str().unwrap(), MAX_PEM_BYTES).is_err());
 
         // Unreadable path is None, as before.
-        assert!(read_pem_capped(dir.join("missing.pem").to_str().unwrap()).is_none());
+        assert!(
+            fsutil::read_file_capped(dir.join("missing.pem").to_str().unwrap(), MAX_PEM_BYTES)
+                .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
