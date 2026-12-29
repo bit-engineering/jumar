@@ -265,6 +265,20 @@ enum State {
     Closed,
 }
 
+/// Client arbitration wait (#243): the deadline, original start and
+/// server hint were three independent fields meaningful only in the
+/// AwaitFinalAck state — one struct makes the combination explicit and
+/// unrepresentable elsewhere.
+#[derive(Clone, Copy, Debug)]
+struct ClientWait {
+    /// Original wait start — the deadline recomputes from HERE when the
+    /// local cap changes (#181), not from a frozen HelloAck-time deadline.
+    started_at: Instant,
+    /// The server's wait hint (bounded by the local cap).
+    hint_secs: u32,
+    deadline: Instant,
+}
+
 pub struct Machine {
     role: Role,
     cfg: Config,
@@ -288,9 +302,8 @@ pub struct Machine {
     probe_nonce_floor: u64,
     next_ping_at: Instant,
     nonce_counter: u64,
-    wait_deadline: Option<Instant>,
-    wait_started_at: Option<Instant>,
-    wait_hint_secs: u32,
+    /// Client arbitration wait — Some only in AwaitFinalAck (#243).
+    wait: Option<ClientWait>,
     /// Client: seqs of snapshots awaiting their SnapshotAck (FIFO).
     outstanding_snapshots: VecDeque<u32>,
     /// Client: seq of our Hello, for Result correlation (#113).
@@ -355,9 +368,7 @@ impl Machine {
             probe_nonce_floor: 0,
             next_ping_at: now + ping_interval,
             nonce_counter: 0,
-            wait_deadline: None,
-            wait_started_at: None,
-            wait_hint_secs: 0,
+            wait: None,
             outstanding_snapshots: VecDeque::new(),
             hello_seq: 0,
             awaiting_decision: VecDeque::new(),
@@ -388,9 +399,9 @@ impl Machine {
         self.cfg.liveness_timeout = timeout;
         // #181: an existing deferred client wait uses the NEW local cap
         // from its ORIGINAL start, not a deadline frozen at HelloAck time.
-        if let Some(started) = self.wait_started_at {
-            let cap = self.cfg.arbitration_wait_cap(self.wait_hint_secs);
-            self.wait_deadline = Some(started + Duration::from_secs(u64::from(cap)));
+        if let Some(wait) = &mut self.wait {
+            let cap = self.cfg.arbitration_wait_cap(wait.hint_secs);
+            wait.deadline = wait.started_at + Duration::from_secs(u64::from(cap));
         }
         let interval = self.cfg.ping_interval();
         self.next_ping_at = self.next_ping_at.min(now + interval);
@@ -684,17 +695,17 @@ impl Machine {
                 } else {
                     self.state = State::AwaitFinalAck;
                     let cap_secs = self.cfg.arbitration_wait_cap(ack.wait_hint_secs);
-                    self.wait_started_at = Some(now);
-                    self.wait_hint_secs = ack.wait_hint_secs;
-                    self.wait_deadline = Some(now + Duration::from_secs(u64::from(cap_secs)));
+                    self.wait = Some(ClientWait {
+                        started_at: now,
+                        hint_secs: ack.wait_hint_secs,
+                        deadline: now + Duration::from_secs(u64::from(cap_secs)),
+                    });
                 }
             }
             (Role::Client, State::AwaitFinalAck, Message::HelloAck(ack)) => {
                 if ack.wait_hint_secs == 0 {
                     self.state = State::Established;
-                    self.wait_deadline = None;
-                    self.wait_started_at = None;
-                    self.wait_hint_secs = 0;
+                    self.wait = None;
                     actions.push(Action::ReadyForSnapshot);
                 } else {
                     self.protocol_error(actions, "repeated wait-HelloAck".into());
@@ -935,8 +946,8 @@ impl Machine {
         }
         // Client arbitration wait cap: min(hint, absolute cap, 4× local timeout).
         if self.state == State::AwaitFinalAck {
-            if let Some(d) = self.wait_deadline {
-                if now >= d {
+            if let Some(wait) = &self.wait {
+                if now >= wait.deadline {
                     actions.push(Action::Close(CloseReason::WaitExpired));
                     self.state = State::Closed;
                 }

@@ -218,12 +218,21 @@ fn live_timing_reload_rescales_an_existing_arbitration_wait() {
     let now = t0();
     let (mut m, _) = Machine::new_client(cfg(), now, "stack-a".into(), 0);
     m.handle(frame(now, 1, &hello_ack(120)));
-    assert_eq!(m.wait_deadline, Some(now + Duration::from_secs(60)));
+    assert_eq!(
+        m.wait.map(|w| w.deadline),
+        Some(now + Duration::from_secs(60))
+    );
 
     m.set_liveness_timeout(Duration::from_secs(30), now + Duration::from_secs(10));
-    assert_eq!(m.wait_deadline, Some(now + Duration::from_secs(120)));
+    assert_eq!(
+        m.wait.map(|w| w.deadline),
+        Some(now + Duration::from_secs(120))
+    );
     m.set_liveness_timeout(Duration::from_secs(5), now + Duration::from_secs(20));
-    assert_eq!(m.wait_deadline, Some(now + Duration::from_secs(20)));
+    assert_eq!(
+        m.wait.map(|w| w.deadline),
+        Some(now + Duration::from_secs(20))
+    );
 }
 
 #[test]
