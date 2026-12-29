@@ -116,6 +116,17 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), String> {
         "expected_visitors_per_client (derived max_inbound_streams = 4×)",
         config.max_inbound_streams(),
     )?;
+    // #226: the same derived cap also feeds a u32 token-bucket burst in
+    // the client connection (connection.rs) — above u32::MAX it was
+    // silently clamped there with unwrap_or(u32::MAX), contradicting the
+    // documented "burst allowance equals max_inbound_streams()". Validate
+    // the consumer bound explicitly (mirroring #184).
+    if config.max_inbound_streams() > u32::MAX as usize {
+        return Err(format!(
+            "expected_visitors_per_client must be <= {} (derived max_inbound_streams = 4×V must fit its u32 consumer)",
+            u32::MAX as usize / 4
+        ));
+    }
     // #66: unified routes — hostname (if present) must be valid, route
     // keys must be unique, backends must parse. (Server-side listener and
     // grant checks happen at registration.)
@@ -183,13 +194,27 @@ mod tests {
             .unwrap_err()
             .contains("expected_visitors_per_client must be > 0"));
 
-        // Derived cap = 4×V must fit Tokio's semaphore permit bound.
-        c.expected_visitors_per_client = tokio::sync::Semaphore::MAX_PERMITS / 4;
+        // The semaphore helper enforces Tokio's permit bound directly.
+        // Note: through the V knob this bound is unreachable on 64-bit —
+        // the tighter u32 consumer bound (#226, next test) binds first —
+        // so it is tested here at the helper level as defense in depth.
+        assert!(validate_semaphore_permits("test", tokio::sync::Semaphore::MAX_PERMITS).is_ok());
+        let error = validate_semaphore_permits("test", tokio::sync::Semaphore::MAX_PERMITS + 1)
+            .unwrap_err();
+        assert!(error.contains("Tokio semaphore maximum"), "{error}");
+    }
+
+    #[test]
+    fn derived_cap_fits_its_u32_consumer() {
+        // #226: the derived 4×V cap becomes a u32 token-bucket burst in
+        // the client connection; above u32::MAX it was silently clamped.
+        let mut c = valid();
+        c.expected_visitors_per_client = u32::MAX as usize / 4;
         assert!(validate_client_config(&c).is_ok());
-        c.expected_visitors_per_client = tokio::sync::Semaphore::MAX_PERMITS / 4 + 1;
+        c.expected_visitors_per_client = u32::MAX as usize / 4 + 1;
         let error = validate_client_config(&c).unwrap_err();
         assert!(error.contains("expected_visitors_per_client"), "{error}");
-        assert!(error.contains("Tokio semaphore maximum"), "{error}");
+        assert!(error.contains("u32"), "{error}");
     }
 
     #[test]
