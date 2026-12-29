@@ -49,7 +49,8 @@ use jumar_common::{
 use limits::{ConnLimiter, FailureTracker, RateLimiter};
 use prost::Message as _;
 use state::{
-    ClientDest, ConnHandle, Dest, DriverMsg, OpenRequest, Owner, Principal, RouteEntry, Shared,
+    ArbMsg, ClientDest, ConnHandle, Dest, OpenRequest, Owner, Principal, ReaderMsg, RouteEntry,
+    Shared,
 };
 use tls::{build_tls_config, spawn_pem_watcher, PendingReload, SniRecorder};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
@@ -838,13 +839,13 @@ impl ControlDriver {
     /// registry routing (arb_rx) or a handle() reply (self-targeted
     /// parts, #177 step 4 / D5). Returns Some(reason) when the
     /// connection must be torn down.
-    async fn on_arb_msg(&mut self, msg: DriverMsg) -> Option<Teardown> {
+    async fn on_arb_msg(&mut self, msg: ArbMsg) -> Option<Teardown> {
         match msg {
-            DriverMsg::Event(ev) => {
+            ArbMsg::Event(ev) => {
                 self.pending.push_back(ev);
                 None
             }
-            DriverMsg::ArbitrationWon { incumbent } => {
+            ArbMsg::ArbitrationWon { incumbent } => {
                 // #110 race 3: purge the loser and claim the owner key
                 // atomically under one lock hold, BEFORE the machine
                 // sends the final HelloAck.
@@ -856,13 +857,6 @@ impl ControlDriver {
                 });
                 None
             }
-            _ => {
-                warn!(
-                    "control {}: unexpected message on the arbitration channel",
-                    self.peer
-                );
-                None
-            }
         }
     }
 }
@@ -872,7 +866,7 @@ impl ControlDriver {
 /// closes; EOF/error ends the connection.
 fn spawn_control_reader(
     mut rd: tokio::io::ReadHalf<tokio_util::compat::Compat<yamux::Stream>>,
-    tx: mpsc::Sender<DriverMsg>,
+    tx: mpsc::Sender<ReaderMsg>,
     max_frame_payload: u32,
     // #163: the reader records Pong arrivals at the arbitrator at READ
     // time, so a timely Pong cannot lose to a cross-driver tick while
@@ -889,19 +883,19 @@ fn spawn_control_reader(
         loop {
             let mut hdr = [0u8; frame::HEADER_LEN];
             if rd.read_exact(&mut hdr).await.is_err() {
-                let _ = tx.send(DriverMsg::ControlStreamEof).await;
+                let _ = tx.send(ReaderMsg::ControlStreamEof).await;
                 return;
             }
             let h = match frame::decode_header(&hdr, max_frame_payload) {
                 Ok(h) => h,
                 Err(e) => {
-                    let _ = tx.send(DriverMsg::ProtocolError(e.to_string())).await;
+                    let _ = tx.send(ReaderMsg::ProtocolError(e.to_string())).await;
                     return;
                 }
             };
             if !rate.charge() {
                 let _ = tx
-                    .send(DriverMsg::ProtocolError(
+                    .send(ReaderMsg::ProtocolError(
                         "control frame rate limit exceeded (#148/#153)".to_string(),
                     ))
                     .await;
@@ -909,7 +903,7 @@ fn spawn_control_reader(
             }
             let mut payload = vec![0u8; h.payload_len as usize];
             if rd.read_exact(&mut payload).await.is_err() {
-                let _ = tx.send(DriverMsg::ControlStreamEof).await;
+                let _ = tx.send(ReaderMsg::ControlStreamEof).await;
                 return;
             }
             // #163: record Pong arrivals at the arbitrator at read time
@@ -936,7 +930,7 @@ fn spawn_control_reader(
             // #105: bounded channel — a flooding peer backs up here (TCP
             // backpressure) instead of growing the queue without bound.
             if tx
-                .send(DriverMsg::Event(machine::Event::Frame {
+                .send(ReaderMsg::Event(machine::Event::Frame {
                     now: Instant::now(),
                     msg_type: h.msg_type,
                     seq: h.seq,
@@ -995,8 +989,8 @@ async fn drive_control_v4(
     // which owns the routing registry — no drivers map lock. Registration
     // happens before this driver can become an arbitration target
     // (mailbox FIFO orders it before any later event naming conn_id).
-    let (driver_tx, mut driver_rx) = mpsc::channel::<DriverMsg>(32);
-    let (arb_tx, mut arb_rx) = mpsc::unbounded_channel::<DriverMsg>();
+    let (driver_tx, mut driver_rx) = mpsc::channel::<ReaderMsg>(32);
+    let (arb_tx, mut arb_rx) = mpsc::unbounded_channel::<ArbMsg>();
     shared.arbiter.register_conn(conn_id, arb_tx).await;
     // #187: watch (not Notify) retains the terminal value for visitor tasks
     // that subscribed just before cleanup or inherit a cloned route dest.
@@ -1075,14 +1069,11 @@ async fn drive_control_v4(
             }
             msg = driver_rx.recv() => {
                 match msg {
-                    Some(DriverMsg::Event(ev)) => driver.pending.push_back(ev),
-                    Some(DriverMsg::ArbitrationWon { .. }) => {
-                        warn!("control {peer}: ArbitrationWon on the reader channel — unexpected")
-                    }
-                    Some(DriverMsg::ControlStreamEof) => {
+                    Some(ReaderMsg::Event(ev)) => driver.pending.push_back(ev),
+                    Some(ReaderMsg::ControlStreamEof) => {
                         break 'drive Teardown::ControlStreamClosed;
                     }
-                    Some(DriverMsg::ProtocolError(e)) => {
+                    Some(ReaderMsg::ProtocolError(e)) => {
                         warn!("control {peer}: frame error: {e}");
                         break 'drive Teardown::FrameError(e.to_string());
                     }

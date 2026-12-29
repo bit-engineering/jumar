@@ -13,7 +13,7 @@
 //!   #132, #163, #186) disappear because events are processed
 //!   sequentially, one at a time.
 //! - **Action routing (D2/D5):** the actor maps every `ArbAction` to
-//!   `(target ConnId, DriverMsg)` parts with ONE mapping function.
+//!   `(target ConnId, ArbMsg)` parts with ONE mapping function.
 //!   Caller-targeted parts return via the oneshot reply of `handle`;
 //!   remote parts are sent directly into the target's arbitration
 //!   channel through the **actor-owned registry** (connections register
@@ -41,7 +41,7 @@ use jumar_common::control::machine;
 use jumar_common::logging::{info, sanitize_log_field, warn};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::state::DriverMsg;
+use crate::state::ArbMsg;
 
 /// Bounded mailbox capacity (D1). Arbitration events are low-rate (one
 /// per control-connection lifecycle event, plus per-Pong arrivals); the
@@ -57,12 +57,12 @@ const TICK_INTERVAL: Duration = Duration::from_millis(500);
 
 enum ArbRequest {
     /// Round-trip event (arms that can emit actions). The reply carries
-    /// the caller-targeted action parts, pre-mapped to `DriverMsg` by
+    /// the caller-targeted action parts, pre-mapped to `ArbMsg` by
     /// the same mapping used for registry sends (D5 refinement 2).
     Event {
         event: ArbEvent,
         caller: ConnId,
-        reply: oneshot::Sender<Vec<DriverMsg>>,
+        reply: oneshot::Sender<Vec<ArbMsg>>,
     },
     /// Fire-and-forget event (action-less arms: `PongArrived`,
     /// `ProbeSent`, `ClaimFinished`). Awaits mailbox capacity only.
@@ -71,7 +71,7 @@ enum ArbRequest {
     /// map, so routing never takes a lock.
     RegisterConn {
         conn_id: ConnId,
-        tx: mpsc::UnboundedSender<DriverMsg>,
+        tx: mpsc::UnboundedSender<ArbMsg>,
     },
     DeregisterConn {
         conn_id: ConnId,
@@ -109,10 +109,10 @@ impl Arbiter {
     }
 
     /// Round-trip event send: returns the caller-targeted action parts
-    /// as `DriverMsg`s (process them like arbitration-channel messages).
+    /// as `ArbMsg`s (process them like arbitration-channel messages).
     /// Remote parts are already routed by the actor. Returns no messages
     /// when the actor is gone (server shutdown).
-    pub async fn handle(&self, event: ArbEvent, caller: ConnId) -> Vec<DriverMsg> {
+    pub async fn handle(&self, event: ArbEvent, caller: ConnId) -> Vec<ArbMsg> {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .tx
@@ -163,7 +163,7 @@ impl Arbiter {
     /// arbitration target: mailbox FIFO orders this before any later
     /// event that names this ConnId (Hello-accept → conns → another
     /// driver's DuplicateHello all happen after this send completes).
-    pub async fn register_conn(&self, conn_id: ConnId, tx: mpsc::UnboundedSender<DriverMsg>) {
+    pub async fn register_conn(&self, conn_id: ConnId, tx: mpsc::UnboundedSender<ArbMsg>) {
         let _ = self.tx.send(ArbRequest::RegisterConn { conn_id, tx }).await;
     }
 
@@ -216,7 +216,7 @@ impl Arbiter {
 /// registry. All processing is synchronous — no awaits, no I/O, no
 /// locks — so a stalled mailbox cannot cascade into connection tasks.
 async fn actor(mut arbitrator: Arbitrator, mut rx: mpsc::Receiver<ArbRequest>) {
-    let mut registry: HashMap<ConnId, mpsc::UnboundedSender<DriverMsg>> = HashMap::new();
+    let mut registry: HashMap<ConnId, mpsc::UnboundedSender<ArbMsg>> = HashMap::new();
     let mut queue: VecDeque<ArbAction> = VecDeque::new();
     let mut tick = tokio::time::interval(TICK_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -283,11 +283,11 @@ async fn actor(mut arbitrator: Arbitrator, mut rx: mpsc::Receiver<ArbRequest>) {
 /// the reply, remote parts into the target's arbitration channel.
 /// Returns false when the target is unreachable (driver gone).
 fn deliver(
-    registry: &HashMap<ConnId, mpsc::UnboundedSender<DriverMsg>>,
+    registry: &HashMap<ConnId, mpsc::UnboundedSender<ArbMsg>>,
     caller: Option<ConnId>,
-    reply: &mut Vec<DriverMsg>,
+    reply: &mut Vec<ArbMsg>,
     target: ConnId,
-    msg: DriverMsg,
+    msg: ArbMsg,
 ) -> bool {
     if Some(target) == caller {
         reply.push(msg);
@@ -304,10 +304,10 @@ fn deliver(
 /// pre-actor work queue did.
 fn route_action(
     arbitrator: &mut Arbitrator,
-    registry: &HashMap<ConnId, mpsc::UnboundedSender<DriverMsg>>,
+    registry: &HashMap<ConnId, mpsc::UnboundedSender<ArbMsg>>,
     action: ArbAction,
     caller: Option<ConnId>,
-    reply: &mut Vec<DriverMsg>,
+    reply: &mut Vec<ArbMsg>,
     queue: &mut VecDeque<ArbAction>,
 ) {
     match action {
@@ -321,7 +321,7 @@ fn route_action(
                 caller,
                 reply,
                 incumbent,
-                DriverMsg::Event(machine::Event::Probe { nonce }),
+                ArbMsg::Event(machine::Event::Probe { nonce }),
             );
             if !delivered {
                 // #110 race 1, structural (D5): the incumbent's driver is
@@ -344,7 +344,7 @@ fn route_action(
                 caller,
                 reply,
                 contender,
-                DriverMsg::Event(machine::Event::HelloDecision {
+                ArbMsg::Event(machine::Event::HelloDecision {
                     seq,
                     decision: machine::HelloDecision::Wait { hint_secs },
                 }),
@@ -357,7 +357,7 @@ fn route_action(
                 caller,
                 reply,
                 contender,
-                DriverMsg::Event(machine::Event::ArbitrationResolved {
+                ArbMsg::Event(machine::Event::ArbitrationResolved {
                     outcome: machine::ArbitrationOutcome::Superseded,
                 }),
             );
@@ -375,14 +375,14 @@ fn route_action(
                 caller,
                 reply,
                 incumbent,
-                DriverMsg::Event(machine::Event::ProbeAborted { nonce }),
+                ArbMsg::Event(machine::Event::ProbeAborted { nonce }),
             );
             deliver(
                 registry,
                 caller,
                 reply,
                 contender,
-                DriverMsg::Event(machine::Event::ArbitrationResolved {
+                ArbMsg::Event(machine::Event::ArbitrationResolved {
                     outcome: machine::ArbitrationOutcome::Superseded,
                 }),
             );
@@ -398,7 +398,7 @@ fn route_action(
                 caller,
                 reply,
                 contender,
-                DriverMsg::ArbitrationWon { incumbent },
+                ArbMsg::ArbitrationWon { incumbent },
             );
             if !delivered {
                 // #186: a winner that cannot receive the claim must not
@@ -426,7 +426,7 @@ fn route_action(
                 caller,
                 reply,
                 contender,
-                DriverMsg::Event(machine::Event::HelloDecision {
+                ArbMsg::Event(machine::Event::HelloDecision {
                     seq,
                     decision: machine::HelloDecision::Reject { code, detail },
                 }),
@@ -447,7 +447,7 @@ fn route_action(
                 caller,
                 reply,
                 incumbent,
-                DriverMsg::Event(machine::Event::ProbeAborted { nonce }),
+                ArbMsg::Event(machine::Event::ProbeAborted { nonce }),
             );
         }
     }
@@ -467,7 +467,7 @@ mod tests {
 
     /// A registered dummy connection; returns the receiving end so tests
     /// can assert what the actor routed to it.
-    async fn register(arbiter: &Arbiter, conn_id: ConnId) -> mpsc::UnboundedReceiver<DriverMsg> {
+    async fn register(arbiter: &Arbiter, conn_id: ConnId) -> mpsc::UnboundedReceiver<ArbMsg> {
         let (tx, rx) = mpsc::unbounded_channel();
         arbiter.register_conn(conn_id, tx).await;
         rx
@@ -496,17 +496,14 @@ mod tests {
         assert_eq!(reply.len(), 1);
         assert!(matches!(
             reply[0],
-            DriverMsg::Event(machine::Event::HelloDecision {
+            ArbMsg::Event(machine::Event::HelloDecision {
                 seq: 7,
                 decision: machine::HelloDecision::Wait { .. },
             })
         ));
         // Remote part: the Probe went straight to the incumbent's channel.
         let msg = incumbent_rx.try_recv().expect("probe routed to incumbent");
-        assert!(matches!(
-            msg,
-            DriverMsg::Event(machine::Event::Probe { .. })
-        ));
+        assert!(matches!(msg, ArbMsg::Event(machine::Event::Probe { .. })));
         assert!(arbiter.in_progress(&key("a")).await);
         assert!(!arbiter.registration_allowed(&key("a")).await);
     }
@@ -534,10 +531,7 @@ mod tests {
             .await;
         assert_eq!(reply.len(), 1); // WaitHint to the contender (caller)
         let probe = incumbent_rx.try_recv().expect("probe routed to incumbent");
-        assert!(matches!(
-            probe,
-            DriverMsg::Event(machine::Event::Probe { .. })
-        ));
+        assert!(matches!(probe, ArbMsg::Event(machine::Event::Probe { .. })));
 
         // The contender dies during cleanup: closed() round-trips (a later
         // in_progress check observes it) and returns no caller messages.
@@ -545,7 +539,7 @@ mod tests {
         let msg = incumbent_rx.try_recv().expect("abort routed to incumbent");
         assert!(matches!(
             msg,
-            DriverMsg::Event(machine::Event::ProbeAborted { .. })
+            ArbMsg::Event(machine::Event::ProbeAborted { .. })
         ));
         assert!(!arbiter.in_progress(&key("a")).await);
     }
@@ -575,7 +569,7 @@ mod tests {
         // target (2) is the caller → ArbitrationWon in the reply.
         assert!(reply
             .iter()
-            .any(|m| matches!(m, DriverMsg::ArbitrationWon { incumbent: 1 })));
+            .any(|m| matches!(m, ArbMsg::ArbitrationWon { incumbent: 1 })));
         // The winner must still finish the claim to release the key.
         assert!(arbiter.in_progress(&key("a")).await);
         arbiter
@@ -621,7 +615,7 @@ mod tests {
         let msg = incumbent_rx.try_recv().expect("ProbeAborted routed");
         assert!(matches!(
             msg,
-            DriverMsg::Event(machine::Event::ProbeAborted { .. })
+            ArbMsg::Event(machine::Event::ProbeAborted { .. })
         ));
         assert!(!arbiter.in_progress(&key("a")).await);
         assert!(arbiter.registration_allowed(&key("a")).await);
@@ -673,7 +667,7 @@ mod tests {
             .await;
         assert_eq!(reply.len(), 1, "WaitHint to the caller");
         let nonce = match incumbent_rx.try_recv().expect("probe routed") {
-            DriverMsg::Event(machine::Event::Probe { nonce }) => nonce,
+            ArbMsg::Event(machine::Event::Probe { nonce }) => nonce,
             _ => panic!("expected Probe on the incumbent channel"),
         };
         // Probe write starts at t0+1s; response deadline = start + 15s.
@@ -726,7 +720,7 @@ mod tests {
             .expect("Superseded routed to contender");
         assert!(matches!(
             msg,
-            DriverMsg::Event(machine::Event::ArbitrationResolved {
+            ArbMsg::Event(machine::Event::ArbitrationResolved {
                 outcome: machine::ArbitrationOutcome::Superseded,
             })
         ));

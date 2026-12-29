@@ -14,22 +14,29 @@ use crate::arbiter::Arbiter;
 use crate::edge_log::EdgeLog;
 use crate::limits::{ConnLimiter, FailureTracker, RateLimiter};
 
-/// Messages a control-connection driver accepts from other tasks: machine
-/// events (frames from its reader task, probes/arbitration from other
-/// drivers, ticks) and control-stream lifecycle notices.
-pub enum DriverMsg {
+/// Messages from the control-stream READER task to its driver (#243):
+/// one channel-specific type, so an arbitration message on the reader
+/// channel is unrepresentable instead of a defensive wildcard arm.
+pub enum ReaderMsg {
+    /// A decoded frame turned into a machine event.
     Event(MachineEvent),
-    /// #110 race 3: this connection WON an arbitration — purge the loser
-    /// (conn id) and claim the owner key atomically under one lock hold,
-    /// then accept. Sent on the arbitration channel only.
-    ArbitrationWon {
-        incumbent: ConnId,
-    },
     /// The control stream reached EOF or a read error.
     ControlStreamEof,
     /// A frame-level protocol error detected by the reader (bad version,
     /// oversized frame, truncated header) — protocol-error close.
     ProtocolError(String),
+}
+
+/// Messages on a driver's ARBITRATION channel (#243): from the arbiter
+/// actor (remote routing and caller-targeted replies). Channel-specific,
+/// so a reader lifecycle notice here is unrepresentable.
+pub enum ArbMsg {
+    /// A machine event routed from another driver or the actor.
+    Event(MachineEvent),
+    /// #110 race 3: this connection WON an arbitration — purge the loser
+    /// (conn id) and claim the owner key atomically under one lock hold,
+    /// then accept.
+    ArbitrationWon { incumbent: ConnId },
 }
 
 /// Route owner (#58): the authenticated principal plus the client-chosen
