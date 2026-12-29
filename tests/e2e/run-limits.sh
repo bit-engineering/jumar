@@ -61,17 +61,16 @@ echo "== building and starting limits topology =="
 $COMPOSE down >/dev/null 2>&1
 $COMPOSE up -d --build || { echo "compose up failed"; exit 1; }
 
-echo "== waiting for client-limits and client-ipcap to register =="
+echo "== waiting for client-limits to register =="
 up=0
 i=0
 while [ $i -lt 60 ]; do
-    if $COMPOSE logs client-limits 2>/dev/null | grep -q 'registered: slow.apps.jumar.test' \
-        && $COMPOSE logs client-ipcap 2>/dev/null | grep -q 'registered: slow.apps.jumar.test'; then
+    if $COMPOSE logs client-limits 2>/dev/null | grep -q 'registered: slow.apps.jumar.test'; then
         up=1; break
     fi
     i=$((i+1)); sleep 1
 done
-[ $up -eq 1 ] && ok "limits topology up, both client routes registered" || { bad "clients did not register"; echo "== result: $PASS passed, $FAIL failed =="; exit 1; }
+[ $up -eq 1 ] && ok "limits topology up, client route registered" || { bad "client did not register"; echo "== result: $PASS passed, $FAIL failed =="; exit 1; }
 
 LIM=18445   # server-limits: connection/stream/deadline/auth-failure limits
 RAT=18446   # server-ratelimit: token-bucket rate limits
@@ -255,28 +254,17 @@ sleep 4 # past the server's control-stream deadline for the bare upgrade
     || bad "route broken after Hello-less upgrade"
 rm -f /tmp/jumar-drain.out
 
-# I. Per-source stream budget (#201, round-5 M1; derived max(4, V/8) = 8
-# with V=64, #176 step 4): nine concurrent requests from the one gateway
-# source IP to client-ipcap's route on server-ratelimit — the per-source
-# cap is 8 while the client pool is 256, so the ninth is refused by the
-# PER-SOURCE cap: one source cannot fill the pool and starve the
-# client's other routes. The derived handshake cap (2×C = 16) stays
-# above the 9 concurrent connections, so it is the stream cap — not the
-# handshake cap — that refuses the ninth. (Runs last: it consumes
-# connection-rate burst on server-ratelimit, which sections F/G measure.)
-rm -f /tmp/jumar-lim-*.out /tmp/jumar-lim-*.code
-for i in 1 2 3 4 5 6 7 8 9; do
-    curl -s --max-time 15 --cacert "$CA" --resolve "slow.apps.jumar.test:$RAT:127.0.0.1" \
-        -o "/tmp/jumar-lim-$i.out" -w '%{http_code}' "https://slow.apps.jumar.test:$RAT/" \
-        > "/tmp/jumar-lim-$i.code" 2>/dev/null &
-done
-wait
-ok_count=$(grep -l 'slow ok' /tmp/jumar-lim-*.out 2>/dev/null | wc -l)
-code_503=$(grep -l 503 /tmp/jumar-lim-*.code 2>/dev/null | wc -l)
-[ "$ok_count" -eq 8 ] && [ "$code_503" -eq 1 ] \
-    && ok "per-source stream budget: 8 of 9 concurrent from one source served, 1 got 503 (#201, derived cap 8)" \
-    || bad "per-source stream budget: ok=$ok_count 503=$code_503 (codes: $(cat /tmp/jumar-lim-*.code 2>/dev/null | tr '\n' ' '))"
-rm -f /tmp/jumar-lim-*.out /tmp/jumar-lim-*.code
+# (#250) Former section I (per-source stream budget at the second derived
+# cap, max(4, V/8) = 8 with V=64 on server-ratelimit) is removed: it
+# repeated section D's procedure at a second cap. Both derivations are
+# unit-tested in crates/server/src/config.rs
+# (derived_caps_default_and_scale_with_base_knobs asserts
+# max_streams_per_ip_per_client() == 4 at V=3 and == 8 at V=64) and the
+# enforcement in crates/server/src/limits.rs
+# (ip_stream_budget_caps_per_source_and_releases_on_drop); section D
+# remains the one real server/client wiring test for the per-source
+# stream budget. The client-ipcap fixture that only served section I is
+# removed from docker-compose.limits.yml as well.
 
 echo
 echo "== result: $PASS passed, $FAIL failed =="

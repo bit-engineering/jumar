@@ -1,12 +1,18 @@
-# e2e fixture — server with aggressive rate limits for run-limits.sh.
-# Connection/auth-failure limits are set high (derived) here; the
-# per-source stream budget (8, derived below) is deliberately tight for
-# run-limits.sh section I; token-bucket rate limits are low on purpose.
+# e2e fixture — server with aggressive rate limits for run-limits.sh
+# (sections F/G: control-handshake and connection token buckets).
+# (#250) The per-source stream budget at this server's derived cap
+# (max(4, V/8) = 8 with V=64) was e2e-tested by the removed section I;
+# that derivation is unit-tested in crates/server/src/config.rs
+# (derived_caps_default_and_scale_with_base_knobs) and the per-source
+# wiring is e2e-tested on server-limits (run-limits.sh section D), so
+# the base knobs below only need to keep the derived connection and
+# handshake caps clear of sections F/G. Token-bucket rate limits are
+# low on purpose.
 # Base knobs
 # (#176 step 4): C=8, V=64, R=16 → conn/ip 128 (off) · streams/client
-# 256 · streams/ip/client 8 (tested in section I) · handshakes/ip 16
-# (deliberately above section I's 9 concurrent connections, so the
-# PER-SOURCE stream cap — not the handshake cap — refuses the 9th).
+# 256 · streams/ip/client 8 · handshakes/ip 16 (above section F's
+# 8 rapid handshakes, so the token bucket — not the handshake cap —
+# throttles them).
 control = "edge-ratelimit.jumar.test:8443"
 
 [[listeners]]

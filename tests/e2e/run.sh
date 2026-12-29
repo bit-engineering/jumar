@@ -132,28 +132,34 @@ case "$alpn_h2" in
     *) bad "ALPN h2-only client handshake failed: $(echo "$alpn_h2" | grep -i 'alert\|error' | head -2)";;
 esac
 
-# #55: PEM file-watch reload. Replace the main wildcard pair on the host
+# #55: PEM file-watch reload. Replace the main wildcard CERT on the host
 # (the certs volume is rw); the server must serve the new cert on new
-# connections without a restart. A fresh pair is generated each run so the
-# test is repeatable; it is signed by the same test CA, so --cacert still
-# verifies. The poll interval is 60 s and a poll that lands between the two
-# file replacements fails validation once and is retried on the next poll,
-# so allow ~2.5 intervals.
+# connections without a restart. The new cert is issued for the EXISTING
+# key (signed by the same test CA, so --cacert still verifies) and moved
+# into place with an atomic rename, so a single 60 s poll picks it up —
+# worst case ~1 interval, hence the 75-iteration ceiling. The two-step
+# writer scenario (intermediate mismatched pair kept + retried on the
+# next poll) and the content-compare semantics are covered by the fast
+# reload tests in crates/server/src/tls/mod.rs
+# (reload_keeps_old_on_failure_and_retries, content_change_triggers_reload,
+# unchanged_files_are_not_reloaded, mtime_only_change_is_not_a_reload);
+# this phase keeps only the real-boundary core no fast test can reach:
+# the spawned watcher task, the live slot swap, and new TLS handshakes
+# serving the new cert (#250).
 echo "== PEM reload phase (#55) =="
 ser_before=$(echo | timeout 10 openssl s_client -connect 127.0.0.1:$PORT -servername toolb.jumar.test -CAfile "$CA" 2>/dev/null \
     | openssl x509 -noout -serial 2>/dev/null)
 mkdir -p certs/.reload
-openssl req -newkey rsa:2048 -keyout certs/.reload/next.key -out certs/.reload/next.csr -nodes \
+openssl req -new -key certs/wildcard.key -out certs/.reload/next.csr -nodes \
     -subj "/CN=*.jumar.test" 2>/dev/null
 printf "subjectAltName=DNS:*.jumar.test,DNS:*.apps.jumar.test\n" > certs/.reload/san.ext
 openssl x509 -req -in certs/.reload/next.csr -CA certs/ca.pem -CAkey certs/ca.key -CAcreateserial \
     -out certs/.reload/next.pem -days 2 -extfile certs/.reload/san.ext 2>/dev/null
 ser_new=$(openssl x509 -in certs/.reload/next.pem -noout -serial 2>/dev/null)
-cp certs/.reload/next.key certs/wildcard.key
-cp certs/.reload/next.pem certs/wildcard.pem
+mv certs/.reload/next.pem certs/wildcard.pem
 reloaded=0
 i=0
-while [ $i -lt 150 ]; do
+while [ $i -lt 75 ]; do
     ser_now=$(echo | timeout 10 openssl s_client -connect 127.0.0.1:$PORT -servername toolb.jumar.test -CAfile "$CA" 2>/dev/null \
         | openssl x509 -noout -serial 2>/dev/null)
     if [ -n "$ser_now" ] && [ "$ser_now" = "$ser_new" ] && [ "$ser_now" != "$ser_before" ]; then
@@ -375,65 +381,30 @@ done
     && ok "incumbent re-registers after the arbitration exercise (#102)" \
     || bad "incumbent did not recover: $(body toolb.jumar.test)"
 
-# ── Arbitration ABORT path (#103): a contender that dies mid-arbitration
-# must ABORT it — the incumbent keeps everything. Without the fix the
-# death is never reported and the arbitration runs to its deadline.
-echo "== arbitration abort phase (#103) =="
-# #175/#163: the arbitrator's per-owner-key probe cooldown (one probe per
-# liveness_timeout, 15 s default here) rejects duplicate Hellos inside the
-# window with "probe cooldown — retry later". The #102 phase's winning
-# Hello probed this owner key seconds ago, so the abort-phase contender
-# must wait out the cooldown — otherwise its Hello is rejected, no
-# arbitration ever starts, and there is nothing to abort. 20 s = 15 s
-# cooldown + margin (the last probe predates the #102 recovery check).
-sleep 20
-aborted_before=$($COMPOSE logs server 2>/dev/null | grep -c "aborted — contender gone")
-$COMPOSE kill -s STOP client-a >/dev/null 2>&1 # freeze so the probe goes unanswered
-sleep 2
-$COMPOSE exec -T client-a sh -c 'cat > /tmp/abort.toml <<EOF
-server_addr = "edge.jumar.test:8443"
-client_id = "stack-a"
-token = "e2e-secret-a-0123456789abcdef0123456789"
-ca_cert = "/etc/jumar/certs/ca.pem"
-
-[[routes]]
-edge = "newroute.jumar.test:8443"
-backend = "backend-a:3001"
-EOF' >/dev/null 2>&1
-$COMPOSE exec -d client-a sh -c 'echo $$ > /tmp/abort.pid; exec timeout 60 jumar-client /tmp/abort.toml > /tmp/abort.log 2>&1' >/dev/null 2>&1
-sleep 4 # arbitration is running (probe unanswered), contender still alive
-$COMPOSE exec -T client-a sh -c 'kill "$(cat /tmp/abort.pid 2>/dev/null)" 2>/dev/null' >/dev/null 2>&1
-abort_ok=0
-i=0
-while [ $i -lt 6 ]; do
-    aborted_now=$($COMPOSE logs server 2>/dev/null | grep -c "aborted — contender gone")
-    if [ "$aborted_now" -gt "$aborted_before" ]; then abort_ok=1; break; fi
-    i=$((i+1)); sleep 1
-done
-[ $abort_ok -eq 1 ] \
-    && ok "contender death mid-arbitration aborts it (#103)" \
-    || bad "contender death did not abort the arbitration"
-$COMPOSE kill -s CONT client-a >/dev/null 2>&1
-$COMPOSE exec -T client-a sh -c 'rm -f /tmp/abort.pid /tmp/abort.toml /tmp/abort.log' >/dev/null 2>&1
-keep_ok=0
-i=0
-while [ $i -lt 20 ]; do
-    if [ "$(body toolb.jumar.test)" = "hello from backend-a" ]; then keep_ok=1; break; fi
-    i=$((i+1)); sleep 1
-done
-[ $keep_ok -eq 1 ] \
-    && ok "incumbent kept its routes through the aborted arbitration (#103)" \
-    || bad "incumbent disturbed by the aborted arbitration"
+# (#250) The arbitration ABORT path (#103) — a contender that dies
+# mid-arbitration aborts it and the incumbent keeps everything — is
+# covered by the fast arbiter tests with injected time in
+# crates/server/src/arbitration/tests.rs (contender_death_aborts_incumbent_keeps,
+# aborted_arbitration_no_longer_fires_its_deadline,
+# send_feedback_after_abort_has_no_arbitration_effect); the real-boundary
+# arbitration claim stays in the #102 accept phase above.
 
 # ── Control-plane resource bounds (#104/#106): a raw yamux probe drives
 # adversarial snapshots and a non-reading flood against the real server.
+# (#250) The 100/300-route snapshot matrix is trimmed to the hard-cap
+# probe: the bounded-ack and soft-cap per-route-rejection semantics it
+# also asserted are covered by the fast machine tests in
+# crates/common/src/control/machine/server/tests.rs
+# (snapshot_hard_cap_closes_on_abuse_before_decoding,
+# snapshot_between_soft_and_hard_cap_is_processed_normally,
+# snapshot_ack_cap_counts_accepted_and_rejected_collectively) and the
+# driver tests in crates/server/src/control/driver.rs
+# (snapshot_from_registered_owner_applies_routes_and_acks) — every real
+# client registration earlier in this suite already exercises the real
+# snapshot→ack wiring over yamux. What remains here crosses real yamux:
+# the hard-cap close of a live connection and the write-stall guard.
 echo "== control-plane resource bounds phase (#104/#106) =="
 PROBE="python3 yamux_probe.py"
-snap100=$($PROBE snapshot 127.0.0.1 $PORT edge.jumar.test "$TK_A" "$CA" 100 empty 2>&1)
-case "$snap100" in
-    ACK*OPEN*) ok "100-route snapshot: bounded ack, connection stays up (#104): $snap100" ;;
-    *) bad "100-route snapshot: $snap100" ;;
-esac
 snap300=$($PROBE snapshot 127.0.0.1 $PORT edge.jumar.test "$TK_A" "$CA" 300 empty 2>&1)
 case "$snap300" in
     CLOSED*) ok "300-route snapshot beyond the hard cap closes the connection (#104)" ;;
@@ -442,11 +413,6 @@ esac
 echo "$($COMPOSE logs server 2>/dev/null)" | grep -q "hard route cap" \
     && ok "server logged the hard-cap protocol error (#104)" \
     || bad "hard-cap log line missing"
-snapvalid=$($PROBE snapshot 127.0.0.1 $PORT edge.jumar.test "$TK_A" "$CA" 100 valid 2>&1)
-case "$snapvalid" in
-    ACK*OPEN*) ok "100 valid routes: soft cap rejects per-route, connection stays up (#104): $snapvalid" ;;
-    *) bad "100 valid routes: $snapvalid" ;;
-esac
 flood=$($PROBE flood 127.0.0.1 $PORT edge.jumar.test "$TK_A" "$CA" 25 2>&1)
 case "$flood" in
     CLOSED*) ok "write-stall guard closes a non-reading peer (#106): $flood" ;;
