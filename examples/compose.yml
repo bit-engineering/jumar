@@ -1,13 +1,16 @@
+# QUICKSTART ONLY — for production hardening see docs/HARDENING.md
+#
 # Example: jumar client + a demo web server, configured entirely in this
 # file. The client config is inlined below (top-level `configs`) and mounted
 # into the container — no separate config file to maintain, and a backup
 # of this one file restores the whole setup. Replace the placeholder
 # values with your own and keep this file private (it contains the token).
 #
-# Assumes the server uses a publicly trusted certificate (README quickstart:
-# Let's Encrypt via certbot), so the client needs no CA configuration.
-# For a private/self-signed CA, add `ca_cert = "/etc/jumar/ca.pem"` to the
-# client config below and mount the CA PEM into the container.
+# The README quickstart server uses a self-signed demo CA — add
+# `ca_cert = "/etc/jumar/ca.pem"` to the client config below and mount the
+# CA PEM to /etc/jumar/ca.pem (README quickstart step 2). For a publicly
+# trusted certificate (production, docs/INSTALL.md) no CA configuration is
+# needed. Hardening layers: docs/HARDENING.md.
 #
 # The values can also be moved to a .env file next to this one and
 # referenced as ${VAR} — compose interpolates them automatically.

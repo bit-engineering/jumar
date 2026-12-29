@@ -4,7 +4,7 @@ Release: [![CI](https://github.com/bit-engineering/jumar/actions/workflows/ci.ym
 
 > **Audience:** operators installing and running jumar (server and client). Developers: see [docs/README.md](docs/README.md).
 
-> **Branch policy:** day-to-day development happens on the [`dev`](https://github.com/bit-engineering/jumar/tree/dev) branch — `main` moves only at tagged releases (feature or bug-fix, #219) and always shows the latest released state.
+> **Branch policy:** day-to-day development happens on the [`dev`](https://github.com/bit-engineering/jumar/tree/dev) branch — `main` moves only at tagged releases and always shows the latest released state.
 
 jumar is a self-hosted reverse tunnel that exposes any web service, running anywhere, via your own trusted edge server — without broadcasting its existence.
 
@@ -33,38 +33,29 @@ A public edge server terminates TLS for any number of client stacks.
 
 A second instance bound to a VPN IP exposes services to VPN users only.
 
-## Quickstart (Ubuntu/Debian)
+## Quickstart
 
-Two sides: the **server** on a public machine, and a **client stack** anywhere with outbound internet. Replace `example.com` with your domain and the token with a long random string — everywhere it appears. Point `edge.example.com` and `*.example.com` at the server's public IP (one wildcard DNS record covers all client hostnames); certbot also needs API access to your DNS provider for the certificate challenge.
+**QUICKSTART ONLY — for production hardening see [docs/HARDENING.md](docs/HARDENING.md); full install variants (real certificates, Docker server, migration, updates): [docs/INSTALL.md](docs/INSTALL.md).**
 
-### 1. Server on bare metal
+One path: bare-metal server + docker client. Replace `example.com` with your domain and the token with a long random string everywhere; point `edge.example.com` and `*.example.com` at the server's public IP (or map them in `/etc/hosts` for a local test).
+
+**1. Server** — install the binary from the releases page (verify the `.sha256`), then create a demo CA + wildcard cert and the config:
 
 ```bash
-# install the binary (use aarch64-unknown-linux-gnu on ARM)
-curl -LO https://github.com/bit-engineering/jumar/releases/latest/download/jumar-server-x86_64-unknown-linux-gnu
-curl -LO https://github.com/bit-engineering/jumar/releases/latest/download/jumar-server-x86_64-unknown-linux-gnu.sha256
-sha256sum -c jumar-server-x86_64-unknown-linux-gnu.sha256
-sudo install -m 0755 jumar-server-x86_64-unknown-linux-gnu /usr/local/bin/jumar-server
+# QUICKSTART ONLY — for production hardening see docs/HARDENING.md
+# demo CA + wildcard cert (self-signed; production: real wildcard via DNS-01,
+# acme.sh/certbot — requesting & renewal out of scope here → docs/INSTALL.md)
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=demo-ca" -keyout demo-ca.key -out demo-ca.pem
+openssl req -newkey rsa:2048 -nodes -subj "/CN=*.example.com" -keyout edge.key -out edge.csr
+openssl x509 -req -in edge.csr -CA demo-ca.pem -CAkey demo-ca.key -CAcreateserial -days 3650 \
+  -extfile <(printf "subjectAltName=DNS:*.example.com,DNS:example.com") -out edge.pem
+sudo mkdir -p /etc/jumar/certs && sudo cp edge.pem demo-ca.pem /etc/jumar/certs/ \
+  && sudo install -m 600 edge.key /etc/jumar/certs/edge.key
+```
 
-# certificate via certbot (DNS-01 wildcard; Cloudflare shown — for other
-# providers install the matching python3-certbot-dns-* plugin, or use one
-# of the alternatives below). Ubuntu: enable the universe repo first if apt
-# cannot find the packages. Renewal runs automatically via certbot.timer;
-# jumar picks up renewed certs within a minute, no restart.
-sudo apt update && sudo apt install -y certbot python3-certbot-dns-cloudflare
-sudo tee /root/certbot-cf.ini > /dev/null << 'EOF'
-dns_cloudflare_api_token = YOUR_CF_TOKEN
-EOF
-sudo chmod 600 /root/certbot-cf.ini
-sudo certbot certonly --dns-cloudflare \
-  --dns-cloudflare-credentials /root/certbot-cf.ini \
-  --cert-name edge -d '*.example.com' \
-  --email me@example.com --agree-tos --no-eff-email
-
-# server config — points straight at certbot's certificate (no copying;
-# jumar follows certbot's renewal symlinks automatically)
-sudo mkdir -p /etc/jumar
-sudo tee /etc/jumar/server.toml > /dev/null << 'EOF'
+```toml
+# QUICKSTART ONLY — for production hardening see docs/HARDENING.md
+# /etc/jumar/server.toml
 control = "edge.example.com:443"
 
 [[listeners]]
@@ -73,105 +64,31 @@ mode = "sni"
 
 [[certificates]]
 zone = "*.example.com"
-cert_file = "/etc/letsencrypt/live/edge/fullchain.pem"
-key_file = "/etc/letsencrypt/live/edge/privkey.pem"
+cert_file = "/etc/jumar/certs/edge.pem"
+key_file = "/etc/jumar/certs/edge.key"
 
 [[auth]]
-# generate a real one: openssl rand -hex 32
-token = "change-me-please-use-a-long-random-token"
-# or keep the plaintext out of the server config (#211) — print the hash with:
-#   printf '%s' 'change-me-please-use-a-long-random-token' | openssl dgst -sha256
-# token_sha256 = "<the 64 hex chars printed above>"
+token = "change-me-please-use-a-long-random-token"   # generate: openssl rand -hex 32
 allowed_hostnames = ["*.example.com"]
-EOF
-sudo chmod 600 /etc/jumar/server.toml   # contains the token (or its hash, #211)
-
-# run as a service (unit from the repo) and open the firewall
-sudo curl -Lo /etc/systemd/system/jumar-server.service \
-  https://raw.githubusercontent.com/bit-engineering/jumar/main/examples/jumar-server.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now jumar-server
-sudo ufw allow 443/tcp
 ```
 
-The unit sets `LimitNOFILE=65535` — size the fd budget for your peak
-concurrent connections + streams (the systemd default of 1024 is reached
-quickly under load; without headroom new connections are refused until
-fds free up, #87).
+Then `sudo chmod 600 /etc/jumar/server.toml`, install the unit from [examples/jumar-server.service](examples/jumar-server.service) (`systemctl enable --now jumar-server`), and open the firewall (`ufw allow 443/tcp`).
 
-### 2. Client stack + demo web server (any machine with outbound internet)
+**2. Client stack** (docker, any machine with outbound internet): download [examples/compose.yml](examples/compose.yml), set `server_addr` and `token`, and — because this quickstart server uses the demo CA — add `ca_cert = "/etc/jumar/ca.pem"` to the inlined client config plus a mount of `demo-ca.pem` to `/etc/jumar/ca.pem`. Then `docker compose up -d`. Renewed certs are picked up automatically (PEM watcher); renewal scheduling is your ACME client's cron concern, not jumar's.
 
-```bash
-curl -LO https://raw.githubusercontent.com/bit-engineering/jumar/main/examples/compose.yml
-# edit server_addr and token to match your server, then:
-docker compose up -d
-```
-
-### 3. Try it
-
-```bash
-curl https://app.example.com/    # "Welcome to nginx" from the demo web server
-```
-
-## Good to know
-
-- **Other ACME clients work identically** — acme.sh (150+ DNS providers), lego (single static binary), or anything that writes PEM files: point `cert_file`/`key_file` at its output and renewals are picked up automatically within a minute.
-- **Migrating from native ACME (0.2.x):** remove the `[certificates.acme]` table and point `cert_file`/`key_file` at your external ACME client's PEM output (e.g. certbot's `/etc/letsencrypt/live/<name>/`) — renewals are picked up automatically within a minute. The `dns_command` hook contract is gone; use your ACME client's own DNS provider integration (#56).
-- **No domain for a quick test?** Any self-signed PEM pair works locally — map the names in `/etc/hosts`, expect certificate warnings, or pass `--cacert` to curl.
-- **Server in Docker instead of systemd** (Linux only — `--network host`
-  does not exist on Docker Desktop):
-
-  ```bash
-  docker run -d --name jumar-server --restart unless-stopped --network host \
-    -v /etc/jumar/server.toml:/etc/jumar/server.toml:ro \
-    -v /etc/letsencrypt:/etc/letsencrypt:ro \
-    ghcr.io/bit-engineering/jumar/jumar-server:latest /etc/jumar/server.toml
-  ```
-
-  The image runs as the numeric non-root user 65534:65534 (#198); the
-  server binary carries the file capability `cap_net_bind_service=+ep`,
-  so binding :443 works out of the box (no `--cap-add` needed — that
-  alone would not work for a non-root user). Operators can remove the
-  capability with `--cap-drop NET_BIND_SERVICE`; low ports then need
-  `--sysctl net.ipv4.ip_unprivileged_port_start=0`. Hardened containers
-  note (#210): the file capability requires the default bounding set and
-  no `no-new-privileges` — with `security_opt: no-new-privileges:true`
-  the kernel does not grant file capabilities (binding :443 fails), and
-  with `cap_drop: [ALL]` the binary does not even start. Hardened
-  deployments should instead use `sysctls:
-  net.ipv4.ip_unprivileged_port_start=0` (compose) / `--sysctl
-  net.ipv4.ip_unprivileged_port_start=0` (docker run), which needs no
-  capability at all. Mounted config and
-  certificate files must be readable by that uid — root-owned 0600 files
-  are not (world-readable copies or `chown 65534:65534`; note that a
-  default `/etc/letsencrypt` is root-only, so emit world-readable PEM
-  copies from your ACME hook).
-  Use `--network host`, not `-p 443:443`: with port-publishing every
-  visitor appears as the docker gateway IP, so the per-IP limits collapse
-  into one shared budget and PROXY lines name the gateway (see
-  [THREAT-MODEL.md](docs/THREAT-MODEL.md)).
-
-- **Updating a bare-metal server:** `sudo jumar-server --self-update && sudo systemctl restart jumar-server`. An update that crosses a breaking line (e.g. 0.3.x → 0.4.0) is refused with a pointer to the release notes unless you add `--force` (#57).
+**3. Try it:** `curl --cacert demo-ca.pem https://app.example.com/` — "Welcome to nginx" from the demo web server.
 
 ## Documentation
 
-- [Architecture](docs/ARCHITECTURE.md) — components, deployment contexts, design principles, logging
-- [Registration Protocol](docs/PROTOCOL.md) — client authentication, route keys, conflict and reconnect rules
-- [Hosting a mail server](docs/MAIL-SERVER.md) — listener/client configs, outbound relay (OpenSMTPD), SPF/DKIM/DMARC hints
+- [Install variants](docs/INSTALL.md) — real certificates (certbot/acme.sh/lego), Docker server, migration, updates
+- [Hardening](docs/HARDENING.md) — production deployment layers (firewall, systemd, Docker, config, operational)
+- [Architecture](docs/ARCHITECTURE.md) — components, deployment contexts, design principles
+- [Protocol](docs/PROTOCOL.md) — client authentication, route keys, conflict and reconnect rules
 - [Threat model](docs/THREAT-MODEL.md) — protections and accepted limitations
-- [Roadmap](docs/ROADMAP.md) — what's next and explicit non-goals
-- [Dependency policy](docs/DEPENDENCIES.md) — newest-stable dependencies, Dependabot, cargo audit in CI
-- [Security policy](SECURITY.md) — vulnerability reporting, supported versions
+- [Limits](docs/LIMITS.md) — knob catalog
+- [Hosting a mail server](docs/MAIL-SERVER.md) — raw-TCP example (outbound relay, SPF/DKIM/DMARC hints)
+- [Roadmap](docs/ROADMAP.md) · [Dependency policy](docs/DEPENDENCIES.md) · [Security policy](SECURITY.md)
 - Examples: [compose.yml](examples/compose.yml) (client + web server), [jumar-server.service](examples/jumar-server.service) (systemd unit)
-
-Developing jumar itself: `cargo build && cargo test`, then `sh tests/e2e/run.sh` and `sh tests/e2e/run-limits.sh` for the full Docker end-to-end suites.
-
-### Issue tracker conventions
-
-- **`audit`** — filed by a security review/audit round (the pre-release hardening rounds). Each issue documents one finding: evidence, attack scenario, and — where a design decision was needed — the decision posted as a comment. The [CHANGELOG](CHANGELOG.md) aggregates each round's outcome per release.
-- **`decision`** — a design decision was made on the issue and is documented in its comments.
-- **Priority / Effort fields** — urgency and estimated work (High/Medium/Low). For audit findings, Priority mirrors the finding's severity; Effort is set at filing when the fix approach is clear, otherwise after the decision.
-- Severity itself is documented as a structured `Severity: X` line in the issue body. Ordinary features and bugs keep their usual labels (`enhancement`, `bug`, `documentation`, `security` for non-audit security work).
 
 ## License
 

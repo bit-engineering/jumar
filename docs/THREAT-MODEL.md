@@ -48,7 +48,7 @@ the code. Knob numbers: [LIMITS.md](LIMITS.md).
   (/64→/56→/48) + global backstop — **global across all listeners, so a
   dedicated control port does not isolate it**. Residual: a distributed
   slowloris can still fill the global backstop; mitigate with a firewall
-  source-IP restriction (any port).
+  source-IP restriction (any port; HARDENING.md).
 - **Visitor floods blocking client reconnects** → the data permit is acquired
   only at visitor dispatch (post-SNI on sni; immediately on passthrough),
   never by control (#130, #176 step 3) → **shared ports are fine**;
@@ -125,8 +125,8 @@ the code. Knob numbers: [LIMITS.md](LIMITS.md).
    or PROXY.
 3. **Docker publishes ports on `0.0.0.0`** — published ports bypass jumar's
    per-source limits entirely (source becomes the Docker NAT gateway). Bind to
-   `127.0.0.1` or use host networking where possible. (Operational note;
-   container-runtime behavior is not verifiable from this repo.)
+   `127.0.0.1` or use host networking where possible (mitigations: HARDENING.md;
+   operational note: container-runtime behavior is not verifiable from this repo).
 4. **A stolen token still authenticates** — arbitration makes silent takeover
    harder, not impossible; revocation/rotation is future work (#60/#98).
 5. **Passthrough sees raw TCP only** — no HTTP semantics, no per-hostname
@@ -137,12 +137,12 @@ the code. Knob numbers: [LIMITS.md](LIMITS.md).
    an explicit route + `sni` mode + not `control_only`; the internal route
    itself cannot be claimed (above).
 8. **Config-permission warnings are warn-only** — the server logs but does not
-   refuse a world-readable config (#124 decision).
+   refuse a world-readable config (#124 decision); verify yourself (HARDENING.md).
 9. **Route enumeration within a covered zone** — probing can distinguish "has a
    route" from "no route" by connection behavior; impact is small.
 10. **Brute-force counters under IP rotation** — per-IP trackers evict above
     ~10k entries (#74); irrelevant with random ≥32-byte tokens (use
-    `openssl rand -hex 32`), relevant for weak hand-picked ones.
+    `openssl rand -hex 32`), relevant for weak hand-picked ones (HARDENING.md).
 11. **Timing side channels** — response timing may leak coarse information
     (e.g. digest-prefix length); not systematically analyzed, accepted.
 12. **Backends must validate `Host` themselves** — the visitor controls the Host

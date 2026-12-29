@@ -5,6 +5,8 @@
 | I want to… | Read |
 |---|---|
 | Run jumar as an operator | [../README.md](../README.md) → [MAIL-SERVER.md](MAIL-SERVER.md) (mail example) → [THREAT-MODEL.md](THREAT-MODEL.md) (accepted residuals) |
+| Install jumar (full variants) | [INSTALL.md](INSTALL.md) — real certificates, Docker server, migration, updates |
+| Harden a production deployment | [HARDENING.md](HARDENING.md) — firewall, systemd, Docker, config, operational layers |
 | Debug the wire protocol | [PROTOCOL.md](PROTOCOL.md) |
 | Develop or refactor the code | [PROJECT.md](PROJECT.md) → [ARCHITECTURE.md](ARCHITECTURE.md) → [CODING-STYLE.md](CODING-STYLE.md) → [lang/rust.md](lang/rust.md) → [PROTOCOL.md](PROTOCOL.md) → [DEPENDENCIES.md](DEPENDENCIES.md) → `diagrams/` |
 | Commit, branch, or bugfix the released state | [workflows/dev-main.md](workflows/dev-main.md) |
@@ -17,7 +19,9 @@ Every document carries an **audience header line** at the top. The organization 
 
 ## All documents
 
-- [../README.md](../README.md) — project overview, install, configuration (operators)
+- [../README.md](../README.md) — project overview, minimal quickstart, configuration (operators)
+- [INSTALL.md](INSTALL.md) — full install variants (operators)
+- [HARDENING.md](HARDENING.md) — deploy-time hardening layers (operators)
 - [PROJECT.md](PROJECT.md) — layout, build & test, CI and gh CLI gotchas (coding agents)
 - [ARCHITECTURE.md](ARCHITECTURE.md) — components and data flow (developers)
 - [CODING-STYLE.md](CODING-STYLE.md) — binding rules & conventions, synced from conventions + jumar additions (everyone writing code)

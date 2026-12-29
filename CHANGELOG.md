@@ -65,6 +65,15 @@ only at visitor dispatch (post-SNI), and knob derivation.
 
 ### Other changes
 
+- **Docs restructure (#223).** New [docs/HARDENING.md](docs/HARDENING.md)
+  (deploy-time hardening home: firewall, systemd, Docker, config,
+  operational layers) and [docs/INSTALL.md](docs/INSTALL.md) (full install
+  variants: real certificates, Docker server, migration, updates). The
+  README landing page is shortened to a minimal quickstart (bare-metal
+  server + docker client, self-signed demo CA + client `ca_cert`) with
+  `QUICKSTART ONLY` banners in every copyable block; the examples carry
+  the same banners. THREAT-MODEL accepted residuals cross-link their
+  operator mitigations in HARDENING.md.
 - **Server config: optional `token_sha256` (#211).** An `[[auth]]` rule
   may configure `token_sha256 = "<64 hex>"` (print with
   `openssl dgst -sha256`) instead of the plaintext `token` — the server

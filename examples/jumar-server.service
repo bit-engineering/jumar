@@ -1,29 +1,14 @@
+# QUICKSTART ONLY — for production hardening see docs/HARDENING.md
+#
 # Example systemd unit for jumar-server on a host install (no Docker).
-#
-# Destination path: /etc/systemd/system/jumar-server.service
-#
-# Install:
-#   1. Download jumar-server-<target> from the releases page and install it:
-#        sudo install -m 0755 jumar-server-<target> /usr/local/bin/jumar-server
-#   2. Config + certificates (private keys and config chmod 600 — the
-#      config contains the plaintext token):
-#        sudo mkdir -p /etc/jumar/certs
-#        sudo cp server.toml /etc/jumar/server.toml
-#        sudo chmod 600 /etc/jumar/server.toml
-#        # point cert_file/key_file in server.toml at /etc/jumar/certs/*.pem
-#   3. Install this unit and start the service:
-#        sudo cp jumar-server.service /etc/systemd/system/jumar-server.service
-#        sudo systemctl daemon-reload
-#        sudo systemctl enable --now jumar-server
+# Destination: /etc/systemd/system/jumar-server.service
+# Full install steps (binary, config, certificates, renewal, updates):
+# docs/INSTALL.md — hardening rationale for every directive below:
+# docs/HARDENING.md ("systemd").
 #
 # Renewing certificates: an external ACME client (acme.sh, lego, certbot)
-# writes new PEM files under /etc/jumar/certs/; the server picks them up
-# at the next 60 s poll (PEM file-watch reload, #55) — up to ~2 min if cert
-# and key are replaced in two steps — no restart, no reload command needed.
-#
-# Updating: jumar-server --self-update installs the latest release (no-op
-# when already latest; crossing a breaking line needs --force, #57); then
-# systemctl restart jumar-server.
+# writes new PEM files; the server picks them up at the next ~60 s poll
+# (PEM file-watch reload, #55) — no restart, no reload command needed.
 
 [Unit]
 Description=jumar edge server (reverse tunnel, wildcard TLS termination)
@@ -37,33 +22,21 @@ ExecStart=/usr/local/bin/jumar-server /etc/jumar/server.toml
 # Relative cert_file/key_file paths in server.toml resolve against this
 # directory.
 WorkingDirectory=/etc/jumar
-# The server binds :443 and reads certificate private keys, so the unit
-# runs as root. Hardening option: a dedicated user with
-# AmbientCapabilities=CAP_NET_BIND_SERVICE and group-read access to
-# /etc/jumar/certs — the Docker image takes a similar route (numeric
-# uid 65534 + file capability cap_net_bind_service set at image build, #198).
+# Runs as root (binds :443, reads certificate keys); dedicated-user and
+# capability alternatives: docs/HARDENING.md ("OS level").
 Restart=on-failure
 RestartSec=5
-# jumar handles SIGTERM/SIGINT itself and exits promptly (#25), so the
-# default stop timeout is never waited out.
-# #87: fd budget. Each visitor connection and each tunneled stream holds
-# fds; the systemd default (1024) is reached quickly under load, and
-# without headroom accept() fails with EMFILE (the server backs off and
-# retries per #87, but new connections are refused until fds free up).
-# Size for peak concurrent connections + streams, e.g. 65535.
+# jumar handles SIGTERM/SIGINT itself and exits promptly (#25).
+# fd budget — size for peak concurrent connections + streams (#87):
 LimitNOFILE=65535
 
-# #81: standard hardening. The server keeps no state on disk (in-memory
-# routing table, logs to journald), so a read-only filesystem is fine.
-# Note: this sandbox applies only to the service process — a manual
-# `sudo jumar-server --self-update` from a shell runs outside it and is
-# unaffected, which is how updates are done (see the header comment).
+# Sandboxing (rationale: docs/HARDENING.md, "systemd"). The server keeps no
+# state on disk, so a read-only filesystem is fine. Self-update from a shell
+# runs outside this sandbox by design (that is how updates are done).
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=full
-# Root keeps only the one capability the server needs (binding :443);
-# file access works via uid-0 ownership, not capabilities.
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ProtectKernelTunables=true
 ProtectKernelModules=true
