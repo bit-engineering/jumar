@@ -21,7 +21,7 @@ mod register;
 mod state;
 mod tls;
 
-use jumar_common::logging::{error, info, sanitize_log_field, warn};
+use jumar_common::logging::{error, info, sanitize_log_field, warn, LogBudget, LogDecision};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicU64;
@@ -275,10 +275,12 @@ struct ControlDriver {
     shutdown: Arc<Notify>,
     /// #187: set during cleanup to cancel every visitor pipe using dest.
     visitor_shutdown: watch::Sender<bool>,
-    unknown_types: u64,
+    /// #91 amendment §12: unknown message types are logged first, then
+    /// every 64th with the running total.
+    unknown_logs: LogBudget,
     /// #115: per-connection cap on logged peer-controlled Result details
     /// (flooding protection — see the ResultReceived arm).
-    result_logs: u32,
+    result_logs: LogBudget,
 }
 
 impl ControlDriver {
@@ -489,30 +491,32 @@ impl ControlDriver {
                     // #115: peer-controlled detail — sanitized (no log
                     // forging via control chars, no oversized fields) and
                     // rate-limited per connection (no journald flooding).
-                    self.result_logs += 1;
-                    if self.result_logs <= 8 {
-                        warn!(
-                            "control {}: Result from client (code {code}, in_reply_to {in_reply_to}): {}",
-                            self.peer,
-                            sanitize_log_field(&detail, 256)
-                        );
-                    } else if self.result_logs == 9 {
-                        warn!(
-                            "control {}: further Result details from this client are not logged (#115)",
-                            self.peer
-                        );
+                    match self.result_logs.check() {
+                        LogDecision::Log { .. } => {
+                            warn!(
+                                "control {}: Result from client (code {code}, in_reply_to {in_reply_to}): {}",
+                                self.peer,
+                                sanitize_log_field(&detail, 256)
+                            );
+                        }
+                        LogDecision::Suppress => {
+                            warn!(
+                                "control {}: further Result details from this client are not logged (#115)",
+                                self.peer
+                            );
+                        }
+                        LogDecision::Silent => {}
                     }
                 }
                 machine::Action::UnknownTypeSkipped { msg_type, seq, len } => {
                     // Rate-limited warn log (#91 amendment §12: metrics
                     // remain a non-goal).
-                    self.unknown_types += 1;
-                    if self.unknown_types == 1 || self.unknown_types.is_multiple_of(64) {
+                    if let LogDecision::Log { count } = self.unknown_logs.check() {
                         warn!(
                             "control {}: skipped unknown message type {msg_type:#04x} (seq {seq}, {len} B){}",
                             self.peer,
-                            if self.unknown_types > 1 {
-                                format!(" — {} total", self.unknown_types)
+                            if count > 1 {
+                                format!(" — {count} total")
                             } else {
                                 String::new()
                             }
@@ -964,8 +968,8 @@ async fn drive_control_v4(
         },
         shutdown: Arc::new(Notify::new()),
         visitor_shutdown,
-        unknown_types: 0,
-        result_logs: 0,
+        unknown_logs: LogBudget::every_k(64),
+        result_logs: LogBudget::first_then_suppress(8),
     };
 
     // #150: bounded queue for stream-open requests. Timed-out visitors

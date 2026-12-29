@@ -8,9 +8,8 @@
 //! it to its configured backend locally; the backend address never leaves
 //! the client.
 
-use jumar_common::logging::warn;
+use jumar_common::logging::{warn, LogTokens};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,23 +76,6 @@ fn check_peer(peer: &str, mode: ProxyMode) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// #168/#192: per-connection budget for stream-open warnings — a
-/// malicious server must not flood the client log via repeated
-/// StreamOpenV4 frames on ANY warning path. Returns true while budget
-/// remains (saturating, never wraps).
-fn take_log_budget(budget: &AtomicU64) -> bool {
-    let mut cur = budget.load(Ordering::Relaxed);
-    loop {
-        if cur == 0 {
-            return false;
-        }
-        match budget.compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(actual) => cur = actual,
-        }
-    }
-}
-
 /// One inbound stream: read the StreamOpenV4 frame, resolve the route by
 /// its exact (port, optional hostname) key (#66), dial the local backend,
 /// optionally prepend a PROXY header, then pipe raw bytes.
@@ -117,20 +99,20 @@ pub async fn handle_request<S>(
     open_frame_timeout: Duration,
     idle_timeout: Duration,
     _permit: tokio::sync::OwnedSemaphorePermit,
-    proxy_log_budget: Arc<AtomicU64>,
+    proxy_log_budget: Arc<LogTokens>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let open = match tokio::time::timeout(open_frame_timeout, read_open_frame(&mut stream)).await {
         Ok(Ok(f)) => f,
         Ok(Err(e)) => {
-            if take_log_budget(&proxy_log_budget) {
+            if proxy_log_budget.take() {
                 warn!("cannot read stream-open frame: {e}");
             }
             return;
         }
         Err(_) => {
-            if take_log_budget(&proxy_log_budget) {
+            if proxy_log_budget.take() {
                 warn!(
                     "stream-open frame not received within {open_frame_timeout:?} — dropping stream (#107)"
                 );
@@ -139,7 +121,7 @@ pub async fn handle_request<S>(
         }
     };
     if open.port == 0 || open.port > u16::MAX as u32 {
-        if take_log_budget(&proxy_log_budget) {
+        if proxy_log_budget.take() {
             warn!("stream-open frame with invalid port {}", open.port);
         }
         return;
@@ -148,7 +130,7 @@ pub async fn handle_request<S>(
     // limit before cloning/normalizing it (static reason, length only —
     // the value itself never reaches the log raw).
     if let Err(reason) = check_hostname(&open.hostname) {
-        if take_log_budget(&proxy_log_budget) {
+        if proxy_log_budget.take() {
             warn!(
                 "stream-open frame with {reason} ({} bytes) — dropping stream (#191)",
                 open.hostname.as_deref().map_or(0, str::len)
@@ -168,7 +150,7 @@ pub async fn handle_request<S>(
     // bidi-laden hostnames).
     let label = jumar_common::logging::sanitize_log_field(&format_edge(&key), 128);
     let Some(route) = routes.iter().find(|r| r.edge.normalized() == key).cloned() else {
-        if take_log_budget(&proxy_log_budget) {
+        if proxy_log_budget.take() {
             warn!("request for {label:?}: no local route, dropping stream");
         }
         return;
@@ -179,7 +161,7 @@ pub async fn handle_request<S>(
     // up to ~1 MiB). Reject oversized values before they reach the PROXY
     // builders and their error paths (log flooding / Unicode forging).
     if let Err(reason) = check_peer(&open.peer, mode) {
-        if take_log_budget(&proxy_log_budget) {
+        if proxy_log_budget.take() {
             warn!(
                 "request for {label:?}: {reason} ({} bytes) — dropping stream (#168)",
                 open.peer.len()
@@ -200,7 +182,7 @@ pub async fn handle_request<S>(
             ) {
                 Ok(Some(bytes)) => {
                     if let Err(e) = backend_stream.write_all(&bytes).await {
-                        if take_log_budget(&proxy_log_budget) {
+                        if proxy_log_budget.take() {
                             warn!("request for {label:?}: cannot write PROXY header: {e}");
                         }
                         return;
@@ -210,7 +192,7 @@ pub async fn handle_request<S>(
                 Err(e) => {
                     // #168: e is a static message (no peer content); the
                     // budget only bounds log volume.
-                    if take_log_budget(&proxy_log_budget) {
+                    if proxy_log_budget.take() {
                         warn!("request for {label:?}: cannot build PROXY header: {e}");
                     }
                     return;
@@ -227,12 +209,12 @@ pub async fn handle_request<S>(
             .await;
         }
         Ok(Err(e)) => {
-            if take_log_budget(&proxy_log_budget) {
+            if proxy_log_budget.take() {
                 warn!("request for {label:?}: cannot reach backend {backend}: {e}");
             }
         }
         Err(_) => {
-            if take_log_budget(&proxy_log_budget) {
+            if proxy_log_budget.take() {
                 warn!(
                     "request for {label:?}: backend {backend} connect timed out after {connect_timeout:?}"
                 );
@@ -715,12 +697,12 @@ mod tests {
     fn log_budget_saturates_and_never_wraps() {
         // #168: warnings stop once the budget is exhausted; the counter
         // saturates at 0 instead of wrapping to a huge value.
-        let b = AtomicU64::new(2);
-        assert!(take_log_budget(&b));
-        assert!(take_log_budget(&b));
-        assert!(!take_log_budget(&b));
-        assert!(!take_log_budget(&b));
-        assert_eq!(b.load(Ordering::Relaxed), 0);
+        let b = LogTokens::new(2);
+        assert!(b.take());
+        assert!(b.take());
+        assert!(!b.take());
+        assert!(!b.take());
+        assert_eq!(b.remaining(), 0);
     }
 
     // ------------------------------------------------------------------
@@ -742,7 +724,7 @@ mod tests {
     }
 
     async fn run_one_stream(
-        budget: Arc<AtomicU64>,
+        budget: Arc<LogTokens>,
         routes: Arc<Vec<RouteConfig>>,
         frame: Option<Vec<u8>>,
         open_frame_timeout: Duration,
@@ -770,20 +752,17 @@ mod tests {
     #[tokio::test]
     async fn every_stream_open_warning_path_draws_from_the_budget() {
         let routes: Arc<Vec<RouteConfig>> = Arc::new(Vec::new());
-        let flooded = |budget: &Arc<AtomicU64>| {
+        let flooded = |budget: &Arc<LogTokens>| {
             assert_eq!(
-                budget.load(Ordering::Relaxed),
+                budget.remaining(),
                 0,
                 "budget must be exhausted by the flood"
             );
-            assert!(
-                !take_log_budget(budget),
-                "further warnings must be suppressed"
-            );
+            assert!(!budget.take(), "further warnings must be suppressed");
         };
 
         // Invalid-port path.
-        let budget = Arc::new(AtomicU64::new(2));
+        let budget = Arc::new(LogTokens::new(2));
         for _ in 0..4 {
             run_one_stream(
                 budget.clone(),
@@ -796,7 +775,7 @@ mod tests {
         flooded(&budget);
 
         // No-local-route path (valid frame, empty route table).
-        let budget = Arc::new(AtomicU64::new(2));
+        let budget = Arc::new(LogTokens::new(2));
         for _ in 0..4 {
             run_one_stream(
                 budget.clone(),
@@ -809,7 +788,7 @@ mod tests {
         flooded(&budget);
 
         // Read-failure path (declared length beyond the #191 cap).
-        let budget = Arc::new(AtomicU64::new(2));
+        let budget = Arc::new(LogTokens::new(2));
         for _ in 0..4 {
             run_one_stream(
                 budget.clone(),
@@ -822,7 +801,7 @@ mod tests {
         flooded(&budget);
 
         // Oversized-hostname path (#191).
-        let budget = Arc::new(AtomicU64::new(2));
+        let budget = Arc::new(LogTokens::new(2));
         for _ in 0..4 {
             run_one_stream(
                 budget.clone(),
@@ -835,7 +814,7 @@ mod tests {
         flooded(&budget);
 
         // Open-frame timeout path (peer sends nothing).
-        let budget = Arc::new(AtomicU64::new(2));
+        let budget = Arc::new(LogTokens::new(2));
         for _ in 0..4 {
             run_one_stream(
                 budget.clone(),

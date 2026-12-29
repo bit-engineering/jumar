@@ -150,9 +150,108 @@ pub fn sanitize_log_field(s: &str, max_len: usize) -> String {
     out
 }
 
+/// Decision for one log event under a [`LogBudget`].
+pub enum LogDecision {
+    /// Log this event; `count` is the 1-based event number so far.
+    Log { count: u64 },
+    /// Log the one-time suppression notice.
+    Suppress,
+    /// Do not log this event.
+    Silent,
+}
+
+/// Per-connection log budget (#247): one type for the rate-limit shapes
+/// used across both binaries, so each site states its policy instead of
+/// hand-rolling counter comparisons.
+///
+/// - `first_then_suppress(n)`: log the first n events, then one
+///   suppression notice, then silence — for peer-controlled detail
+///   strings (Result frames, #115/#134).
+/// - `every_k(k)`: log the first event, then every k-th, with the
+///   running total available as `count` — for unknown message types
+///   (#91 amendment §12).
+pub enum LogBudget {
+    FirstThenSuppress { first: u64, count: u64 },
+    EveryK { every: u64, count: u64 },
+}
+
+impl LogBudget {
+    pub fn first_then_suppress(first: u64) -> Self {
+        LogBudget::FirstThenSuppress { first, count: 0 }
+    }
+
+    pub fn every_k(every: u64) -> Self {
+        LogBudget::EveryK { every, count: 0 }
+    }
+
+    /// Advance the budget by one event and return what to log.
+    pub fn check(&mut self) -> LogDecision {
+        match self {
+            LogBudget::FirstThenSuppress { first, count } => {
+                *count = count.saturating_add(1);
+                if *count <= *first {
+                    LogDecision::Log { count: *count }
+                } else if *count == first.saturating_add(1) {
+                    LogDecision::Suppress
+                } else {
+                    LogDecision::Silent
+                }
+            }
+            LogBudget::EveryK { every, count } => {
+                *count = count.saturating_add(1);
+                if *count == 1 || (*every > 0 && count.is_multiple_of(*every)) {
+                    LogDecision::Log { count: *count }
+                } else {
+                    LogDecision::Silent
+                }
+            }
+        }
+    }
+}
+
+/// Atomic countdown budget shared across tasks (#168/#192): `take`
+/// returns true while budget remains (saturating, never wraps). Used
+/// where one connection's warning budget is drawn from several stream
+/// tasks concurrently.
+pub struct LogTokens {
+    remaining: std::sync::atomic::AtomicU64,
+}
+
+impl LogTokens {
+    pub fn new(budget: u64) -> Self {
+        LogTokens {
+            remaining: std::sync::atomic::AtomicU64::new(budget),
+        }
+    }
+
+    pub fn take(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let mut cur = self.remaining.load(Ordering::Relaxed);
+        loop {
+            if cur == 0 {
+                return false;
+            }
+            match self.remaining.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Current remaining budget (inspection/testing helper).
+    pub fn remaining(&self) -> u64 {
+        self.remaining.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::sanitize_log_field;
+    use super::{sanitize_log_field, LogBudget, LogDecision, LogTokens};
 
     #[test]
     fn sanitize_escapes_control_characters() {
@@ -163,6 +262,38 @@ mod tests {
         );
         assert_eq!(sanitize_log_field("plain string", 256), "plain string");
         assert_eq!(sanitize_log_field("", 256), "");
+    }
+
+    #[test]
+    fn log_budget_first_then_suppress() {
+        let mut b = LogBudget::first_then_suppress(2);
+        assert!(matches!(b.check(), LogDecision::Log { count: 1 }));
+        assert!(matches!(b.check(), LogDecision::Log { count: 2 }));
+        assert!(matches!(b.check(), LogDecision::Suppress));
+        for _ in 0..10 {
+            assert!(matches!(b.check(), LogDecision::Silent));
+        }
+    }
+
+    #[test]
+    fn log_budget_every_k() {
+        let mut b = LogBudget::every_k(3);
+        assert!(matches!(b.check(), LogDecision::Log { count: 1 }));
+        assert!(matches!(b.check(), LogDecision::Silent));
+        assert!(matches!(b.check(), LogDecision::Log { count: 3 }));
+        assert!(matches!(b.check(), LogDecision::Silent));
+        assert!(matches!(b.check(), LogDecision::Silent));
+        assert!(matches!(b.check(), LogDecision::Log { count: 6 }));
+    }
+
+    #[test]
+    fn log_tokens_saturate_and_never_wrap() {
+        let t = LogTokens::new(2);
+        assert!(t.take());
+        assert!(t.take());
+        assert!(!t.take());
+        assert!(!t.take());
+        assert_eq!(t.remaining(), 0);
     }
 
     #[test]

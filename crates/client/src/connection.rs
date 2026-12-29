@@ -4,9 +4,8 @@
 //! machine. Route changes are pushed as RouteSnapshots on the live
 //! stream; identity changes tear the connection down first.
 
-use jumar_common::logging::{info, sanitize_log_field, warn};
+use jumar_common::logging::{info, sanitize_log_field, warn, LogBudget, LogDecision, LogTokens};
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -337,7 +336,7 @@ pub async fn run_connection(
     }
 
     let mut tick = tokio::time::interval(Duration::from_millis(500));
-    let mut unknown_types: u64 = 0;
+    let mut unknown_logs = LogBudget::every_k(64);
     // #107/#137/#176 step 4: bound concurrent inbound streams (derived
     // from the client's expected_visitors_per_client, 4×V, default 256
     // — without it a malicious server pins ~1 MiB per stalled open
@@ -347,7 +346,7 @@ pub async fn run_connection(
     // #168/#192: per-connection budget for ALL stream-open warnings in
     // handle_request (a malicious server must not flood the client log
     // via repeated StreamOpenV4 frames on any warning path).
-    let proxy_log_budget = Arc::new(AtomicU64::new(8));
+    let proxy_log_budget = Arc::new(LogTokens::new(8));
     // #167/#176 step 4: data-plane stream-open RATE limit (token bucket;
     // derived 8×V per second, burst = max_inbound_streams()). The
     // semaphore bounds concurrency only — a malicious server could
@@ -365,7 +364,7 @@ pub async fn run_connection(
     // #134: per-connection cap on logged server-controlled Result details,
     // mirroring the server's #115 counter — a malicious server must not be
     // able to flood the client log with nonterminal Result frames.
-    let mut result_logs: u64 = 0;
+    let mut result_logs = LogBudget::first_then_suppress(8);
     // #128: JoinHandles of the spawned request tasks, aborted at teardown.
     let mut request_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
@@ -380,7 +379,7 @@ pub async fn run_connection(
                 &cfg,
                 &host,
                 port,
-                &mut unknown_types,
+                &mut unknown_logs,
                 &mut result_logs,
             )
             .await
@@ -604,8 +603,8 @@ async fn process(
     cfg: &machine::Config,
     host: &str,
     port: u16,
-    unknown_types: &mut u64,
-    result_logs: &mut u64,
+    unknown_logs: &mut LogBudget,
+    result_logs: &mut LogBudget,
 ) -> bool {
     let actions = machine.handle(event);
     for action in actions {
@@ -684,28 +683,30 @@ async fn process(
                 // rate-limited per connection (mirrors the server's #115),
                 // so a malicious server cannot flood the log with
                 // nonterminal Result frames.
-                *result_logs = result_logs.saturating_add(1);
-                if *result_logs <= 8 {
-                    warn!(
-                        "connection to {host}:{port}: Result from server (code {code}, in_reply_to {in_reply_to}): {}",
-                        sanitize_log_field(&detail, 256)
-                    );
-                } else if *result_logs == 9 {
-                    warn!(
-                        "connection to {host}:{port}: further Result details from this server are not logged (#134)"
-                    );
+                match result_logs.check() {
+                    LogDecision::Log { .. } => {
+                        warn!(
+                            "connection to {host}:{port}: Result from server (code {code}, in_reply_to {in_reply_to}): {}",
+                            sanitize_log_field(&detail, 256)
+                        );
+                    }
+                    LogDecision::Suppress => {
+                        warn!(
+                            "connection to {host}:{port}: further Result details from this server are not logged (#134)"
+                        );
+                    }
+                    LogDecision::Silent => {}
                 }
             }
             machine::Action::PongMatched { .. } => {
                 // Liveness proof — nothing to do client-side.
             }
             machine::Action::UnknownTypeSkipped { msg_type, seq, len } => {
-                *unknown_types += 1;
-                if *unknown_types == 1 || (*unknown_types).is_multiple_of(64) {
+                if let LogDecision::Log { count } = unknown_logs.check() {
                     warn!(
                         "connection to {host}:{port}: skipped unknown message type {msg_type:#04x} (seq {seq}, {len} B){}",
-                        if *unknown_types > 1 {
-                            format!(" — {} total", *unknown_types)
+                        if count > 1 {
+                            format!(" — {count} total")
                         } else {
                             String::new()
                         }
