@@ -985,7 +985,7 @@ async fn drive_control_v4(
     // hold the connection (and its semaphore permit) forever.
     let control_deadline = tokio::time::sleep(shared.limits.handshake_timeout());
     tokio::pin!(control_deadline);
-    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut tick = tokio::time::interval(jumar_common::timing::DRIVER_TICK);
 
     let reason: String = 'drive: loop {
         // Process self-targeted feedback first.
@@ -1126,9 +1126,9 @@ async fn drive_control_v4(
     let flush = async {
         while let Some(Ok(_)) = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await {}
     };
-    let _ = tokio::time::timeout(Duration::from_millis(300), flush).await;
+    let _ = tokio::time::timeout(jumar_common::timing::CLOSE_DRAIN_TIMEOUT, flush).await;
     let _ = tokio::time::timeout(
-        Duration::from_secs(1),
+        jumar_common::timing::CLOSE_TIMEOUT,
         futures::future::poll_fn(|cx| conn.poll_close(cx)),
     )
     .await;
@@ -1489,8 +1489,8 @@ async fn accept_loop(
                 // TCP keepalive so silently dead control/data connections
                 // are noticed (issue #8). Best effort.
                 let keepalive = socket2::TcpKeepalive::new()
-                    .with_time(Duration::from_secs(60))
-                    .with_interval(Duration::from_secs(15));
+                    .with_time(jumar_common::timing::TCP_KEEPALIVE_TIME)
+                    .with_interval(jumar_common::timing::TCP_KEEPALIVE_INTERVAL);
                 let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
                 let tls_config = tls_config.clone();
                 let shared = shared.clone();

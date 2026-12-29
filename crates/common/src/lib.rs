@@ -15,6 +15,7 @@ pub mod pipe;
 pub mod prefixed;
 pub mod self_update;
 pub mod startup;
+pub mod timing;
 
 /// The workspace version (bumped in the root Cargo.toml before tagging a
 /// release). Used by --version and the self-update check (#37, #38).

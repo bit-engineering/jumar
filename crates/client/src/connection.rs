@@ -193,8 +193,8 @@ pub async fn run_connection(
     // timeouts, router reconnects). Best effort — the v4 ping/pong
     // liveness is the primary mechanism (#91).
     let keepalive = socket2::TcpKeepalive::new()
-        .with_time(Duration::from_secs(60))
-        .with_interval(Duration::from_secs(15));
+        .with_time(jumar_common::timing::TCP_KEEPALIVE_TIME)
+        .with_interval(jumar_common::timing::TCP_KEEPALIVE_INTERVAL);
     let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
     let connector = match tls_connector(&config.ca_cert, config.ca_cert_only).await {
         Ok(c) => c,
@@ -335,7 +335,7 @@ pub async fn run_connection(
         return (true, None);
     }
 
-    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut tick = tokio::time::interval(jumar_common::timing::DRIVER_TICK);
     let mut unknown_logs = LogBudget::every_k(64);
     // #107/#137/#176 step 4: bound concurrent inbound streams (derived
     // from the client's expected_visitors_per_client, 4×V, default 256
@@ -526,9 +526,9 @@ pub async fn run_connection(
     let flush = async {
         while let Some(Ok(_)) = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await {}
     };
-    let _ = tokio::time::timeout(Duration::from_millis(300), flush).await;
+    let _ = tokio::time::timeout(jumar_common::timing::CLOSE_DRAIN_TIMEOUT, flush).await;
     let _ = tokio::time::timeout(
-        Duration::from_secs(1),
+        jumar_common::timing::CLOSE_TIMEOUT,
         futures::future::poll_fn(|cx| conn.poll_close(cx)),
     )
     .await;
