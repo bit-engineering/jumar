@@ -15,6 +15,7 @@ jumar-common = { path = "../common" }
 # Wire v4 protobuf messages (#91/#100), hand-written derives.
 prost = "0.14"
 tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 yamux = "0.14"
 tokio-util = { version = "0.7", features = ["compat"] }
@@ -25,3 +26,6 @@ webpki-roots = "1"
 httparse = "1"
 rustls-pki-types = { version = "1", features = ["std"] }
 socket2 = "0.6"
+
+[dev-dependencies]
+toml = "1.2"

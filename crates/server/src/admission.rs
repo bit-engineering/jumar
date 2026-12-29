@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use tokio::sync::OwnedSemaphorePermit;
 
-use jumar_common::AdmissionPolicy;
+use crate::config::AdmissionPolicy;
 
 use crate::edge_log::EdgeRejectReason;
 use crate::limits::{ConnGuard, IpStreamPermit};
@@ -288,10 +288,10 @@ pub fn stream_permit(dest: &ClientDest) -> Result<OwnedSemaphorePermit, Reject> 
 mod tests {
     use super::*;
     use crate::arbiter::Arbiter;
+    use crate::config::LimitsConfig;
     use crate::edge_log::EdgeLog;
     use crate::limits::{ConnLimiter, FailureTracker, RateLimiter};
     use jumar_common::control::machine;
-    use jumar_common::LimitsConfig;
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::AtomicU64;
     use std::time::Duration;

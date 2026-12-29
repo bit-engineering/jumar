@@ -36,9 +36,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use jumar_common::control::arbitration::{
-    ArbAction, ArbEvent, Arbitrator, AskEvent, ConnId, OwnerKey, TellEvent,
-};
+use crate::arbitration::{ArbAction, ArbEvent, Arbitrator, AskEvent, ConnId, OwnerKey, TellEvent};
 use jumar_common::control::machine;
 use jumar_common::logging::{info, sanitize_log_field, warn};
 use tokio::sync::{mpsc, oneshot};
@@ -461,7 +459,7 @@ fn route_action(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jumar_common::control::arbitration::{AskEvent, TellEvent};
+    use crate::arbitration::{AskEvent, TellEvent};
     use std::time::Instant;
 
     fn key(label: &str) -> OwnerKey {

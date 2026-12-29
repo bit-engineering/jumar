@@ -150,7 +150,7 @@ pub(crate) async fn handle_control(
     let principal = header(headers, "authorization")
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim)
-        .and_then(|t| shared.principals.get(&jumar_common::token_key(t)).cloned());
+        .and_then(|t| shared.principals.get(&crate::config::token_key(t)).cloned());
     let Some(principal) = principal else {
         // #5: count bad-token failures per source IP; over the threshold
         // the response changes from 401 to 429. Valid tokens are unaffected.

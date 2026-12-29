@@ -9,10 +9,11 @@
 //!   unknown-identity-content detection.
 //! - [`machine`]: the sans-I/O per-connection state machine
 //!   (`handle(Event) -> Vec<Action>`).
-//! - [`arbitration`]: the server-side duplicate-owner coordinator
-//!   (probe-first takeover, serialized per owner key).
+//!
+//! The server-side duplicate-owner coordinator (probe-first takeover,
+//! serialized per owner key) lives in the server crate
+//! (server/src/arbitration.rs) since #240 — only the server uses it.
 
-pub mod arbitration;
 pub mod channel;
 pub mod frame;
 pub mod machine;

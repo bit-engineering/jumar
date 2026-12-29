@@ -12,6 +12,7 @@
 mod accept;
 mod admission;
 mod arbiter;
+mod arbitration;
 mod config;
 mod control;
 mod edge;
@@ -31,13 +32,12 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore};
 
+use crate::config::{AdmissionPolicy, ListenerMode, ServerConfig};
 use arbiter::Arbiter;
 use config::validate_config;
 use edge_log::{EdgeLog, FLUSH_INTERVAL};
 use jumar_common::control::machine;
-use jumar_common::{
-    format_edge, normalize_hostname, AdmissionPolicy, ListenerMode, RouteKey, ServerConfig,
-};
+use jumar_common::{format_edge, normalize_hostname, RouteKey};
 use limits::{ConnLimiter, FailureTracker, RateLimiter};
 use state::{Dest, Principal, RouteEntry, Shared};
 use tls::{build_tls_config, spawn_pem_watcher, PendingReload};
@@ -165,7 +165,7 @@ async fn main() {
         principals.insert(
             rule.lookup_key(),
             Principal {
-                id: jumar_common::principal_id(rule, i),
+                id: crate::config::principal_id(rule, i),
                 allowed_hostnames: rule.allowed_hostnames.clone(),
                 allowed_tcp_ports: rule.allowed_tcp_ports.clone(),
             },
@@ -205,8 +205,8 @@ async fn main() {
         conn_rate: RateLimiter::new(limits.conn_rate_per_sec as f64),
         control_rate: RateLimiter::new(limits.control_rate_per_min as f64 / 60.0),
         auth_failures: FailureTracker::new(
-            jumar_common::AUTH_FAIL_THRESHOLD,
-            std::time::Duration::from_secs(jumar_common::AUTH_FAIL_WINDOW_SECS),
+            crate::config::AUTH_FAIL_THRESHOLD,
+            std::time::Duration::from_secs(crate::config::AUTH_FAIL_WINDOW_SECS),
         ),
         edge_log: Arc::new(EdgeLog::default()),
         limits,

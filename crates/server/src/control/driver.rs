@@ -20,10 +20,10 @@ use std::time::Instant;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
 
+use crate::arbitration::{AskEvent, ConnId, TellEvent};
 use crate::state::{
     ArbMsg, ClientDest, ConnHandle, OpenRequest, Owner, Principal, ReaderMsg, Shared,
 };
-use jumar_common::control::arbitration::{AskEvent, ConnId, TellEvent};
 use jumar_common::control::proto::{msg_type, ErrorCode, Liveness, Message};
 use jumar_common::control::{channel, machine, Teardown};
 use jumar_common::prefixed::PrefixedStream;

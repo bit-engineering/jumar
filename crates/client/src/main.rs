@@ -9,6 +9,7 @@
 //! drops.
 
 mod backend;
+mod config;
 mod connection;
 mod handshake;
 mod reload;
@@ -18,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use jumar_common::{ClientConfig, RouteConfig};
+use crate::config::{ClientConfig, RouteConfig};
 
 use connection::{run_connection, ConnCommand};
 
@@ -251,7 +252,7 @@ async fn main() {
             eprintln!("{e}");
             std::process::exit(1);
         });
-    if let Err(e) = jumar_common::config::validate_client_config(&config) {
+    if let Err(e) = crate::config::validate_client_config(&config) {
         // #76: pre-init, see above.
         eprintln!("invalid config {path}: {e}");
         std::process::exit(1);

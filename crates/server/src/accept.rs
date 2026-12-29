@@ -17,10 +17,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 
+use crate::config::{AdmissionPolicy, ListenerMode};
 use crate::edge_log::EdgeRejectReason;
 use crate::state::Shared;
 use crate::tls::SniRecorder;
-use jumar_common::{AdmissionPolicy, ListenerMode};
 
 /// #87: delay before retrying a failed accept — 10 ms, doubling with each
 /// consecutive failure up to a 1 s cap, so a persistent error (EMFILE: fd

@@ -9,8 +9,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::config::{ClientConfig, RouteConfig};
 use jumar_common::control::frame;
-use jumar_common::{ClientConfig, RouteConfig};
 use tokio::sync::Semaphore;
 
 use crate::backend::{handle_request, DataPlaneConfig, OPEN_FRAME_TIMEOUT};

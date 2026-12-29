@@ -1,11 +1,380 @@
 //! Server config validation (pure function, unit-tested in this file).
 
+use serde::Deserialize;
 use std::collections::HashMap;
 
 use jumar_common::{
-    host_matches, is_valid_hostname, normalize_hostname, validate_pattern, AdmissionPolicy,
-    ListenerMode, ServerConfig,
+    host_matches, is_valid_hostname, normalize_hostname, validate_pattern, RouteKey,
 };
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+/// Server-side configuration (`jumar server`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    /// Listener table (#62): one entry per port, each with a fixed mode.
+    /// The control channel is served on the sni-mode listener named by
+    /// `control`. Replaces the old `https_addr` — breaking config change
+    /// in 0.3.0.
+    pub listeners: Vec<ListenerConfig>,
+    /// Control channel address (#66): `host` or `host:port` in the same
+    /// grammar as a route `edge` value (port default 443). The hostname is
+    /// reserved — it dispatches to the control channel on its sni-mode
+    /// listener (dispatch is by SNI, #83) and must be covered by one of
+    /// the certificate zones.
+    pub control: RouteKey,
+    /// Certificates the edge terminates TLS with. Each entry covers one
+    /// wildcard zone and is selected by SNI name. Since #83 an SNI name
+    /// matching no zone is refused at the handshake (strict, #73) — there
+    /// is no default-certificate fallback.
+    pub certificates: Vec<CertificateConfig>,
+    /// Authentication rules: token → allowed hostnames. No per-client
+    /// entries — new stacks join with just a token.
+    pub auth: Vec<AuthRule>,
+    /// Edge hardening limits (abuse resistance). All optional — defaults
+    /// suit a typical single-host setup and can be overridden per deployment.
+    #[serde(default)]
+    pub limits: LimitsConfig,
+    /// Logging format and level (#4). Optional — human/info by default.
+    #[serde(default)]
+    pub log: jumar_common::logging::LogConfig,
+}
+
+/// One edge listener (#62): a port plus its fixed routing mode.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListenerConfig {
+    /// Port to bind, 1-65535.
+    pub port: u16,
+    /// Routing mode, fixed per port by the operator.
+    pub mode: ListenerMode,
+    /// Bind address; defaults to all IPv4 interfaces. Use "[::]" for
+    /// dual-stack on hosts that support it, or "127.0.0.1" for local
+    /// testing.
+    #[serde(default = "default_listener_address")]
+    pub address: String,
+    /// Admission policy (#147/#149/#176 step 3): whether this listener
+    /// may dispatch visitor routes. Defaults to `data_capped`.
+    #[serde(default)]
+    pub admission: AdmissionPolicy,
+}
+
+fn default_listener_address() -> String {
+    "0.0.0.0".to_string()
+}
+
+impl ListenerConfig {
+    pub fn bind_addr(&self) -> String {
+        format!("{}:{}", self.address, self.port)
+    }
+}
+
+/// Listener routing mode (#62, #83). Fixed per port in the server config —
+/// a client requesting a mismatched mode gets a clear conflict error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ListenerMode {
+    /// TLS terminated at the edge, routed by the TLS SNI name under the
+    /// (port, hostname) key (#66). The only host-routed mode; hosts the
+    /// control channel on its configured port. Since #83 the edge never
+    /// parses visitor HTTP — SNI is the only routing input, and unmatched
+    /// SNI names are refused at the handshake (strict, #73).
+    Sni,
+    /// Raw TCP piped end-to-end, routed by the port-only route key
+    /// (`(port, None)`, #66).
+    Passthrough,
+}
+
+impl ListenerMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ListenerMode::Sni => "sni",
+            ListenerMode::Passthrough => "passthrough",
+        }
+    }
+}
+
+/// Edge admission policy (#147/#149, #176 step 3): whether a listener
+/// may dispatch visitor routes. The pre-dispatch budget is the same on
+/// both policies (per-IP conn guard + handshake-phase guards, #176
+/// step 3) — the policy decides what dispatch may do with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionPolicy {
+    /// Shared listener (default): visitor routes are dispatched — the
+    /// data permit is acquired at dispatch, post-SNI, and held for the
+    /// visitor connection's lifetime (#176 step 3). Control connections
+    /// never touch the data cap, so a visitor flood holding every data
+    /// slot cannot block client reconnects (#130). Pre-auth control
+    /// handshakes hold handshake-phase slots until the post-auth swap.
+    #[default]
+    DataCapped,
+    /// Dedicated control listener: visitor dispatch is refused (config
+    /// and snapshot validation already prevent visitor routes here,
+    /// #174). Pre-auth handshakes hold only handshake-phase slots — a
+    /// per-IP cap (limits-derived, 2× expected_clients) plus a global
+    /// backstop (limits-derived, 256× expected_clients) — and the real control
+    /// permit is acquired only after auth, at the post-auth swap
+    /// (#169): unauthenticated peers can never spend authenticated
+    /// control slots. Only valid on sni-mode listeners.
+    ControlOnly,
+}
+
+impl AdmissionPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AdmissionPolicy::DataCapped => "data_capped",
+            AdmissionPolicy::ControlOnly => "control_only",
+        }
+    }
+}
+
+/// Edge hardening limits (#176 step 4: KNOB DERIVATION). Three base
+/// knobs — expected_clients (C), expected_visitors_per_client (V),
+/// expected_routes_per_client (R) — derive every concurrency cap;
+/// only protocol-semantic times, abuse rates and the auth throttle
+/// stay explicit. Fewer knobs means fewer operator-misconfiguration
+/// opportunities. Request-level rate limiting is intentionally NOT
+/// here: the edge pipes raw bytes and routes per connection, so it
+/// never sees individual requests — that is the stack's reverse
+/// proxy job.
+/// #252 (decision 2): auth-failure throttling is a FIXED protocol
+/// constant, not a knob — bad-token failures per source IP before the
+/// response changes from 401 to 429.
+pub const AUTH_FAIL_THRESHOLD: u32 = 5;
+/// Window for auth-failure counting, in seconds (#252, decision 2).
+pub const AUTH_FAIL_WINDOW_SECS: u64 = 60;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LimitsConfig {
+    /// ONE total deadline for the whole pre-auth handshake phase —
+    /// TLS handshake PLUS upgrade-header read — merged from the former
+    /// header_timeout_secs + tls_handshake_timeout_secs (#176 step 4).
+    /// One total deadline, not per-phase, so a slowloris drip cannot
+    /// get 2× the time by splitting across phases. Also used for the
+    /// post-upgrade Hello/control-stream wait and as the per-write
+    /// backpressure deadline of handshake responses. Must be > 0.
+    pub handshake_timeout_secs: u64,
+    /// Base knob C: the number of client connections this server
+    /// expects (across all tokens). Derives the control-plane caps
+    /// (see the derived getters below). Default 32.
+    pub expected_clients: usize,
+    /// Base knob V: the number of concurrent visitors each client
+    /// route set expects. Derives the visitor/data-plane caps. The
+    /// CLIENT config has the same knob and derives its inbound caps
+    /// from its own V. Default 64.
+    pub expected_visitors_per_client: usize,
+    /// Base knob R: the number of routes each client expects to
+    /// register. Derives max_routes_per_snapshot (4×R). Default 16.
+    pub expected_routes_per_client: usize,
+    /// Control handshakes allowed per source IP per minute (token
+    /// bucket). Explicit: abuse semantics, not capacity.
+    pub control_rate_per_min: u32,
+    /// New edge connections allowed per source IP per second (token
+    /// bucket). Explicit: abuse semantics, not capacity.
+    pub conn_rate_per_sec: u32,
+    /// Idle timeout for piped streams: no traffic in either direction for
+    /// this many seconds tears the pipe down (#22, default changed to 300
+    /// in #72). 0 disables it explicitly — long-lived streams (WebSockets,
+    /// downloads, SSE) are legitimate, so operators serving them can opt
+    /// out. The default bounds how long a silent connection can hold a
+    /// per-client stream permit (#72). Protocol-semantic, stays explicit.
+    pub stream_idle_timeout_secs: u64,
+    /// Liveness timeout of the v4 control channel (#91/#181): the ping
+    /// interval is timeout/3; no Pong within the timeout declares the peer
+    /// dead. The arbitration response deadline starts at actual probe
+    /// transmission and the HelloAck wait hint is 4× this timeout. Worst-case
+    /// visitor outage on a silently-dead path is ~4× this timeout (a clean
+    /// TCP death purges instantly). Protocol-semantic, stays explicit.
+    pub liveness_timeout_secs: u64,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            handshake_timeout_secs: 10,
+            expected_clients: 32,
+            expected_visitors_per_client: 64,
+            expected_routes_per_client: 16,
+            control_rate_per_min: 30,
+            conn_rate_per_sec: 20,
+            stream_idle_timeout_secs: 300,
+            liveness_timeout_secs: 15,
+        }
+    }
+}
+
+/// Derived caps (#176 step 4). All saturating — config validation
+/// bounds the base knobs so the derived values fit their consumers
+/// (semaphore permits, u32 machine config); saturation is defense in
+/// depth, never the expected path.
+impl LimitsConfig {
+    /// Max concurrent edge connections per source IP: 2×V.
+    pub fn max_connections_per_ip(&self) -> usize {
+        self.expected_visitors_per_client.saturating_mul(2)
+    }
+    /// Max concurrent streams per client control connection: 4×V.
+    pub fn max_streams_per_client(&self) -> usize {
+        self.expected_visitors_per_client.saturating_mul(4)
+    }
+    /// #201: max concurrent streams per source IP WITHIN one client
+    /// connection: max(4, V/8), capped at pool−1 (#228) — one source can
+    /// never fill the shared per-client pool alone, so idle passthrough
+    /// streams cannot starve the client's other routes. At V=1 the raw
+    /// max(4, V/8) equalled the whole 4×V pool; the cap restores the
+    /// invariant there (per-source 3 of 4). All other V are unchanged.
+    pub fn max_streams_per_ip_per_client(&self) -> usize {
+        (self.expected_visitors_per_client / 8)
+            .max(4)
+            .min(self.max_streams_per_client().saturating_sub(1))
+    }
+    /// Max routes accepted per RouteSnapshot: 4×R. Excess routes are
+    /// rejected per-route as `too_many_routes` (ErrorCode::RouteLimit).
+    pub fn max_routes_per_snapshot(&self) -> usize {
+        self.expected_routes_per_client.saturating_mul(4)
+    }
+    /// Global cap on live control connections across all principals:
+    /// 8×C — a handshake beyond the cap is refused with 429.
+    pub fn max_control_connections(&self) -> usize {
+        self.expected_clients.saturating_mul(8)
+    }
+    /// Per-principal cap on live control connections: 2×C — counts
+    /// pre-Hello connections too, so one token cannot park the global
+    /// slots with connections that never send a Hello (#129/#154).
+    pub fn max_control_connections_per_principal(&self) -> usize {
+        self.expected_clients.saturating_mul(2)
+    }
+    /// Global cap on concurrently live VISITOR connections: 16×C×V
+    /// (16× the expected concurrent visitor load). Acquired at visitor
+    /// dispatch (post-SNI), never by control connections (#176 step 3).
+    pub fn max_data_connections(&self) -> usize {
+        self.expected_clients
+            .saturating_mul(self.expected_visitors_per_client)
+            .saturating_mul(16)
+    }
+    /// Global backstop on PRE-DISPATCH handshakes across all listeners:
+    /// 256×C = 128× the per-IP handshake cap, preserving the pre-0.5
+    /// fill ratio (128 distinct /64s; with the hierarchical limiter
+    /// multipliers [1,4,16] that is 32 /56s or 8 /48s — decision 6's
+    /// "many distinct /48s"). Acquired at accept, released at the
+    /// dispatch swap (visitor) or post-auth swap (control).
+    pub fn max_control_handshakes(&self) -> usize {
+        self.expected_clients.saturating_mul(256)
+    }
+    /// Per-IP cap on the pre-dispatch handshake phase: 2×C — covers
+    /// same-IP boot bursts (the docker-host case: ~C clients from one
+    /// IP starting together drain in ~2 batches). One shared limiter
+    /// for all listeners (the former per-listener knob is gone).
+    pub fn max_handshakes_per_ip(&self) -> usize {
+        self.expected_clients.saturating_mul(2)
+    }
+
+    pub fn handshake_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.handshake_timeout_secs)
+    }
+    pub fn stream_idle_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stream_idle_timeout_secs)
+    }
+    pub fn liveness_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.liveness_timeout_secs)
+    }
+}
+
+/// One authentication rule: a bearer token and the hostnames/ports it may
+/// register (exact hosts or single-level wildcards).
+///
+/// Debug is hand-written (#77): the derived impl would print the plaintext
+/// token — a latent leak if anyone ever logs `{config:?}`.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthRule {
+    /// Stable principal identity (#58). Optional; defaults to the rule's
+    /// position in the [[auth]] array. Do not reorder rules across a
+    /// config reload — positions are principal identities then.
+    pub id: Option<String>,
+    /// Plaintext token (#58). Exactly one of `token` / `token_sha256`
+    /// must be set (#211); an absent or empty `token` means "use the
+    /// hash". The server only ever needs the SHA-256 at runtime.
+    #[serde(default)]
+    pub token: String,
+    /// SHA-256 hex of the token (#211) — configure this instead of
+    /// `token` to keep the plaintext out of the server config. Print
+    /// with `openssl dgst -sha256`. 64 hex characters, case-insensitive
+    /// (normalized to lowercase for lookup). Client configs still hold
+    /// the plaintext (the client needs the secret for the Bearer
+    /// credential) — this hardening is server-side only.
+    #[serde(default)]
+    pub token_sha256: Option<String>,
+    pub allowed_hostnames: Vec<String>,
+    /// Raw-TCP ports this principal may register (#62). Strict allowlist:
+    /// only configured passthrough listener ports can be granted.
+    #[serde(default)]
+    pub allowed_tcp_ports: Vec<u16>,
+}
+
+impl std::fmt::Debug for AuthRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthRule")
+            .field("id", &self.id)
+            .field("token", &"<redacted>")
+            .field(
+                "token_sha256",
+                &self.token_sha256.as_ref().map(|_| "<redacted>"),
+            )
+            .field("allowed_hostnames", &self.allowed_hostnames)
+            .field("allowed_tcp_ports", &self.allowed_tcp_ports)
+            .finish()
+    }
+}
+
+impl AuthRule {
+    /// Lookup key for the token → principal table (#58, #211): the
+    /// configured hash (normalized to lowercase) or the SHA-256 of the
+    /// plaintext token. Call after config validation, which enforces
+    /// exactly one of `token` / `token_sha256` and the hash format.
+    pub fn lookup_key(&self) -> String {
+        match &self.token_sha256 {
+            Some(h) => h.to_ascii_lowercase(),
+            None => token_key(&self.token),
+        }
+    }
+}
+
+/// One certificate: a wildcard zone plus its PEM files. Certificates are
+/// renewed by an external ACME client (acme.sh, lego, certbot, ...) and
+/// picked up automatically by the file watcher (#55); native ACME was
+/// removed in 0.3 (#56).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertificateConfig {
+    /// Wildcard zone this certificate covers, e.g. "*.example.com".
+    /// Also used to select the certificate for an incoming SNI name.
+    pub zone: String,
+    /// PEM certificate chain file.
+    pub cert_file: Option<String>,
+    /// PEM private key file.
+    pub key_file: Option<String>,
+}
+
+/// Lookup key for the token → principal table (#58): hex SHA-256 of the
+/// token. Raw tokens never appear in map keys or debug output.
+pub fn token_key(token: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The principal id of an auth rule (#58): the explicit `id` if set,
+/// otherwise the rule's position in the [[auth]] array as a string.
+pub fn principal_id(rule: &AuthRule, index: usize) -> String {
+    rule.id.clone().unwrap_or_else(|| index.to_string())
+}
 
 // ---------------------------------------------------------------------------
 // Config validation
@@ -126,7 +495,7 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), String> {
     let mut principal_ids = std::collections::HashSet::new();
     let mut tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (i, rule) in config.auth.iter().enumerate() {
-        let pid = jumar_common::principal_id(rule, i);
+        let pid = principal_id(rule, i);
         if !principal_ids.insert(pid.clone()) {
             return Err(format!(
                 "duplicate principal id {pid:?} (explicit id or array position)"
@@ -498,7 +867,7 @@ allowed_hostnames = ["*.example.com"]
     #[test]
     fn accepts_token_sha256_rules() {
         // #211
-        let hash = jumar_common::token_key("0123456789abcdef0123456789abcdef");
+        let hash = crate::config::token_key("0123456789abcdef0123456789abcdef");
         let toml = VALID.replace(
             "token = \"0123456789abcdef0123456789abcdef\"",
             &format!("token_sha256 = \"{hash}\""),
@@ -512,7 +881,7 @@ allowed_hostnames = ["*.example.com"]
     #[test]
     fn rejects_both_token_and_hash() {
         // #211
-        let hash = jumar_common::token_key("0123456789abcdef0123456789abcdef");
+        let hash = crate::config::token_key("0123456789abcdef0123456789abcdef");
         let toml = VALID.replace(
             "allowed_hostnames",
             &format!("token_sha256 = \"{hash}\"\nallowed_hostnames"),
@@ -540,7 +909,7 @@ allowed_hostnames = ["*.example.com"]
         // #211
         // #80 on the lookup key: a plaintext rule and a hash rule of the
         // same token collide.
-        let hash = jumar_common::token_key("0123456789abcdef0123456789abcdef");
+        let hash = crate::config::token_key("0123456789abcdef0123456789abcdef");
         let toml = format!(
             "{VALID}\n[[auth]]\ntoken_sha256 = \"{hash}\"\nallowed_hostnames = [\"other.example.com\"]\n"
         );
@@ -756,5 +1125,83 @@ allowed_hostnames = ["*.example.com"]
         assert_eq!(cfg.limits.max_handshakes_per_ip(), 8);
         assert_eq!(cfg.limits.max_control_handshakes(), 1024);
         assert!(validate_config(&cfg).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+
+    #[test]
+    fn token_key_is_hex_sha256() {
+        // SHA-256("abc") — well-known test vector.
+        assert_eq!(
+            token_key("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    // #211
+    #[test]
+    fn lookup_key_uses_hash_or_plaintext() {
+        let mut rule = AuthRule {
+            id: None,
+            token: "abc".into(),
+            token_sha256: None,
+            allowed_hostnames: vec![],
+            allowed_tcp_ports: vec![],
+        };
+        assert_eq!(rule.lookup_key(), token_key("abc"));
+        // Hash rule: normalized to lowercase, plaintext ignored.
+        rule.token_sha256 =
+            Some("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD".into());
+        assert_eq!(
+            rule.lookup_key(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn principal_id_prefers_explicit_id() {
+        let mut rule = AuthRule {
+            id: None,
+            token: "t".into(),
+            token_sha256: None,
+            allowed_hostnames: vec![],
+            allowed_tcp_ports: vec![],
+        };
+        assert_eq!(principal_id(&rule, 3), "3");
+        rule.id = Some("mail-stack".into());
+        assert_eq!(principal_id(&rule, 3), "mail-stack");
+    }
+
+    #[test]
+    fn auth_rule_debug_redacts_secrets() {
+        // #77/#211: the plaintext token and the configured hash must
+        // never appear in Debug output (moved from the client config
+        // tests, #240).
+        let rule = AuthRule {
+            id: None,
+            token: "0123456789abcdef0123456789abcdef".to_string(),
+            token_sha256: None,
+            allowed_hostnames: vec!["*.example.com".to_string()],
+            allowed_tcp_ports: vec![],
+        };
+        let dbg = format!("{rule:?}");
+        assert!(!dbg.contains(&rule.token), "Debug leaked the token: {dbg}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+
+        let hashed = AuthRule {
+            id: None,
+            token: String::new(),
+            token_sha256: Some("ab".repeat(32)),
+            allowed_hostnames: vec![],
+            allowed_tcp_ports: vec![],
+        };
+        let dbg = format!("{hashed:?}");
+        assert!(
+            !dbg.contains(&"ab".repeat(32)),
+            "Debug leaked the hash: {dbg}"
+        );
     }
 }

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use jumar_common::ClientConfig;
+use crate::config::ClientConfig;
 
 /// What the watcher pushes on the reload channel (#6/#111).
 #[derive(Clone)]
@@ -116,7 +116,7 @@ async fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
         None => Err(format!("cannot read config {}", path.display())),
     }
     .and_then(|cfg| {
-        jumar_common::config::validate_client_config(&cfg)?;
+        crate::config::validate_client_config(&cfg)?;
         Ok(cfg)
     });
     match loaded {

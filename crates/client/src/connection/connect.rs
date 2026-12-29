@@ -7,9 +7,10 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::config::{parse_server_addr, ClientConfig};
 use jumar_common::headers::{read_headers, HeaderReadError};
 use jumar_common::prefixed::PrefixedStream;
-use jumar_common::{parse_server_addr, ClientConfig, CONTROL_PROTOCOL_V4};
+use jumar_common::CONTROL_PROTOCOL_V4;
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;

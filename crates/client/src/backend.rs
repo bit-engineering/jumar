@@ -17,8 +17,9 @@ use prost::Message as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::config::{ProxyMode, RouteConfig};
 use jumar_common::control::proto::StreamOpenV4;
-use jumar_common::{format_edge, ProxyMode, RouteConfig, RouteKey};
+use jumar_common::{format_edge, RouteKey};
 
 /// #191: stream-open frames are tiny (a real one is well under 200
 /// bytes); cap the payload far below the general 1 MiB

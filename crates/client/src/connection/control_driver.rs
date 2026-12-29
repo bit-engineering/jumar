@@ -10,8 +10,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::config::{ClientConfig, RouteConfig};
 use jumar_common::control::{channel, machine, Teardown};
-use jumar_common::{ClientConfig, RouteConfig};
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 use tokio_util::compat::FuturesAsyncReadCompatExt;

@@ -14,8 +14,8 @@ use jumar_common::logging::warn;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::config::{ClientConfig, RouteConfig};
 use jumar_common::control::machine;
-use jumar_common::{ClientConfig, RouteConfig};
 use tokio::sync::mpsc;
 
 use connect::Established;

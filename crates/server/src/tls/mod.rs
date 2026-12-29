@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 
-use jumar_common::{host_matches, normalize_hostname, validate_pattern, ServerConfig};
+use crate::config::ServerConfig;
+use jumar_common::{host_matches, normalize_hostname, validate_pattern};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -663,12 +664,12 @@ mod tests {
                 hostname: Some("edge.a.test".into()),
             },
             certificates: vec![
-                jumar_common::CertificateConfig {
+                crate::config::CertificateConfig {
                     zone: "a.test".into(),
                     cert_file: Some(exp_cert.to_string_lossy().into_owned()),
                     key_file: Some(exp_key.to_string_lossy().into_owned()),
                 },
-                jumar_common::CertificateConfig {
+                crate::config::CertificateConfig {
                     zone: "b.test".into(),
                     cert_file: Some(b_cert.to_string_lossy().into_owned()),
                     key_file: Some(b_key.to_string_lossy().into_owned()),

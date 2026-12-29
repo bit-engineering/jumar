@@ -23,8 +23,8 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use super::machine::Config;
-use super::proto::ErrorCode;
+use jumar_common::control::machine::Config;
+use jumar_common::control::proto::ErrorCode;
 
 /// Adapter-assigned connection identity — globally unique, never reused.
 /// Doubles as the stale-message guard: applies check the current entry's
