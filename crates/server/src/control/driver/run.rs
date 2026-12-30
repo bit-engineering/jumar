@@ -26,8 +26,8 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 /// timely Pong cannot lose to a cross-driver tick while still queued
 /// in the incumbent's driver channel. Fire-and-forget `tell` —
 /// no round-trip await on the read path; mailbox FIFO orders this
-/// record before the driver-processed Pong that depends on it
-/// (step 2, /). The timestamp is the reader's
+/// record before the driver-processed Pong that depends on it.
+/// The timestamp is the reader's
 /// read-completion stamp (passed in), not a fresh now() — a post-hook
 /// stamp could post-date a probe start and defeat the pre-transmission
 /// Pong guard.
@@ -103,7 +103,7 @@ pub(crate) async fn drive_control_v4(
     let streams = Arc::new(Semaphore::new(shared.limits.max_streams_per_client()));
     // per-source stream budget within this connection — a few
     // addresses holding idle streams cannot starve the client's other
-    // routes (round-5 M1).
+    // routes.
     let ip_streams = Arc::new(crate::limits::IpStreamBudget::new(
         shared.limits.max_streams_per_ip_per_client(),
     ));
@@ -115,11 +115,10 @@ pub(crate) async fn drive_control_v4(
     // unbounded arbitration channel, so it is never dropped or blocked
     // behind a flood — dropping a probe could unfairly purge a live
     // incumbent, and a blocked cross-driver send could deadlock two
-    // flooded drivers. (Before the cooldown did not exist and this
-    // channel WAS floodable via contender churn — see .)
-    // step 4 (D5): the channel is registered with the arbiter ACTOR,
-    // which owns the routing registry — no drivers map lock. Registration
-    // happens before this driver can become an arbitration target
+    // flooded drivers.
+    // The channel is registered with the arbiter actor, which owns the
+    // connection routing. Registration happens before this driver can
+    // become an arbitration target
     // (mailbox FIFO orders it before any later event naming conn_id).
     let (driver_tx, mut driver_rx) = mpsc::channel::<ReaderMsg>(32);
     let (arb_tx, mut arb_rx) = mpsc::unbounded_channel::<ArbMsg>();
@@ -211,10 +210,10 @@ pub(crate) async fn drive_control_v4(
                 }
             }
             _ = tick.tick(), if matches!(driver.stream, ControlStream::Open { .. }) => {
-                // step 4 (D3): the machine tick stays per-driver;
-                // the ARBITRATION clock moved into the arbiter actor
+                // The machine tick stays per-driver; the arbitration
+                // clock lives in the arbiter actor
                 // (500 ms interval, MissedTickBehavior::Skip) — drivers
-                // no longer send ArbEvent::Tick.
+                // do not send ArbEvent::Tick.
                 let now = Instant::now();
                 driver.pending.push_back(machine::ServerEvent::Tick { now });
             }

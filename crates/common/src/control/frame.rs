@@ -238,8 +238,7 @@ struct Field<'a> {
 
 /// Walk every field of `buf`, invoking `on_field` for each (ONE
 /// walker behind `wire_clean` / `length_delimited_fields` /
-/// `count_fields_capped` — the three copies had drifted: `wire_clean`
-/// missed the oversized-key check the other two had).
+/// `count_fields_capped`, so the field checks cannot drift apart).
 ///
 /// Returns None — FAIL-CLOSED — on malformed input, field
 /// zero, oversized keys (prost rejects them), groups and invalid wire
@@ -674,8 +673,8 @@ mod tests {
         ];
         assert!(wire_clean(&max_varint));
 
-        // Length-delimited field with length = u64::MAX: the old
-        // unchecked `p + len` panicked in debug / wrapped in release.
+        // Length-delimited field with length = u64::MAX: checked
+        // arithmetic — must not panic in debug or wrap in release.
         let huge_len = vec![
             0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
         ];

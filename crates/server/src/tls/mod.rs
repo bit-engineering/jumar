@@ -320,11 +320,9 @@ fn san_covers_zone(sans: &[String], zone: &str) -> bool {
     }
 }
 
-/// hard refusals from `check_leaf_at` become `LeafStatus::Invalid`
-/// carrying the message (startup serves with a loud warning per ;
-/// reload keeps the previous certificate), warnings are logged.
-/// outcome of the leaf check. Callers apply their own policy
-/// (decision A): startup serves an `Invalid` leaf with a loud
+/// Outcome of the leaf check. Hard refusals from `check_leaf_at`
+/// become `LeafStatus::Invalid` carrying the message. Callers apply
+/// their own policy: startup serves an `Invalid` leaf with a loud
 /// warning, reload refuses it and keeps the previous certificate.
 enum LeafStatus {
     Valid,
@@ -493,7 +491,7 @@ mod tests {
         std::fs::write(&huge, "x".repeat(MAX_PEM_BYTES as usize + 1)).unwrap();
         assert!(fsutil::read_file_capped(huge.to_str().unwrap(), MAX_PEM_BYTES).is_err());
 
-        // Unreadable path is None, as before.
+        // A missing file is an error, not a panic.
         assert!(
             fsutil::read_file_capped(dir.join("missing.pem").to_str().unwrap(), MAX_PEM_BYTES)
                 .is_err()

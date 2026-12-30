@@ -1,6 +1,5 @@
-//! Client configuration and validation: moved from jumar_common
-//! (lib.rs / config.rs) to the owning crate — the server never uses
-//! these types.
+//! Client configuration and validation. These types belong to the
+//! client crate — the server never uses them.
 
 use serde::{Deserialize, Serialize};
 
@@ -374,7 +373,6 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), ConfigError> 
         config.backend_connect_timeout_secs,
         false,
     )?;
-    // the client's liveness timeout is configurable now.
     jumar_common::config::check_secs("liveness_timeout_secs", config.liveness_timeout_secs, false)?;
     jumar_common::config::check_secs(
         "stream_idle_timeout_secs",

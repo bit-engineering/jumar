@@ -1,4 +1,4 @@
-//! Seeded fuzz tests over the wire-format seams (#217).
+//! Seeded fuzz tests over the wire-format seams.
 //!
 //! Every run explores fresh inputs: the master seed defaults to the
 //! current time (nanoseconds), so each CI run and each local run tests
@@ -12,7 +12,7 @@
 //! The differential targets assert the walker/prost agreement invariant:
 //! whenever the raw walker accepts an input (fail-closed walk, count
 //! within cap) AND prost decodes it, both must report the same
-//! structure. A disagreement is a cap-bypass bug (#179/#204 class).
+//! structure. A disagreement is a cap-bypass bug.
 //! Walker rejection or prost rejection alone is safe (production
 //! fail-closes on both paths) and not asserted.
 

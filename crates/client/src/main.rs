@@ -38,7 +38,7 @@ async fn main() {
     // read the config ONCE and parse the very bytes read — the same
     // bytes seed the reload watcher's baseline, so a write racing the
     // watcher startup is detected as a change instead of being latched
-    // as "already applied" (the pattern, applied at initialization).
+    // as "already applied".
     // async capped read — a huge/sparse file at the config
     // path must not be read whole into memory at startup either.
     let raw_config = match jumar_common::fsutil::read_file_capped_async(

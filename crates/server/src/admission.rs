@@ -6,7 +6,7 @@
 //! per-principal connection guard. Stateless checks (rate limiters,
 //! failure counters) stay at their call sites; budget creation (the
 //! per-connection stream semaphore in drive_control_v4) stays with the
-//! driver until knob derivation (step 4).
+//! driver.
 //!
 //! The budget TYPES make the connection's current phase explicit in the
 //! type system: transitions are methods on the concrete budget
@@ -36,9 +36,9 @@ use crate::limits::{ConnGuard, IpStreamPermit};
 use crate::state::{ClientDest, PrincipalConnGuard, Shared};
 
 /// A refused transition: the reason was already aggregate-logged
-/// at the point of refusal, so the marker carries no data. Unlike the
-/// old `Result<Phase, ()>`, it can never be confused with a wrong-phase
-/// mistake — those no longer compile.
+/// at the point of refusal, so the marker carries no data. A wrong-phase
+/// transition does not compile — only valid transitions are methods on
+/// the concrete budget types.
 #[derive(Debug)]
 pub struct Reject;
 
@@ -198,7 +198,7 @@ impl PreAuthBudget {
     /// cap, then the global control backstop — secured FIRST, then the
     /// handshake guards are released, so the connection never holds
     /// neither. The per-IP conn guard moves into the authed budget (held
-    /// for the whole connection, as before). Records the specific
+    /// for the whole connection). Records the specific
     /// rejection reason; both rejections answer the same 429 at the call
     /// site.
     pub fn into_authed(
@@ -342,7 +342,7 @@ mod tests {
     }
 
     /// Invariant: pre-auth phases never hold an authenticated slot, and
-    /// (step 3) never hold a data slot either — accept spends only
+    /// never hold a data slot either — accept spends only
     /// handshake-phase guards on every listener.
     #[tokio::test]
     async fn pre_auth_never_holds_an_authenticated_slot() {
@@ -359,7 +359,7 @@ mod tests {
         assert_eq!(
             shared.data_semaphore.available_permits(),
             4,
-            "pre-dispatch must not hold a data slot (step 3)"
+            "pre-dispatch must not hold a data slot"
         );
         assert_eq!(
             shared.control_semaphore.available_permits(),
@@ -406,7 +406,7 @@ mod tests {
         assert_eq!(
             shared.data_semaphore.available_permits(),
             4,
-            "control never touches the data cap (step 3)"
+            "control never touches the data cap"
         );
         assert_eq!(
             shared
@@ -433,7 +433,7 @@ mod tests {
         assert_eq!(shared.control_semaphore.available_permits(), 4);
     }
 
-    /// Invariant (step 3): visitor dispatch swaps the handshake guards
+    /// Invariant: visitor dispatch swaps the handshake guards
     /// for the data permit — secured first, released after.
     #[tokio::test]
     async fn visitor_swap_takes_data_permit_post_dispatch() {
@@ -464,7 +464,7 @@ mod tests {
         );
     }
 
-    /// Invariant (step 3, the fix): a FULL data cap refuses visitor
+    /// Invariant: a FULL data cap refuses visitor
     /// dispatch but never control — a visitor flood holding every data
     /// slot cannot block client reconnects.
     #[tokio::test]

@@ -144,7 +144,7 @@ pub(crate) async fn accept_loop(
                     )
                     .await;
                 });
-                // (D5): a panicked connection task skips the domain
+                // A panicked connection task skips the domain
                 // cleanup (arbiter deregistration, route removal,
                 // generation pruning, visitor shutdown) — fatal, so the
                 // process restart clears the stranded state. Ordinary

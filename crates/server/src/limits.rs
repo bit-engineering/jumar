@@ -75,7 +75,7 @@ pub(crate) struct LevelKey {
 }
 
 /// IPv6 hierarchy levels, finest to coarsest, and the cap
-/// multiplier per level. A limiter's configured (or derived, step 4)
+/// multiplier per level. A limiter's configured (or derived)
 /// value applies at the finest level; coarser levels get value ×
 /// LEVEL_MULT[level]. Fixed constants (no knobs).
 ///
@@ -85,7 +85,7 @@ pub(crate) struct LevelKey {
 /// hold 128×C slots and fill any sane global backstop alone. [1,4,16]
 /// keeps the fill ratios honest: the global handshake backstop
 /// (256×C = 128× the per-IP cap) takes 128 /64s, 32 /56s or 8 /48s —
-/// decision 6's "many distinct /48s".
+/// many distinct /48s must not fill it alone.
 const IPV6_LEVEL_PREFIX: [u8; 3] = [64, 56, 48];
 const LEVEL_MULT: [usize; 3] = [1, 4, 16];
 
@@ -167,7 +167,7 @@ impl HierCounter {
     pub fn acquire(self: &Arc<Self>, ip: IpAddr) -> Option<HierPermit> {
         if self.limit == 0 {
             // Disabled budget: a permit with no keys — Drop's decrement
-            // loop over empty keys is a no-op (no `armed` flag).
+            // loop over empty keys is a no-op.
             return Some(HierPermit {
                 counter: Arc::clone(self),
                 keys: Vec::new(),
@@ -223,8 +223,7 @@ impl Drop for HierPermit {
 /// per-client stream pool (`max_streams_per_client`) is shared by ALL of
 /// the client's routes — without a per-source cap, a few addresses
 /// holding idle (passthrough) streams fill the pool and starve every
-/// other route of that client (round-5 external review M1: 4 IPs × 64
-/// connections took down a whole mail client via its SMTP port).
+/// other route of that client.
 ///
 /// Implemented on the shared `HierCounter`; `limit == 0` disables the
 /// budget (every acquire succeeds, nothing is counted).
@@ -291,8 +290,8 @@ impl ConnLimiter {
 
     /// Acquire one connection slot for `ip`. Checks every hierarchy
     /// level first and increments only when all have budget, so a
-    /// source needs room at /64, /56 and /48 simultaneously (
-    /// step 2). IPv4 keeps its single-level behavior.
+    /// source needs room at /64, /56 and /48 simultaneously.
+    /// IPv4 uses a single level.
     pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
         self.inner
             .acquire(ip)

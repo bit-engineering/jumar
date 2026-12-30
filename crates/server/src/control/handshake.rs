@@ -65,9 +65,8 @@ pub(crate) async fn handle_control(
     // backpressured peer must not hold the task's permits indefinitely.
     let write_timeout = shared.limits.handshake_timeout();
 
-    // read the handshake header block here. Same caps as before: one
-    // total deadline (the REMAINING pre-auth budget),
-    // 64 KiB, 64 headers.
+    // read the handshake header block here. Caps: one total deadline
+    // (the REMAINING pre-auth budget), 64 KiB, 64 headers.
     let remaining = pre_auth_deadline.saturating_duration_since(tokio::time::Instant::now());
     let (buf, header_end) = match read_headers(&mut tls, remaining, 64 * 1024).await {
         Ok(r) => r,
@@ -191,9 +190,9 @@ pub(crate) async fn handle_control(
     // is held across the 101 write and the whole driver await below.
     let _authed = authed;
 
-    // 101: echo the negotiated version so the client can verify it. No
-    // route results here anymore — registration moved into the control
-    // stream (PROTOCOL.md §3.1).
+    // 101: echo the negotiated version so the client can verify it.
+    // Route results are not sent here — registration happens in the
+    // control stream (PROTOCOL.md §3.1).
     let resp = crate::http::switching_protocols_response(CONTROL_PROTOCOL_V4);
     if !crate::http::write_deadline(&mut tls, resp.as_bytes(), write_timeout).await {
         return;

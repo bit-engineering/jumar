@@ -46,7 +46,7 @@ pub struct Liveness {
     pub nonce: u64,
 }
 
-/// Wrapper: future payload (alpn = 2, #99) attaches HERE, outside Identity.
+/// Wrapper: a future payload (alpn = 2) attaches HERE, outside Identity.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Route {
     #[prost(message, optional, tag = "1")]

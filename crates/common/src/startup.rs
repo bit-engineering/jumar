@@ -381,8 +381,8 @@ mod tests {
 
     #[test]
     fn load_config_errors_never_echo_source_lines() {
-        // a typo ON the token line must not print the token — the old
-        // code echoed the whole source line in the parse error.
+        // a typo ON the token line must not print the token — parse
+        // errors never echo source lines.
         #[derive(serde::Deserialize, Debug)]
         struct C {
             #[allow(dead_code)]

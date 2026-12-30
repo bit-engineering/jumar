@@ -18,7 +18,7 @@
 //!
 //! Sans-I/O like the machine: `handle(ArbEvent) -> Vec<ArbAction>`, all
 //! times arrive with events. The adapter routes actions to the named
-//! connections (its own or, via the drivers map, the other party's).
+//! connections (its own or the other party's).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

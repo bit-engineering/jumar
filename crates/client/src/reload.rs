@@ -585,8 +585,7 @@ backend = "127.0.0.1:3000"
     async fn exactly_one_ca_changed_event_per_content_change() {
         // check_ca_content updates the baseline as a side effect,
         // so each real content change yields exactly ONE CaChanged event
-        // — no sticky re-emission across polls, no duplicates (the old
-        // generation/ack protocol's entire reason to exist).
+        // — no sticky re-emission across polls, no duplicates.
         let mut f = fixture("ca-once");
 
         // No change: no events at all.

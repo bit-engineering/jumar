@@ -1,8 +1,6 @@
-//! Tests for the duplicate-owner arbitrator (PROTOCOL.md §4.3,
-//! / / / / / / /), moved out of the inline
-//! `#[cfg(test)] mod tests` in `arbitration.rs` into this module.
-//! `use super::*` resolves exactly as before: this file is still the
-//! `tests` child module of `arbitration`.
+//! Tests for the duplicate-owner arbitrator (PROTOCOL.md §4.3).
+//! `use super::*` resolves as usual: this file is the `tests` child
+//! module of `arbitration`.
 //!
 //! Assertion policy: tests assert observable behavior — the actions
 //! emitted and the public API answers (`registration_allowed`,
@@ -1167,8 +1165,9 @@ fn timely_recorded_pong_arrival_beats_a_cross_driver_tick() {
 
 #[test]
 fn timely_arrival_survives_a_very_late_tick() {
-    // the old global retention pass deleted this record before
-    // the expiry check once it was older than 2×liveness (30 s).
+    // A timely Pong arrival is remembered until a tick processes
+    // it — even a very late tick (here t+40) still sees the record
+    // and supersedes the contender.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
     let actions = a.handle(ArbEvent::Ask(AskEvent::DuplicateHello {
@@ -1197,8 +1196,7 @@ fn timely_arrival_survives_a_very_late_tick() {
 
 #[test]
 fn late_recorded_pong_arrival_still_loses() {
-    // a Pong arriving AFTER the deadline does not save the
-    // incumbent — semantics unchanged from before the arrival record.
+    // A Pong arriving AFTER the deadline does not save the incumbent.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
     let actions = a.handle(ArbEvent::Ask(AskEvent::DuplicateHello {

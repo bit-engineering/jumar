@@ -187,9 +187,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn io_display_matches_historical_messages_and_keeps_the_source() {
-        // The Display texts are unchanged from the pre-source flat
-        // strings; the typed cause is matchable instead of re-parsed.
+    fn io_display_text_is_pinned_and_keeps_the_source() {
+        // The Display texts are pinned — operator log lines must not
+        // change accidentally; the typed cause is matchable instead of
+        // re-parsed.
         let e = FsError::Io {
             op: "open",
             path: "/etc/jumar/server.toml".to_string(),

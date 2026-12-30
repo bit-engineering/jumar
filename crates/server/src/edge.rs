@@ -212,10 +212,9 @@ struct VisitorTransport<'a> {
     tls_terminated: bool,
 }
 
-/// HTTP response for the sni path: one mapping on the shared
-/// EdgeRejectReason enum instead of the deleted duplicate DispatchReject
-/// enum (which had drifted from the logged reasons). Passthrough never
-/// writes bytes into the visitor's raw TCP connection.
+/// HTTP response for the sni path, mapped on the shared EdgeRejectReason
+/// enum so the response cannot drift from the logged reason. Passthrough
+/// never writes bytes into the visitor's raw TCP connection.
 fn http_response(reason: EdgeRejectReason) -> Option<&'static [u8]> {
     match reason {
         EdgeRejectReason::StreamLimitPerIp

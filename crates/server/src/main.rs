@@ -122,9 +122,9 @@ async fn main() {
     // watch PEM certificate files so externally renewed certificates
     // are picked up without a restart. The watcher loop never exits
     // normally, so any exit means reloads stopped (e.g. a panic).
-    // #272 (decision 7 of 9): ExitProcess — a dead watcher means certificate
-    // reloads silently stop (the server would keep serving a stale cert
-    // until expiry), so the operator's supervisor restarts the process.
+    // ExitProcess: a dead watcher means certificate reloads silently
+    // stop (the server would keep serving a stale cert until expiry), so
+    // the operator's supervisor restarts the process.
     if let Some(handle) = spawn_pem_watcher(pending_reloads) {
         jumar_common::startup::supervise(
             "pem-watcher",

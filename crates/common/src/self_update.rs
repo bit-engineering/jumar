@@ -173,7 +173,7 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, UpdateErr
     // and the rename (TOCTOU) — but such an attacker can already replace
     // the executable directly, so the residual race adds no privilege
     // gain. The real requirement is that the install directory is not
-    // writable by others; release signing (#68) is the supply-chain
+    // writable by others; release signing is the supply-chain
     // mitigation (the checksum here comes from the same release as the
     // binary). The result is verified to be a regular file before the
     // rename.

@@ -436,9 +436,8 @@ impl ServerMachine {
             // decode-once — the Identity was already decoded with the
             // Route above (exactly one occurrence, checked before), so the
             // check re-encodes THAT value instead of decoding the raw bytes
-            // again. (The old decode-based check's Err arm was unreachable
-            // here: a nested Identity that failed to decode would have
-            // failed the Route decode already.)
+            // again — a nested Identity that failed to decode would have
+            // failed the Route decode already.
             if let Some(raw) = identity_raw.first() {
                 if frame::reencode_len_differs(&identity, raw) {
                     reject("unknown_identity_content", &mut malformed);

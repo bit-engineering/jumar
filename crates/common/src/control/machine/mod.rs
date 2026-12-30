@@ -74,7 +74,7 @@ pub struct Config {
     /// server adapter (limits.handshake_timeout).
     pub hello_timeout: Duration,
     /// Capability bits this side honors (Hello/HelloAck intersection).
-    /// No bits are defined yet (SERVER_EVENTS is #98).
+    /// No bits are defined yet (SERVER_EVENTS is reserved).
     pub local_capabilities: u64,
 }
 

@@ -155,10 +155,9 @@ pub fn validate_snapshot(
 /// owner is always allowed (it goes through arbitration instead — this
 /// path is only reached when no live connection holds the key).
 ///
-/// #252 (decision 1): the former per-principal live-owner cap (8×C) is
-/// removed — it could never bind because the per-principal control-
-/// connection cap (2×C) always applies first and every owner needs a
-/// live connection. Registration is therefore infallible here.
+/// Registration is infallible here: every owner needs a live control
+/// connection, and the per-principal control-connection cap (2×C)
+/// always binds before any per-owner cap could.
 ///
 /// Locking: caller holds the Registry lock.
 pub fn register_conn(

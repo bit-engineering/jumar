@@ -65,10 +65,9 @@ impl std::fmt::Display for ServerTeardown {
     }
 }
 
-/// Registration state: the owner-key lifecycle was encoded in
-/// `owner`/`hello_owner` Options plus a generation field, where invalid
-/// combinations were representable and cleanup had to infer state from
-/// Option patterns — exactly where the / / bugs lived.
+/// Registration state: the owner-key lifecycle of this connection.
+/// Invalid combinations are unrepresentable, so cleanup matches on the
+/// variant instead of inferring state from Option patterns.
 pub(super) enum Registration {
     /// No Hello received yet.
     None,
@@ -192,7 +191,7 @@ impl ControlDriver {
                         _ => None,
                     };
                     if let Some((nonce, key)) = &probe {
-                        // step 4: round-trip (this arm can emit
+                        // Round-trip (this arm can emit
                         // ProbeDeliveryTimeout); self-targeted parts come
                         // back pre-mapped as DriverMsg, remote parts are
                         // already routed by the actor.
@@ -257,7 +256,7 @@ impl ControlDriver {
                         // remains a valid ordinary liveness ping, so no seq
                         // gap is introduced.
                         let sent_at = Instant::now();
-                        // step 3: the ProbeSent arm never emits
+                        // The ProbeSent arm never emits
                         // actions (deadline arming is actor-state only) —
                         // fire-and-forget. Mailbox FIFO orders this
                         // before any later Tick, so the armed deadline
@@ -530,8 +529,7 @@ impl ControlDriver {
         };
         // conns/routes/generations are already released. Only now may
         // a no-incumbent Hello pass the registration gate.
-        // step 3: the ClaimFinished arm never emits actions —
-        // fire-and-forget. A concurrent Hello whose registration query
+        // The ClaimFinished arm never emits actions — fire-and-forget. A concurrent Hello whose registration query
         // overtakes this tell still sees the reservation and is rejected
         // with OwnerConflict (retry path) — the reservation closes the race.
         self.shared
@@ -634,7 +632,7 @@ impl ControlDriver {
 
     /// Process one arbitration-channel message — from the actor's
     /// registry routing (arb_rx) or a handle() reply (self-targeted
-    /// parts, step 4 / D5). Returns Some(reason) when the
+    /// parts). Returns Some(reason) when the
     /// connection must be torn down.
     pub(super) async fn on_arb_msg(&mut self, msg: ArbMsg) -> Option<ServerTeardown> {
         match msg {

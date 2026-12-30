@@ -100,8 +100,8 @@ impl ListenerMode {
 
 /// Edge admission policy: whether a listener
 /// may dispatch visitor routes. The pre-dispatch budget is the same on
-/// both policies (per-IP conn guard + handshake-phase guards,
-/// step 3) — the policy decides what dispatch may do with it.
+/// both policies (per-IP conn guard + handshake-phase guards) — the
+/// policy decides what dispatch may do with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AdmissionPolicy {
@@ -142,11 +142,11 @@ impl AdmissionPolicy {
 /// here: the edge pipes raw bytes and routes per connection, so it
 /// never sees individual requests — that is the stack's reverse
 /// proxy job.
-/// #252 (decision 2): auth-failure throttling is a FIXED protocol
-/// constant, not a knob — bad-token failures per source IP before the
-/// response changes from 401 to 429.
+/// Auth-failure throttling is a FIXED protocol constant, not a knob —
+/// bad-token failures per source IP before the response changes from
+/// 401 to 429.
 pub const AUTH_FAIL_THRESHOLD: u32 = 5;
-/// Window for auth-failure counting, in seconds (#252, decision 2).
+/// Window for auth-failure counting, in seconds.
 pub const AUTH_FAIL_WINDOW_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -258,11 +258,11 @@ impl LimitsConfig {
             .saturating_mul(16)
     }
     /// Global backstop on PRE-DISPATCH handshakes across all listeners:
-    /// 256×C = 128× the per-IP handshake cap, preserving the pre-0.5
-    /// fill ratio (128 distinct /64s; with the hierarchical limiter
-    /// multipliers [1,4,16] that is 32 /56s or 8 /48s — decision 6's
-    /// "many distinct /48s"). Acquired at accept, released at the
-    /// dispatch swap (visitor) or post-auth swap (control).
+    /// 256×C = 128× the per-IP handshake cap. With the hierarchical
+    /// limiter multipliers [1,4,16] that fill ratio takes 128 distinct
+    /// /64s, 32 /56s or 8 /48s — many distinct /48s must not fill the
+    /// backstop alone. Acquired at accept, released at the dispatch
+    /// swap (visitor) or post-auth swap (control).
     pub fn max_control_handshakes(&self) -> usize {
         self.expected_clients.saturating_mul(256)
     }

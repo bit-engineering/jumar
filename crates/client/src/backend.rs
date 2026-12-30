@@ -314,8 +314,7 @@ impl ProxyAddresses {
                 "unparseable visitor address"
             })?
             .to_canonical();
-        // Port sanitized the same way as before: non-numeric → 0, never
-        // interpolated raw.
+        // Port sanitized: non-numeric → 0, never interpolated raw.
         let src_port = src_port.parse::<u16>().unwrap_or(0);
         let dst = match (src, dst_ip.map(|a| a.to_canonical())) {
             (IpAddr::V4(_), Some(IpAddr::V4(d))) => IpAddr::V4(d),
@@ -872,7 +871,7 @@ mod tests {
     }
 }
 
-/// Seeded fuzz target for the stream-open frame (#217) — mirrors the
+/// Seeded fuzz target for the stream-open frame — mirrors the
 /// helpers in jumar_common's fuzz module (test-only duplication,
 /// deliberate: test code is not shareable across crates without a
 /// feature flag, and the helper is 30 lines).

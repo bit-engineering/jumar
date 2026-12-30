@@ -359,9 +359,8 @@ pub struct Shared {
     /// registration time to enforce the strict TCP-port allowlist.
     pub listener_modes: HashMap<u16, ListenerMode>,
     /// Duplicate-owner arbitration coordinator (PROTOCOL.md §4.3), shared across
-    /// all control connections. step 1: a handle to the arbiter
-    /// ACTOR task that solely owns the `Arbitrator` — no more shared
-    /// `Mutex<Arbitrator>` (design decisions in issue, D1–D4).
+    /// all control connections: a handle to the arbiter actor task that
+    /// solely owns the `Arbitrator`.
     pub arbiter: Arbiter,
     /// Globally unique connection ids (never reused).
     pub next_conn_id: AtomicU64,

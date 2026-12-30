@@ -364,8 +364,7 @@ async fn connected(
         };
         info!("reconnecting in {delay:?}");
         // the next backoff value is fixed now; an identity reload
-        // during the Backoff state resets it to MIN_BACKOFF there (the
-        // old `interrupted` flag).
+        // during the Backoff state resets it to MIN_BACKOFF there.
         ctx.backoff = if retry_after.is_some() {
             MIN_BACKOFF
         } else {
@@ -396,8 +395,8 @@ async fn connected(
                             // Tear down first, then redial (PROTOCOL.md
                             // §8): a live old connection would win
                             // arbitration against the new one, and a new
-                            // label is a new owner key whose old routes
-                            // would leak (class).
+                            // label is a new owner key — the old
+                            // connection's routes must not leak into it.
                             if identity_changed {
                                 info!("config reloaded with new identity — tearing down and redialing");
                             } else {

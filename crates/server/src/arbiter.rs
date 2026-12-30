@@ -1,36 +1,32 @@
-//! the arbiter actor — single owner of the `Arbitrator` and of the
+//! The arbiter actor — single owner of the `Arbitrator` and of the
 //! arbitration routing registry.
-//!
-//! Design decisions (issue, comments D1–D5):
 //!
 //! - **One global actor task per server** solely owns the `Arbitrator`;
 //!   all events flow through **one bounded mpsc mailbox** with
 //!   backpressure (`send().await`, never `try_send` — `Closed` and
 //!   `PongArrived` must not be droppable).
-//! - The actor **never takes `conns`/`routes`/`drivers` locks**: state
-//!   transitions happen synchronously inside the actor; side effects are
-//!   executed afterwards by the connection tasks. Race classes disappear
-//!   because events are processed sequentially, one at a time.
-//! - **Action routing (D2/D5):** the actor maps every `ArbAction` to
+//! - The actor **never takes the Registry lock**: state transitions
+//!   happen synchronously inside the actor; side effects are executed
+//!   afterwards by the connection tasks. Race classes disappear because
+//!   events are processed sequentially, one at a time.
+//! - **Action routing:** the actor maps every `ArbAction` to
 //!   `(target ConnId, ArbMsg)` parts with ONE mapping function.
 //!   Caller-targeted parts return via the oneshot reply of `handle`;
 //!   remote parts are sent directly into the target's arbitration
 //!   channel through the **actor-owned registry** (connections register
 //!   via `RegisterConn` mailbox events — no locks on the routing path).
-//! - **Send-failure = demonstrable death (D5):** a connection leaves
-//!   `conns` only via teardown or purge, and both make its driver exit
+//! - **Send-failure = demonstrable death:** a connection leaves the
+//!   registry only via teardown or purge, and both make its driver exit
 //!   → its arbitration channel closes. A failed registry send on a
 //!   `Probe`/`ContenderWon` therefore means the target is dead, and the
-//!   actor resolves internally — the race-1 `conns` revalidation
-//!   is redundant by construction.
-//! - **The actor owns the arbitration clock (D3):** `select!` over the
+//!   actor resolves the arbitration internally without revalidation.
+//! - **The actor owns the arbitration clock:** `select!` over the
 //!   mailbox and a 500 ms interval (matching the per-driver machine
-//!   tick); `MissedTickBehavior::Skip`. Ticks no longer stop when all
-//!   drivers are flooded, and cannot queue behind an event backlog.
-//! - Registry channels stay **unbounded** (D5 refinement): the
-//!   comments document that a blocked cross-driver send can deadlock
-//!   two flooded drivers; the probe cooldown bounds the rate
-//!   (≤1 probe per owner key per liveness timeout).
+//!   tick); `MissedTickBehavior::Skip`. Ticks keep running when drivers
+//!   are flooded and cannot queue behind an event backlog.
+//! - Registry channels stay **unbounded**: a blocked cross-driver send
+//!   can deadlock two flooded drivers; the probe cooldown bounds the
+//!   rate (≤1 probe per owner key per liveness timeout).
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -42,16 +38,16 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::state::ArbMsg;
 
-/// Bounded mailbox capacity (D1). Arbitration events are low-rate (one
+/// Bounded mailbox capacity. Arbitration events are low-rate (one
 /// per control-connection lifecycle event, plus per-Pong arrivals); the
 /// bound exists so a bug cannot grow the queue without limit — senders
 /// feel backpressure, events are never dropped.
 const MAILBOX_CAP: usize = 256;
 
-/// Arbitration clock interval (D3). Matches the per-driver machine tick
+/// Arbitration clock interval. Matches the per-driver machine tick
 /// (500 ms in `drive_control_v4`), so deadline-enforcement granularity
-/// is unchanged; unlike driver-sent ticks, this clock keeps running
-/// when every driver is flooded.
+/// is the same; this clock keeps running even when every driver is
+/// flooded.
 const TICK_INTERVAL: Duration = Duration::from_millis(500);
 
 enum ArbRequest {
@@ -66,7 +62,7 @@ enum ArbRequest {
     /// Fire-and-forget event (action-less arms: `PongArrived`,
     /// `ProbeSent`, `ClaimFinished`). Awaits mailbox capacity only.
     Tell(ArbEvent),
-    /// Registry management (D5): the actor owns the ConnId → channel
+    /// Registry management: the actor owns the ConnId → channel
     /// map, so routing never takes a lock.
     RegisterConn {
         conn_id: ConnId,
@@ -160,7 +156,7 @@ impl Arbiter {
         );
     }
 
-    /// Register a connection's arbitration channel with the actor (D5).
+    /// Register a connection's arbitration channel with the actor.
     /// Called at driver start, before the driver can become an
     /// arbitration target: mailbox FIFO orders this before any later
     /// event that names this ConnId (Hello-accept → conns → another
@@ -328,7 +324,7 @@ fn route_action(
                 ArbMsg::Event(machine::ServerEvent::Probe { nonce }),
             );
             if !delivered {
-                // #110 race 1, structural (D5): the incumbent's driver is
+                // #110 race 1, structural: the incumbent's driver is
                 // gone — teardown and purge both exit the driver and
                 // close its channel, so send-failure IS the demonstrable
                 // death the send-failure itself demonstrates.
