@@ -19,6 +19,36 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 use super::connect::EdgeConn;
 use super::inbound::InboundGate;
 
+/// Why this client's drive loop ended: the shared reasons ([`Teardown`],
+/// wrapped as `Common`) plus the client-only ones. Role-specific reasons
+/// live in the role's crate so neither side carries the other's
+/// unreachable variants. The Display texts match the historical log lines.
+#[derive(Debug)]
+pub enum ClientTeardown {
+    Common(Teardown),
+    CommandChannelClosed,
+    ControlChannelClosed,
+    /// Client-driven shutdown for an identity change.
+    IdentityChange,
+}
+
+impl From<Teardown> for ClientTeardown {
+    fn from(t: Teardown) -> Self {
+        ClientTeardown::Common(t)
+    }
+}
+
+impl std::fmt::Display for ClientTeardown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClientTeardown::Common(t) => t.fmt(f),
+            ClientTeardown::CommandChannelClosed => write!(f, "command channel closed"),
+            ClientTeardown::ControlChannelClosed => write!(f, "control channel closed"),
+            ClientTeardown::IdentityChange => write!(f, "shutdown for identity change"),
+        }
+    }
+}
+
 /// Commands from the main loop to a live connection.
 pub enum ConnCommand {
     /// Config reload changed only the routes → push a new desired-state
@@ -298,7 +328,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
     }
 
     /// Apply one main-loop command; `Err(reason)` means tear down.
-    fn handle_command(&mut self, cmd: ConnCommand) -> Result<(), Teardown> {
+    fn handle_command(&mut self, cmd: ConnCommand) -> Result<(), ClientTeardown> {
         match cmd {
             ConnCommand::PushRoutes(new_routes) => {
                 info!(
@@ -312,7 +342,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                 });
             }
             ConnCommand::Shutdown => {
-                return Err(Teardown::IdentityChange);
+                return Err(ClientTeardown::IdentityChange);
             }
             ConnCommand::UpdateTiming {
                 backend_connect_timeout_secs,
@@ -353,14 +383,14 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
         conn: &mut EdgeConn,
         mut cmd_rx: mpsc::Receiver<ConnCommand>,
         mut ctrl_rx: mpsc::Receiver<CtrlMsg>,
-    ) -> Teardown {
+    ) -> ClientTeardown {
         let host = self.host.clone();
         let port = self.port;
         let mut tick = tokio::time::interval(jumar_common::timing::DRIVER_TICK);
         loop {
             while let Some(ev) = self.pending.pop_front() {
                 if !self.process(ev).await {
-                    return Teardown::MachineClosed;
+                    return Teardown::MachineClosed.into();
                 }
             }
             tokio::select! {
@@ -372,18 +402,18 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                                 return reason;
                             }
                         }
-                        None => return Teardown::CommandChannelClosed,
+                        None => return ClientTeardown::CommandChannelClosed,
                     }
                 }
                 msg = ctrl_rx.recv() => {
                     match msg {
                         Some(CtrlMsg::Event(ev)) => self.pending.push_back(ev),
-                        Some(CtrlMsg::Eof) => return Teardown::ControlStreamClosed,
+                        Some(CtrlMsg::Eof) => return Teardown::ControlStreamClosed.into(),
                         Some(CtrlMsg::ProtocolError(e)) => {
                             warn!("control stream to {host}:{port}: frame error: {e}");
-                            return Teardown::FrameError(e);
+                            return Teardown::FrameError(e).into();
                         }
-                        None => return Teardown::ControlChannelClosed,
+                        None => return ClientTeardown::ControlChannelClosed,
                     }
                 }
                 _ = tick.tick() => {
@@ -397,8 +427,8 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                     match item {
                         // A visitor stream from the server (#61/#63).
                         Some(Ok(stream)) => self.inbound.accept(stream.compat()),
-                        Some(Err(e)) => return Teardown::ConnectionError(e.to_string()),
-                        None => return Teardown::ConnectionClosedByPeer,
+                        Some(Err(e)) => return Teardown::ConnectionError(e.to_string()).into(),
+                        None => return Teardown::ConnectionClosedByPeer.into(),
                     }
                 }
             }
@@ -412,6 +442,27 @@ mod tests {
     use jumar_common::control::{frame, proto};
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn client_teardown_display_matches_historical_log_lines() {
+        assert_eq!(
+            ClientTeardown::CommandChannelClosed.to_string(),
+            "command channel closed"
+        );
+        assert_eq!(
+            ClientTeardown::ControlChannelClosed.to_string(),
+            "control channel closed"
+        );
+        assert_eq!(
+            ClientTeardown::IdentityChange.to_string(),
+            "shutdown for identity change"
+        );
+        // Shared reasons delegate to the common Display.
+        assert_eq!(
+            ClientTeardown::from(Teardown::MachineClosed).to_string(),
+            "machine closed the connection"
+        );
+    }
 
     fn base_config() -> ClientConfig {
         ClientConfig {
@@ -497,7 +548,7 @@ mod tests {
     fn shutdown_tears_down_with_identity_change() {
         let (mut d, _reader, _initial) = driver();
         match d.handle_command(ConnCommand::Shutdown) {
-            Err(Teardown::IdentityChange) => {}
+            Err(ClientTeardown::IdentityChange) => {}
             other => panic!("expected IdentityChange, got {other:?}"),
         }
     }

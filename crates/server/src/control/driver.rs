@@ -31,6 +31,55 @@ use jumar_common::{format_edge, RouteKey};
 use prost::Message as _;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
+/// Why this server's drive loop ended: the shared reasons ([`Teardown`],
+/// wrapped as `Common`) plus the server-only ones. Role-specific reasons
+/// live in the role's crate so neither side carries the other's
+/// unreachable variants. The Display texts match the historical log lines.
+#[derive(Debug)]
+pub enum ServerTeardown {
+    Common(Teardown),
+    /// Purged by arbitration or liveness.
+    PurgedByArbitration,
+    /// The client never opened its control stream before the deadline.
+    ControlStreamTimeout,
+    /// An arbitration win could not be completed.
+    ArbitrationClaimFailed,
+    ArbitrationChannelClosed,
+    DriverChannelClosed,
+    EdgeChannelClosed,
+    /// A second client-opened stream arrived on the control connection.
+    SecondClientStream,
+}
+
+impl From<Teardown> for ServerTeardown {
+    fn from(t: Teardown) -> Self {
+        ServerTeardown::Common(t)
+    }
+}
+
+impl std::fmt::Display for ServerTeardown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServerTeardown::Common(t) => t.fmt(f),
+            ServerTeardown::PurgedByArbitration => {
+                write!(f, "purged by arbitration or liveness")
+            }
+            ServerTeardown::ControlStreamTimeout => {
+                write!(f, "client never opened the control stream")
+            }
+            ServerTeardown::ArbitrationClaimFailed => {
+                write!(f, "arbitration win: purge+claim failed")
+            }
+            ServerTeardown::ArbitrationChannelClosed => {
+                write!(f, "arbitration channel closed")
+            }
+            ServerTeardown::DriverChannelClosed => write!(f, "driver channel closed"),
+            ServerTeardown::EdgeChannelClosed => write!(f, "edge channel closed"),
+            ServerTeardown::SecondClientStream => write!(f, "second client-opened stream"),
+        }
+    }
+}
+
 /// Registration state (#243): the owner-key lifecycle was encoded in
 /// `owner`/`hello_owner` Options plus a generation field, where invalid
 /// combinations were representable and cleanup had to infer state from
@@ -633,7 +682,7 @@ impl ControlDriver {
     /// registry routing (arb_rx) or a handle() reply (self-targeted
     /// parts, #177 step 4 / D5). Returns Some(reason) when the
     /// connection must be torn down.
-    async fn on_arb_msg(&mut self, msg: ArbMsg) -> Option<Teardown> {
+    async fn on_arb_msg(&mut self, msg: ArbMsg) -> Option<ServerTeardown> {
         match msg {
             ArbMsg::Event(ev) => {
                 self.pending.push_back(ev);
@@ -644,7 +693,7 @@ impl ControlDriver {
                 // atomically under one lock hold, BEFORE the machine
                 // sends the final HelloAck.
                 if !self.claim_after_arbitration_win(incumbent).await {
-                    return Some(Teardown::ArbitrationClaimFailed);
+                    return Some(ServerTeardown::ArbitrationClaimFailed);
                 }
                 self.pending
                     .push_back(machine::ServerEvent::ArbitrationResolved {
@@ -826,23 +875,23 @@ pub(crate) async fn drive_control_v4(
     tokio::pin!(control_deadline);
     let mut tick = tokio::time::interval(jumar_common::timing::DRIVER_TICK);
 
-    let reason: Teardown = 'drive: loop {
+    let reason: ServerTeardown = 'drive: loop {
         // Process self-targeted feedback first.
         while let Some(ev) = driver.pending.pop_front() {
             // #110: an ArbitrationResolved::Accept event only enters
             // pending AFTER the winner's purge+claim succeeded (arb_rx
             // arm), so the claim-before-HelloAck invariant holds here.
             if !driver.process(ev).await {
-                break 'drive Teardown::MachineClosed;
+                break 'drive Teardown::MachineClosed.into();
             }
         }
         tokio::select! {
             biased;
             _ = driver.shutdown.notified() => {
-                break 'drive Teardown::PurgedByArbitration;
+                break 'drive ServerTeardown::PurgedByArbitration;
             }
             _ = &mut control_deadline, if matches!(driver.stream, ControlStream::Awaiting { .. }) => {
-                break 'drive Teardown::ControlStreamTimeout;
+                break 'drive ServerTeardown::ControlStreamTimeout;
             }
             // #110 race 2: channel messages are drained BEFORE the tick
             // fires (biased select) — a Pong that already arrived must be
@@ -858,20 +907,20 @@ pub(crate) async fn drive_control_v4(
                             break 'drive reason;
                         }
                     }
-                    None => break 'drive Teardown::ArbitrationChannelClosed,
+                    None => break 'drive ServerTeardown::ArbitrationChannelClosed,
                 }
             }
             msg = driver_rx.recv() => {
                 match msg {
                     Some(ReaderMsg::Event(ev)) => driver.pending.push_back(ev),
                     Some(ReaderMsg::ControlStreamEof) => {
-                        break 'drive Teardown::ControlStreamClosed;
+                        break 'drive Teardown::ControlStreamClosed.into();
                     }
                     Some(ReaderMsg::ProtocolError(e)) => {
                         warn!("control {peer}: frame error: {e}");
-                        break 'drive Teardown::FrameError(e.to_string());
+                        break 'drive Teardown::FrameError(e.to_string()).into();
                     }
-                    None => break 'drive Teardown::DriverChannelClosed,
+                    None => break 'drive ServerTeardown::DriverChannelClosed,
                 }
             }
             _ = tick.tick(), if matches!(driver.stream, ControlStream::Open { .. }) => {
@@ -898,7 +947,7 @@ pub(crate) async fn drive_control_v4(
                         }
                         pending_out.push_back(r);
                     }
-                    None => break 'drive Teardown::EdgeChannelClosed,
+                    None => break 'drive ServerTeardown::EdgeChannelClosed,
                 }
             }
             item = futures::future::poll_fn(|cx| {
@@ -923,7 +972,7 @@ pub(crate) async fn drive_control_v4(
                             // v4 invariant: exactly ONE client-opened
                             // stream (the control stream), #91 amendment §3.
                             warn!("control {peer}: client opened a second stream — protocol error");
-                            break 'drive Teardown::SecondClientStream;
+                            break 'drive ServerTeardown::SecondClientStream;
                         }
                         let (rd, wr) = tokio::io::split(stream.compat());
                         // #129: the Hello deadline starts when the control
@@ -956,8 +1005,8 @@ pub(crate) async fn drive_control_v4(
                         };
                         info!("control {peer}: control stream open (conn {conn_id})");
                     }
-                    Some(Err(e)) => break 'drive Teardown::ConnectionError(e.to_string()),
-                    None => break 'drive Teardown::ConnectionClosedByPeer,
+                    Some(Err(e)) => break 'drive Teardown::ConnectionError(e.to_string()).into(),
+                    None => break 'drive Teardown::ConnectionClosedByPeer.into(),
                 }
             }
         }
@@ -1074,6 +1123,43 @@ mod tests {
     use jumar_common::control::channel::FrameSink;
     use jumar_common::control::frame;
     use jumar_common::control::proto;
+
+    #[test]
+    fn server_teardown_display_matches_historical_log_lines() {
+        assert_eq!(
+            ServerTeardown::PurgedByArbitration.to_string(),
+            "purged by arbitration or liveness"
+        );
+        assert_eq!(
+            ServerTeardown::ControlStreamTimeout.to_string(),
+            "client never opened the control stream"
+        );
+        assert_eq!(
+            ServerTeardown::ArbitrationClaimFailed.to_string(),
+            "arbitration win: purge+claim failed"
+        );
+        assert_eq!(
+            ServerTeardown::ArbitrationChannelClosed.to_string(),
+            "arbitration channel closed"
+        );
+        assert_eq!(
+            ServerTeardown::DriverChannelClosed.to_string(),
+            "driver channel closed"
+        );
+        assert_eq!(
+            ServerTeardown::EdgeChannelClosed.to_string(),
+            "edge channel closed"
+        );
+        assert_eq!(
+            ServerTeardown::SecondClientStream.to_string(),
+            "second client-opened stream"
+        );
+        // Shared reasons delegate to the common Display.
+        assert_eq!(
+            ServerTeardown::from(Teardown::ConnectionClosedByPeer).to_string(),
+            "connection closed by peer"
+        );
+    }
     use std::collections::HashMap;
     use std::sync::atomic::AtomicU64;
     use std::time::Duration;
