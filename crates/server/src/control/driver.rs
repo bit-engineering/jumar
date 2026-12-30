@@ -73,8 +73,11 @@ impl Registration {
 /// the `control_w` Option, the reader-handle Option and the select!
 /// guards — so invalid combinations were representable.
 enum ControlStream {
-    /// The client has not opened its control stream yet.
-    Awaiting,
+    /// The client has not opened its control stream yet. Holds the reader
+    /// sender until the stream opens (#257: the sender lives HERE, not in
+    /// the drive loop — a retained clone would keep the channel open after
+    /// a reader panic and mask the reader's death from `recv()`).
+    Awaiting { tx: Option<mpsc::Sender<ReaderMsg>> },
     /// Stream open: write half + reader task.
     Open {
         w: tokio::io::WriteHalf<tokio_util::compat::Compat<yamux::Stream>>,
@@ -792,7 +795,9 @@ pub(crate) async fn drive_control_v4(
         conn_id,
         cfg: cfg.clone(),
         machine: machine::ServerMachine::new(cfg.clone(), Instant::now()),
-        stream: ControlStream::Awaiting,
+        stream: ControlStream::Awaiting {
+            tx: Some(driver_tx),
+        },
         pending: VecDeque::new(),
         registration: Registration::None,
         dest: ClientDest {
@@ -836,7 +841,7 @@ pub(crate) async fn drive_control_v4(
             _ = driver.shutdown.notified() => {
                 break 'drive Teardown::PurgedByArbitration;
             }
-            _ = &mut control_deadline, if matches!(driver.stream, ControlStream::Awaiting) => {
+            _ = &mut control_deadline, if matches!(driver.stream, ControlStream::Awaiting { .. }) => {
                 break 'drive Teardown::ControlStreamTimeout;
             }
             // #110 race 2: channel messages are drained BEFORE the tick
@@ -926,11 +931,24 @@ pub(crate) async fn drive_control_v4(
                         // be setting up, and the accept-time deadline
                         // covered that phase.
                         driver.machine.arm_hello_deadline(Instant::now());
+                        // #257: MOVE the reader sender out of the Awaiting
+                        // state into the reader task — no clone remains in
+                        // the drive loop, so a reader panic drops the last
+                        // sender and `recv()` returns None (reader death
+                        // becomes visible as DriverChannelClosed).
+                        let tx = match &mut driver.stream {
+                            ControlStream::Awaiting { tx } => tx
+                                .take()
+                                .expect("awaiting control stream holds the reader sender"),
+                            ControlStream::Open { .. } => {
+                                unreachable!("second client stream rejected above")
+                            }
+                        };
                         driver.stream = ControlStream::Open {
                             w: wr,
                             reader: spawn_control_reader(
                                 rd,
-                                driver_tx.clone(),
+                                tx,
                                 cfg.max_frame_payload,
                                 shared.clone(),
                                 conn_id,
