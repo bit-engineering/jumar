@@ -143,23 +143,28 @@ impl From<CoreAction> for ServerAction {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ServerState {
-    /// Waiting for the client's Hello; the deadline lives in the
-    /// state — None until the adapter arms it.
-    AwaitHello {
-        hello_deadline: Option<Instant>,
-    },
+    /// Waiting for the client's Hello; no deadline yet — the adapter
+    /// arms it when the control stream opens (AwaitHelloArmed).
+    AwaitHello,
+    /// Hello deadline armed by the adapter.
+    AwaitHelloArmed { deadline: Instant },
     /// Hello received, HelloReceived emitted — waiting for the adapter's
-    /// HelloDecision. A repeated Hello here is a protocol error.
-    AwaitHelloDecision,
-    AwaitSnapshot,
-    /// Deferred by arbitration; the Hello seq for the final Result lives
-    /// in the state.
+    /// HelloDecision. The client's capabilities live here (for the
+    /// HelloAck intersection); a repeated Hello is a protocol error.
+    AwaitHelloDecision { peer_capabilities: u64 },
+    /// Registered, awaiting the first snapshot; the seqs of received
+    /// snapshots awaiting the adapter's SnapshotDecision live here.
+    AwaitSnapshot { awaiting_decision: VecDeque<u32> },
+    /// Deferred by arbitration; the Hello seq for the final Result and
+    /// the peer capabilities for the final HelloAck live in the state.
     Deferred {
         hello_seq: u32,
+        peer_capabilities: u64,
     },
-    Established,
+    /// Established; snapshot correlation continues here.
+    Established { awaiting_decision: VecDeque<u32> },
 }
 
 /// The server-role machine. Owns the shared [`ChannelCore`] plus the
@@ -167,13 +172,6 @@ enum ServerState {
 pub struct ServerMachine {
     core: ChannelCore,
     state: ServerState,
-    /// Seqs of received snapshots awaiting the adapter's
-    /// SnapshotDecision (correlation; membership-checked, not
-    /// strictly FIFO — the adapter may deliberately drop a stale
-    /// update without a decision).
-    awaiting_decision: VecDeque<u32>,
-    /// The client's capabilities from Hello (for the intersection).
-    peer_capabilities: u64,
     /// arbitration probes are matched here but NEVER participate in
     /// the generic PeerDead check. Only the arbitrator can resolve their
     /// response deadline, so stale Probe/Sent/Abort orderings cannot purge
@@ -193,11 +191,7 @@ impl ServerMachine {
     pub fn new(cfg: Config, now: Instant) -> Self {
         Self {
             core: ChannelCore::new(cfg, now),
-            state: ServerState::AwaitHello {
-                hello_deadline: None,
-            },
-            awaiting_decision: VecDeque::new(),
-            peer_capabilities: 0,
+            state: ServerState::AwaitHello,
             outstanding_probes: VecDeque::new(),
             probes_awaiting_send: HashSet::new(),
             probe_nonce_floor: 0,
@@ -210,10 +204,16 @@ impl ServerMachine {
 
     /// arm the Hello deadline (AwaitHello state) — called by the
     /// adapter when the control stream opens. A connection that never
-    /// sends a Hello must not hold its permits indefinitely.
+    /// sends a Hello must not hold its permits indefinitely. Re-arming
+    /// while still awaiting the Hello overwrites the deadline.
     pub fn arm_hello_deadline(&mut self, now: Instant) {
-        if let ServerState::AwaitHello { hello_deadline } = &mut self.state {
-            *hello_deadline = Some(now + self.core.cfg.hello_timeout);
+        if matches!(
+            self.state,
+            ServerState::AwaitHello | ServerState::AwaitHelloArmed { .. }
+        ) {
+            self.state = ServerState::AwaitHelloArmed {
+                deadline: now + self.core.cfg.hello_timeout,
+            };
         }
     }
 
@@ -244,10 +244,6 @@ impl ServerMachine {
             ServerEvent::ProbeAborted { nonce } => self.on_probe_aborted(nonce),
         }
         actions
-    }
-
-    fn capabilities_intersection(&self) -> u64 {
-        self.peer_capabilities & self.core.cfg.local_capabilities
     }
 
     fn on_frame(
@@ -295,8 +291,12 @@ impl ServerMachine {
             _ => {}
         }
 
-        match (self.state, &msg) {
-            (ServerState::AwaitHello { .. }, Message::Hello(h)) => {
+        // Hello: only valid while still awaiting it.
+        if let Message::Hello(h) = &msg {
+            if matches!(
+                self.state,
+                ServerState::AwaitHello | ServerState::AwaitHelloArmed { .. }
+            ) {
                 if !is_valid_client_label(&h.client_id) {
                     let detail = "invalid client_id".to_string();
                     self.core
@@ -308,20 +308,28 @@ impl ServerMachine {
                     self.core.close();
                     return;
                 }
-                self.peer_capabilities = h.capabilities;
-                self.state = ServerState::AwaitHelloDecision;
+                let peer_capabilities = h.capabilities;
+                self.state = ServerState::AwaitHelloDecision { peer_capabilities };
                 actions.push(ServerAction::HelloReceived {
                     seq,
                     client_id: h.client_id.clone(),
                     capabilities: h.capabilities,
                 });
+                return;
             }
-            (ServerState::AwaitSnapshot | ServerState::Established, Message::RouteSnapshot(_)) => {
-                match self.parse_snapshot(payload) {
+        }
+
+        // RouteSnapshot: only valid once registered; the correlation
+        // queue lives in the state variant.
+        if let Message::RouteSnapshot(_) = &msg {
+            if let ServerState::AwaitSnapshot { awaiting_decision }
+            | ServerState::Established { awaiting_decision } = &mut self.state
+            {
+                match Self::parse_snapshot(payload) {
                     Some((routes, malformed)) => {
                         // track the seq so the adapter's
                         // SnapshotDecision can be correlated.
-                        self.awaiting_decision.push_back(seq);
+                        awaiting_decision.push_back(seq);
                         actions.push(ServerAction::SnapshotReceived {
                             seq,
                             routes,
@@ -332,13 +340,18 @@ impl ServerMachine {
                         .core
                         .protocol_error(actions, "malformed RouteSnapshot wire format".to_string()),
                 }
+                return;
             }
-            // Everything else violates the choreography → protocol error.
-            (state, _) => self.core.protocol_error(
-                actions,
-                format!("unexpected message type {msg_type:#04x} in state {state:?}"),
-            ),
         }
+
+        // Everything else violates the choreography → protocol error.
+        self.core.protocol_error(
+            actions,
+            format!(
+                "unexpected message type {msg_type:#04x} in state {:?}",
+                self.state
+            ),
+        );
     }
 
     /// Remove a matching arbitration probe; true when one matched.
@@ -372,7 +385,7 @@ impl ServerMachine {
     /// with IDENTITY_UNSUPPORTED (PROTOCOL.md §4.6 identity rule). None = malformed
     /// wire format → protocol-error close (the caller constructs the single
     /// fixed message).
-    fn parse_snapshot(&self, payload: &[u8]) -> Option<(Vec<RouteKey>, Vec<RejectedRoute>)> {
+    fn parse_snapshot(payload: &[u8]) -> Option<(Vec<RouteKey>, Vec<RejectedRoute>)> {
         if !frame::wire_clean(payload) {
             return None;
         }
@@ -459,11 +472,8 @@ impl ServerMachine {
         // Hello deadline — a pre-Hello connection answers pings and
         // would otherwise hold its permits (control semaphore, drivers
         // entry, data permit) forever.
-        if let ServerState::AwaitHello {
-            hello_deadline: Some(d),
-        } = &self.state
-        {
-            if now >= *d {
+        if let ServerState::AwaitHelloArmed { deadline } = &self.state {
+            if now >= *deadline {
                 self.core
                     .protocol_error(actions, "no Hello within the hello deadline".into());
             }
@@ -474,12 +484,18 @@ impl ServerMachine {
     // adapter-driven events
     // ------------------------------------------------------------------
 
-    /// Send the HelloAck: the three build sites differed only in
-    /// `wait_hint_secs` — one helper so they cannot drift apart.
-    fn send_hello_ack(&mut self, wait_hint_secs: u32, actions: &mut Vec<ServerAction>) {
+    /// Send the HelloAck: the build sites differed only in
+    /// `wait_hint_secs` and the peer capabilities (which live in the
+    /// state variant) — one helper so they cannot drift apart.
+    fn send_hello_ack(
+        &mut self,
+        wait_hint_secs: u32,
+        peer_capabilities: u64,
+        actions: &mut Vec<ServerAction>,
+    ) {
         self.core.send(
             Message::HelloAck(HelloAck {
-                capabilities: self.capabilities_intersection(),
+                capabilities: peer_capabilities & self.core.cfg.local_capabilities,
                 wait_hint_secs,
             }),
             actions,
@@ -492,20 +508,26 @@ impl ServerMachine {
         decision: HelloDecision,
         actions: &mut Vec<ServerAction>,
     ) {
-        if self.state != ServerState::AwaitHelloDecision {
+        let ServerState::AwaitHelloDecision { peer_capabilities } = &self.state else {
             return;
-        }
+        };
+        let peer_capabilities = *peer_capabilities;
         match decision {
             HelloDecision::Accept => {
-                self.send_hello_ack(0, actions);
+                self.send_hello_ack(0, peer_capabilities, actions);
                 if !self.core.is_closed() {
-                    self.state = ServerState::AwaitSnapshot;
+                    self.state = ServerState::AwaitSnapshot {
+                        awaiting_decision: VecDeque::new(),
+                    };
                 }
             }
             HelloDecision::Wait { hint_secs } => {
-                self.send_hello_ack(hint_secs, actions);
+                self.send_hello_ack(hint_secs, peer_capabilities, actions);
                 if !self.core.is_closed() {
-                    self.state = ServerState::Deferred { hello_seq: seq };
+                    self.state = ServerState::Deferred {
+                        hello_seq: seq,
+                        peer_capabilities,
+                    };
                 }
             }
             HelloDecision::Reject { code, detail } => {
@@ -520,7 +542,11 @@ impl ServerMachine {
     /// decision — remove its seq from the correlation queue so entries
     /// cannot leak until connection close.
     fn on_snapshot_dropped(&mut self, seq: u32) {
-        self.awaiting_decision.retain(|&s| s != seq);
+        if let ServerState::AwaitSnapshot { awaiting_decision }
+        | ServerState::Established { awaiting_decision } = &mut self.state
+        {
+            awaiting_decision.retain(|&s| s != seq);
+        }
     }
 
     fn on_snapshot_decision(
@@ -530,22 +556,27 @@ impl ServerMachine {
         rejected: Vec<RejectedRoute>,
         actions: &mut Vec<ServerAction>,
     ) {
-        if self.state != ServerState::AwaitSnapshot && self.state != ServerState::Established {
-            return;
-        }
+        let first = matches!(self.state, ServerState::AwaitSnapshot { .. });
         // the decision must correlate to a snapshot we actually
         // received (membership, not strict FIFO). Deliberate adapter drops
         // remove their entry via Event::SnapshotDropped, so an
         // uncorrelated decision is always a protocol error.
-        if !self.awaiting_decision.contains(&seq) {
-            self.core.protocol_error(
-                actions,
-                format!("snapshot decision for uncorrelated seq {seq}"),
-            );
-            return;
+        // (Scoped so the state borrow ends before the transition below.)
+        {
+            let (ServerState::AwaitSnapshot { awaiting_decision }
+            | ServerState::Established { awaiting_decision }) = &mut self.state
+            else {
+                return;
+            };
+            if !awaiting_decision.contains(&seq) {
+                self.core.protocol_error(
+                    actions,
+                    format!("snapshot decision for uncorrelated seq {seq}"),
+                );
+                return;
+            }
+            awaiting_decision.retain(|&s| s != seq);
         }
-        self.awaiting_decision.retain(|&s| s != seq);
-        let first = self.state == ServerState::AwaitSnapshot;
         let ack = SnapshotAck {
             accepted: accepted.iter().map(Route::from_key).collect(),
             rejected: rejected
@@ -559,7 +590,12 @@ impl ServerMachine {
         };
         self.core.send(Message::SnapshotAck(ack), actions);
         if first && !self.core.is_closed() {
-            self.state = ServerState::Established;
+            // AwaitSnapshot → Established, carrying the correlation
+            // queue over into the new variant.
+            if let ServerState::AwaitSnapshot { awaiting_decision } = &mut self.state {
+                let awaiting_decision = std::mem::take(awaiting_decision);
+                self.state = ServerState::Established { awaiting_decision };
+            }
         }
     }
 
@@ -568,14 +604,21 @@ impl ServerMachine {
         outcome: ArbitrationOutcome,
         actions: &mut Vec<ServerAction>,
     ) {
-        let ServerState::Deferred { hello_seq } = self.state else {
+        let ServerState::Deferred {
+            hello_seq,
+            peer_capabilities,
+        } = &self.state
+        else {
             return;
         };
+        let (hello_seq, peer_capabilities) = (*hello_seq, *peer_capabilities);
         match outcome {
             ArbitrationOutcome::Accept => {
-                self.send_hello_ack(0, actions);
+                self.send_hello_ack(0, peer_capabilities, actions);
                 if !self.core.is_closed() {
-                    self.state = ServerState::AwaitSnapshot;
+                    self.state = ServerState::AwaitSnapshot {
+                        awaiting_decision: VecDeque::new(),
+                    };
                 }
             }
             ArbitrationOutcome::Superseded => {

@@ -102,14 +102,19 @@ struct ClientWait {
     deadline: Instant,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ClientState {
-    AwaitHelloAck,
-    /// Deferred by arbitration; the wait data lives in the state.
-    AwaitFinalAck {
-        wait: ClientWait,
+    /// Waiting for the HelloAck; `hello_seq` correlates a terminal
+    /// Result (in_reply_to) against our Hello.
+    AwaitHelloAck { hello_seq: u32 },
+    /// Deferred by arbitration; the wait data and the Hello seq live
+    /// in the state.
+    AwaitFinalAck { wait: ClientWait, hello_seq: u32 },
+    /// Registered; the seqs of snapshots awaiting their SnapshotAck
+    /// (FIFO correlation) live in the state.
+    Established {
+        outstanding_snapshots: VecDeque<u32>,
     },
-    Established,
 }
 
 /// The client-role machine. Owns the shared [`ChannelCore`] plus the
@@ -117,10 +122,6 @@ enum ClientState {
 pub struct ClientMachine {
     core: ChannelCore,
     state: ClientState,
-    /// Seqs of snapshots awaiting their SnapshotAck (FIFO).
-    outstanding_snapshots: VecDeque<u32>,
-    /// Seq of our Hello, for Result correlation.
-    hello_seq: u32,
 }
 
 impl ClientMachine {
@@ -131,25 +132,22 @@ impl ClientMachine {
         client_id: String,
         capabilities: u64,
     ) -> (Self, Vec<ClientAction>) {
-        let mut m = Self {
-            core: ChannelCore::new(cfg, now),
-            state: ClientState::AwaitHelloAck,
-            outstanding_snapshots: VecDeque::new(),
-            hello_seq: 0,
-        };
+        let mut core = ChannelCore::new(cfg, now);
         let mut actions = Vec::new();
-        m.core.send(
+        // The Hello's seq correlates a terminal Result (in_reply_to).
+        // A fresh core always sends — the farewell path needs
+        // seq_send > seq_close_threshold, unreachable at seq 1.
+        let hello_seq = core.send(
             Message::Hello(Hello {
                 capabilities,
                 client_id,
             }),
             &mut actions,
         );
-        // remember the Hello's seq so a terminal Result can be
-        // correlated against it (in_reply_to).
-        if let Some(ClientAction::Send { seq, .. }) = actions.last() {
-            m.hello_seq = *seq;
-        }
+        let m = Self {
+            core,
+            state: ClientState::AwaitHelloAck { hello_seq },
+        };
         (m, actions)
     }
 
@@ -163,7 +161,7 @@ impl ClientMachine {
     /// deadline frozen at HelloAck time.
     pub fn set_liveness_timeout(&mut self, timeout: Duration, now: Instant) {
         self.core.set_liveness_timeout(timeout, now);
-        if let ClientState::AwaitFinalAck { wait } = &mut self.state {
+        if let ClientState::AwaitFinalAck { wait, .. } = &mut self.state {
             let cap = self.core.cfg.arbitration_wait_cap(wait.hint_secs);
             wait.deadline = wait.started_at + Duration::from_secs(u64::from(cap));
         }
@@ -225,52 +223,96 @@ impl ClientMachine {
             _ => {}
         }
 
-        match (self.state, &msg) {
-            (ClientState::AwaitHelloAck, Message::HelloAck(ack)) => {
-                if ack.wait_hint_secs == 0 {
-                    self.state = ClientState::Established;
-                    actions.push(ClientAction::ReadyForSnapshot);
-                } else {
-                    let cap_secs = self.core.cfg.arbitration_wait_cap(ack.wait_hint_secs);
-                    self.state = ClientState::AwaitFinalAck {
-                        wait: ClientWait {
-                            started_at: now,
-                            hint_secs: ack.wait_hint_secs,
-                            deadline: now + Duration::from_secs(u64::from(cap_secs)),
-                        },
-                    };
+        // HelloAck answers our Hello (AwaitHelloAck) or ends the
+        // arbitration wait (AwaitFinalAck).
+        if let Message::HelloAck(ack) = &msg {
+            match &self.state {
+                ClientState::AwaitHelloAck { hello_seq } => {
+                    let hello_seq = *hello_seq;
+                    if ack.wait_hint_secs == 0 {
+                        self.state = ClientState::Established {
+                            outstanding_snapshots: VecDeque::new(),
+                        };
+                        actions.push(ClientAction::ReadyForSnapshot);
+                    } else {
+                        let cap_secs = self.core.cfg.arbitration_wait_cap(ack.wait_hint_secs);
+                        self.state = ClientState::AwaitFinalAck {
+                            wait: ClientWait {
+                                started_at: now,
+                                hint_secs: ack.wait_hint_secs,
+                                deadline: now + Duration::from_secs(u64::from(cap_secs)),
+                            },
+                            hello_seq,
+                        };
+                    }
                 }
-            }
-            (ClientState::AwaitFinalAck { .. }, Message::HelloAck(ack)) => {
-                if ack.wait_hint_secs == 0 {
-                    self.state = ClientState::Established;
-                    actions.push(ClientAction::ReadyForSnapshot);
-                } else {
-                    self.core
-                        .protocol_error(actions, "repeated wait-HelloAck".into());
+                ClientState::AwaitFinalAck { .. } => {
+                    if ack.wait_hint_secs == 0 {
+                        self.state = ClientState::Established {
+                            outstanding_snapshots: VecDeque::new(),
+                        };
+                        actions.push(ClientAction::ReadyForSnapshot);
+                    } else {
+                        self.core
+                            .protocol_error(actions, "repeated wait-HelloAck".into());
+                    }
                 }
+                _ => self.core.protocol_error(
+                    actions,
+                    format!(
+                        "unexpected message type {msg_type:#04x} in state {:?}",
+                        self.state
+                    ),
+                ),
             }
-            (ClientState::Established, Message::SnapshotAck(ack)) => {
-                // SnapshotAck carries no in_reply_to — correlation
-                // is FIFO over the ordered control stream (one ack per
-                // snapshot, in order). This assumption is documented in
-                // PROTOCOL.md; the popped seq is discarded by design.
-                if self.outstanding_snapshots.pop_front().is_none() {
-                    self.core
-                        .protocol_error(actions, "SnapshotAck without outstanding snapshot".into());
-                    return;
-                }
-                actions.push(ClientAction::SnapshotApplied {
-                    accepted: ack.accepted.iter().filter_map(route_key).collect(),
-                    rejected: ack.rejected.iter().map(rejected_route).collect(),
-                });
-            }
-            // Everything else violates the choreography → protocol error.
-            (state, _) => self.core.protocol_error(
-                actions,
-                format!("unexpected message type {msg_type:#04x} in state {state:?}"),
-            ),
+            return;
         }
+
+        // SnapshotAck correlates FIFO over the ordered control stream.
+        if let Message::SnapshotAck(ack) = &msg {
+            // Guard first: the error message reads the state, which
+            // the mutable borrow below would conflict with.
+            if !matches!(self.state, ClientState::Established { .. }) {
+                self.core.protocol_error(
+                    actions,
+                    format!(
+                        "unexpected message type {msg_type:#04x} in state {:?}",
+                        self.state
+                    ),
+                );
+                return;
+            }
+            let ClientState::Established {
+                outstanding_snapshots,
+            } = &mut self.state
+            else {
+                // guarded above
+                return;
+            };
+            // SnapshotAck carries no in_reply_to — correlation
+            // is FIFO over the ordered control stream (one ack per
+            // snapshot, in order). This assumption is documented in
+            // PROTOCOL.md; the popped seq is discarded by design.
+            if outstanding_snapshots.pop_front().is_none() {
+                self.core
+                    .protocol_error(actions, "SnapshotAck without outstanding snapshot".into());
+                return;
+            }
+            actions.push(ClientAction::SnapshotApplied {
+                accepted: ack.accepted.iter().filter_map(route_key).collect(),
+                rejected: ack.rejected.iter().map(rejected_route).collect(),
+            });
+            return;
+        }
+
+        // Everything else violates the choreography → protocol error.
+        self.core.protocol_error(
+            actions,
+            format!(
+                "unexpected message type {msg_type:#04x} in state {:?}",
+                self.state
+            ),
+        );
     }
 
     fn on_result(&mut self, r: &ResultMsg, actions: &mut Vec<ClientAction>) {
@@ -280,7 +322,7 @@ impl ClientMachine {
             detail: r.detail.clone(),
             in_reply_to: r.in_reply_to,
         });
-        let terminal = match (self.state, code) {
+        let terminal = match (&self.state, code) {
             // The peer's seq-exhaustion farewell: log and reconnect.
             (_, Some(ErrorCode::SeqExhausted)) => Some(CloseReason::SeqExhausted),
             // A rejected Hello is terminal for the client — but only
@@ -289,8 +331,12 @@ impl ClientMachine {
             // surfaced via ResultReceived but must not terminate the
             // negotiation. (The unsolicited SEQ_EXHAUSTED farewell,
             // in_reply_to == 0, is handled by the arm above.)
-            (ClientState::AwaitHelloAck | ClientState::AwaitFinalAck { .. }, Some(c)) => {
-                if r.in_reply_to == self.hello_seq {
+            (
+                ClientState::AwaitHelloAck { hello_seq }
+                | ClientState::AwaitFinalAck { hello_seq, .. },
+                Some(c),
+            ) => {
+                if r.in_reply_to == *hello_seq {
                     Some(CloseReason::Rejected {
                         code: c,
                         detail: r.detail.clone(),
@@ -299,7 +345,7 @@ impl ClientMachine {
                     None
                 }
             }
-            (ClientState::Established, Some(ErrorCode::Superseded)) => {
+            (ClientState::Established { .. }, Some(ErrorCode::Superseded)) => {
                 Some(CloseReason::Superseded)
             }
             _ => None,
@@ -315,7 +361,7 @@ impl ClientMachine {
             return;
         }
         // Client arbitration wait cap: min(hint, absolute cap, 4× local timeout).
-        if let ClientState::AwaitFinalAck { wait } = &self.state {
+        if let ClientState::AwaitFinalAck { wait, .. } = &self.state {
             if now >= wait.deadline {
                 actions.push(ClientAction::Close(CloseReason::WaitExpired));
                 self.core.close();
@@ -327,9 +373,12 @@ impl ClientMachine {
         // dropped unless Established — the adapter re-sends the
         // current routes on ReadyForSnapshot, so a deferred contender's
         // newer desired state is picked up at establishment.
-        if self.state != ClientState::Established {
+        let ClientState::Established {
+            outstanding_snapshots,
+        } = &mut self.state
+        else {
             return;
-        }
+        };
         // self-tune the inbound SnapshotAck hard cap from the
         // snapshots we actually send — a legit ack's element total equals
         // its snapshot's route count, so the cap (4× this, min 256)
@@ -337,13 +386,12 @@ impl ClientMachine {
         // adversarial allocation.
         let tuned = self.core.cfg.max_snapshot_routes.max(routes.len() as u32);
         self.core.cfg.max_snapshot_routes = tuned;
-        let seq = self.core.seq_send;
         let snapshot = RouteSnapshot {
             routes: routes.iter().map(Route::from_key).collect(),
         };
-        self.core.send(Message::RouteSnapshot(snapshot), actions);
+        let seq = self.core.send(Message::RouteSnapshot(snapshot), actions);
         if !self.core.is_closed() {
-            self.outstanding_snapshots.push_back(seq);
+            outstanding_snapshots.push_back(seq);
         }
     }
 }

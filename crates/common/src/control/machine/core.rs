@@ -60,12 +60,17 @@ impl ChannelCore {
         self.closed = true;
     }
 
-    /// Enqueue a message send, assigning the next seq. When the next seq
-    /// would exceed the threshold, send the SEQ_EXHAUSTED farewell instead
-    /// (with that next seq) and close gracefully (PROTOCOL.md §4.5).
-    pub(crate) fn send<A: From<CoreAction>>(&mut self, msg: Message, actions: &mut Vec<A>) {
+    /// Enqueue a message send, assigning the next seq; returns the seq
+    /// assigned. When the next seq would exceed the threshold, the
+    /// SEQ_EXHAUSTED farewell is sent instead (with that next seq) and
+    /// the machine closes gracefully (PROTOCOL.md §4.5) — the returned
+    /// seq is the farewell's then. When the machine was already closed
+    /// nothing is sent and the current seq_send is returned unchanged.
+    /// In both non-send cases the machine is closed, so callers guard
+    /// on `is_closed()` before using the returned seq.
+    pub(crate) fn send<A: From<CoreAction>>(&mut self, msg: Message, actions: &mut Vec<A>) -> u32 {
         if self.closed {
-            return;
+            return self.seq_send;
         }
         if self.seq_send > self.cfg.seq_close_threshold {
             let seq = self.seq_send;
@@ -83,11 +88,12 @@ impl ChannelCore {
             );
             actions.push(CoreAction::Close(CloseReason::SeqExhausted).into());
             self.closed = true;
-            return;
+            return seq;
         }
         let seq = self.seq_send;
         self.seq_send += 1;
         actions.push(CoreAction::Send { seq, msg }.into());
+        seq
     }
 
     pub(crate) fn send_result<A: From<CoreAction>>(
