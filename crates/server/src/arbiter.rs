@@ -31,7 +31,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use crate::arbitration::{ArbAction, ArbEvent, Arbitrator, AskEvent, ConnId, OwnerKey, TellEvent};
+use crate::arbitration::{ArbAction, Arbitrator, AskEvent, ConnId, OwnerKey, TellEvent};
 use jumar_common::control::machine;
 use jumar_common::logging::{info, sanitize_log_field, warn};
 use tokio::sync::{mpsc, oneshot};
@@ -55,13 +55,13 @@ enum ArbRequest {
     /// the caller-targeted action parts, pre-mapped to `ArbMsg` by
     /// the same mapping used for registry sends (D5 refinement 2).
     Event {
-        event: ArbEvent,
+        event: AskEvent,
         caller: ConnId,
         reply: oneshot::Sender<Vec<ArbMsg>>,
     },
     /// Fire-and-forget event (action-less arms: `PongArrived`,
     /// `ProbeSent`, `ClaimFinished`). Awaits mailbox capacity only.
-    Tell(ArbEvent),
+    Tell(TellEvent),
     /// Registry management: the actor owns the ConnId → channel
     /// map, so routing never takes a lock.
     RegisterConn {
@@ -113,7 +113,7 @@ impl Arbiter {
         if self
             .tx
             .send(ArbRequest::Event {
-                event: ArbEvent::Ask(event),
+                event,
                 caller,
                 reply: reply_tx,
             })
@@ -136,7 +136,7 @@ impl Arbiter {
     /// takes `TellEvent` only — events whose arm can emit actions
     /// are unrepresentable here (they need `handle`'s reply channel).
     pub async fn tell(&self, event: TellEvent) {
-        let _ = self.tx.send(ArbRequest::Tell(ArbEvent::Tell(event))).await;
+        let _ = self.tx.send(ArbRequest::Tell(event)).await;
     }
 
     /// cleanup notification for a dead connection. Round-trip like
@@ -152,7 +152,7 @@ impl Arbiter {
         let msgs = self.handle(AskEvent::Closed { key, conn }, conn).await;
         debug_assert!(
             msgs.is_empty(),
-            "ArbEvent::Closed must not produce caller-targeted messages"
+            "AskEvent::Closed must not produce caller-targeted messages"
         );
     }
 
@@ -239,7 +239,7 @@ async fn actor(mut arbitrator: Arbitrator, mut rx: mpsc::Receiver<ArbRequest>) {
                 let Some(req) = maybe else { break };
                 match req {
                     ArbRequest::Event { event, caller, reply } => {
-                        queue.extend(arbitrator.handle(event));
+                        queue.extend(arbitrator.handle_ask(event));
                         let mut reply_msgs = Vec::new();
                         {
                             let mut router = Router {
@@ -254,7 +254,7 @@ async fn actor(mut arbitrator: Arbitrator, mut rx: mpsc::Receiver<ArbRequest>) {
                         let _ = reply.send(reply_msgs);
                     }
                     ArbRequest::Tell(event) => {
-                        queue.extend(arbitrator.handle(event));
+                        arbitrator.handle_tell(event);
                     }
                     ArbRequest::RegisterConn { conn_id, tx } => {
                         registry.insert(conn_id, tx);
@@ -271,9 +271,7 @@ async fn actor(mut arbitrator: Arbitrator, mut rx: mpsc::Receiver<ArbRequest>) {
                 }
             }
             _ = tick.tick() => {
-                queue.extend(arbitrator.handle(ArbEvent::Tick {
-                    now: Instant::now(),
-                }));
+                queue.extend(arbitrator.handle_tick(Instant::now()));
             }
         }
     }
@@ -328,10 +326,10 @@ fn route_action(
                 // gone — teardown and purge both exit the driver and
                 // close its channel, so send-failure IS the demonstrable
                 // death the send-failure itself demonstrates.
-                queue.extend(arbitrator.handle(ArbEvent::Ask(AskEvent::Closed {
+                queue.extend(arbitrator.handle_ask(AskEvent::Closed {
                     key,
                     conn: incumbent,
-                })));
+                }));
             }
         }
         ArbAction::WaitHint {
@@ -385,10 +383,10 @@ fn route_action(
             if !delivered {
                 // a winner that cannot receive the claim must not
                 // leave the owner key reserved forever.
-                queue.extend(arbitrator.handle(ArbEvent::Tell(TellEvent::ClaimFinished {
+                arbitrator.handle_tell(TellEvent::ClaimFinished {
                     key,
                     conn: contender,
-                })));
+                });
             }
         }
         ArbAction::RejectThird {

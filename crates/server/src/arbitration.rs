@@ -16,8 +16,8 @@
 //! - A contender that dies mid-arbitration aborts it; the incumbent keeps
 //!   everything. A winner that dies before claiming releases the reservation.
 //!
-//! Sans-I/O like the machine: `handle(ArbEvent) -> Vec<ArbAction>`, all
-//! times arrive with events. The adapter routes actions to the named
+//! Sans-I/O like the machine: `handle_ask`/`handle_tell`/`handle_tick`,
+//! all times arrive with events. The adapter routes actions to the named
 //! connections (its own or the other party's).
 
 use std::collections::HashMap;
@@ -36,21 +36,6 @@ pub type ConnId = u64;
 pub struct OwnerKey {
     pub principal: String,
     pub client_id: String,
-}
-
-/// One arbitration event: nested by delivery mode — `Tell`
-/// events are fire-and-forget (their arms never emit actions), `Ask`
-/// events go round-trip (their arms can emit actions and need the
-/// reply channel). Tell and Ask are distinct types, so misuse does not
-/// compile (no field-by-field identity mappings).
-#[derive(Clone, Debug)]
-pub enum ArbEvent {
-    Tell(TellEvent),
-    Ask(AskEvent),
-    /// Adapter timer tick — deadline enforcement.
-    Tick {
-        now: Instant,
-    },
 }
 
 /// Events sent fire-and-forget via `Arbiter::tell`: their arms
@@ -290,44 +275,54 @@ impl Arbitrator {
         arb
     }
 
-    /// Dispatch one event to its handler. The per-event `on_*` methods
-    /// below carry the logic, as the control machines already do.
-    pub fn handle(&mut self, event: ArbEvent) -> Vec<ArbAction> {
-        match event {
-            ArbEvent::Tell(tell) => match tell {
-                TellEvent::PongArrived { conn, nonce, at } => self.on_pong_arrived(conn, nonce, at),
-                TellEvent::ProbeSent {
-                    key,
-                    conn,
-                    nonce,
-                    now,
-                } => self.on_probe_sent(key, conn, nonce, now),
-                TellEvent::ClaimFinished { key, conn } => self.on_claim_finished(key, conn),
-            },
-            ArbEvent::Ask(ask) => match ask {
-                AskEvent::DuplicateHello {
-                    key,
-                    incumbent,
-                    contender,
-                    hello_seq,
-                    now,
-                } => self.on_duplicate_hello(key, incumbent, contender, hello_seq, now),
-                AskEvent::Pong {
-                    key,
-                    conn,
-                    nonce,
-                    now,
-                } => self.on_pong(key, conn, nonce, now),
-                AskEvent::ProbeSending {
-                    key,
-                    conn,
-                    nonce,
-                    now,
-                } => self.on_probe_sending(key, conn, nonce, now),
-                AskEvent::Closed { key, conn } => self.on_closed(key, conn),
-            },
-            ArbEvent::Tick { now } => self.on_tick(now),
+    /// Dispatch one Ask event — the arms that can emit actions. The
+    /// per-event `on_*` methods below carry the logic, as the control
+    /// machines already do.
+    pub fn handle_ask(&mut self, ask: AskEvent) -> Vec<ArbAction> {
+        match ask {
+            AskEvent::DuplicateHello {
+                key,
+                incumbent,
+                contender,
+                hello_seq,
+                now,
+            } => self.on_duplicate_hello(key, incumbent, contender, hello_seq, now),
+            AskEvent::Pong {
+                key,
+                conn,
+                nonce,
+                now,
+            } => self.on_pong(key, conn, nonce, now),
+            AskEvent::ProbeSending {
+                key,
+                conn,
+                nonce,
+                now,
+            } => self.on_probe_sending(key, conn, nonce, now),
+            AskEvent::Closed { key, conn } => self.on_closed(key, conn),
         }
+    }
+
+    /// Dispatch one Tell event — action-less BY CONSTRUCTION: the
+    /// handler returns (), so a future action-emitting Tell arm does
+    /// not compile. The contract is enforced in the type, not in a
+    /// comment.
+    pub fn handle_tell(&mut self, tell: TellEvent) {
+        match tell {
+            TellEvent::PongArrived { conn, nonce, at } => self.on_pong_arrived(conn, nonce, at),
+            TellEvent::ProbeSent {
+                key,
+                conn,
+                nonce,
+                now,
+            } => self.on_probe_sent(key, conn, nonce, now),
+            TellEvent::ClaimFinished { key, conn } => self.on_claim_finished(key, conn),
+        }
+    }
+
+    /// The arbitration clock tick — deadline expiry emits actions.
+    pub fn handle_tick(&mut self, now: Instant) -> Vec<ArbAction> {
+        self.on_tick(now)
     }
 
     fn on_duplicate_hello(
@@ -446,9 +441,9 @@ impl Arbitrator {
     /// lookup; unmatched and pre-transmission Pongs are ignored.
     /// Keep the EARLIEST valid arrival: a duplicate nonce spray must
     /// not overwrite timely proof with a later, losing timestamp.
-    fn on_pong_arrived(&mut self, conn: ConnId, nonce: u64, at: Instant) -> Vec<ArbAction> {
+    fn on_pong_arrived(&mut self, conn: ConnId, nonce: u64, at: Instant) {
         let Some(key) = self.active_probes.get(&(conn, nonce)).cloned() else {
-            return vec![];
+            return;
         };
         if let Some(arb) = self.in_progress.get_mut(&key) {
             // Record only once transmission has begun (Sending or
@@ -471,7 +466,6 @@ impl Arbitrator {
                 Phase::Queued | Phase::AwaitingClaim => {}
             }
         }
-        vec![]
     }
 
     fn on_probe_sending(
@@ -511,13 +505,7 @@ impl Arbitrator {
         vec![]
     }
 
-    fn on_probe_sent(
-        &mut self,
-        key: OwnerKey,
-        conn: ConnId,
-        nonce: u64,
-        now: Instant,
-    ) -> Vec<ArbAction> {
+    fn on_probe_sent(&mut self, key: OwnerKey, conn: ConnId, nonce: u64, now: Instant) {
         let timeout = self.liveness_timeout;
         if let Some(arb) = self.in_progress.get_mut(&key) {
             if arb.incumbent == conn && arb.probe_nonce == nonce {
@@ -537,7 +525,6 @@ impl Arbitrator {
                 }
             }
         }
-        vec![]
     }
 
     fn on_closed(&mut self, key: OwnerKey, conn: ConnId) -> Vec<ArbAction> {
@@ -568,14 +555,13 @@ impl Arbitrator {
         }
     }
 
-    fn on_claim_finished(&mut self, key: OwnerKey, conn: ConnId) -> Vec<ArbAction> {
+    fn on_claim_finished(&mut self, key: OwnerKey, conn: ConnId) {
         let Some(arb) = self.in_progress.get(&key) else {
-            return vec![];
+            return;
         };
         if matches!(arb.phase, Phase::AwaitingClaim) && arb.contender == conn {
             self.remove_arbitration(&key);
         }
-        vec![]
     }
 
     fn on_tick(&mut self, now: Instant) -> Vec<ArbAction> {

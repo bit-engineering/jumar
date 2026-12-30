@@ -180,7 +180,7 @@ pub(crate) async fn drive_control_v4(
                 // The machine tick stays per-driver; the arbitration
                 // clock lives in the arbiter actor
                 // (500 ms interval, MissedTickBehavior::Skip) — drivers
-                // do not send ArbEvent::Tick.
+                // never send arbitration ticks.
                 let now = Instant::now();
                 driver.pending.push_back(machine::ServerEvent::Tick { now });
             }
