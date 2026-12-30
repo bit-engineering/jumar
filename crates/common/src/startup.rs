@@ -111,8 +111,10 @@ pub fn warn_if_config_exposed(path: &str) {
 /// (journald / docker logs). The message + line number are kept for
 /// diagnosability; the source text is not.
 pub fn load_config<T: DeserializeOwned>(path: &str) -> Result<T, ConfigError> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| ConfigError::Read(format!("cannot read config {path}: {e}")))?;
+    let raw = std::fs::read_to_string(path).map_err(|e| ConfigError::Read {
+        message: format!("cannot read config {path}: {e}"),
+        source: Some(Box::new(e)),
+    })?;
     load_config_str(&raw, path)
 }
 
@@ -128,11 +130,14 @@ pub fn load_config_str<T: DeserializeOwned>(raw: &str, source: &str) -> Result<T
             .and_then(|s| raw.get(..s.start))
             .map(|prefix| prefix.matches('\n').count() + 1);
         match line {
-            Some(l) => ConfigError::Parse(format!(
-                "invalid config {source}: line {l}: {}",
-                e.message()
-            )),
-            None => ConfigError::Parse(format!("invalid config {source}: {}", e.message())),
+            Some(l) => ConfigError::Parse {
+                message: format!("invalid config {source}: line {l}: {}", e.message()),
+                source: Some(Box::new(e)),
+            },
+            None => ConfigError::Parse {
+                message: format!("invalid config {source}: {}", e.message()),
+                source: Some(Box::new(e)),
+            },
         }
     })
 }
@@ -358,7 +363,7 @@ mod tests {
     #[test]
     fn load_config_errors_carry_context() {
         let err = load_config::<serde_json::Value>("/nonexistent/jumar.toml").unwrap_err();
-        assert!(matches!(err, ConfigError::Read(_)));
+        assert!(matches!(err, ConfigError::Read { .. }));
         assert!(
             err.to_string()
                 .starts_with("cannot read config /nonexistent/jumar.toml:"),
@@ -369,7 +374,7 @@ mod tests {
             std::env::temp_dir().join(format!("jumar-startup-bad-{}.toml", std::process::id()));
         std::fs::write(&path, "not = [valid").unwrap();
         let err = load_config::<serde_json::Value>(path.to_str().unwrap()).unwrap_err();
-        assert!(matches!(err, ConfigError::Parse(_)));
+        assert!(matches!(err, ConfigError::Parse { .. }));
         assert!(err.to_string().starts_with("invalid config"), "{err}");
         std::fs::remove_file(&path).ok();
     }

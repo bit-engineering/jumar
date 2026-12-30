@@ -8,15 +8,29 @@
 /// output and existing string assertions are unchanged.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    /// Semantic validation failure (the `validate_*` functions).
+    /// Semantic validation failure (the `validate_*` functions). Pure
+    /// operator-facing messages — no underlying cause exists at this
+    /// layer, so the variant stays a plain message.
     #[error("{0}")]
     Validation(String),
     /// Syntactic parse failure (the `parse_*` functions, TOML decoding).
-    #[error("{0}")]
-    Parse(String),
-    /// The config source could not be read.
-    #[error("{0}")]
-    Read(String),
+    /// `source` carries the typed cause where one exists (TOML decode
+    /// error, PEM parse error, ...); `None` for pure messages.
+    #[error("{message}")]
+    Parse {
+        message: String,
+        #[source]
+        source: Option<crate::BoxError>,
+    },
+    /// The config source could not be read. `source` carries the typed
+    /// cause where one reaches this layer (io error, UTF-8 error,
+    /// FsError); `None` where the read fails closed upstream.
+    #[error("{message}")]
+    Read {
+        message: String,
+        #[source]
+        source: Option<crate::BoxError>,
+    },
 }
 
 /// validate a value used as `tokio::sync::Semaphore::new` permits.

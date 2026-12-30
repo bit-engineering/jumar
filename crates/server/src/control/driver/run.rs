@@ -271,7 +271,13 @@ pub(crate) async fn drive_control_v4(
                         };
                         info!("control {peer}: control stream open (conn {conn_id})");
                     }
-                    Some(Err(e)) => break 'drive Teardown::ConnectionError(e.to_string()).into(),
+                    Some(Err(e)) => {
+                        break 'drive Teardown::ConnectionError {
+                            message: e.to_string(),
+                            source: Some(Box::new(e)),
+                        }
+                        .into()
+                    }
                     None => break 'drive Teardown::ConnectionClosedByPeer.into(),
                 }
             }

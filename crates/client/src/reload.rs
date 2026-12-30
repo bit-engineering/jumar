@@ -106,10 +106,10 @@ async fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
             return WatchOutcome::Unchanged;
         }
         state.read_error_latched = true;
-        return WatchOutcome::Invalid(ConfigError::Read(format!(
-            "cannot read config {}",
-            path.display()
-        )));
+        return WatchOutcome::Invalid(ConfigError::Read {
+            message: format!("cannot read config {}", path.display()),
+            source: None,
+        });
     }
     state.read_error_latched = false;
     if content == state.last_ok || content == state.last_failed {
@@ -121,17 +121,20 @@ async fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
     // parsed, so the settled file could stay unapplied indefinitely.
     let loaded = match &content {
         Some(bytes) => String::from_utf8(bytes.clone())
-            .map_err(|e| ConfigError::Read(format!("config is not UTF-8: {e}")))
+            .map_err(|e| ConfigError::Read {
+                message: format!("config is not UTF-8: {e}"),
+                source: Some(Box::new(e)),
+            })
             .and_then(|raw| {
                 jumar_common::startup::load_config_str::<ClientConfig>(
                     &raw,
                     &path.to_string_lossy(),
                 )
             }),
-        None => Err(ConfigError::Read(format!(
-            "cannot read config {}",
-            path.display()
-        ))),
+        None => Err(ConfigError::Read {
+            message: format!("cannot read config {}", path.display()),
+            source: None,
+        }),
     }
     .and_then(|cfg| {
         crate::config::validate_client_config(&cfg)?;
@@ -723,7 +726,7 @@ backend = "127.0.0.1:3000"
         std::fs::remove_file(&path).unwrap();
         match poll_config(&path, &mut state).await {
             WatchOutcome::Invalid(e) => {
-                assert!(matches!(e, ConfigError::Read(_)));
+                assert!(matches!(e, ConfigError::Read { .. }));
                 assert!(e.to_string().contains("cannot read config"));
             }
             other => panic!("expected Invalid, got {other:?}"),

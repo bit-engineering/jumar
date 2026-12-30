@@ -97,15 +97,22 @@ pub async fn tls_connector(
                 .await
                 // FsError's Display is the exact message this
                 // function always returned; the dial path only logs it.
-                .map_err(|e| ConfigError::Read(e.to_string()))?;
+                .map_err(|e| ConfigError::Read {
+                    message: e.to_string(),
+                    source: Some(Box::new(e)),
+                })?;
         // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile.
         let certs: Vec<_> = CertificateDer::pem_slice_iter(&pem)
             .collect::<Result<_, _>>()
-            .map_err(|e| ConfigError::Parse(format!("cannot parse {path}: {e}")))?;
+            .map_err(|e| ConfigError::Parse {
+                message: format!("cannot parse {path}: {e}"),
+                source: Some(Box::new(e)),
+            })?;
         for c in certs {
-            roots
-                .add(c)
-                .map_err(|e| ConfigError::Parse(format!("bad root cert in {path}: {e}")))?;
+            roots.add(c).map_err(|e| ConfigError::Parse {
+                message: format!("bad root cert in {path}: {e}"),
+                source: Some(Box::new(e)),
+            })?;
         }
     }
     #[allow(deprecated)]

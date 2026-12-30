@@ -31,10 +31,16 @@ pub enum Teardown {
     MachineClosed,
     /// The control stream ended (EOF).
     ControlStreamClosed,
-    /// A frame-level error ended the connection.
+    /// A frame-level error ended the connection. The reader reports
+    /// protocol errors as diagnostic text already (bad version,
+    /// oversized frame) — there is no typed cause upstream to keep.
     FrameError(String),
-    /// The yamux connection errored.
-    ConnectionError(String),
+    /// The yamux connection errored. `source` keeps the typed cause
+    /// (the mux error) alongside the Display-stable message.
+    ConnectionError {
+        message: String,
+        source: Option<crate::BoxError>,
+    },
     /// The yamux connection closed by the peer.
     ConnectionClosedByPeer,
 }
@@ -45,8 +51,19 @@ impl std::fmt::Display for Teardown {
             Teardown::MachineClosed => write!(f, "machine closed the connection"),
             Teardown::ControlStreamClosed => write!(f, "control stream closed"),
             Teardown::FrameError(e) => write!(f, "frame error: {e}"),
-            Teardown::ConnectionError(e) => write!(f, "connection error: {e}"),
+            Teardown::ConnectionError { message, .. } => write!(f, "connection error: {message}"),
             Teardown::ConnectionClosedByPeer => write!(f, "connection closed by peer"),
+        }
+    }
+}
+
+impl std::error::Error for Teardown {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Teardown::ConnectionError { source, .. } => {
+                source.as_deref().map(|e| e as &dyn std::error::Error)
+            }
+            _ => None,
         }
     }
 }
@@ -70,7 +87,11 @@ mod tests {
             "frame error: bad version"
         );
         assert_eq!(
-            Teardown::ConnectionError("reset".to_string()).to_string(),
+            Teardown::ConnectionError {
+                message: "reset".to_string(),
+                source: None,
+            }
+            .to_string(),
             "connection error: reset"
         );
         assert_eq!(

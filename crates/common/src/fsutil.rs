@@ -42,11 +42,22 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// existing string assertions are unchanged.
 #[derive(Debug, thiserror::Error)]
 pub enum FsError {
-    /// An I/O-class failure: open, fstat, read, or the read deadline
-    /// elapsing (a timeout is an I/O-class failure, mirroring
-    /// `io::ErrorKind::TimedOut`).
-    #[error("{0}")]
-    Io(String),
+    /// An I/O-class failure: open, fstat, or read. `op` names the
+    /// failed operation and `source` keeps the OS error typed, so
+    /// callers can match on `io::ErrorKind` instead of re-parsing
+    /// the message.
+    #[error("cannot {op} {path}: {source}")]
+    Io {
+        op: &'static str,
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    /// The read deadline elapsed (an I/O-class failure, mirroring
+    /// `io::ErrorKind::TimedOut`). A distinct variant so a stalled
+    /// filesystem is matchable, not only textually different.
+    #[error("reading {path} timed out after {after:?}")]
+    ReadTimeout { path: String, after: Duration },
     /// The path opened but is not a regular file.
     #[error("{0}")]
     NotRegularFile(String),
@@ -69,15 +80,20 @@ fn open_nonblocking(path: &str) -> Result<std::fs::File, FsError> {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.custom_flags(libc::O_NONBLOCK);
     }
-    opts.open(path)
-        .map_err(|e| FsError::Io(format!("cannot open {path}: {e}")))
+    opts.open(path).map_err(|e| FsError::Io {
+        op: "open",
+        path: path.to_string(),
+        source: e,
+    })
 }
 
 /// fstat on the OPENED descriptor: the authoritative type check.
 fn opened_file_type(f: &std::fs::File, path: &str) -> Result<(), FsError> {
-    let meta = f
-        .metadata()
-        .map_err(|e| FsError::Io(format!("cannot fstat {path}: {e}")))?;
+    let meta = f.metadata().map_err(|e| FsError::Io {
+        op: "fstat",
+        path: path.to_string(),
+        source: e,
+    })?;
     if !meta.is_file() {
         return Err(FsError::NotRegularFile(format!(
             "{path} is not a regular file"
@@ -99,7 +115,11 @@ pub fn read_file_capped(path: &str, max_bytes: u64) -> Result<Vec<u8>, FsError> 
     let mut buf = Vec::new();
     f.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|e| FsError::Io(format!("cannot read {path}: {e}")))?;
+        .map_err(|e| FsError::Io {
+            op: "read",
+            path: path.to_string(),
+            source: e,
+        })?;
     if buf.len() as u64 > max_bytes {
         return Err(FsError::TooLarge(format!(
             "{path} exceeds the {max_bytes}-byte size cap"
@@ -120,16 +140,18 @@ pub async fn read_file_capped_async(path: &str, max_bytes: u64) -> Result<Vec<u8
         opts.read(true);
         #[cfg(unix)]
         opts.custom_flags(libc::O_NONBLOCK); // inherent method on tokio's OpenOptions
-        let f = opts
-            .open(path)
-            .await
-            .map_err(|e| FsError::Io(format!("cannot open {path}: {e}")))?;
+        let f = opts.open(path).await.map_err(|e| FsError::Io {
+            op: "open",
+            path: path.to_string(),
+            source: e,
+        })?;
         // fstat on the OPENED descriptor: the type check cannot be
         // raced by swapping the path after a metadata call.
-        let meta = f
-            .metadata()
-            .await
-            .map_err(|e| FsError::Io(format!("cannot fstat {path}: {e}")))?;
+        let meta = f.metadata().await.map_err(|e| FsError::Io {
+            op: "fstat",
+            path: path.to_string(),
+            source: e,
+        })?;
         if !meta.is_file() {
             return Err(FsError::NotRegularFile(format!(
                 "{path} is not a regular file"
@@ -139,12 +161,19 @@ pub async fn read_file_capped_async(path: &str, max_bytes: u64) -> Result<Vec<u8
         f.take(max_bytes.saturating_add(1))
             .read_to_end(&mut buf)
             .await
-            .map_err(|e| FsError::Io(format!("cannot read {path}: {e}")))?;
+            .map_err(|e| FsError::Io {
+                op: "read",
+                path: path.to_string(),
+                source: e,
+            })?;
         Ok::<Vec<u8>, FsError>(buf)
     };
     let buf = tokio::time::timeout(READ_TIMEOUT, read)
         .await
-        .map_err(|_| FsError::Io(format!("reading {path} timed out after {READ_TIMEOUT:?}")))??;
+        .map_err(|_| FsError::ReadTimeout {
+            path: path.to_string(),
+            after: READ_TIMEOUT,
+        })??;
     if buf.len() as u64 > max_bytes {
         return Err(FsError::TooLarge(format!(
             "{path} exceeds the {max_bytes}-byte size cap"
@@ -156,6 +185,35 @@ pub async fn read_file_capped_async(path: &str, max_bytes: u64) -> Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn io_display_matches_historical_messages_and_keeps_the_source() {
+        // The Display texts are unchanged from the pre-source flat
+        // strings; the typed cause is matchable instead of re-parsed.
+        let e = FsError::Io {
+            op: "open",
+            path: "/etc/jumar/server.toml".to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"),
+        };
+        assert_eq!(
+            e.to_string(),
+            "cannot open /etc/jumar/server.toml: no such file"
+        );
+        let src = std::error::Error::source(&e).expect("io source kept");
+        assert_eq!(
+            src.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::NotFound)
+        );
+
+        let t = FsError::ReadTimeout {
+            path: "/etc/jumar/server.toml".to_string(),
+            after: READ_TIMEOUT,
+        };
+        assert_eq!(
+            t.to_string(),
+            "reading /etc/jumar/server.toml timed out after 10s"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

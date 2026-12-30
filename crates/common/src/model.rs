@@ -91,7 +91,10 @@ pub fn parse_port_strict(port: &str) -> Result<u16, &'static str> {
 pub fn parse_edge(value: &str) -> Result<RouteKey, ConfigError> {
     let value = value.trim();
     if value.is_empty() {
-        return Err(ConfigError::Parse("empty route value".to_string()));
+        return Err(ConfigError::Parse {
+            message: "empty route value".to_string(),
+            source: None,
+        });
     }
     match value.rsplit_once(':') {
         None => Ok(RouteKey {
@@ -100,15 +103,22 @@ pub fn parse_edge(value: &str) -> Result<RouteKey, ConfigError> {
         }),
         Some((host, port)) => {
             if port.is_empty() {
-                return Err(ConfigError::Parse(format!(
-                    "missing port after ':' in {value:?}"
-                )));
+                return Err(ConfigError::Parse {
+                    message: format!("missing port after ':' in {value:?}"),
+                    source: None,
+                });
             }
             // shared strict port rule (the client config parsers use
             // the same) — u16::from_str also accepts a leading '+'.
             let port = parse_port_strict(port).map_err(|reason| match reason {
-                "numeric" => ConfigError::Parse(format!("invalid port {port:?} in {value:?}")),
-                _ => ConfigError::Parse(format!("port must be 1-65535 in {value:?}")),
+                "numeric" => ConfigError::Parse {
+                    message: format!("invalid port {port:?} in {value:?}"),
+                    source: None,
+                },
+                _ => ConfigError::Parse {
+                    message: format!("port must be 1-65535 in {value:?}"),
+                    source: None,
+                },
             })?;
             let hostname = if host.is_empty() {
                 None

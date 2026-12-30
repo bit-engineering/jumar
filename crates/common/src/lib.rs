@@ -21,6 +21,12 @@ pub mod timing;
 
 pub use model::*;
 
+/// A typed error cause carried alongside a Display-stable message.
+/// Variants that flatten a cause into text keep the original message
+/// for Display and store the cause here, so callers can match on the
+/// cause (e.g. `io::ErrorKind`) instead of re-parsing strings.
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
 /// The workspace version (bumped in the root Cargo.toml before tagging a
 /// release). Used by --version and the self-update check.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

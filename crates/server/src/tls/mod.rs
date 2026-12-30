@@ -30,23 +30,46 @@ pub use reload::{spawn_pem_watcher, PendingReload};
 #[derive(Debug, thiserror::Error)]
 pub enum TlsError {
     /// Operator-config problems: invalid zone pattern, incomplete
-    /// cert_file/key_file pair, no certificates configured.
-    #[error("{0}")]
-    Config(String),
-    /// The certificate/key pair could not be read from disk.
+    /// cert_file/key_file pair, no certificates configured. `source`
+    /// carries the typed cause where one exists (the pattern
+    /// validation's ConfigError).
+    #[error("{message}")]
+    Config {
+        message: String,
+        #[source]
+        source: Option<jumar_common::BoxError>,
+    },
+    /// The certificate/key pair could not be read from disk. No typed
+    /// cause reaches this layer — the read fails closed into `Option`
+    /// upstream — so the variant stays a plain message.
     #[error("{0}")]
     Read(String),
     /// Structural pair failures: unparseable PEM, empty chain,
-    /// unsupported key, key/cert mismatch.
-    #[error("{0}")]
-    Certificate(String),
+    /// unsupported key, key/cert mismatch. `source` keeps the typed
+    /// cause (PEM parse error, rustls error).
+    #[error("{message}")]
+    Certificate {
+        message: String,
+        #[source]
+        source: Option<jumar_common::BoxError>,
+    },
     /// leaf content refusal: unparseable, not-yet-valid, expired.
-    #[error("{0}")]
-    Leaf(String),
+    /// `source` carries the x509 parse error where one exists.
+    #[error("{message}")]
+    Leaf {
+        message: String,
+        #[source]
+        source: Option<jumar_common::BoxError>,
+    },
     /// The rustls config builder rejected the stack setup (e.g. no safe
-    /// protocol versions) — not operator-fixable config.
-    #[error("{0}")]
-    Builder(String),
+    /// protocol versions) — not operator-fixable config. `source`
+    /// keeps the typed rustls error.
+    #[error("{message}")]
+    Builder {
+        message: String,
+        #[source]
+        source: Option<jumar_common::BoxError>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -181,24 +204,34 @@ fn load_certified_key(
     // must be the same bytes.
     let certs: Vec<CertificateDer> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<_, _>>()
-        .map_err(|e| TlsError::Certificate(e.to_string()))?;
+        .map_err(|e| TlsError::Certificate {
+            message: e.to_string(),
+            source: Some(Box::new(e)),
+        })?;
     if certs.is_empty() {
-        return Err(TlsError::Certificate(format!(
-            "no certificates in {cert_file}"
-        )));
+        return Err(TlsError::Certificate {
+            message: format!("no certificates in {cert_file}"),
+            source: None,
+        });
     }
     let key: PrivateKeyDer =
-        PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| TlsError::Certificate(e.to_string()))?;
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
-        .map_err(|e| TlsError::Certificate(format!("unsupported key: {e}")))?;
+        PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| TlsError::Certificate {
+            message: e.to_string(),
+            source: Some(Box::new(e)),
+        })?;
+    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key).map_err(|e| {
+        TlsError::Certificate {
+            message: format!("unsupported key: {e}"),
+            source: Some(Box::new(e)),
+        }
+    })?;
     let ck = CertifiedKey::new(certs, signing_key);
     // never load a pair whose private key does not match the leaf
     // certificate. At startup this fails fast; at reload time the caller
     // keeps the previous certificate (see poll_pem_slot).
-    ck.keys_match().map_err(|e| {
-        TlsError::Certificate(format!(
-            "private key {key_file} does not match certificate {cert_file}: {e}"
-        ))
+    ck.keys_match().map_err(|e| TlsError::Certificate {
+        message: format!("private key {key_file} does not match certificate {cert_file}: {e}"),
+        source: Some(Box::new(e)),
     })?;
     Ok(Arc::new(ck))
 }
@@ -225,22 +258,28 @@ struct LeafWarnings {
 /// configured zone, so clients would reject the cert) and expiry
 /// within EXPIRY_WARN_DAYS.
 fn check_leaf_at(leaf: &CertificateDer, zone: &str, now_ts: i64) -> Result<LeafWarnings, TlsError> {
-    let (_, cert) = x509_parser::parse_x509_certificate(leaf.as_ref())
-        .map_err(|e| TlsError::Leaf(format!("cannot parse leaf certificate: {e}")))?;
+    let (_, cert) =
+        x509_parser::parse_x509_certificate(leaf.as_ref()).map_err(|e| TlsError::Leaf {
+            message: format!("cannot parse leaf certificate: {e}"),
+            source: Some(Box::new(e)),
+        })?;
     let validity = cert.validity();
     let not_before = validity.not_before.timestamp();
     let not_after = validity.not_after.timestamp();
     if now_ts < not_before {
-        return Err(TlsError::Leaf(format!(
-            "certificate is not yet valid (notBefore {})",
-            validity.not_before
-        )));
+        return Err(TlsError::Leaf {
+            message: format!(
+                "certificate is not yet valid (notBefore {})",
+                validity.not_before
+            ),
+            source: None,
+        });
     }
     if now_ts > not_after {
-        return Err(TlsError::Leaf(format!(
-            "certificate is expired (notAfter {})",
-            validity.not_after
-        )));
+        return Err(TlsError::Leaf {
+            message: format!("certificate is expired (notAfter {})", validity.not_after),
+            source: None,
+        });
     }
     let sans: Vec<String> = cert
         .subject_alternative_name()
@@ -326,7 +365,10 @@ pub async fn build_tls_config(
     let mut slots = Vec::new();
     let mut reloads: Vec<PendingReload> = Vec::new();
     for c in &config.certificates {
-        validate_pattern(&c.zone).map_err(|e| TlsError::Config(format!("zone: {e}")))?;
+        validate_pattern(&c.zone).map_err(|e| TlsError::Config {
+            message: format!("zone: {e}"),
+            source: Some(Box::new(e)),
+        })?;
         let key: Arc<RwLock<Arc<CertifiedKey>>> = match (&c.cert_file, &c.key_file) {
             (Some(cf), Some(kf)) => {
                 // read the pair BEFORE loading and carry the
@@ -368,10 +410,13 @@ pub async fn build_tls_config(
                 slot
             }
             _ => {
-                return Err(TlsError::Config(format!(
-                    "certificate {}: set both cert_file and key_file (PEM pair)",
-                    c.zone
-                )))
+                return Err(TlsError::Config {
+                    message: format!(
+                        "certificate {}: set both cert_file and key_file (PEM pair)",
+                        c.zone
+                    ),
+                    source: None,
+                })
             }
         };
         slots.push(CertSlot {
@@ -380,13 +425,19 @@ pub async fn build_tls_config(
         });
     }
     if slots.is_empty() {
-        return Err(TlsError::Config("no certificates configured".to_string()));
+        return Err(TlsError::Config {
+            message: "no certificates configured".to_string(),
+            source: None,
+        });
     }
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = RustlsConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| TlsError::Builder(e.to_string()))?
+        .map_err(|e| TlsError::Builder {
+            message: e.to_string(),
+            source: Some(Box::new(e)),
+        })?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(SniResolver::new(slots)));
     // no ALPN advertisement. The edge serves a single protocol and
@@ -546,7 +597,7 @@ mod tests {
         let pem = std::fs::read(&expired).unwrap();
         let err = check_leaf_at(&leaf_of(&pem), "a.test", NOW_TS).unwrap_err();
         // the failure class is matchable, the text unchanged.
-        assert!(matches!(err, TlsError::Leaf(_)));
+        assert!(matches!(err, TlsError::Leaf { .. }));
         assert!(err.to_string().contains("expired"), "{err}");
         let (future, _) = gen_pair_dates(
             &dir,
@@ -557,7 +608,7 @@ mod tests {
         );
         let pem = std::fs::read(&future).unwrap();
         let err = check_leaf_at(&leaf_of(&pem), "a.test", NOW_TS).unwrap_err();
-        assert!(matches!(err, TlsError::Leaf(_)));
+        assert!(matches!(err, TlsError::Leaf { .. }));
         assert!(err.to_string().contains("not yet valid"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }

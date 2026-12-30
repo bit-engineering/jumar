@@ -407,7 +407,13 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                     match item {
                         // A visitor stream from the server.
                         Some(Ok(stream)) => self.inbound.accept(stream.compat()),
-                        Some(Err(e)) => return Teardown::ConnectionError(e.to_string()).into(),
+                        Some(Err(e)) => {
+                            return Teardown::ConnectionError {
+                                message: e.to_string(),
+                                source: Some(Box::new(e)),
+                            }
+                            .into()
+                        }
                         None => return Teardown::ConnectionClosedByPeer.into(),
                     }
                 }
