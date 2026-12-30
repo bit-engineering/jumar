@@ -871,16 +871,132 @@ mod tests {
     }
 }
 
-/// Seeded fuzz target for the stream-open frame. The seed/PRNG
+/// Seeded fuzz targets for the stream-open frame. The seed/PRNG
 /// helpers are shared with jumar_common's fuzz module via include!
 /// (the git_info.rs precedent) — the logic lives in one place.
 #[cfg(test)]
 mod fuzz {
     use super::*;
+    use prost::Message as _;
 
     include!("../../build-support/fuzz.rs");
 
     const ITERATIONS: u64 = 20_000;
+
+    /// u32 LE length + payload bytes.
+    fn frame_bytes(payload: &[u8]) -> Vec<u8> {
+        let mut buf = (payload.len() as u32).to_le_bytes().to_vec();
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    /// A valid StreamOpenV4 with random content.
+    fn valid_open(rng: &mut Rng) -> StreamOpenV4 {
+        StreamOpenV4 {
+            port: 1 + rng.below(65535) as u32,
+            hostname: if rng.below(2) == 0 {
+                Some(format!("h{}.example.com", rng.below(1000)))
+            } else {
+                None
+            },
+            peer: format!("10.89.0.{}", 1 + rng.below(254) as u32),
+            tls_terminated: rng.below(2) == 0,
+        }
+    }
+
+    /// A valid StreamOpenV4 whose prost encoding is exactly `target`
+    /// bytes. The peer string is the size knob (prost omits default
+    /// fields, so a non-empty peer adds 1 + varint(len) + len bytes);
+    /// the loop absorbs the length-varint steps. `target` must be at
+    /// least the size of the fixed fields (~20 bytes).
+    fn open_sized(target: usize) -> StreamOpenV4 {
+        let mut msg = StreamOpenV4 {
+            port: 443,
+            hostname: Some("h.example.com".to_string()),
+            peer: String::new(),
+            tls_terminated: true,
+        };
+        for _ in 0..128 {
+            let n = msg.encode_to_vec().len();
+            if n == target {
+                return msg;
+            }
+            if n < target {
+                msg.peer.push_str(&"x".repeat(target - n));
+            } else {
+                let excess = n - target;
+                assert!(
+                    excess <= msg.peer.len(),
+                    "target {target} below the fixed fields"
+                );
+                msg.peer.truncate(msg.peer.len() - excess);
+            }
+        }
+        panic!("cannot size StreamOpenV4 to {target} bytes");
+    }
+
+    /// Deterministic boundary cases with REAL payload bytes: tiny
+    /// frames, 255/256/257, exact-cap and cap+1. The random target
+    /// below caps generated payloads at 256 bytes, so a valid
+    /// exact-cap frame never occurs there — the accepted path at the
+    /// cap is exercised here, with round-trip equality.
+    #[tokio::test]
+    async fn stream_open_frame_boundary_cases() {
+        // hand-built tiny frame: field 1 (port) varint 1 = 2 bytes
+        let buf = frame_bytes(&[0x08, 0x01]);
+        let mut cur = &buf[..];
+        let decoded = read_open_frame(&mut cur).await.expect("tiny valid frame");
+        assert_eq!(decoded.port, 1);
+        assert_eq!(cur.len(), 0, "consumed exactly 4 + len");
+
+        for target in [
+            64usize,
+            255,
+            256,
+            257,
+            4095,
+            MAX_OPEN_FRAME_PAYLOAD as usize,
+        ] {
+            let msg = open_sized(target);
+            let payload = msg.encode_to_vec();
+            assert_eq!(payload.len(), target);
+            let buf = frame_bytes(&payload);
+            let mut cur = &buf[..];
+            let decoded = read_open_frame(&mut cur)
+                .await
+                .unwrap_or_else(|e| panic!("valid in-cap frame rejected: {e} (target={target})"));
+            assert_eq!(decoded, msg, "round-trip equality (target={target})");
+            assert_eq!(cur.len(), 0, "consumed exactly 4 + len (target={target})");
+        }
+
+        // cap+1: rejected at the length check
+        let msg = open_sized(MAX_OPEN_FRAME_PAYLOAD as usize + 1);
+        let buf = frame_bytes(&msg.encode_to_vec());
+        let mut cur = &buf[..];
+        assert!(
+            read_open_frame(&mut cur).await.is_err(),
+            "cap+1 must be rejected"
+        );
+
+        // declared in-cap length, truncated payload
+        let payload = open_sized(256).encode_to_vec();
+        let mut buf = 256u32.to_le_bytes().to_vec();
+        buf.extend_from_slice(&payload[..payload.len() - 1]);
+        let mut cur = &buf[..];
+        assert!(
+            read_open_frame(&mut cur).await.is_err(),
+            "truncated payload must fail"
+        );
+
+        // in-cap length, invalid protobuf payload
+        let mut buf = 8u32.to_le_bytes().to_vec();
+        buf.extend_from_slice(&[0xff; 8]);
+        let mut cur = &buf[..];
+        assert!(
+            read_open_frame(&mut cur).await.is_err(),
+            "invalid protobuf must fail"
+        );
+    }
 
     #[tokio::test]
     async fn stream_open_frame_caps_hold() {
@@ -890,46 +1006,120 @@ mod fuzz {
              (reproduce: JUMAR_FUZZ_SEED={master} cargo test -p jumar-client fuzz -- --nocapture)"
         );
         let mut rng = Rng(master ^ 0x5EED_C11E);
+        let mut exact_valid = 0u64;
+        let mut truncated = 0u64;
         for i in 0..ITERATIONS {
-            // u32 LE length + payload; edge lengths around the cap
-            let len: u32 = match rng.below(8) {
-                0 => 0,
-                1 => MAX_OPEN_FRAME_PAYLOAD,
-                2 => MAX_OPEN_FRAME_PAYLOAD + 1,
-                3 => u32::MAX,
-                _ => rng.next_u64() as u32,
+            let buf = match rng.below(10) {
+                // exact valid frame: must parse and round-trip
+                0..=3 => {
+                    exact_valid += 1;
+                    let msg = valid_open(&mut rng);
+                    let buf = frame_bytes(&msg.encode_to_vec());
+                    let mut cur = &buf[..];
+                    let decoded = read_open_frame(&mut cur).await.unwrap_or_else(|e| {
+                        panic!("exact valid frame rejected: {e} iteration={i} master_seed={master}")
+                    });
+                    assert_eq!(
+                        decoded, msg,
+                        "round-trip mismatch: iteration={i} master_seed={master}"
+                    );
+                    assert_eq!(
+                        cur.len(),
+                        0,
+                        "consumed mismatch: iteration={i} master_seed={master}"
+                    );
+                    continue;
+                }
+                // valid frame with a DECLARED length beyond the bytes
+                // present: the read must fail (derivable rejection)
+                4..=5 => {
+                    truncated += 1;
+                    let msg = valid_open(&mut rng);
+                    let payload = msg.encode_to_vec();
+                    let declared = payload.len() as u32 + 1 + rng.below(64) as u32;
+                    let mut buf = declared.to_le_bytes().to_vec();
+                    buf.extend_from_slice(&payload);
+                    let mut cur = &buf[..];
+                    assert!(
+                        read_open_frame(&mut cur).await.is_err(),
+                        "declared {declared} beyond {} present bytes must fail: \
+                         iteration={i} master_seed={master}",
+                        payload.len()
+                    );
+                    continue;
+                }
+                // mutated valid frame, declared length matches the
+                // bytes present: no expectation (never panic)
+                6..=7 => {
+                    let msg = valid_open(&mut rng);
+                    let mut payload = msg.encode_to_vec();
+                    match rng.below(3) {
+                        0 => {
+                            let n = rng.below(payload.len() as u64 + 1) as usize;
+                            payload.truncate(n);
+                        }
+                        1 if !payload.is_empty() => {
+                            let j = rng.below(payload.len() as u64) as usize;
+                            payload[j] ^= 1 << rng.below(8);
+                        }
+                        _ => {}
+                    }
+                    frame_bytes(&payload)
+                }
+                // arbitrary bytes with edge declared lengths
+                _ => {
+                    let len: u32 = match rng.below(8) {
+                        0 => 0,
+                        1 => MAX_OPEN_FRAME_PAYLOAD,
+                        2 => MAX_OPEN_FRAME_PAYLOAD + 1,
+                        3 => u32::MAX,
+                        _ => rng.next_u64() as u32,
+                    };
+                    let mut buf = len.to_le_bytes().to_vec();
+                    let payload_len = match rng.below(4) {
+                        0 => (len as usize).min(256),                         // exact (bounded)
+                        1 => (len as usize).saturating_sub(1).min(256),       // truncated (bounded)
+                        2 => (len as usize).min(256) + rng.below(8) as usize, // trailing
+                        _ => rng.below(64) as usize,                          // unrelated
+                    };
+                    buf.extend((0..payload_len).map(|_| rng.byte()));
+                    buf
+                }
             };
-            let mut buf = len.to_le_bytes().to_vec();
-            let payload_len = match rng.below(4) {
-                0 => (len as usize).min(256),                         // exact (bounded)
-                1 => (len as usize).saturating_sub(1).min(256),       // truncated (bounded)
-                2 => (len as usize).min(256) + rng.below(8) as usize, // trailing
-                _ => rng.below(64) as usize,                          // unrelated
-            };
-            buf.extend((0..payload_len).map(|_| rng.byte()));
 
+            let declared = u32::from_le_bytes(buf[0..4].try_into().expect("4 length bytes"));
             let mut cur = &buf[..];
             let res = read_open_frame(&mut cur).await;
-            if len > MAX_OPEN_FRAME_PAYLOAD {
+            if declared > MAX_OPEN_FRAME_PAYLOAD {
                 assert!(
                     res.is_err(),
-                    "cap not enforced: len={len} iteration={i} master_seed={master} input={}",
+                    "cap not enforced: len={declared} iteration={i} master_seed={master} input={}",
                     show(&buf)
                 );
             }
             if res.is_ok() {
                 assert!(
-                    len <= MAX_OPEN_FRAME_PAYLOAD,
+                    declared <= MAX_OPEN_FRAME_PAYLOAD,
                     "iteration={i} master_seed={master}"
                 );
                 // read_u32_le + read_exact consumed exactly 4 + len bytes
                 assert_eq!(
                     cur.len(),
-                    buf.len() - 4 - len as usize,
+                    buf.len() - 4 - declared as usize,
                     "consumed mismatch: iteration={i} master_seed={master} input={}",
                     show(&buf)
                 );
             }
         }
+        assert!(
+            exact_valid > 100,
+            "generator went vacuous on exact valid frames: only {exact_valid} in {ITERATIONS} \
+             iterations (master_seed={master})"
+        );
+        assert!(
+            truncated > 100,
+            "generator went vacuous on truncated frames: only {truncated} in {ITERATIONS} \
+             iterations (master_seed={master})"
+        );
     }
 }
