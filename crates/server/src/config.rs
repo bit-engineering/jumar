@@ -283,6 +283,22 @@ impl LimitsConfig {
     pub fn liveness_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.liveness_timeout_secs)
     }
+
+    /// The server machine's config, derived from the limits — one
+    /// derivation point for every construction site (drive loop,
+    /// arbiter, fixtures).
+    pub fn machine_config(&self) -> jumar_common::control::machine::Config {
+        jumar_common::control::machine::Config {
+            liveness_timeout: self.liveness_timeout(),
+            max_snapshot_routes: u32::try_from(self.max_routes_per_snapshot())
+                .expect("derived max_routes_per_snapshot is validated to fit u32"),
+            // a control stream that never receives a Hello is closed
+            // after this deadline (pre-Hello connections must not hold
+            // their permits indefinitely).
+            hello_timeout: self.handshake_timeout(),
+            ..jumar_common::control::machine::Config::default()
+        }
+    }
 }
 
 /// One authentication rule: a bearer token and the hostnames/ports it may

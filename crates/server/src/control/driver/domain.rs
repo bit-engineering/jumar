@@ -148,6 +148,47 @@ pub(super) struct ControlDriver {
 }
 
 impl ControlDriver {
+    /// Construct the driver around its control-stream state (Awaiting
+    /// before the stream opens, Open after). The machine config derives
+    /// from the shared limits — one construction point for the drive
+    /// loop and the test fixture.
+    pub(super) fn new(
+        shared: Arc<Shared>,
+        principal: Principal,
+        peer: String,
+        conn_id: ConnId,
+        stream: ControlStream,
+        dest: ClientDest,
+    ) -> Self {
+        let cfg = shared.limits.machine_config();
+        Self {
+            machine: machine::ServerMachine::new(cfg.clone(), Instant::now()),
+            cfg,
+            shared,
+            principal,
+            peer,
+            conn_id,
+            stream,
+            pending: VecDeque::new(),
+            registration: Registration::None,
+            dest,
+            shutdown: Arc::new(Notify::new()),
+            unknown_logs: LogBudget::every_k(64),
+            result_logs: LogBudget::first_then_suppress(8),
+        }
+    }
+
+    /// Process every queued self-targeted feedback event, like the
+    /// drive loop's pending drain. Returns false on teardown.
+    pub(super) async fn drain_pending(&mut self) -> bool {
+        while let Some(ev) = self.pending.pop_front() {
+            if !self.process(ev).await {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Feed one event to the machine and drain the resulting actions.
     /// Returns false when the connection must be torn down.
     pub(super) async fn process(&mut self, event: machine::ServerEvent) -> bool {

@@ -297,44 +297,41 @@ pub fn stream_permit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arbiter::Arbiter;
+
     use crate::config::LimitsConfig;
-    use crate::edge_log::EdgeLog;
+
     use crate::limits::{ConnLimiter, FailureTracker, RateLimiter};
-    use jumar_common::control::machine;
+
     use std::collections::{HashMap, HashSet};
-    use std::sync::atomic::AtomicU64;
+
     use std::time::Duration;
     use tokio::sync::Semaphore;
 
     /// Shared with small, countable budgets for permit accounting tests.
+    /// Built through Shared::new like production, then the budgets are
+    /// overridden with the test's countable values.
     fn test_shared(
         data_cap: usize,
         handshake_cap: usize,
         control_cap: usize,
         per_ip: usize,
     ) -> Arc<Shared> {
-        let limits = LimitsConfig::default();
-        let cfg = machine::Config::default();
-        Arc::new(Shared {
-            registry: crate::state::Registry::new(crate::state::RegistryState::default()),
-            principals: HashMap::new(),
-            listener_modes: HashMap::new(),
-            control_only_ports: HashSet::new(),
-            arbiter: Arbiter::spawn(&cfg),
-            next_conn_id: AtomicU64::new(1),
-            control_semaphore: Arc::new(Semaphore::new(control_cap)),
-            data_semaphore: Arc::new(Semaphore::new(data_cap)),
-            handshake_semaphore: Arc::new(Semaphore::new(handshake_cap)),
-            principal_conns: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            edge_log: Arc::new(EdgeLog::default()),
-            limits,
-            conn_limiter: Arc::new(ConnLimiter::new(per_ip)),
-            handshake_limiter: Arc::new(ConnLimiter::new(per_ip)),
-            conn_rate: RateLimiter::new(1000.0),
-            control_rate: RateLimiter::new(1000.0),
-            auth_failures: FailureTracker::new(5, Duration::from_secs(60)),
-        })
+        let mut shared = Shared::new(
+            LimitsConfig::default(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashSet::new(),
+        );
+        shared.control_semaphore = Arc::new(Semaphore::new(control_cap));
+        shared.data_semaphore = Arc::new(Semaphore::new(data_cap));
+        shared.handshake_semaphore = Arc::new(Semaphore::new(handshake_cap));
+        shared.conn_limiter = Arc::new(ConnLimiter::new(per_ip));
+        shared.handshake_limiter = Arc::new(ConnLimiter::new(per_ip));
+        shared.conn_rate = RateLimiter::new(1000.0);
+        shared.control_rate = RateLimiter::new(1000.0);
+        shared.auth_failures = FailureTracker::new(5, Duration::from_secs(60));
+        Arc::new(shared)
     }
 
     fn ip(octet: u8) -> IpAddr {

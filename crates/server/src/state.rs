@@ -98,6 +98,22 @@ pub struct ClientDest {
     pub visitor_shutdown: watch::Sender<bool>,
 }
 
+impl ClientDest {
+    /// A client destination's per-connection budgets, derived from the
+    /// shared limits. `open` is the driver's stream-open request queue.
+    /// One construction point for the drive loop and the fixtures.
+    pub fn new(shared: &Shared, open: mpsc::Sender<OpenRequest>) -> Self {
+        Self {
+            open,
+            streams: Arc::new(Semaphore::new(shared.limits.max_streams_per_client())),
+            ip_streams: Arc::new(crate::limits::IpStreamBudget::new(
+                shared.limits.max_streams_per_ip_per_client(),
+            )),
+            visitor_shutdown: watch::channel(false).0,
+        }
+    }
+}
+
 /// Request to open a new stream on a client's connection; the driver task
 /// answers through the oneshot once the stream is established. `None`
 /// means the open failed (queue full, yamux error) — the edge maps every
@@ -407,6 +423,45 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// Build the shared server state. Every cap and tracker derives
+    /// from `limits`; `routes` must already contain the preseeded
+    /// control route. One construction point for production and tests.
+    pub fn new(
+        limits: LimitsConfig,
+        routes: HashMap<RouteKey, RouteEntry>,
+        principals: HashMap<String, Principal>,
+        listener_modes: HashMap<u16, ListenerMode>,
+        control_only_ports: std::collections::HashSet<u16>,
+    ) -> Self {
+        let arbiter_cfg = limits.machine_config();
+        Self {
+            registry: Registry::new(RegistryState {
+                conns: HashMap::new(),
+                routes,
+                generations: HashMap::new(),
+            }),
+            principals,
+            listener_modes,
+            control_only_ports,
+            arbiter: Arbiter::spawn(&arbiter_cfg),
+            next_conn_id: AtomicU64::new(1),
+            control_semaphore: Arc::new(Semaphore::new(limits.max_control_connections())),
+            data_semaphore: Arc::new(Semaphore::new(limits.max_data_connections())),
+            handshake_semaphore: Arc::new(Semaphore::new(limits.max_control_handshakes())),
+            principal_conns: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            edge_log: Arc::new(EdgeLog::default()),
+            conn_limiter: Arc::new(ConnLimiter::new(limits.max_connections_per_ip())),
+            handshake_limiter: Arc::new(ConnLimiter::new(limits.max_handshakes_per_ip())),
+            conn_rate: RateLimiter::new(limits.conn_rate_per_sec as f64),
+            control_rate: RateLimiter::new(limits.control_rate_per_min as f64 / 60.0),
+            auth_failures: FailureTracker::new(
+                crate::config::AUTH_FAIL_THRESHOLD,
+                std::time::Duration::from_secs(crate::config::AUTH_FAIL_WINDOW_SECS),
+            ),
+            limits,
+        }
+    }
+
     pub fn next_conn_id(&self) -> ConnId {
         self.next_conn_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)

@@ -33,11 +33,10 @@ mod tests {
 
     // Import block shared with the tests below (they read it via
     // `use super::*`), mirroring the pre-split single-file layout.
-    use jumar_common::logging::LogBudget;
-    use std::collections::VecDeque;
+
     use std::sync::Arc;
     use std::time::Instant;
-    use tokio::sync::{mpsc, watch, Notify, Semaphore};
+    use tokio::sync::{mpsc, Notify};
 
     use crate::arbitration::{AskEvent, TellEvent};
     use crate::state::{
@@ -52,11 +51,9 @@ mod tests {
     use super::domain::*;
     use super::run::*;
 
-    use crate::arbiter::Arbiter;
     use crate::arbitration::OwnerKey;
-    use crate::config::{LimitsConfig, ListenerMode, AUTH_FAIL_THRESHOLD, AUTH_FAIL_WINDOW_SECS};
-    use crate::edge_log::EdgeLog;
-    use crate::limits::{ConnLimiter, FailureTracker, IpStreamBudget, RateLimiter};
+    use crate::config::{LimitsConfig, ListenerMode};
+
     use crate::state::{Dest, RouteEntry};
     use jumar_common::control::channel::FrameSink;
     use jumar_common::control::frame;
@@ -99,7 +96,7 @@ mod tests {
         );
     }
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicU64;
+
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::sync::oneshot;
@@ -154,13 +151,8 @@ mod tests {
 
     /// A minimal Shared mirroring main.rs construction: one
     /// principal, the listener table, the preseeded control route and a
-    /// REAL Arbiter::spawn actor handle.
+    /// REAL Arbiter::spawn actor handle (inside Shared::new).
     fn test_shared() -> Arc<Shared> {
-        let limits = LimitsConfig::default();
-        let control_cfg = machine::Config {
-            liveness_timeout: limits.liveness_timeout(),
-            ..machine::Config::default()
-        };
         let mut principals = HashMap::new();
         principals.insert("test-token-key".to_string(), principal());
         let listener_modes =
@@ -174,32 +166,13 @@ mod tests {
                 dest: Dest::Control,
             },
         );
-        Arc::new(Shared {
-            registry: crate::state::Registry::new(crate::state::RegistryState {
-                conns: HashMap::new(),
-                routes,
-                generations: HashMap::new(),
-            }),
+        Arc::new(Shared::new(
+            LimitsConfig::default(),
+            routes,
             principals,
             listener_modes,
-            control_only_ports: std::collections::HashSet::new(),
-            arbiter: Arbiter::spawn(&control_cfg),
-            next_conn_id: AtomicU64::new(1),
-            control_semaphore: Arc::new(Semaphore::new(limits.max_control_connections())),
-            data_semaphore: Arc::new(Semaphore::new(limits.max_data_connections())),
-            handshake_semaphore: Arc::new(Semaphore::new(limits.max_control_handshakes())),
-            principal_conns: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
-            edge_log: Arc::new(EdgeLog::default()),
-            limits: limits.clone(),
-            conn_limiter: Arc::new(ConnLimiter::new(limits.max_connections_per_ip())),
-            handshake_limiter: Arc::new(ConnLimiter::new(limits.max_handshakes_per_ip())),
-            conn_rate: RateLimiter::new(limits.conn_rate_per_sec as f64),
-            control_rate: RateLimiter::new(limits.control_rate_per_min as f64 / 60.0),
-            auth_failures: FailureTracker::new(
-                AUTH_FAIL_THRESHOLD,
-                Duration::from_secs(AUTH_FAIL_WINDOW_SECS),
-            ),
-        })
+            std::collections::HashSet::new(),
+        ))
     }
 
     /// The adapter fixture: a real ControlDriver over a real yamux
@@ -232,13 +205,6 @@ mod tests {
         async fn new() -> Self {
             let shared = test_shared();
             let conn_id = shared.next_conn_id();
-            let cfg = machine::Config {
-                liveness_timeout: shared.limits.liveness_timeout(),
-                max_snapshot_routes: u32::try_from(shared.limits.max_routes_per_snapshot())
-                    .expect("derived cap fits u32"),
-                hello_timeout: shared.limits.handshake_timeout(),
-                ..machine::Config::default()
-            };
             // Production registers the driver's arbitration channel at
             // start (drive_control_v4); remote parts route here.
             let (arb_tx, arb_rx) = mpsc::unbounded_channel();
@@ -307,41 +273,23 @@ mod tests {
             let reader = spawn_control_reader(
                 server_rd,
                 driver_tx,
-                cfg.max_frame_payload,
+                shared.limits.machine_config().max_frame_payload,
                 shared.clone(),
                 conn_id,
             );
 
-            // The driver, constructed field-for-field like drive_control_v4.
             let (out_tx, out_rx) = mpsc::channel::<OpenRequest>(64);
-            let streams = Arc::new(Semaphore::new(shared.limits.max_streams_per_client()));
-            let ip_streams = Arc::new(IpStreamBudget::new(
-                shared.limits.max_streams_per_ip_per_client(),
-            ));
-            let (visitor_shutdown, _) = watch::channel(false);
-            let mut driver = ControlDriver {
-                shared: shared.clone(),
-                principal: principal(),
-                peer: "test-peer".into(),
+            let mut driver = ControlDriver::new(
+                shared.clone(),
+                principal(),
+                "test-peer".into(),
                 conn_id,
-                cfg: cfg.clone(),
-                machine: machine::ServerMachine::new(cfg, Instant::now()),
-                stream: ControlStream::Open {
+                ControlStream::Open {
                     w: server_wr,
                     reader,
                 },
-                pending: VecDeque::new(),
-                registration: Registration::None,
-                dest: ClientDest {
-                    open: out_tx,
-                    streams,
-                    ip_streams,
-                    visitor_shutdown: visitor_shutdown.clone(),
-                },
-                shutdown: Arc::new(Notify::new()),
-                unknown_logs: LogBudget::every_k(64),
-                result_logs: LogBudget::first_then_suppress(8),
-            };
+                ClientDest::new(&shared, out_tx),
+            );
             // production arms the Hello deadline when the control
             // stream opens.
             driver.machine.arm_hello_deadline(Instant::now());
@@ -366,12 +314,7 @@ mod tests {
         /// Process every queued self-targeted feedback event, like the
         /// drive loop's pending drain. Returns false on teardown.
         async fn drain_pending(&mut self) -> bool {
-            while let Some(ev) = self.driver.pending.pop_front() {
-                if !self.driver.process(ev).await {
-                    return false;
-                }
-            }
-            true
+            self.driver.drain_pending().await
         }
 
         /// Read and decode one frame the driver wrote to the control

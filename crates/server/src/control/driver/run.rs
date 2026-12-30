@@ -4,14 +4,13 @@
 //! cleanup). Domain state lives in [`super::domain`], the stream-open
 //! queue in [`super::outbound`].
 
-use jumar_common::logging::{info, warn, LogBudget};
-use std::collections::VecDeque;
+use jumar_common::logging::{info, warn};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch, Notify, Semaphore};
+use tokio::sync::mpsc;
 
-use super::domain::{ControlDriver, ControlStream, Registration, ServerTeardown};
+use super::domain::{ControlDriver, ControlStream, ServerTeardown};
 use super::outbound::OutboundOpener;
 use crate::arbitration::{ConnId, TellEvent};
 use crate::state::{ArbMsg, ClientDest, OpenRequest, Principal, ReaderMsg, Shared};
@@ -88,25 +87,7 @@ pub(crate) async fn drive_control_v4(
     peer: String,
 ) {
     let conn_id = shared.next_conn_id();
-    let cfg = machine::Config {
-        liveness_timeout: shared.limits.liveness_timeout(),
-        max_snapshot_routes: u32::try_from(shared.limits.max_routes_per_snapshot())
-            .expect("derived max_routes_per_snapshot is validated to fit u32"),
-        // a control stream that never receives a Hello is closed
-        // after this deadline (pre-Hello connections must not hold their
-        // permits indefinitely).
-        hello_timeout: shared.limits.handshake_timeout(),
-        ..machine::Config::default()
-    };
     let (out_tx, mut out_rx) = mpsc::channel::<OpenRequest>(64);
-    // bounds concurrent request streams on this connection.
-    let streams = Arc::new(Semaphore::new(shared.limits.max_streams_per_client()));
-    // per-source stream budget within this connection — a few
-    // addresses holding idle streams cannot starve the client's other
-    // routes.
-    let ip_streams = Arc::new(crate::limits::IpStreamBudget::new(
-        shared.limits.max_streams_per_ip_per_client(),
-    ));
     // reader events (floodable, payload-bearing) go through a BOUNDED
     // channel — a flooding peer backs up against TCP instead of growing
     // memory without bound. Arbitration feedback (tiny, and since
@@ -123,32 +104,17 @@ pub(crate) async fn drive_control_v4(
     let (driver_tx, mut driver_rx) = mpsc::channel::<ReaderMsg>(32);
     let (arb_tx, mut arb_rx) = mpsc::unbounded_channel::<ArbMsg>();
     shared.arbiter.register_conn(conn_id, arb_tx).await;
-    // watch (not Notify) retains the terminal value for visitor tasks
-    // that subscribed just before cleanup or inherit a cloned route dest.
-    let (visitor_shutdown, _) = watch::channel(false);
 
-    let mut driver = ControlDriver {
-        shared: shared.clone(),
+    let mut driver = ControlDriver::new(
+        shared.clone(),
         principal,
-        peer: peer.clone(),
+        peer.clone(),
         conn_id,
-        cfg: cfg.clone(),
-        machine: machine::ServerMachine::new(cfg.clone(), Instant::now()),
-        stream: ControlStream::Awaiting {
+        ControlStream::Awaiting {
             tx: Some(driver_tx),
         },
-        pending: VecDeque::new(),
-        registration: Registration::None,
-        dest: ClientDest {
-            open: out_tx,
-            streams: streams.clone(),
-            ip_streams: ip_streams.clone(),
-            visitor_shutdown: visitor_shutdown.clone(),
-        },
-        shutdown: Arc::new(Notify::new()),
-        unknown_logs: LogBudget::every_k(64),
-        result_logs: LogBudget::first_then_suppress(8),
-    };
+        ClientDest::new(&shared, out_tx),
+    );
 
     // bounded queue for stream-open requests (see
     // [`OutboundOpener`]). The cap equals the per-client stream limit:
@@ -162,14 +128,12 @@ pub(crate) async fn drive_control_v4(
     let mut tick = tokio::time::interval(jumar_common::timing::DRIVER_TICK);
 
     let reason: ServerTeardown = 'drive: loop {
-        // Process self-targeted feedback first.
-        while let Some(ev) = driver.pending.pop_front() {
-            // an ArbitrationResolved::Accept event only enters
-            // pending AFTER the winner's purge+claim succeeded (arb_rx
-            // arm), so the claim-before-HelloAck invariant holds here.
-            if !driver.process(ev).await {
-                break 'drive Teardown::MachineClosed.into();
-            }
+        // Process self-targeted feedback first. An ArbitrationResolved::Accept
+        // event only enters pending AFTER the winner's purge+claim
+        // succeeded (arb_rx arm), so the claim-before-HelloAck invariant
+        // holds here.
+        if !driver.drain_pending().await {
+            break 'drive Teardown::MachineClosed.into();
         }
         tokio::select! {
             biased;
@@ -263,7 +227,7 @@ pub(crate) async fn drive_control_v4(
                             reader: spawn_control_reader(
                                 rd,
                                 tx,
-                                cfg.max_frame_payload,
+                                driver.cfg.max_frame_payload,
                                 shared.clone(),
                                 conn_id,
                             ),

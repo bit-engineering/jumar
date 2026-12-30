@@ -26,19 +26,14 @@ mod tls;
 
 use jumar_common::logging::{error, info, warn};
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
 
 use crate::config::{AdmissionPolicy, ListenerMode, ServerConfig};
-use arbiter::Arbiter;
 use config::validate_config;
-use edge_log::{EdgeLog, FLUSH_INTERVAL};
-use jumar_common::control::machine;
+use edge_log::FLUSH_INTERVAL;
 use jumar_common::{format_edge, normalize_hostname, RouteKey};
-use limits::{ConnLimiter, FailureTracker, RateLimiter};
 use state::{Dest, Principal, RouteEntry, Shared};
 use tls::{build_tls_config, spawn_pem_watcher, PendingReload};
 
@@ -183,37 +178,14 @@ async fn main() {
         .filter(|l| l.admission == AdmissionPolicy::ControlOnly)
         .map(|l| l.port)
         .collect();
-    let control_cfg = machine::Config {
-        liveness_timeout: limits.liveness_timeout(),
-        ..machine::Config::default()
-    };
-    let shared = Arc::new(Shared {
-        registry: crate::state::Registry::new(crate::state::RegistryState {
-            conns: HashMap::new(),
-            routes,
-            generations: HashMap::new(),
-        }),
+    // all caps and trackers derived from the three base knobs.
+    let shared = Arc::new(Shared::new(
+        limits,
+        routes,
         principals,
         listener_modes,
         control_only_ports,
-        arbiter: Arbiter::spawn(&control_cfg),
-        next_conn_id: AtomicU64::new(1),
-        // all caps derived from the three base knobs.
-        control_semaphore: Arc::new(Semaphore::new(limits.max_control_connections())),
-        data_semaphore: Arc::new(Semaphore::new(limits.max_data_connections())),
-        handshake_semaphore: Arc::new(Semaphore::new(limits.max_control_handshakes())),
-        principal_conns: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
-        conn_limiter: Arc::new(ConnLimiter::new(limits.max_connections_per_ip())),
-        handshake_limiter: Arc::new(ConnLimiter::new(limits.max_handshakes_per_ip())),
-        conn_rate: RateLimiter::new(limits.conn_rate_per_sec as f64),
-        control_rate: RateLimiter::new(limits.control_rate_per_min as f64 / 60.0),
-        auth_failures: FailureTracker::new(
-            crate::config::AUTH_FAIL_THRESHOLD,
-            std::time::Duration::from_secs(crate::config::AUTH_FAIL_WINDOW_SECS),
-        ),
-        edge_log: Arc::new(EdgeLog::default()),
-        limits,
-    });
+    ));
 
     // one timer for all fixed-reason edge rejection summaries. The
     // task owns only the aggregator, not Shared, and flushes final partial

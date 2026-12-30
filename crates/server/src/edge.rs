@@ -457,47 +457,15 @@ mod tests {
 
     /// Minimal Shared for the open_stream tests: stream_permit
     /// records rejections through shared.edge_log, so the tests need the
-    /// full struct (mirrors the driver tests' test_shared).
+    /// full struct (built through Shared::new like production).
     fn test_shared() -> Arc<Shared> {
-        let limits = crate::config::LimitsConfig::default();
-        let control_cfg = jumar_common::control::machine::Config {
-            liveness_timeout: limits.liveness_timeout(),
-            ..jumar_common::control::machine::Config::default()
-        };
-        Arc::new(Shared {
-            registry: crate::state::Registry::new(crate::state::RegistryState::default()),
-            principals: std::collections::HashMap::new(),
-            listener_modes: std::collections::HashMap::new(),
-            control_only_ports: std::collections::HashSet::new(),
-            arbiter: crate::arbiter::Arbiter::spawn(&control_cfg),
-            next_conn_id: std::sync::atomic::AtomicU64::new(1),
-            control_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                limits.max_control_connections(),
-            )),
-            data_semaphore: Arc::new(tokio::sync::Semaphore::new(limits.max_data_connections())),
-            handshake_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                limits.max_control_handshakes(),
-            )),
-            principal_conns: std::sync::Arc::new(std::sync::Mutex::new(
-                std::collections::HashMap::new(),
-            )),
-            edge_log: Arc::new(crate::edge_log::EdgeLog::default()),
-            limits: limits.clone(),
-            conn_limiter: Arc::new(crate::limits::ConnLimiter::new(
-                limits.max_connections_per_ip(),
-            )),
-            handshake_limiter: Arc::new(crate::limits::ConnLimiter::new(
-                limits.max_handshakes_per_ip(),
-            )),
-            conn_rate: crate::limits::RateLimiter::new(limits.conn_rate_per_sec as f64),
-            control_rate: crate::limits::RateLimiter::new(
-                limits.control_rate_per_min as f64 / 60.0,
-            ),
-            auth_failures: crate::limits::FailureTracker::new(
-                crate::config::AUTH_FAIL_THRESHOLD,
-                Duration::from_secs(crate::config::AUTH_FAIL_WINDOW_SECS),
-            ),
-        })
+        Arc::new(Shared::new(
+            crate::config::LimitsConfig::default(),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            std::collections::HashSet::new(),
+        ))
     }
 
     #[tokio::test]
