@@ -152,7 +152,6 @@ pub struct HierCounter {
 pub struct HierPermit {
     counter: Arc<HierCounter>,
     keys: Vec<LevelKey>,
-    armed: bool,
 }
 
 impl HierCounter {
@@ -167,10 +166,11 @@ impl HierCounter {
     /// hierarchy level) already holds its level's cap.
     pub fn acquire(self: &Arc<Self>, ip: IpAddr) -> Option<HierPermit> {
         if self.limit == 0 {
+            // Disabled budget: a permit with no keys — Drop's decrement
+            // loop over empty keys is a no-op (#273: no `armed` flag).
             return Some(HierPermit {
                 counter: Arc::clone(self),
                 keys: Vec::new(),
-                armed: false,
             });
         }
         let keys = hier_keys(ip);
@@ -188,7 +188,6 @@ impl HierCounter {
         Some(HierPermit {
             counter: Arc::clone(self),
             keys,
-            armed: true,
         })
     }
 
@@ -202,9 +201,8 @@ impl HierCounter {
 
 impl Drop for HierPermit {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
+        // #273: no `armed` flag — the disabled-budget permit carries empty
+        // keys, so this loop is a no-op for it.
         let mut counts = self.counter.counts.lock();
         for key in &self.keys {
             if let Some(count) = counts.get_mut(key) {
