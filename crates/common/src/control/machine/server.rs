@@ -319,7 +319,7 @@ impl ServerMachine {
             }
             (ServerState::AwaitSnapshot | ServerState::Established, Message::RouteSnapshot(_)) => {
                 match self.parse_snapshot(payload) {
-                    Ok((routes, malformed)) => {
+                    Some((routes, malformed)) => {
                         // #113: track the seq so the adapter's
                         // SnapshotDecision can be correlated.
                         self.awaiting_decision.push_back(seq);
@@ -329,7 +329,9 @@ impl ServerMachine {
                             malformed,
                         })
                     }
-                    Err(detail) => self.core.protocol_error(actions, detail),
+                    None => self
+                        .core
+                        .protocol_error(actions, "malformed RouteSnapshot wire format".to_string()),
                 }
             }
             // Everything else violates the choreography → protocol error.
@@ -368,23 +370,19 @@ impl ServerMachine {
     /// Parse a RouteSnapshot payload into route keys + identity-level
     /// rejections. Unknown content inside an Identity is detected on the RAW
     /// bytes (prost discards unknown fields) and rejects just that route
-    /// with IDENTITY_UNSUPPORTED (#91 §6 identity rule). Err = malformed
-    /// wire format → protocol-error close.
-    fn parse_snapshot(
-        &self,
-        payload: &[u8],
-    ) -> Result<(Vec<RouteKey>, Vec<RejectedRoute>), String> {
+    /// with IDENTITY_UNSUPPORTED (#91 §6 identity rule). None = malformed
+    /// wire format → protocol-error close (the caller constructs the single
+    /// fixed message).
+    fn parse_snapshot(&self, payload: &[u8]) -> Option<(Vec<RouteKey>, Vec<RejectedRoute>)> {
         if !frame::wire_clean(payload) {
-            return Err("malformed RouteSnapshot wire format".into());
+            return None;
         }
         let mut routes = Vec::new();
         let mut malformed = Vec::new();
         // RouteSnapshot.routes is field 1 (repeated Route); Route.identity
         // is field 1. The outer walk is fail-closed (#204) — wire_clean
         // above already gates it, this is defense in depth.
-        let Some(raw_routes) = frame::length_delimited_fields(payload, 1) else {
-            return Err("malformed RouteSnapshot wire format".into());
-        };
+        let raw_routes = frame::length_delimited_fields(payload, 1)?;
         for raw_route in raw_routes {
             let echo_key = |identity: Option<&proto::Identity>| RouteKey {
                 // #123: never truncate an out-of-range port into a wrong
@@ -453,7 +451,7 @@ impl ServerMachine {
                 Err(detail) => reject(detail, &mut malformed),
             }
         }
-        Ok((routes, malformed))
+        Some((routes, malformed))
     }
 
     fn on_tick(&mut self, now: Instant, actions: &mut Vec<ServerAction>) {

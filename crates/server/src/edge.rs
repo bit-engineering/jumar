@@ -63,8 +63,8 @@ async fn open_stream(
     let open = async {
         dest.open.send(resp_tx).await.map_err(|_| OpenError::Gone)?;
         match resp_rx.await {
-            Ok(Ok(s)) => Ok(s),
-            Ok(Err(_)) | Err(_) => Err(OpenError::Gone),
+            Ok(Some(s)) => Ok(s),
+            Ok(None) | Err(_) => Err(OpenError::Gone),
         }
     };
     match tokio::time::timeout(timeout, open).await {

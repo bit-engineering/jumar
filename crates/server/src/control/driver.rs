@@ -917,9 +917,7 @@ pub(crate) async fn drive_control_v4(
                         // the new request — the queue stays bounded.
                         if pending_out.len() >= max_pending_out {
                             if let Some(stale) = pending_out.pop_front() {
-                                let _ = stale.send(Err(std::io::Error::other(
-                                    "stream open queue full (#150)",
-                                )));
+                                let _ = stale.send(None);
                             }
                         }
                         pending_out.push_back(r);
@@ -932,11 +930,14 @@ pub(crate) async fn drive_control_v4(
                     match conn.poll_new_outbound(cx) {
                         Poll::Ready(Ok(s)) => {
                             let r = pending_out.pop_front().expect("non-empty");
-                            let _ = r.send(Ok(s));
+                            let _ = r.send(Some(s));
                         }
                         Poll::Ready(Err(e)) => {
+                            // The edge maps every open failure to the same
+                            // rejection; log the cause here, where it occurs.
+                            warn!("control {peer}: stream open failed: {e}");
                             let r = pending_out.pop_front().expect("non-empty");
-                            let _ = r.send(Err(std::io::Error::other(e)));
+                            let _ = r.send(None);
                         }
                         Poll::Pending => {}
                     }

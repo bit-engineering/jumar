@@ -268,7 +268,7 @@ fn proxy_header_bytes(
     edge_ip: Option<IpAddr>,
     dst_port: u16,
     tls_terminated: bool,
-) -> std::io::Result<Option<Vec<u8>>> {
+) -> Result<Option<Vec<u8>>, &'static str> {
     let addrs = match mode {
         ProxyMode::Off => return Ok(None),
         _ => ProxyAddresses::parse(visitor, edge_ip, dst_port)?,
@@ -294,10 +294,10 @@ struct ProxyAddresses {
 }
 
 impl ProxyAddresses {
-    fn parse(visitor: &str, dst_ip: Option<IpAddr>, dst_port: u16) -> std::io::Result<Self> {
+    fn parse(visitor: &str, dst_ip: Option<IpAddr>, dst_port: u16) -> Result<Self, &'static str> {
         let (src_ip, src_port) = split_host_port(visitor);
         if src_ip.is_empty() {
-            return Err(invalid_input("empty visitor address"));
+            return Err("empty visitor address");
         }
         // #69: strict like both builders were — the visitor address is
         // server-authoritative (a real SocketAddr), so it must parse. A
@@ -311,7 +311,7 @@ impl ProxyAddresses {
             .map_err(|_| {
                 // #168: static message — the visitor address is
                 // server-controlled and must never reach a log line raw.
-                invalid_input("unparseable visitor address")
+                "unparseable visitor address"
             })?
             .to_canonical();
         // Port sanitized the same way as before: non-numeric → 0, never
@@ -330,10 +330,6 @@ impl ProxyAddresses {
             dst_port,
         })
     }
-}
-
-fn invalid_input(msg: &'static str) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)
 }
 
 /// Serialize a PROXY protocol v1 line:
@@ -433,12 +429,17 @@ mod tests {
 
     /// Test helper: parse + serialize a v1 line (mirrors
     /// proxy_header_bytes for ProxyMode::V1).
-    fn v1(visitor: &str, dst: Option<IpAddr>, port: u16) -> std::io::Result<String> {
+    fn v1(visitor: &str, dst: Option<IpAddr>, port: u16) -> Result<String, &'static str> {
         Ok(proxy_line_v1(&ProxyAddresses::parse(visitor, dst, port)?))
     }
 
     /// Test helper: parse + serialize a v2 header.
-    fn v2(visitor: &str, dst: Option<IpAddr>, port: u16, ssl: bool) -> std::io::Result<Vec<u8>> {
+    fn v2(
+        visitor: &str,
+        dst: Option<IpAddr>,
+        port: u16,
+        ssl: bool,
+    ) -> Result<Vec<u8>, &'static str> {
         Ok(proxy_header_v2(
             &ProxyAddresses::parse(visitor, dst, port)?,
             ssl,

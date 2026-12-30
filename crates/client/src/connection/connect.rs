@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::{parse_server_addr, ClientConfig};
+use jumar_common::config::ConfigError;
 use jumar_common::headers::{read_headers, HeaderReadError};
 use jumar_common::prefixed::PrefixedStream;
 use jumar_common::CONTROL_PROTOCOL_V4;
@@ -71,12 +72,14 @@ impl ConnectFailed {
 pub async fn tls_connector(
     ca_cert: &Option<String>,
     ca_cert_only: bool,
-) -> Result<tokio_rustls::TlsConnector, String> {
+) -> Result<tokio_rustls::TlsConnector, ConfigError> {
     // #212: ca_cert_only drops the built-in public roots — trust is
     // restricted to the configured CA. Fail closed if it is set without
     // a CA (validation rejects this at startup; defense in depth here).
     if ca_cert_only && ca_cert.is_none() {
-        return Err("ca_cert_only requires ca_cert (#212)".to_string());
+        return Err(ConfigError::Validation(
+            "ca_cert_only requires ca_cert (#212)".to_string(),
+        ));
     }
     let mut roots = if ca_cert_only {
         rustls::RootCertStore::empty()
@@ -94,22 +97,22 @@ pub async fn tls_connector(
                 .await
                 // #249: FsError's Display is the exact message this
                 // function always returned; the dial path only logs it.
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ConfigError::Read(e.to_string()))?;
         // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile (#42).
         let certs: Vec<_> = CertificateDer::pem_slice_iter(&pem)
             .collect::<Result<_, _>>()
-            .map_err(|e| format!("cannot parse {path}: {e}"))?;
+            .map_err(|e| ConfigError::Parse(format!("cannot parse {path}: {e}")))?;
         for c in certs {
             roots
                 .add(c)
-                .map_err(|e| format!("bad root cert in {path}: {e}"))?;
+                .map_err(|e| ConfigError::Parse(format!("bad root cert in {path}: {e}")))?;
         }
     }
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| ConfigError::Validation(e.to_string()))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
@@ -282,7 +285,7 @@ mod tests {
         // the connector refuses it too (trusting nothing would break
         // every dial silently).
         let err = match tls_connector(&None, true).await {
-            Err(e) => e,
+            Err(e) => e.to_string(),
             Ok(_) => panic!("ca_cert_only without ca_cert must fail"),
         };
         assert!(err.contains("ca_cert_only requires ca_cert"), "{err}");

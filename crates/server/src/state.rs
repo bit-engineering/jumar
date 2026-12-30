@@ -95,8 +95,10 @@ pub struct ClientDest {
 }
 
 /// Request to open a new stream on a client's connection; the driver task
-/// answers through the oneshot once the stream is established.
-pub type OpenRequest = oneshot::Sender<std::io::Result<yamux::Stream>>;
+/// answers through the oneshot once the stream is established. `None`
+/// means the open failed (queue full, yamux error) — the edge maps every
+/// failure to the same rejection, so no error payload is transported.
+pub type OpenRequest = oneshot::Sender<Option<yamux::Stream>>;
 
 /// A live control connection's handle: the shutdown signal used to tear
 /// the connection down remotely (arbitration purge, #91 §5).
