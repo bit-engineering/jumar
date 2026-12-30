@@ -478,6 +478,18 @@ impl ServerMachine {
     // adapter-driven events
     // ------------------------------------------------------------------
 
+    /// Send the HelloAck (#274): the three build sites differed only in
+    /// `wait_hint_secs` — one helper so they cannot drift apart.
+    fn send_hello_ack(&mut self, wait_hint_secs: u32, actions: &mut Vec<ServerAction>) {
+        self.core.send(
+            Message::HelloAck(HelloAck {
+                capabilities: self.capabilities_intersection(),
+                wait_hint_secs,
+            }),
+            actions,
+        );
+    }
+
     fn on_hello_decision(
         &mut self,
         seq: u32,
@@ -489,25 +501,13 @@ impl ServerMachine {
         }
         match decision {
             HelloDecision::Accept => {
-                self.core.send(
-                    Message::HelloAck(HelloAck {
-                        capabilities: self.capabilities_intersection(),
-                        wait_hint_secs: 0,
-                    }),
-                    actions,
-                );
+                self.send_hello_ack(0, actions);
                 if !self.core.is_closed() {
                     self.state = ServerState::AwaitSnapshot;
                 }
             }
             HelloDecision::Wait { hint_secs } => {
-                self.core.send(
-                    Message::HelloAck(HelloAck {
-                        capabilities: self.capabilities_intersection(),
-                        wait_hint_secs: hint_secs,
-                    }),
-                    actions,
-                );
+                self.send_hello_ack(hint_secs, actions);
                 if !self.core.is_closed() {
                     self.state = ServerState::Deferred { hello_seq: seq };
                 }
@@ -577,13 +577,7 @@ impl ServerMachine {
         };
         match outcome {
             ArbitrationOutcome::Accept => {
-                self.core.send(
-                    Message::HelloAck(HelloAck {
-                        capabilities: self.capabilities_intersection(),
-                        wait_hint_secs: 0,
-                    }),
-                    actions,
-                );
+                self.send_hello_ack(0, actions);
                 if !self.core.is_closed() {
                     self.state = ServerState::AwaitSnapshot;
                 }
