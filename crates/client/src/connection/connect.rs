@@ -61,6 +61,10 @@ pub enum DialError {
     /// The TLS connector setup failed (CA load/parse).
     #[error("tls setup failed")]
     TlsSetup(#[source] ConfigError),
+    /// The rustls builder rejected the stack setup — not
+    /// operator-fixable config, so not a ConfigError.
+    #[error("rustls rejected the TLS stack setup")]
+    TlsBuilder(#[source] rustls::Error),
     /// The host is not a valid TLS server name.
     #[error("invalid server name")]
     ServerName(#[source] jumar_common::BoxError),
@@ -118,14 +122,14 @@ impl DialError {
 pub async fn tls_connector(
     ca_cert: &Option<String>,
     ca_cert_only: bool,
-) -> Result<tokio_rustls::TlsConnector, ConfigError> {
+) -> Result<tokio_rustls::TlsConnector, DialError> {
     // ca_cert_only drops the built-in public roots — trust is
     // restricted to the configured CA. Fail closed if it is set without
     // a CA (validation rejects this at startup; defense in depth here).
     if ca_cert_only && ca_cert.is_none() {
-        return Err(ConfigError::Validation(
+        return Err(DialError::TlsSetup(ConfigError::Validation(
             "ca_cert_only requires ca_cert".to_string(),
-        ));
+        )));
     }
     let mut roots = if ca_cert_only {
         rustls::RootCertStore::empty()
@@ -141,22 +145,30 @@ pub async fn tls_connector(
         let pem =
             jumar_common::fsutil::read_file_capped_async(path, jumar_common::fsutil::MAX_PEM_BYTES)
                 .await
-                .map_err(|e| ConfigError::read(format!("cannot read {path}")).caused_by(e))?;
+                .map_err(|e| {
+                    DialError::TlsSetup(
+                        ConfigError::read(format!("cannot read {path}")).caused_by(e),
+                    )
+                })?;
         // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile.
         let certs: Vec<_> = CertificateDer::pem_slice_iter(&pem)
             .collect::<Result<_, _>>()
-            .map_err(|e| ConfigError::parse(format!("cannot parse {path}")).caused_by(e))?;
+            .map_err(|e| {
+                DialError::TlsSetup(ConfigError::parse(format!("cannot parse {path}")).caused_by(e))
+            })?;
         for c in certs {
-            roots
-                .add(c)
-                .map_err(|e| ConfigError::parse(format!("bad root cert in {path}")).caused_by(e))?;
+            roots.add(c).map_err(|e| {
+                DialError::TlsSetup(
+                    ConfigError::parse(format!("bad root cert in {path}")).caused_by(e),
+                )
+            })?;
         }
     }
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| ConfigError::Validation(e.to_string()))?
+        .map_err(DialError::TlsBuilder)?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
@@ -184,9 +196,7 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, DialError> 
         .with_time(jumar_common::timing::TCP_KEEPALIVE_TIME)
         .with_interval(jumar_common::timing::TCP_KEEPALIVE_INTERVAL);
     let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
-    let connector = tls_connector(&config.ca_cert, config.ca_cert_only)
-        .await
-        .map_err(DialError::TlsSetup)?;
+    let connector = tls_connector(&config.ca_cert, config.ca_cert_only).await?;
     let server_name =
         ServerName::try_from(host.clone()).map_err(|e| DialError::ServerName(Box::new(e)))?;
     let mut tls =
@@ -280,7 +290,7 @@ mod tests {
         // the connector refuses it too (trusting nothing would break
         // every dial silently).
         let err = match tls_connector(&None, true).await {
-            Err(e) => e.to_string(),
+            Err(e) => jumar_common::logging::error_chain(&e),
             Ok(_) => panic!("ca_cert_only without ca_cert must fail"),
         };
         assert!(err.contains("ca_cert_only requires ca_cert"), "{err}");
