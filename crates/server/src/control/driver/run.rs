@@ -89,6 +89,11 @@ pub(crate) async fn drive_control_v4(
     // control-stream open and the Hello wait all share it (LIMITS.md),
     // so a slowloris drip cannot restart the budget per phase.
     pre_auth_deadline: tokio::time::Instant,
+    // The authenticated budget (conn guard + principal guard + control
+    // permit) is held for the WHOLE driver lifetime — as a parameter,
+    // not a caller convention: driving without it does not compile.
+    // The binding is never read; its Drop releases the permits.
+    _authed: crate::admission::AuthedBudget,
 ) {
     let conn_id = shared.next_conn_id();
     let (out_tx, mut out_rx) = mpsc::channel::<OpenRequest>(64);

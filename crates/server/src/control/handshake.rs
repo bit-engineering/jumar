@@ -215,10 +215,6 @@ pub(crate) async fn handle_control(
         let _ = crate::http::write_deadline(&mut tls, crate::http::RESP_429, write_timeout).await;
         return;
     };
-    // The authed budget (conn guard + principal guard + control permit)
-    // is held across the 101 write and the whole driver await below.
-    let _authed = authed;
-
     // 101: echo the negotiated version so the client can verify it.
     // Route results are not sent here — registration happens in the
     // control stream (PROTOCOL.md §3.1).
@@ -243,7 +239,8 @@ pub(crate) async fn handle_control(
         inner: tls,
     };
     let conn = yamux::Connection::new(io.compat(), yamux::Config::default(), yamux::Mode::Server);
-    // the accept-time deadline travels into the driver: the
-    // control-stream-open wait and the Hello wait share it.
-    super::driver::drive_control_v4(conn, shared, principal, peer, pre_auth_deadline).await;
+    // the accept-time deadline and the authed budget travel into the
+    // driver: the control-stream-open wait and the Hello wait share the
+    // deadline, and the budget is held for the whole driver lifetime.
+    super::driver::drive_control_v4(conn, shared, principal, peer, pre_auth_deadline, authed).await;
 }
