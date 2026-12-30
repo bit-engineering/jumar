@@ -196,123 +196,112 @@ impl ControlDriver {
         self.drain(actions).await
     }
 
+    /// Write one Send action: the arbitration-probe round-trip around
+    /// the shared bounded write. Returns false when the connection must
+    /// be torn down. The frame cap is enforced inside
+    /// [`channel::write_frame`] — a cap violation fails the write after
+    /// any probe round-trip, and teardown reports the death to the
+    /// arbiter exactly like any other write failure, so no probe state
+    /// can strand.
+    async fn send_frame(&mut self, seq: u32, msg: Message) -> bool {
+        let payload = msg.encode();
+        // top-bit nonces are arbitration probes. Capture
+        // the owner key before borrowing the write half; regular
+        // machine pings keep their existing schedule timestamps.
+        let probe = match &msg {
+            Message::Ping(l) if l.nonce >> 63 == 1 => {
+                let Some((owner, _)) = self.registration.registered() else {
+                    warn!(
+                        "control {}: arbitration probe without a registered owner — closing (internal error)",
+                        self.peer
+                    );
+                    return false;
+                };
+                Some((l.nonce, owner.key()))
+            }
+            _ => None,
+        };
+        if let Some((nonce, key)) = &probe {
+            // Round-trip (this arm can emit
+            // ProbeDeliveryTimeout); self-targeted parts come
+            // back pre-mapped as DriverMsg, remote parts are
+            // already routed by the actor.
+            let msgs = self
+                .shared
+                .arbiter
+                .handle(
+                    AskEvent::ProbeSending {
+                        key: key.clone(),
+                        conn: self.conn_id,
+                        nonce: *nonce,
+                        now: Instant::now(),
+                    },
+                    self.conn_id,
+                )
+                .await;
+            // A delayed write can fail the queue deadline here,
+            // even when no Tick ran while the driver was stalled.
+            for m in msgs {
+                if let Some(reason) = self.on_arb_msg(m).await {
+                    warn!("control {}: {reason}", self.peer);
+                    return false;
+                }
+            }
+        }
+        let ControlStream::Open { w, .. } = &mut self.stream else {
+            warn!("control {}: send before control stream open", self.peer);
+            return false;
+        };
+        // shared bounded write (cap backstop + stall bound)
+        if let Err(e) = channel::write_frame(
+            w,
+            msg.type_id(),
+            seq,
+            &payload,
+            self.cfg.max_frame_payload,
+            self.cfg.liveness_timeout,
+        )
+        .await
+        {
+            warn!("control {}: {e} — closing", self.peer);
+            return false;
+        }
+        if let Some((nonce, key)) = probe {
+            // only a successful write arms the arbitration
+            // deadline and starts the machine's response window.
+            // If the arbitration aborted before/during the write,
+            // these events are no-ops; the already-sequenced Ping
+            // remains a valid ordinary liveness ping, so no seq
+            // gap is introduced.
+            let sent_at = Instant::now();
+            // The ProbeSent arm never emits
+            // actions (deadline arming is actor-state only) —
+            // fire-and-forget. Mailbox FIFO orders this
+            // before any later Tick, so the armed deadline
+            // cannot be expired unseen.
+            self.shared
+                .arbiter
+                .tell(TellEvent::ProbeSent {
+                    key,
+                    conn: self.conn_id,
+                    nonce,
+                    now: sent_at,
+                })
+                .await;
+            self.pending
+                .push_back(machine::ServerEvent::ProbeSent { nonce });
+        }
+        true
+    }
+
     /// Drain machine actions: write sends, apply domain actions, push
     /// self-targeted feedback into `pending`, report closes.
     pub(super) async fn drain(&mut self, actions: Vec<machine::ServerAction>) -> bool {
         for action in actions {
             match action {
                 machine::ServerAction::Send { seq, msg } => {
-                    let payload = msg.encode();
-                    // never emit a frame beyond the protocol cap —
-                    // the peer would protocol-error us anyway. This is an
-                    // internal-bug guard; acks are bounded by the snapshot
-                    // hard cap.
-                    if payload.len() > self.cfg.max_frame_payload as usize {
-                        warn!(
-                            "control {}: outbound {} B frame exceeds the cap — closing (internal error)",
-                            self.peer,
-                            payload.len()
-                        );
+                    if !self.send_frame(seq, msg).await {
                         return false;
-                    }
-                    // top-bit nonces are arbitration probes. Capture
-                    // the owner key before borrowing the write half; regular
-                    // machine pings keep their existing schedule timestamps.
-                    let probe = match &msg {
-                        Message::Ping(l) if l.nonce >> 63 == 1 => {
-                            let Some((owner, _)) = self.registration.registered() else {
-                                warn!(
-                                    "control {}: arbitration probe without a registered owner — closing (internal error)",
-                                    self.peer
-                                );
-                                return false;
-                            };
-                            Some((l.nonce, owner.key()))
-                        }
-                        _ => None,
-                    };
-                    if let Some((nonce, key)) = &probe {
-                        // Round-trip (this arm can emit
-                        // ProbeDeliveryTimeout); self-targeted parts come
-                        // back pre-mapped as DriverMsg, remote parts are
-                        // already routed by the actor.
-                        let msgs = self
-                            .shared
-                            .arbiter
-                            .handle(
-                                AskEvent::ProbeSending {
-                                    key: key.clone(),
-                                    conn: self.conn_id,
-                                    nonce: *nonce,
-                                    now: Instant::now(),
-                                },
-                                self.conn_id,
-                            )
-                            .await;
-                        // A delayed write can fail the queue deadline here,
-                        // even when no Tick ran while the driver was stalled.
-                        for m in msgs {
-                            if let Some(reason) = self.on_arb_msg(m).await {
-                                warn!("control {}: {reason}", self.peer);
-                                return false;
-                            }
-                        }
-                    }
-                    let ControlStream::Open { w, .. } = &mut self.stream else {
-                        warn!("control {}: send before control stream open", self.peer);
-                        return false;
-                    };
-                    // shared bounded write (cap backstop +
-                    // stall bound); the log text stays role-specific.
-                    if let Err(e) = channel::write_frame(
-                        w,
-                        msg.type_id(),
-                        seq,
-                        &payload,
-                        self.cfg.max_frame_payload,
-                        self.cfg.liveness_timeout,
-                    )
-                    .await
-                    {
-                        match e {
-                            channel::WriteError::CapExceeded(len) => warn!(
-                                "control {}: outbound {} B frame exceeds the cap — closing (internal error)",
-                                self.peer, len
-                            ),
-                            channel::WriteError::Io(e) => {
-                                warn!("control {}: control stream write failed: {e}", self.peer)
-                            }
-                            channel::WriteError::Stalled => warn!(
-                                "control {}: control stream write stalled for {:?} (peer not reading) — closing",
-                                self.peer, self.cfg.liveness_timeout
-                            ),
-                        }
-                        return false;
-                    }
-                    if let Some((nonce, key)) = probe {
-                        // only a successful write arms the arbitration
-                        // deadline and starts the machine's response window.
-                        // If the arbitration aborted before/during the write,
-                        // these events are no-ops; the already-sequenced Ping
-                        // remains a valid ordinary liveness ping, so no seq
-                        // gap is introduced.
-                        let sent_at = Instant::now();
-                        // The ProbeSent arm never emits
-                        // actions (deadline arming is actor-state only) —
-                        // fire-and-forget. Mailbox FIFO orders this
-                        // before any later Tick, so the armed deadline
-                        // cannot be expired unseen.
-                        self.shared
-                            .arbiter
-                            .tell(TellEvent::ProbeSent {
-                                key,
-                                conn: self.conn_id,
-                                nonce,
-                                now: sent_at,
-                            })
-                            .await;
-                        self.pending
-                            .push_back(machine::ServerEvent::ProbeSent { nonce });
                     }
                 }
                 machine::ServerAction::Close(reason) => {

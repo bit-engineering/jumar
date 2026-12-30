@@ -155,8 +155,8 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
         for a in actions {
             if let machine::ClientAction::Send { seq, msg } = a {
                 let payload = msg.encode();
-                // shared bounded write (cap + stall bound);
-                // the log text stays role-specific.
+                // shared bounded write (cap + stall bound); the Display
+                // text is shared, the prefix and consequence are not.
                 if let Err(e) = channel::write_frame(
                     &mut self.ctrl_w,
                     msg.type_id(),
@@ -167,19 +167,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                 )
                 .await
                 {
-                    match e {
-                        channel::WriteError::CapExceeded(len) => warn!(
-                            "control stream to {host}:{port}: outbound {} B frame exceeds the cap — closing (internal error)",
-                            len
-                        ),
-                        channel::WriteError::Io(e) => {
-                            warn!("control stream to {host}:{port}: write failed: {e}")
-                        }
-                        channel::WriteError::Stalled => warn!(
-                            "control stream to {host}:{port}: write stalled for {:?} (peer not reading) — reconnecting",
-                            self.cfg.liveness_timeout
-                        ),
-                    }
+                    warn!("control stream to {host}:{port}: {e} — reconnecting");
                     return false;
                 }
             }

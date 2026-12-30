@@ -192,9 +192,9 @@ where
     })
 }
 
-/// Why a control-frame write failed. Each role maps the variants
-/// to its own log text — the wording intentionally differs between
-/// server and client.
+/// Why a control-frame write failed. The Display text is shared by
+/// both roles; each role adds its own prefix and consequence
+/// ("— closing" on the server, "— reconnecting" on the client).
 #[derive(Debug)]
 pub enum WriteError {
     /// the payload exceeds the protocol cap (internal-bug guard;
@@ -203,7 +203,24 @@ pub enum WriteError {
     /// The write itself failed.
     Io(std::io::Error),
     /// the peer stopped reading; the stall bound fired.
-    Stalled,
+    Stalled(Duration),
+}
+
+impl std::fmt::Display for WriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WriteError::CapExceeded(len) => {
+                write!(f, "outbound {len} B frame exceeds the cap (internal error)")
+            }
+            WriteError::Io(e) => write!(f, "control stream write failed: {e}"),
+            WriteError::Stalled(d) => {
+                write!(
+                    f,
+                    "control stream write stalled for {d:?} (peer not reading)"
+                )
+            }
+        }
+    }
 }
 
 /// Encode and write one control frame with the protocol cap and
@@ -227,7 +244,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     match tokio::time::timeout(stall_timeout, w.write_all(&buf)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(WriteError::Io(e)),
-        Err(_) => Err(WriteError::Stalled),
+        Err(_) => Err(WriteError::Stalled(stall_timeout)),
     }
 }
 
