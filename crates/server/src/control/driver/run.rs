@@ -280,7 +280,7 @@ impl ControlDriver {
         // accept tasks then return and release stream/data permits even when
         // stream_idle_timeout_secs=0. The watch value remains true for late
         // subscribers holding a cloned destination.
-        self.dest.visitor_shutdown.send_replace(true);
+        self.dest.visitor_shutdown.close();
 
         // Flush + graceful close: frames written just before the close
         // (e.g. a SUPERSEDED Result) must reach the socket before the

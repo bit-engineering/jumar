@@ -99,11 +99,46 @@ pub struct ClientDest {
     /// — one source cannot fill the shared per-client stream pool and
     /// starve the client's other routes.
     pub ip_streams: Arc<crate::limits::IpStreamBudget>,
-    /// terminal watch value set during this control connection's
+    /// terminal shutdown signal set during this control connection's
     /// cleanup. Visitor pipes select on it so idle-timeout=0 cannot leave
-    /// tasks/permits parked after the owning client disappears. Unlike
-    /// Notify::notify_waiters, late subscribers also observe the value.
-    pub visitor_shutdown: watch::Sender<bool>,
+    /// tasks/permits parked after the owning client disappears.
+    pub visitor_shutdown: VisitorShutdown,
+}
+
+/// Terminal shutdown signal for a client connection's visitor pipes.
+/// The watch value is MONOTONIC: close() writes true and nothing can
+/// write false, so late subscribers always observe the shutdown — the
+/// invariant is enforced by the type, not by comments. Receivers get
+/// subscribe() only; send capability stays private. (Unlike
+/// Notify::notify_waiters, late subscribers also observe the value.)
+#[derive(Clone)]
+pub struct VisitorShutdown {
+    tx: watch::Sender<bool>,
+}
+
+impl VisitorShutdown {
+    pub fn new() -> Self {
+        Self {
+            tx: watch::channel(false).0,
+        }
+    }
+
+    /// Mark the owning control connection closed. Terminal: the value
+    /// stays true for late subscribers holding a cloned destination.
+    pub fn close(&self) {
+        self.tx.send_replace(true);
+    }
+
+    /// Subscribe to the shutdown signal (receivers only).
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.tx.subscribe()
+    }
+}
+
+impl Default for VisitorShutdown {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ClientDest {
@@ -117,7 +152,7 @@ impl ClientDest {
             ip_streams: Arc::new(crate::limits::IpStreamBudget::new(
                 shared.limits.max_streams_per_ip_per_client(),
             )),
-            visitor_shutdown: watch::channel(false).0,
+            visitor_shutdown: VisitorShutdown::new(),
         }
     }
 }

@@ -82,7 +82,7 @@ async fn pipe_with_owner_shutdown<A, B>(
     a: A,
     b: B,
     idle: Duration,
-    shutdown: watch::Sender<bool>,
+    mut rx: watch::Receiver<bool>,
 ) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -94,7 +94,6 @@ where
             "owning control connection closed",
         )
     };
-    let mut rx = shutdown.subscribe();
     if *rx.borrow_and_update() {
         return Err(closed());
     }
@@ -299,7 +298,7 @@ where
         io,
         &mut stream,
         shared.limits.stream_idle_timeout(),
-        dest.visitor_shutdown.clone(),
+        dest.visitor_shutdown.subscribe(),
     )
     .await;
     Ok(())
@@ -481,7 +480,7 @@ mod tests {
             open: tx,
             streams: Arc::new(tokio::sync::Semaphore::new(4)),
             ip_streams: Arc::new(crate::limits::IpStreamBudget::new(0)),
-            visitor_shutdown: watch::channel(false).0,
+            visitor_shutdown: crate::state::VisitorShutdown::new(),
         };
         let shared = test_shared();
         let err = open_stream(
@@ -508,7 +507,7 @@ mod tests {
             open: tx,
             streams: Arc::new(tokio::sync::Semaphore::new(0)),
             ip_streams: Arc::new(crate::limits::IpStreamBudget::new(0)),
-            visitor_shutdown: watch::channel(false).0,
+            visitor_shutdown: crate::state::VisitorShutdown::new(),
         };
         let shared = test_shared();
         let err = open_stream(
@@ -549,17 +548,17 @@ mod tests {
         // finish this pipe (idle timeout explicitly disabled).
         let (_a_keep, a) = tokio::io::duplex(64);
         let (_b_keep, b) = tokio::io::duplex(64);
-        let (shutdown, _rx) = watch::channel(false);
+        let shutdown = crate::state::VisitorShutdown::new();
         let task = tokio::spawn(pipe_with_owner_shutdown(
             a,
             b,
             Duration::ZERO,
-            shutdown.clone(),
+            shutdown.subscribe(),
         ));
         tokio::task::yield_now().await;
         assert!(!task.is_finished(), "idle pipe must still be parked");
 
-        shutdown.send_replace(true);
+        shutdown.close();
         let err = tokio::time::timeout(Duration::from_secs(1), task)
             .await
             .expect("owner shutdown must wake the idle-zero pipe")
@@ -572,11 +571,11 @@ mod tests {
     async fn late_subscriber_observes_terminal_shutdown() {
         let (_a_keep, a) = tokio::io::duplex(64);
         let (_b_keep, b) = tokio::io::duplex(64);
-        let (shutdown, _rx) = watch::channel(false);
-        shutdown.send_replace(true);
+        let shutdown = crate::state::VisitorShutdown::new();
+        shutdown.close();
         let err = tokio::time::timeout(
             Duration::from_secs(1),
-            pipe_with_owner_shutdown(a, b, Duration::ZERO, shutdown),
+            pipe_with_owner_shutdown(a, b, Duration::ZERO, shutdown.subscribe()),
         )
         .await
         .expect("late subscriber must not start a pipe")
