@@ -51,10 +51,14 @@ enum OpenError {
 /// before the timeout even starts.
 async fn open_stream(
     dest: &ClientDest,
+    ip: std::net::IpAddr,
+    host: Option<&str>,
+    shared: &Arc<Shared>,
     timeout: Duration,
 ) -> Result<(OwnedSemaphorePermit, Compat<yamux::Stream>), OpenError> {
     // #176 step 1: permit acquisition lives in the admission module.
-    let permit = admission::stream_permit(dest).map_err(|_| OpenError::Limit)?;
+    // #271: stream_permit records its own rejection like its siblings.
+    let permit = admission::stream_permit(dest, ip, host, shared).map_err(|_| OpenError::Limit)?;
     let (resp_tx, resp_rx) = oneshot::channel();
     let open = async {
         dest.open.send(resp_tx).await.map_err(|_| OpenError::Gone)?;
@@ -145,7 +149,7 @@ async fn send_open_frame_bounded<S>(
     peer: &str,
     tls_terminated: bool,
     timeout: Duration,
-) -> Result<(), DispatchReject>
+) -> Result<(), EdgeRejectReason>
 where
     S: AsyncWrite + Unpin,
 {
@@ -156,8 +160,8 @@ where
     .await
     {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) => Err(DispatchReject::SendOpenFrameFailed),
-        Err(_) => Err(DispatchReject::StreamOpenTimeout),
+        Ok(Err(_)) => Err(EdgeRejectReason::SendOpenFrameFailed),
+        Err(_) => Err(EdgeRejectReason::StreamOpenTimeout),
     }
 }
 
@@ -208,37 +212,17 @@ struct VisitorTransport<'a> {
     tls_terminated: bool,
 }
 
-/// Why a visitor dispatch failed (#247): one enum shared by the sni and
-/// passthrough paths so the two cannot drift apart — they had diverged
-/// (OpenError::Gone was logged as OwnerGone on sni but StreamOpenFailed
-/// on passthrough).
-#[derive(Debug)]
-enum DispatchReject {
-    /// Per-source stream budget exhausted; already logged inside
-    /// admission::ip_stream_permit (StreamLimitPerIp).
-    IpStreamLimit,
-    /// Per-client concurrent stream limit reached.
-    StreamLimit,
-    /// The owning client connection is gone.
-    OwnerGone,
-    /// #131: the stream open did not complete within the liveness timeout.
-    StreamOpenTimeout,
-    /// The open frame could not be written to the client.
-    SendOpenFrameFailed,
-}
-
-impl DispatchReject {
-    /// HTTP response for the sni path; passthrough never writes bytes
-    /// into the visitor's raw TCP connection (#157). None = close
-    /// without a response.
-    fn http_response(&self) -> Option<&'static [u8]> {
-        match self {
-            DispatchReject::IpStreamLimit
-            | DispatchReject::StreamLimit
-            | DispatchReject::StreamOpenTimeout => Some(RESP_503),
-            DispatchReject::OwnerGone => Some(RESP_502),
-            DispatchReject::SendOpenFrameFailed => None,
-        }
+/// HTTP response for the sni path (#271): one mapping on the shared
+/// EdgeRejectReason enum instead of the deleted duplicate DispatchReject
+/// enum (which had drifted from the logged reasons). Passthrough never
+/// writes bytes into the visitor's raw TCP connection (#157).
+fn http_response(reason: EdgeRejectReason) -> Option<&'static [u8]> {
+    match reason {
+        EdgeRejectReason::StreamLimitPerIp
+        | EdgeRejectReason::StreamLimit
+        | EdgeRejectReason::StreamOpenTimeout => Some(RESP_503),
+        EdgeRejectReason::OwnerGone => Some(RESP_502),
+        _ => None,
     }
 }
 
@@ -257,7 +241,7 @@ async fn dispatch<S>(
     port: u16,
     transport: VisitorTransport<'_>,
     visitor: VisitorBudget,
-) -> Result<(), DispatchReject>
+) -> Result<(), EdgeRejectReason>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -267,35 +251,33 @@ where
     // cannot fill the shared per-client pool and starve the client's
     // other routes. Held for the stream lifetime.
     let ip_permit = admission::ip_stream_permit(dest, ip, host, shared)
-        .map_err(|_| DispatchReject::IpStreamLimit)?;
-    let (stream_permit, mut stream) = open_stream(dest, shared.limits.liveness_timeout())
-        .await
-        .map_err(|e| match e {
-            OpenError::Limit => {
-                shared
-                    .edge_log
-                    .record_opt(EdgeRejectReason::StreamLimit, ip, host);
-                DispatchReject::StreamLimit
-            }
-            OpenError::Gone => {
-                shared
-                    .edge_log
-                    .record_opt(EdgeRejectReason::OwnerGone, ip, host);
-                DispatchReject::OwnerGone
-            }
-            OpenError::Timeout => {
-                // #131: the client's yamux window is exhausted — the
-                // open did not complete within the liveness timeout.
-                shared
-                    .edge_log
-                    .record_opt(EdgeRejectReason::StreamOpenTimeout, ip, host);
-                DispatchReject::StreamOpenTimeout
-            }
-        })?;
+        .map_err(|_| EdgeRejectReason::StreamLimitPerIp)?;
+    let (stream_permit, mut stream) =
+        open_stream(dest, ip, host, shared, shared.limits.liveness_timeout())
+            .await
+            .map_err(|e| match e {
+                // #271: Limit is recorded inside admission::stream_permit
+                // like its siblings — no double record here.
+                OpenError::Limit => EdgeRejectReason::StreamLimit,
+                OpenError::Gone => {
+                    shared
+                        .edge_log
+                        .record_opt(EdgeRejectReason::OwnerGone, ip, host);
+                    EdgeRejectReason::OwnerGone
+                }
+                OpenError::Timeout => {
+                    // #131: the client's yamux window is exhausted — the
+                    // open did not complete within the liveness timeout.
+                    shared
+                        .edge_log
+                        .record_opt(EdgeRejectReason::StreamOpenTimeout, ip, host);
+                    EdgeRejectReason::StreamOpenTimeout
+                }
+            })?;
     // #255: the open-frame write itself can block on a backpressured client
     // (yamux window full, peer not reading) — bounded with the same liveness
     // budget as the open, so visitor tasks never park holding their permits.
-    if let Err(reject) = send_open_frame_bounded(
+    if let Err(reason) = send_open_frame_bounded(
         &mut stream,
         port,
         host,
@@ -305,12 +287,9 @@ where
     )
     .await
     {
-        let reason = match reject {
-            DispatchReject::StreamOpenTimeout => EdgeRejectReason::StreamOpenTimeout,
-            _ => EdgeRejectReason::SendOpenFrameFailed,
-        };
+        // #271: the bounded write returns the shared reason directly.
         shared.edge_log.record_opt(reason, ip, host);
-        return Err(reject);
+        return Err(reason);
     }
     // #176/#242: the streaming budget holds visitor + ip-stream + stream
     // permits across the pipe.
@@ -419,7 +398,7 @@ pub async fn handle_sni(
             )
             .await
             {
-                if let Some(resp) = reject.http_response() {
+                if let Some(resp) = http_response(reject) {
                     respond_and_close(&mut tls, resp).await;
                 }
             }
@@ -477,6 +456,62 @@ mod tests {
     use super::*;
     use tokio::sync::mpsc;
 
+    /// Minimal Shared for the open_stream tests (#271): stream_permit
+    /// records rejections through shared.edge_log, so the tests need the
+    /// full struct (mirrors the driver tests' test_shared).
+    fn test_shared() -> Arc<Shared> {
+        let limits = crate::config::LimitsConfig::default();
+        let control_cfg = jumar_common::control::machine::Config {
+            liveness_timeout: limits.liveness_timeout(),
+            ..jumar_common::control::machine::Config::default()
+        };
+        Arc::new(Shared {
+            routes: tokio::sync::Mutex::new(std::collections::HashMap::<
+                RouteKey,
+                crate::state::RouteEntry,
+            >::new()),
+            principals: std::collections::HashMap::new(),
+            listener_modes: std::collections::HashMap::new(),
+            control_only_ports: std::collections::HashSet::new(),
+            conns: tokio::sync::Mutex::new(std::collections::HashMap::<
+                Arc<crate::state::Owner>,
+                crate::state::ConnEntry,
+            >::new()),
+            generations: tokio::sync::Mutex::new(std::collections::HashMap::<
+                Arc<crate::state::Owner>,
+                u64,
+            >::new()),
+            arbiter: crate::arbiter::Arbiter::spawn(&control_cfg),
+            next_conn_id: std::sync::atomic::AtomicU64::new(1),
+            control_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                limits.max_control_connections(),
+            )),
+            data_semaphore: Arc::new(tokio::sync::Semaphore::new(limits.max_data_connections())),
+            handshake_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                limits.max_control_handshakes(),
+            )),
+            principal_conns: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            edge_log: Arc::new(crate::edge_log::EdgeLog::default()),
+            limits: limits.clone(),
+            conn_limiter: Arc::new(crate::limits::ConnLimiter::new(
+                limits.max_connections_per_ip(),
+            )),
+            handshake_limiter: Arc::new(crate::limits::ConnLimiter::new(
+                limits.max_handshakes_per_ip(),
+            )),
+            conn_rate: crate::limits::RateLimiter::new(limits.conn_rate_per_sec as f64),
+            control_rate: crate::limits::RateLimiter::new(
+                limits.control_rate_per_min as f64 / 60.0,
+            ),
+            auth_failures: crate::limits::FailureTracker::new(
+                crate::config::AUTH_FAIL_THRESHOLD,
+                Duration::from_secs(crate::config::AUTH_FAIL_WINDOW_SECS),
+            ),
+        })
+    }
+
     #[tokio::test]
     async fn open_stream_timeout_covers_the_channel_send() {
         // #150: with the driver not draining out_rx, the channel send
@@ -492,9 +527,16 @@ mod tests {
             ip_streams: Arc::new(crate::limits::IpStreamBudget::new(0)),
             visitor_shutdown: watch::channel(false).0,
         };
-        let err = open_stream(&dest, Duration::from_millis(50))
-            .await
-            .expect_err("a blocked send must time out");
+        let shared = test_shared();
+        let err = open_stream(
+            &dest,
+            "203.0.113.7".parse().unwrap(),
+            Some("app.example.com"),
+            &shared,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("a blocked send must time out");
         assert!(
             matches!(err, OpenError::Timeout),
             "expected Timeout, got {err:?}"
@@ -504,6 +546,7 @@ mod tests {
     #[tokio::test]
     async fn open_stream_limit_is_reported_before_any_send() {
         // #13: no permit, no request — the limit is answered instantly.
+        // #271: the rejection is recorded inside admission::stream_permit.
         let (tx, _rx) = mpsc::channel::<crate::state::OpenRequest>(1);
         let dest = ClientDest {
             open: tx,
@@ -511,9 +554,16 @@ mod tests {
             ip_streams: Arc::new(crate::limits::IpStreamBudget::new(0)),
             visitor_shutdown: watch::channel(false).0,
         };
-        let err = open_stream(&dest, Duration::from_millis(50))
-            .await
-            .expect_err("no permit must fail");
+        let shared = test_shared();
+        let err = open_stream(
+            &dest,
+            "203.0.113.7".parse().unwrap(),
+            Some("app.example.com"),
+            &shared,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("no permit must fail");
         assert!(matches!(err, OpenError::Limit), "got {err:?}");
     }
 
@@ -600,7 +650,7 @@ mod tests {
             )
             .await;
             assert!(
-                matches!(err, Err(DispatchReject::StreamOpenTimeout)),
+                matches!(err, Err(EdgeRejectReason::StreamOpenTimeout)),
                 "expected StreamOpenTimeout, got {err:?}"
             );
         });

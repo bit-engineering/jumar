@@ -280,8 +280,20 @@ pub fn ip_stream_permit(
 /// #13: per-client concurrent stream permit — acquired before any send,
 /// so the limit is answered instantly. No logging here; the caller maps
 /// the error to its OpenError and records the reason.
-pub fn stream_permit(dest: &ClientDest) -> Result<OwnedSemaphorePermit, Reject> {
-    dest.streams.clone().try_acquire_owned().map_err(|_| Reject)
+/// #271: records its own rejection like its siblings (ip_stream_permit
+/// etc.) — previously the only admission function whose caller recorded.
+pub fn stream_permit(
+    dest: &ClientDest,
+    ip: IpAddr,
+    host: Option<&str>,
+    shared: &Arc<Shared>,
+) -> Result<OwnedSemaphorePermit, Reject> {
+    dest.streams.clone().try_acquire_owned().map_err(|_| {
+        shared
+            .edge_log
+            .record_opt(EdgeRejectReason::StreamLimit, ip, host);
+        Reject
+    })
 }
 
 #[cfg(test)]
