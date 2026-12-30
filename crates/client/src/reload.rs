@@ -568,7 +568,7 @@ backend = "127.0.0.1:3000"
 
         // Main's fold merges the batch into ONE notice carrying both the
         // new config and the identity-change flag (#245).
-        let notice = crate::fold_reload_events(vec![
+        let notice = crate::supervisor::fold_reload_events(vec![
             ReloadEvent::Config(f.current.clone()),
             ReloadEvent::CaChanged(f.current.clone()),
         ]);
@@ -665,7 +665,7 @@ backend = "127.0.0.1:3000"
             events.push(event);
         }
         assert_eq!(events.len(), 3, "expected Config, CaChanged, Config");
-        let notice = crate::fold_reload_events(events);
+        let notice = crate::supervisor::fold_reload_events(events);
         assert_eq!(notice.config.client_id, "stack-c", "last config wins");
         assert!(notice.ca_content_changed, "CA flag is OR-ed");
 
