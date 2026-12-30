@@ -30,7 +30,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
 
 use crate::config::{AdmissionPolicy, ListenerMode, ServerConfig};
 use arbiter::Arbiter;
@@ -188,12 +188,14 @@ async fn main() {
         ..machine::Config::default()
     };
     let shared = Arc::new(Shared {
-        routes: Mutex::new(routes),
+        registry: crate::state::Registry::new(crate::state::RegistryState {
+            conns: HashMap::new(),
+            routes,
+            generations: HashMap::new(),
+        }),
         principals,
         listener_modes,
         control_only_ports,
-        conns: Mutex::new(HashMap::new()),
-        generations: Mutex::new(HashMap::new()),
         arbiter: Arbiter::spawn(&control_cfg),
         next_conn_id: AtomicU64::new(1),
         // #176 step 4: all caps derived from the three base knobs.

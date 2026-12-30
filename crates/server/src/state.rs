@@ -3,18 +3,22 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify, Semaphore};
 
-use crate::arbitration::{ConnId, OwnerKey};
+use crate::arbitration::{AskEvent, ConnId, OwnerKey};
 use crate::config::{LimitsConfig, ListenerMode};
 use jumar_common::control::channel;
 use jumar_common::control::machine::ServerEvent as MachineEvent;
+use jumar_common::logging::{info, sanitize_log_field};
 use jumar_common::RouteKey;
 
 use crate::arbiter::Arbiter;
 use crate::edge_log::EdgeLog;
 use crate::limits::{ConnLimiter, FailureTracker, RateLimiter};
+use crate::register::{ClaimError, RoutePolicy};
+use jumar_common::control::machine::RejectedRoute;
 
 /// Messages from the control-stream READER task to its driver: the
 /// shared [`channel::ReaderMsg`] instantiated with the server's machine
@@ -130,28 +134,230 @@ pub struct Principal {
     pub allowed_tcp_ports: Vec<u16>,
 }
 
+/// The mutable registry state under the Registry's single lock
+/// (#264). The register.rs pure functions operate on this type; the
+/// Registry methods below are the only way production code touches
+/// the maps, so the old lock-order contract (conns → routes →
+/// generations) is enforced by construction instead of by comments.
+#[derive(Default)]
+pub struct RegistryState {
+    /// owner → live control connection (one per owner key; duplicates go
+    /// through probe-first arbitration, #91 §5).
+    pub conns: HashMap<Arc<Owner>, ConnEntry>,
+    /// (port, optional hostname) → destination (#66). Ownership,
+    /// conflict, eviction and cleanup semantics are identical for host
+    /// routes and port-only passthrough routes.
+    pub routes: HashMap<RouteKey, RouteEntry>,
+    /// Per-owner-key generation counter (#91 §5). Retained across
+    /// unregisters so generations never repeat while a connection or
+    /// arbitration can still reference the key; pruned once the owner
+    /// key is fully idle (#109 — repeats after a prune are safe because
+    /// all staleness guards are conn_id-based and conn ids are never
+    /// reused).
+    pub generations: HashMap<Arc<Owner>, u64>,
+}
+
+/// The routing registry (#264): ONE lock over all mutable registry
+/// state. Pre-seeded with the control route; host routes and port-only
+/// passthrough routes live in the same table under the same key type.
+pub struct Registry {
+    state: Mutex<RegistryState>,
+}
+
+/// The inputs of the Hello domain decision ([`Registry::hello`]).
+pub struct HelloRequest<'a> {
+    pub owner: &'a Arc<Owner>,
+    pub conn_id: ConnId,
+    pub handle: ConnHandle,
+    pub hello_seq: u32,
+    pub now: Instant,
+    /// Connection peer string, for the duplicate-Hello log line.
+    pub peer: &'a str,
+}
+
+/// The inputs of a snapshot validate+apply ([`Registry::apply_snapshot`]).
+pub struct SnapshotRequest<'a> {
+    pub policy: &'a RoutePolicy<'a>,
+    pub owner: &'a Arc<Owner>,
+    pub requested: &'a [RouteKey],
+    pub malformed: Vec<RejectedRoute>,
+    pub conn_id: ConnId,
+    pub generation: u64,
+    pub dest: ClientDest,
+}
+
+/// The Hello domain decision's outcome ([`Registry::hello`]).
+pub enum HelloOutcome {
+    /// Duplicate owner key: probe-first arbitration was started; the
+    /// driver processes these caller-targeted messages after the lock
+    /// has been released.
+    Arbitration { msgs: Vec<ArbMsg> },
+    /// Rejected: an arbitration or claim is in progress for the key.
+    Rejected,
+    /// Registered with this generation.
+    Registered(u64),
+}
+
+/// The snapshot validate+apply outcome ([`Registry::apply_snapshot`]).
+pub struct SnapshotOutcome {
+    pub accepted: Vec<RouteKey>,
+    pub rejected: Vec<RejectedRoute>,
+    pub applied: bool,
+}
+
+impl Registry {
+    pub fn new(state: RegistryState) -> Self {
+        Registry {
+            state: Mutex::new(state),
+        }
+    }
+
+    /// The edge hot path: look up a route's destination.
+    pub async fn lookup(&self, key: &RouteKey) -> Option<Dest> {
+        self.state
+            .lock()
+            .await
+            .routes
+            .get(key)
+            .map(|e| e.dest.clone())
+    }
+
+    /// The Hello domain decision (#186): duplicate owner key →
+    /// probe-first arbitration against the live incumbent; free key →
+    /// registration (after the arbiter's registration_allowed check).
+    ///
+    /// The lock is held across the arbiter round-trips exactly as the
+    /// old conns lock was: the arbiter is an actor task that never
+    /// takes this lock, its processing is synchronous, and the reply
+    /// does not depend on any other driver processing routed messages
+    /// — so the hold cannot deadlock. It serializes third-Hello
+    /// registration against arbitration insertion (#186: dropping the
+    /// lock here let a third connection register before the
+    /// arbitration existed, leaving the driver with a stale incumbent
+    /// id).
+    pub async fn hello(&self, arbiter: &Arbiter, req: HelloRequest<'_>) -> HelloOutcome {
+        let HelloRequest {
+            owner,
+            conn_id,
+            handle,
+            hello_seq,
+            now,
+            peer,
+        } = req;
+        let mut state = self.state.lock().await;
+        if let Some(existing) = state.conns.get(owner) {
+            let incumbent = existing.conn_id;
+            info!(
+                "control {peer}: duplicate Hello for owner {}/{} — arbitration vs conn {incumbent}",
+                owner.principal,
+                sanitize_log_field(&owner.label, 128)
+            );
+            let msgs = arbiter
+                .handle(
+                    AskEvent::DuplicateHello {
+                        key: owner.key(),
+                        incumbent,
+                        contender: conn_id,
+                        hello_seq,
+                        now,
+                    },
+                    conn_id,
+                )
+                .await;
+            return HelloOutcome::Arbitration { msgs };
+        }
+        // #186: no conns entry does NOT necessarily mean the key is
+        // free — cleanup may have unregistered the incumbent while a
+        // contender's claim is still pending. Check while holding the
+        // lock so a new arbitration cannot be inserted between this
+        // check and registration.
+        if !arbiter.registration_allowed(&owner.key()).await {
+            return HelloOutcome::Rejected;
+        }
+        let g = crate::register::register_conn(&mut state, owner, conn_id, handle);
+        HelloOutcome::Registered(g)
+    }
+
+    /// Arbitration win: purge the loser and claim the owner key
+    /// atomically under ONE lock hold (#110 race 3), so no third Hello
+    /// can register the freed key between purge and claim.
+    pub async fn claim(
+        &self,
+        owner: &Arc<Owner>,
+        conn_id: ConnId,
+        incumbent: ConnId,
+        handle: ConnHandle,
+    ) -> (Option<ConnEntry>, Result<u64, ClaimError>) {
+        let mut state = self.state.lock().await;
+        let purged = crate::register::purge_conn(&mut state, owner, incumbent);
+        let result = crate::register::claim_after_arbitration(&mut state, owner, conn_id, handle);
+        (purged, result)
+    }
+
+    /// Snapshot: validate against the policy and apply under one lock
+    /// hold (the old conns → routes order).
+    pub async fn apply_snapshot(&self, req: SnapshotRequest<'_>) -> SnapshotOutcome {
+        let SnapshotRequest {
+            policy,
+            owner,
+            requested,
+            malformed,
+            conn_id,
+            generation,
+            dest,
+        } = req;
+        let mut state = self.state.lock().await;
+        let (accepted, mut rejected) =
+            crate::register::validate_snapshot(policy, owner, requested, &state.routes);
+        rejected.extend(malformed);
+        let applied = crate::register::apply_snapshot(
+            &mut state, owner, conn_id, generation, &accepted, dest,
+        );
+        SnapshotOutcome {
+            accepted,
+            rejected,
+            applied,
+        }
+    }
+
+    /// Teardown: remove the connection's routes when it still holds
+    /// the owner key (conn_id-guarded).
+    pub async fn unregister_if_current(&self, owner: &Arc<Owner>, conn_id: ConnId) -> bool {
+        crate::register::unregister_if_current(&mut *self.state.lock().await, owner, conn_id)
+    }
+
+    /// Teardown: prune the generation entry when no live connection
+    /// and no arbitration/claim can reference the owner key (#109).
+    pub async fn prune_generation_if_idle(
+        &self,
+        owner: &Arc<Owner>,
+        arbitration_in_progress: bool,
+    ) -> bool {
+        crate::register::prune_generation_if_idle(
+            &mut *self.state.lock().await,
+            owner,
+            arbitration_in_progress,
+        )
+    }
+
+    /// Test access to the state under the lock.
+    #[cfg(test)]
+    pub async fn with_state<R>(&self, f: impl FnOnce(&mut RegistryState) -> R) -> R {
+        f(&mut *self.state.lock().await)
+    }
+}
+
 pub struct Shared {
-    /// (port, optional hostname) → destination (#66). Pre-seeded with the
-    /// control route. Host routes and port-only passthrough routes live in
-    /// the same table under the same key type — ownership, conflict,
-    /// eviction and cleanup semantics are identical for both.
-    pub routes: Mutex<HashMap<RouteKey, RouteEntry>>,
+    /// The routing registry (#264): one lock over conns, routes and
+    /// generations — the lock-order contract is enforced by
+    /// construction. Pre-seeded with the control route.
+    pub registry: Registry,
     /// token_key → principal, built from config at startup (#58). Raw
     /// tokens are not stored here — only their SHA-256 keys.
     pub principals: HashMap<String, Principal>,
     /// port → configured listener mode, from [[listeners]] (#62). Used at
     /// registration time to enforce the strict TCP-port allowlist.
     pub listener_modes: HashMap<u16, ListenerMode>,
-    /// owner → live control connection (one per owner key; duplicates go
-    /// through probe-first arbitration, #91 §5).
-    pub conns: Mutex<HashMap<Arc<Owner>, ConnEntry>>,
-    /// Per-owner-key generation counter (#91 §5). Retained across
-    /// unregisters so generations never repeat while a connection or
-    /// arbitration can still reference the key; pruned once the owner
-    /// key is fully idle (#109 — bounds label-cycling growth; repeats
-    /// after a prune are safe because all staleness guards are
-    /// conn_id-based and conn ids are never reused).
-    pub generations: Mutex<HashMap<Arc<Owner>, u64>>,
     /// Duplicate-owner arbitration coordinator (#91 §5), shared across
     /// all control connections. #177 step 1: a handle to the arbiter
     /// ACTOR task that solely owns the `Arbitrator` — no more shared

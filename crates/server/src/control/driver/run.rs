@@ -329,17 +329,7 @@ impl ControlDriver {
         }
         let registered = self.registration.registered().map(|(o, g)| (o.clone(), g));
         if let Some((owner, _generation)) = registered {
-            // Lock order: conns → routes (register.rs contract).
-            let mut conns = shared.conns.lock().await;
-            let mut routes_map = shared.routes.lock().await;
-            let removed = crate::register::unregister_if_current(
-                &mut conns,
-                &mut routes_map,
-                &owner,
-                conn_id,
-            );
-            drop(routes_map);
-            drop(conns);
+            let removed = shared.registry.unregister_if_current(&owner, conn_id).await;
             warn!(
                 "control {peer}: principal {} label {:?} disconnected ({reason}), routes removed: {removed}",
                 owner.principal, owner.label
@@ -364,14 +354,11 @@ impl ControlDriver {
         // before registration also prunes after releasing its claim reservation.
         if let Some(owner) = self.registration.hello_owner().cloned() {
             let arbitration_in_progress = shared.arbiter.in_progress(&owner.key()).await;
-            let conns = shared.conns.lock().await;
-            let mut generations = shared.generations.lock().await;
-            if crate::register::prune_generation_if_idle(
-                &conns,
-                &mut generations,
-                &owner,
-                arbitration_in_progress,
-            ) {
+            if shared
+                .registry
+                .prune_generation_if_idle(&owner, arbitration_in_progress)
+                .await
+            {
                 info!(
                     "control {peer}: pruned idle generation entry for {}/{} (#109)",
                     owner.principal, owner.label

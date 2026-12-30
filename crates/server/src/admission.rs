@@ -307,7 +307,7 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::AtomicU64;
     use std::time::Duration;
-    use tokio::sync::{Mutex, Semaphore};
+    use tokio::sync::Semaphore;
 
     /// Shared with small, countable budgets for permit accounting tests.
     fn test_shared(
@@ -319,12 +319,10 @@ mod tests {
         let limits = LimitsConfig::default();
         let cfg = machine::Config::default();
         Arc::new(Shared {
-            routes: Mutex::new(HashMap::new()),
+            registry: crate::state::Registry::new(crate::state::RegistryState::default()),
             principals: HashMap::new(),
             listener_modes: HashMap::new(),
             control_only_ports: HashSet::new(),
-            conns: Mutex::new(HashMap::new()),
-            generations: Mutex::new(HashMap::new()),
             arbiter: Arbiter::spawn(&cfg),
             next_conn_id: AtomicU64::new(1),
             control_semaphore: Arc::new(Semaphore::new(control_cap)),

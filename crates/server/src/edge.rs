@@ -168,7 +168,7 @@ where
 /// Look up a route destination under the routes lock (#66: exact key
 /// match — no fallback, no any-port wildcard).
 async fn lookup(shared: &Shared, key: &RouteKey) -> Option<Dest> {
-    shared.routes.lock().await.get(key).map(|e| e.dest.clone())
+    shared.registry.lookup(key).await
 }
 
 /// Canonical visitor address string (#16: ::ffff:a.b.c.d → a.b.c.d).
@@ -466,21 +466,10 @@ mod tests {
             ..jumar_common::control::machine::Config::default()
         };
         Arc::new(Shared {
-            routes: tokio::sync::Mutex::new(std::collections::HashMap::<
-                RouteKey,
-                crate::state::RouteEntry,
-            >::new()),
+            registry: crate::state::Registry::new(crate::state::RegistryState::default()),
             principals: std::collections::HashMap::new(),
             listener_modes: std::collections::HashMap::new(),
             control_only_ports: std::collections::HashSet::new(),
-            conns: tokio::sync::Mutex::new(std::collections::HashMap::<
-                Arc<crate::state::Owner>,
-                crate::state::ConnEntry,
-            >::new()),
-            generations: tokio::sync::Mutex::new(std::collections::HashMap::<
-                Arc<crate::state::Owner>,
-                u64,
-            >::new()),
             arbiter: crate::arbiter::Arbiter::spawn(&control_cfg),
             next_conn_id: std::sync::atomic::AtomicU64::new(1),
             control_semaphore: Arc::new(tokio::sync::Semaphore::new(

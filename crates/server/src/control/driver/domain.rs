@@ -411,88 +411,64 @@ impl ControlDriver {
         self.registration = Registration::HelloReceived {
             owner: owner.clone(),
         };
-        // Domain-write lock order: conns → routes → generations. The
-        // arbiter is an actor task (#177), not a lock: it never takes
-        // conns, so holding conns across an arbiter round-trip is safe.
-        let mut conns = self.shared.conns.lock().await;
-        if let Some(existing) = conns.get(&owner) {
-            let incumbent = existing.conn_id;
-            info!(
-                "control {}: duplicate Hello for owner {}/{} — arbitration vs conn {incumbent}",
-                self.peer,
-                owner.principal,
-                sanitize_log_field(&owner.label, 128)
-            );
-            let now = Instant::now();
-            // #186: keep conns held through DuplicateHello insertion. Dropping
-            // it here let a third connection register before the arbitration
-            // existed, leaving this driver with a stale incumbent id.
-            let msgs = self
-                .shared
-                .arbiter
-                .handle(
-                    AskEvent::DuplicateHello {
-                        key: owner.key(),
-                        incumbent,
-                        contender: self.conn_id,
-                        hello_seq: seq,
-                        now,
-                    },
-                    self.conn_id,
-                )
-                .await;
-            drop(conns);
-            for m in msgs {
-                // on_hello cannot tear down (its caller continues); the
-                // only teardown-requesting message (ArbitrationWon) is
-                // never caller-targeted — defensive log only.
-                if let Some(reason) = self.on_arb_msg(m).await {
-                    warn!("control {}: {reason}", self.peer);
-                }
-            }
-            return;
-        }
-        // #186: no conns entry does NOT necessarily mean the key is free —
-        // cleanup may have unregistered the incumbent while a contender's
-        // claim is still pending. Check while holding conns so a new
-        // arbitration cannot be inserted between this check and registration.
-        if !self.shared.arbiter.registration_allowed(&owner.key()).await {
-            drop(conns);
-            self.pending.push_back(machine::ServerEvent::HelloDecision {
-                seq,
-                decision: machine::HelloDecision::Reject {
-                    code: ErrorCode::OwnerConflict,
-                    detail: "arbitration or claim already in progress for this owner".into(),
-                },
-            });
-            return;
-        }
-        let mut generations = self.shared.generations.lock().await;
+        // The Hello domain decision lives in the Registry (#264): one
+        // lock over conns/routes/generations, held across the arbiter
+        // round-trips exactly as the old conns lock was (see
+        // Registry::hello for the safety argument).
         let handle = ConnHandle {
             shutdown: self.shutdown.clone(),
         };
-        // #252: registration is infallible since the unreachable owner cap
-        // was removed (decision 1) — the per-principal connection cap
-        // already bounds live owners.
-        let g = crate::register::register_conn(
-            &mut conns,
-            &mut generations,
-            &owner,
-            self.conn_id,
-            handle,
-        );
-        self.registration = Registration::Registered {
-            owner: owner.clone(),
-            generation: g,
-        };
-        info!(
-            "control {}: principal {} label {:?} registered (conn {}, gen {})",
-            self.peer, owner.principal, owner.label, self.conn_id, g
-        );
-        self.pending.push_back(machine::ServerEvent::HelloDecision {
-            seq,
-            decision: machine::HelloDecision::Accept,
-        });
+        match self
+            .shared
+            .registry
+            .hello(
+                &self.shared.arbiter,
+                crate::state::HelloRequest {
+                    owner: &owner,
+                    conn_id: self.conn_id,
+                    handle,
+                    hello_seq: seq,
+                    now: Instant::now(),
+                    peer: &self.peer,
+                },
+            )
+            .await
+        {
+            crate::state::HelloOutcome::Arbitration { msgs } => {
+                for m in msgs {
+                    // on_hello cannot tear down (its caller continues);
+                    // the only teardown-requesting message
+                    // (ArbitrationWon) is never caller-targeted —
+                    // defensive log only.
+                    if let Some(reason) = self.on_arb_msg(m).await {
+                        warn!("control {}: {reason}", self.peer);
+                    }
+                }
+            }
+            crate::state::HelloOutcome::Rejected => {
+                self.pending.push_back(machine::ServerEvent::HelloDecision {
+                    seq,
+                    decision: machine::HelloDecision::Reject {
+                        code: ErrorCode::OwnerConflict,
+                        detail: "arbitration or claim already in progress for this owner".into(),
+                    },
+                });
+            }
+            crate::state::HelloOutcome::Registered(g) => {
+                self.registration = Registration::Registered {
+                    owner: owner.clone(),
+                    generation: g,
+                };
+                info!(
+                    "control {}: principal {} label {:?} registered (conn {}, gen {})",
+                    self.peer, owner.principal, owner.label, self.conn_id, g
+                );
+                self.pending.push_back(machine::ServerEvent::HelloDecision {
+                    seq,
+                    decision: machine::HelloDecision::Accept,
+                });
+            }
+        }
     }
 
     /// #110 race 3: the winner purges the arbitration loser and claims
@@ -511,25 +487,18 @@ impl ControlDriver {
             );
             return false;
         };
-        let mut conns = self.shared.conns.lock().await;
-        let mut routes_map = self.shared.routes.lock().await;
-        let mut generations = self.shared.generations.lock().await;
-        // conn_id-guarded: a no-op when the incumbent is already gone or
-        // a third connection holds the key (the claim below fails then).
-        let purged = crate::register::purge_conn(&mut conns, &mut routes_map, &owner, incumbent);
+        // Purge + claim atomically under the Registry's one lock
+        // (#264); conn_id-guarded: a no-op when the incumbent is
+        // already gone or a third connection holds the key (the claim
+        // below fails then).
         let handle = ConnHandle {
             shutdown: self.shutdown.clone(),
         };
-        let result = crate::register::claim_after_arbitration(
-            &mut conns,
-            &mut generations,
-            &owner,
-            self.conn_id,
-            handle,
-        );
-        drop(generations);
-        drop(routes_map);
-        drop(conns);
+        let (purged, result) = self
+            .shared
+            .registry
+            .claim(&owner, self.conn_id, incumbent, handle)
+            .await;
         if let Some(entry) = purged {
             warn!(
                 "control {}: purged conn {incumbent} (owner {}/{}, gen {}) — arbitration loss",
@@ -602,23 +571,25 @@ impl ControlDriver {
             control_only_ports: &self.shared.control_only_ports,
             max_routes: self.shared.limits.max_routes_per_snapshot(),
         };
-        // Lock order: conns → routes (register.rs contract).
-        let conns = self.shared.conns.lock().await;
-        let mut routes_map = self.shared.routes.lock().await;
-        let (accepted, mut rejected) =
-            crate::register::validate_snapshot(&policy, &owner, &routes, &routes_map);
-        rejected.extend(malformed);
-        let applied = crate::register::apply_snapshot(
-            &conns,
-            &mut routes_map,
-            &owner,
-            self.conn_id,
-            generation,
-            &accepted,
-            self.dest.clone(),
-        );
-        drop(routes_map);
-        drop(conns);
+        // Validate + apply under the Registry's one lock (#264).
+        let outcome = self
+            .shared
+            .registry
+            .apply_snapshot(crate::state::SnapshotRequest {
+                policy: &policy,
+                owner: &owner,
+                requested: &routes,
+                malformed,
+                conn_id: self.conn_id,
+                generation,
+                dest: self.dest.clone(),
+            })
+            .await;
+        let crate::state::SnapshotOutcome {
+            accepted,
+            rejected,
+            applied,
+        } = outcome;
         if !applied {
             // Stale update from a purged connection — inert (#91 §5). The
             // purge path tears this connection down; drop the update and

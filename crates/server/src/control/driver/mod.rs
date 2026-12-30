@@ -102,7 +102,7 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
-    use tokio::sync::{oneshot, Mutex};
+    use tokio::sync::oneshot;
     use tokio_util::compat::TokioAsyncReadCompatExt;
 
     /// Hang guard for wire/channel reads — not a sleep: every awaited
@@ -175,12 +175,14 @@ mod tests {
             },
         );
         Arc::new(Shared {
-            routes: Mutex::new(routes),
+            registry: crate::state::Registry::new(crate::state::RegistryState {
+                conns: HashMap::new(),
+                routes,
+                generations: HashMap::new(),
+            }),
             principals,
             listener_modes,
             control_only_ports: std::collections::HashSet::new(),
-            conns: Mutex::new(HashMap::new()),
-            generations: Mutex::new(HashMap::new()),
             arbiter: Arbiter::spawn(&control_cfg),
             next_conn_id: AtomicU64::new(1),
             control_semaphore: Arc::new(Semaphore::new(limits.max_control_connections())),
@@ -532,7 +534,7 @@ mod tests {
         }
         assert!(fx.driver.machine.is_closed());
         assert!(matches!(fx.driver.registration, Registration::None));
-        assert!(fx.shared.conns.lock().await.is_empty());
+        assert!(fx.shared.registry.with_state(|s| s.conns.is_empty()).await);
     }
 
     #[tokio::test]
@@ -546,14 +548,24 @@ mod tests {
 
         // Domain state: the owner key is claimed by THIS connection.
         {
-            let conns = fx.shared.conns.lock().await;
-            let entry = conns.get(&o).expect("owner registered in conns");
-            assert_eq!(entry.conn_id, fx.driver.conn_id);
-            assert_eq!(entry.generation, 1);
+            let (conn_id, generation) = fx
+                .shared
+                .registry
+                .with_state(|s| {
+                    let e = s.conns.get(&o).expect("owner registered in conns");
+                    (e.conn_id, e.generation)
+                })
+                .await;
+            assert_eq!(conn_id, fx.driver.conn_id);
+            assert_eq!(generation, 1);
         }
         {
-            let gens = fx.shared.generations.lock().await;
-            assert_eq!(gens.get(&o), Some(&1));
+            let g = fx
+                .shared
+                .registry
+                .with_state(|s| s.generations.get(&o).copied())
+                .await;
+            assert_eq!(g, Some(1));
         }
         match &fx.driver.registration {
             Registration::Registered {
@@ -578,19 +590,19 @@ mod tests {
         let incumbent_id = 999;
         let (inc_tx, mut inc_rx) = mpsc::unbounded_channel();
         fx.shared.arbiter.register_conn(incumbent_id, inc_tx).await;
-        {
-            let mut conns = fx.shared.conns.lock().await;
-            let mut gens = fx.shared.generations.lock().await;
-            crate::register::register_conn(
-                &mut conns,
-                &mut gens,
-                &o,
-                incumbent_id,
-                ConnHandle {
-                    shutdown: Arc::new(Notify::new()),
-                },
-            );
-        }
+        fx.shared
+            .registry
+            .with_state(|s| {
+                crate::register::register_conn(
+                    s,
+                    &o,
+                    incumbent_id,
+                    ConnHandle {
+                        shutdown: Arc::new(Notify::new()),
+                    },
+                );
+            })
+            .await;
 
         assert!(
             fx.process(frame_event(msg_type::HELLO, 1, hello_payload("stack-a")))
@@ -604,12 +616,13 @@ mod tests {
         ));
         assert_eq!(
             fx.shared
-                .conns
-                .lock()
-                .await
-                .get(&o)
-                .expect("incumbent still holds the key")
-                .conn_id,
+                .registry
+                .with_state(|s| s
+                    .conns
+                    .get(&o)
+                    .expect("incumbent still holds the key")
+                    .conn_id)
+                .await,
             incumbent_id
         );
         // The Wait decision is queued for the machine (#181: hint = 4×
@@ -650,19 +663,19 @@ mod tests {
         let incumbent_id = 999;
         let (inc_tx, mut inc_rx) = mpsc::unbounded_channel();
         fx.shared.arbiter.register_conn(incumbent_id, inc_tx).await;
-        {
-            let mut conns = fx.shared.conns.lock().await;
-            let mut gens = fx.shared.generations.lock().await;
-            crate::register::register_conn(
-                &mut conns,
-                &mut gens,
-                &o,
-                incumbent_id,
-                ConnHandle {
-                    shutdown: Arc::new(Notify::new()),
-                },
-            );
-        }
+        fx.shared
+            .registry
+            .with_state(|s| {
+                crate::register::register_conn(
+                    s,
+                    &o,
+                    incumbent_id,
+                    ConnHandle {
+                        shutdown: Arc::new(Notify::new()),
+                    },
+                );
+            })
+            .await;
         assert!(
             fx.process(frame_event(msg_type::HELLO, 1, hello_payload("stack-a")))
                 .await
@@ -748,12 +761,9 @@ mod tests {
         // The incumbent keeps the key; the contender never registered.
         assert_eq!(
             fx.shared
-                .conns
-                .lock()
-                .await
-                .get(&o)
-                .expect("incumbent keeps the key")
-                .conn_id,
+                .registry
+                .with_state(|s| s.conns.get(&o).expect("incumbent keeps the key").conn_id)
+                .await,
             incumbent_id
         );
         assert!(fx.driver.registration.registered().is_none());
@@ -786,20 +796,24 @@ mod tests {
         // Applied to the shared routing table under this owner, pointing
         // at this driver's ClientDest; the rejected key is absent and the
         // preseeded control route is untouched.
-        let dest_open = {
-            let routes = fx.shared.routes.lock().await;
-            let entry = routes.get(&good).expect("accepted route applied");
-            assert_eq!(entry.owner.as_deref(), Some(o.as_ref()));
-            let Dest::Client(d) = &entry.dest else {
-                panic!("expected a client destination")
-            };
-            assert!(!routes.contains_key(&bad), "rejected route not applied");
-            let control = routes
-                .get(&route_key("control.example.com", 443))
-                .expect("control route still preseeded");
-            assert!(control.owner.is_none());
-            d.open.clone()
-        };
+        let dest_open = fx
+            .shared
+            .registry
+            .with_state(|s| {
+                let routes = &s.routes;
+                let entry = routes.get(&good).expect("accepted route applied");
+                assert_eq!(entry.owner.as_deref(), Some(o.as_ref()));
+                let Dest::Client(d) = &entry.dest else {
+                    panic!("expected a client destination")
+                };
+                assert!(!routes.contains_key(&bad), "rejected route not applied");
+                let control = routes
+                    .get(&route_key("control.example.com", 443))
+                    .expect("control route still preseeded");
+                assert!(control.owner.is_none());
+                d.open.clone()
+            })
+            .await;
         // The applied route's destination is THIS driver's open channel.
         let (req_tx, req_rx) = oneshot::channel();
         dest_open.send(req_tx).await.expect("dest channel live");
@@ -841,23 +855,23 @@ mod tests {
 
         // Simulate the arbitration purge + re-registration by another
         // connection (lock order conns → routes → generations).
-        let purged = {
-            let mut conns = fx.shared.conns.lock().await;
-            let mut routes = fx.shared.routes.lock().await;
-            let mut gens = fx.shared.generations.lock().await;
-            let purged =
-                crate::register::purge_conn(&mut conns, &mut routes, &o, fx.driver.conn_id);
-            crate::register::register_conn(
-                &mut conns,
-                &mut gens,
-                &o,
-                4242,
-                ConnHandle {
-                    shutdown: Arc::new(Notify::new()),
-                },
-            );
-            purged
-        };
+        let driver_conn_id = fx.driver.conn_id;
+        let purged = fx
+            .shared
+            .registry
+            .with_state(|s| {
+                let purged = crate::register::purge_conn(s, &o, driver_conn_id);
+                crate::register::register_conn(
+                    s,
+                    &o,
+                    4242,
+                    ConnHandle {
+                        shutdown: Arc::new(Notify::new()),
+                    },
+                );
+                purged
+            })
+            .await;
         assert!(purged.is_some(), "the incumbent entry was purged");
 
         let good = route_key("a.example.com", 443);
@@ -877,7 +891,10 @@ mod tests {
             Some(machine::ServerEvent::SnapshotDropped { seq: 2 })
         ));
         assert!(
-            !fx.shared.routes.lock().await.contains_key(&good),
+            !fx.shared
+                .registry
+                .with_state(|s| s.routes.contains_key(&good))
+                .await,
             "stale snapshot applied nothing"
         );
         assert!(fx.drain_pending().await, "SnapshotDropped emits no actions");
@@ -914,7 +931,12 @@ mod tests {
             fx.driver.pending.front(),
             Some(machine::ServerEvent::SnapshotDropped { seq: 7 })
         ));
-        assert!(!fx.shared.routes.lock().await.contains_key(&good));
+        assert!(
+            !fx.shared
+                .registry
+                .with_state(|s| s.routes.contains_key(&good))
+                .await
+        );
     }
 
     #[tokio::test]
@@ -960,7 +982,10 @@ mod tests {
             _ => panic!("expected HelloAck, got {msg:?}"),
         }
         assert!(
-            fx.shared.conns.lock().await.contains_key(&owner("stack-a")),
+            fx.shared
+                .registry
+                .with_state(|s| s.conns.contains_key(&owner("stack-a")))
+                .await,
             "the wire Hello registered the owner"
         );
     }

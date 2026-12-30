@@ -315,31 +315,29 @@ fn validate_caps_routes_per_snapshot() {
 
 #[test]
 fn register_conn_assigns_incrementing_generations() {
-    let mut conns = HashMap::new();
-    let mut generations = HashMap::new();
+    let mut state = RegistryState::default();
     let o = owner("p", "a");
-    let g1 = register_conn(&mut conns, &mut generations, &o, 1, handle());
+    let g1 = register_conn(&mut state, &o, 1, handle());
     assert_eq!(g1, 1);
     // After unregister, the next registration gets the next generation —
     // the counter persists until the idle prune at driver exit (#109).
-    unregister_if_current(&mut conns, &mut HashMap::new(), &o, 1);
-    let g2 = register_conn(&mut conns, &mut generations, &o, 2, handle());
+    unregister_if_current(&mut state, &o, 1);
+    let g2 = register_conn(&mut state, &o, 2, handle());
     assert_eq!(g2, 2);
-    assert_eq!(conns.get(&o).unwrap().conn_id, 2);
-    assert_eq!(conns.get(&o).unwrap().generation, 2);
+    assert_eq!(state.conns.get(&o).unwrap().conn_id, 2);
+    assert_eq!(state.conns.get(&o).unwrap().generation, 2);
 }
 
 #[test]
 fn prune_generation_only_when_fully_idle() {
     // #109: the generations entry is pruned only when no live connection
     // and no in-progress arbitration can reference the owner key.
-    let mut conns = HashMap::new();
-    let mut generations = HashMap::new();
+    let mut state = RegistryState::default();
     let o = owner("p", "label-a");
-    generations.insert(o.clone(), 7);
+    state.generations.insert(o.clone(), 7);
 
     // Live connection → keep.
-    conns.insert(
+    state.conns.insert(
         o.clone(),
         ConnEntry {
             handle: handle(),
@@ -347,144 +345,106 @@ fn prune_generation_only_when_fully_idle() {
             generation: 7,
         },
     );
-    assert!(!prune_generation_if_idle(
-        &conns,
-        &mut generations,
-        &o,
-        false
-    ));
-    assert_eq!(generations.get(&o), Some(&7));
+    assert!(!prune_generation_if_idle(&mut state, &o, false));
+    assert_eq!(state.generations.get(&o), Some(&7));
 
     // No live conn but arbitration in progress → keep.
-    conns.remove(&o);
-    assert!(!prune_generation_if_idle(
-        &conns,
-        &mut generations,
-        &o,
-        true
-    ));
-    assert_eq!(generations.get(&o), Some(&7));
+    state.conns.remove(&o);
+    assert!(!prune_generation_if_idle(&mut state, &o, true));
+    assert_eq!(state.generations.get(&o), Some(&7));
 
     // Fully idle → pruned.
-    assert!(prune_generation_if_idle(
-        &conns,
-        &mut generations,
-        &o,
-        false
-    ));
-    assert!(!generations.contains_key(&o));
+    assert!(prune_generation_if_idle(&mut state, &o, false));
+    assert!(!state.generations.contains_key(&o));
 
     // Already absent → false, no panic.
-    assert!(!prune_generation_if_idle(
-        &conns,
-        &mut generations,
-        &o,
-        false
-    ));
+    assert!(!prune_generation_if_idle(&mut state, &o, false));
 
     // Re-registering after a prune starts a fresh generation — safe
     // because every staleness guard is conn_id-based and conn ids are
     // globally unique, never reused.
-    let g = register_conn(&mut conns, &mut generations, &o, 99, handle());
+    let g = register_conn(&mut state, &o, 99, handle());
     assert_eq!(g, 1);
-    assert_eq!(conns.get(&o).unwrap().conn_id, 99);
+    assert_eq!(state.conns.get(&o).unwrap().conn_id, 99);
 }
 
 // ---------------------------------------------------------------------------
 // apply_snapshot — WYSIWYG desired-state replace
 // ---------------------------------------------------------------------------
 
-fn registered() -> (HashMap<Arc<Owner>, ConnEntry>, Arc<Owner>) {
-    let mut conns = HashMap::new();
+fn registered() -> (RegistryState, Arc<Owner>) {
+    let mut state = RegistryState::default();
     let o = owner("p", "a");
-    conns.insert(o.clone(), entry(1, 1));
-    (conns, o)
+    state.conns.insert(o.clone(), entry(1, 1));
+    (state, o)
 }
 
 #[test]
 fn apply_replaces_the_owners_set_exactly() {
-    let (conns, o) = registered();
+    let (mut state, o) = registered();
     let other = owner("p", "b");
-    let mut routes = HashMap::new();
-    routes.insert(key("old.example.com", 443), route_entry(&o));
-    routes.insert(key("keep.example.com", 443), route_entry(&other));
+    state
+        .routes
+        .insert(key("old.example.com", 443), route_entry(&o));
+    state
+        .routes
+        .insert(key("keep.example.com", 443), route_entry(&other));
 
     // New desired state: one route. The old one is dropped, the other
     // owner's route is untouched.
-    let applied = apply_snapshot(
-        &conns,
-        &mut routes,
-        &o,
-        1,
-        1,
-        &[key("new.example.com", 443)],
-        dest(),
-    );
+    let applied = apply_snapshot(&mut state, &o, 1, 1, &[key("new.example.com", 443)], dest());
     assert!(applied);
     assert!(
-        !routes.contains_key(&key("old.example.com", 443)),
+        !state.routes.contains_key(&key("old.example.com", 443)),
         "old route dropped"
     );
-    assert!(routes.contains_key(&key("new.example.com", 443)));
+    assert!(state.routes.contains_key(&key("new.example.com", 443)));
     assert!(
-        routes.contains_key(&key("keep.example.com", 443)),
+        state.routes.contains_key(&key("keep.example.com", 443)),
         "other owner untouched"
     );
 }
 
 #[test]
 fn apply_all_rejected_purges_the_owner() {
-    let (conns, o) = registered();
-    let mut routes = HashMap::new();
-    routes.insert(key("old.example.com", 443), route_entry(&o));
+    let (mut state, o) = registered();
+    state
+        .routes
+        .insert(key("old.example.com", 443), route_entry(&o));
     // WYSIWYG: an all-rejected snapshot leaves the owner serving NOTHING.
-    let applied = apply_snapshot(&conns, &mut routes, &o, 1, 1, &[], dest());
+    let applied = apply_snapshot(&mut state, &o, 1, 1, &[], dest());
     assert!(applied);
-    assert!(routes.is_empty(), "all-rejected ⇒ owner serves nothing");
+    assert!(
+        state.routes.is_empty(),
+        "all-rejected ⇒ owner serves nothing"
+    );
 }
 
 #[test]
 fn apply_same_snapshot_preserves_route_set() {
-    let (conns, o) = registered();
-    let mut routes = HashMap::new();
+    let (mut state, o) = registered();
     let desired = vec![key("a.example.com", 443), key("", 25)];
-    assert!(apply_snapshot(
-        &conns,
-        &mut routes,
-        &o,
-        1,
-        1,
-        &desired,
-        dest()
-    ));
+    assert!(apply_snapshot(&mut state, &o, 1, 1, &desired, dest()));
     // #236: compare as a set — HashMap iteration order is not a
     // contractual idempotency property.
-    let first: HashSet<_> = routes.keys().cloned().collect();
+    let first: HashSet<_> = state.routes.keys().cloned().collect();
     // The same snapshot again changes nothing (#91 §5: idempotent).
-    assert!(apply_snapshot(
-        &conns,
-        &mut routes,
-        &o,
-        1,
-        1,
-        &desired,
-        dest()
-    ));
-    let second: HashSet<_> = routes.keys().cloned().collect();
+    assert!(apply_snapshot(&mut state, &o, 1, 1, &desired, dest()));
+    let second: HashSet<_> = state.routes.keys().cloned().collect();
     assert_eq!(first, second);
-    assert_eq!(routes.len(), 2);
+    assert_eq!(state.routes.len(), 2);
 }
 
 #[test]
 fn apply_rejects_stale_updates_from_purged_connections() {
-    let (conns, o) = registered();
-    let mut routes = HashMap::new();
-    routes.insert(key("current.example.com", 443), route_entry(&o));
+    let (mut state, o) = registered();
+    state
+        .routes
+        .insert(key("current.example.com", 443), route_entry(&o));
 
     // Wrong conn id (an older, purged connection of the same owner key).
     assert!(!apply_snapshot(
-        &conns,
-        &mut routes,
+        &mut state,
         &o,
         99,
         1,
@@ -493,8 +453,7 @@ fn apply_rejects_stale_updates_from_purged_connections() {
     ));
     // Wrong generation.
     assert!(!apply_snapshot(
-        &conns,
-        &mut routes,
+        &mut state,
         &o,
         1,
         77,
@@ -503,8 +462,7 @@ fn apply_rejects_stale_updates_from_purged_connections() {
     ));
     // Unknown owner entirely.
     assert!(!apply_snapshot(
-        &conns,
-        &mut routes,
+        &mut state,
         &owner("p", "ghost"),
         1,
         1,
@@ -512,24 +470,21 @@ fn apply_rejects_stale_updates_from_purged_connections() {
         dest()
     ));
     // Nothing was applied.
-    assert!(!routes.contains_key(&key("stale.example.com", 443)));
-    assert!(routes.contains_key(&key("current.example.com", 443)));
+    assert!(!state.routes.contains_key(&key("stale.example.com", 443)));
+    assert!(state.routes.contains_key(&key("current.example.com", 443)));
 }
 
 #[test]
 fn stale_update_in_pipeline_is_inert_after_re_registration() {
     // #100 required test: a purged connection's in-flight snapshot must
     // not clobber the new registration.
-    let mut conns = HashMap::new();
-    let mut generations = HashMap::new();
-    let mut routes = HashMap::new();
+    let mut state = RegistryState::default();
     let o = owner("p", "a");
 
     // Generation 1 (conn 1) registers and applies a snapshot.
-    let g1 = register_conn(&mut conns, &mut generations, &o, 1, handle());
+    let g1 = register_conn(&mut state, &o, 1, handle());
     assert!(apply_snapshot(
-        &conns,
-        &mut routes,
+        &mut state,
         &o,
         1,
         g1,
@@ -538,12 +493,11 @@ fn stale_update_in_pipeline_is_inert_after_re_registration() {
     ));
 
     // Conn 1 is purged (arbitration loss); conn 2 re-registers (gen 2).
-    purge_conn(&mut conns, &mut routes, &o, 1);
-    let g2 = register_conn(&mut conns, &mut generations, &o, 2, handle());
+    purge_conn(&mut state, &o, 1);
+    let g2 = register_conn(&mut state, &o, 2, handle());
     assert_eq!(g2, 2);
     assert!(apply_snapshot(
-        &conns,
-        &mut routes,
+        &mut state,
         &o,
         2,
         g2,
@@ -553,16 +507,15 @@ fn stale_update_in_pipeline_is_inert_after_re_registration() {
 
     // The late snapshot from purged conn 1 arrives now — inert.
     assert!(!apply_snapshot(
-        &conns,
-        &mut routes,
+        &mut state,
         &o,
         1,
         g1,
         &[key("v1.example.com", 443)],
         dest()
     ));
-    assert!(!routes.contains_key(&key("v1.example.com", 443)));
-    assert!(routes.contains_key(&key("v2.example.com", 443)));
+    assert!(!state.routes.contains_key(&key("v1.example.com", 443)));
+    assert!(state.routes.contains_key(&key("v2.example.com", 443)));
 }
 
 // ---------------------------------------------------------------------------
@@ -571,67 +524,67 @@ fn stale_update_in_pipeline_is_inert_after_re_registration() {
 
 #[test]
 fn unregister_only_removes_the_current_connection() {
-    let (mut conns, o) = registered();
-    let mut routes = HashMap::new();
-    routes.insert(key("a.example.com", 443), route_entry(&o));
+    let (mut state, o) = registered();
+    state
+        .routes
+        .insert(key("a.example.com", 443), route_entry(&o));
 
     // Stale conn id: nothing removed (#17 guard).
-    assert!(!unregister_if_current(&mut conns, &mut routes, &o, 99));
-    assert!(conns.contains_key(&o));
-    assert!(routes.contains_key(&key("a.example.com", 443)));
+    assert!(!unregister_if_current(&mut state, &o, 99));
+    assert!(state.conns.contains_key(&o));
+    assert!(state.routes.contains_key(&key("a.example.com", 443)));
 
     // Current conn id: removed.
-    assert!(unregister_if_current(&mut conns, &mut routes, &o, 1));
-    assert!(!conns.contains_key(&o));
-    assert!(routes.is_empty());
+    assert!(unregister_if_current(&mut state, &o, 1));
+    assert!(!state.conns.contains_key(&o));
+    assert!(state.routes.is_empty());
 }
 
 #[test]
 fn purge_removes_routes_and_returns_the_entry() {
-    let (mut conns, o) = registered();
-    let mut routes = HashMap::new();
-    routes.insert(key("a.example.com", 443), route_entry(&o));
+    let (mut state, o) = registered();
+    state
+        .routes
+        .insert(key("a.example.com", 443), route_entry(&o));
 
     // Stale conn id: no-op.
-    assert!(purge_conn(&mut conns, &mut routes, &o, 99).is_none());
-    assert!(conns.contains_key(&o));
+    assert!(purge_conn(&mut state, &o, 99).is_none());
+    assert!(state.conns.contains_key(&o));
 
     // Current: entry returned (caller signals shutdown), routes gone.
-    let removed = purge_conn(&mut conns, &mut routes, &o, 1).expect("current entry");
+    let removed = purge_conn(&mut state, &o, 1).expect("current entry");
     assert_eq!(removed.conn_id, 1);
-    assert!(!conns.contains_key(&o));
-    assert!(routes.is_empty());
+    assert!(!state.conns.contains_key(&o));
+    assert!(state.routes.is_empty());
 }
 
 #[test]
 fn claim_after_arbitration_registers_the_winner() {
     // #102: the incumbent was purged, the key is free — the contender
     // claims it and gets the next generation.
-    let mut conns = HashMap::new();
-    let mut generations = HashMap::new();
+    let mut state = RegistryState::default();
     let o = owner("p", "a");
-    register_conn(&mut conns, &mut generations, &o, 1, handle());
-    purge_conn(&mut conns, &mut HashMap::new(), &o, 1);
+    register_conn(&mut state, &o, 1, handle());
+    purge_conn(&mut state, &o, 1);
 
-    let g = claim_after_arbitration(&mut conns, &mut generations, &o, 2, handle()).unwrap();
+    let g = claim_after_arbitration(&mut state, &o, 2, handle()).unwrap();
     assert_eq!(g, 2, "generation counter persists across the purge");
-    assert_eq!(conns.get(&o).unwrap().conn_id, 2);
-    assert_eq!(conns.get(&o).unwrap().generation, 2);
+    assert_eq!(state.conns.get(&o).unwrap().conn_id, 2);
+    assert_eq!(state.conns.get(&o).unwrap().generation, 2);
 }
 
 #[test]
 fn claim_after_arbitration_refuses_to_overwrite_a_racing_claim() {
     // #102 third-Hello race: another connection claimed the key between
     // the purge and this claim — the loser must fail, not overwrite.
-    let mut conns = HashMap::new();
-    let mut generations = HashMap::new();
+    let mut state = RegistryState::default();
     let o = owner("p", "a");
-    register_conn(&mut conns, &mut generations, &o, 7, handle());
+    register_conn(&mut state, &o, 7, handle());
 
-    let err = claim_after_arbitration(&mut conns, &mut generations, &o, 2, handle());
+    let err = claim_after_arbitration(&mut state, &o, 2, handle());
     assert_eq!(err, Err(ClaimError::KeyClaimedElsewhere));
     assert_eq!(
-        conns.get(&o).unwrap().conn_id,
+        state.conns.get(&o).unwrap().conn_id,
         7,
         "the racing winner's entry is untouched"
     );

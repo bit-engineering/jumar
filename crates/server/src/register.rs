@@ -19,7 +19,7 @@ use jumar_common::control::machine::RejectedRoute;
 use jumar_common::control::proto::ErrorCode;
 use jumar_common::{is_authorized, is_valid_hostname, RouteKey};
 
-use crate::state::{ClientDest, ConnEntry, ConnHandle, Dest, Owner, RouteEntry};
+use crate::state::{ClientDest, ConnEntry, ConnHandle, Dest, Owner, RegistryState, RouteEntry};
 
 /// Operator policy for snapshot validation (#62/#66): the principal's
 /// grants, the server's listener table and the limits. Borrowed (#247)
@@ -161,20 +161,19 @@ pub fn validate_snapshot(
 /// connection cap (2×C) always applies first and every owner needs a
 /// live connection. Registration is therefore infallible here.
 ///
-/// Locking: caller holds `conns` and `generations`.
+/// Locking: caller holds the Registry lock (#264).
 pub fn register_conn(
-    conns: &mut HashMap<Arc<Owner>, ConnEntry>,
-    generations: &mut HashMap<Arc<Owner>, u64>,
+    state: &mut RegistryState,
     owner: &Arc<Owner>,
     conn_id: ConnId,
     handle: ConnHandle,
 ) -> u64 {
     let generation = {
-        let g = generations.entry(owner.clone()).or_insert(0);
+        let g = state.generations.entry(owner.clone()).or_insert(0);
         *g += 1;
         *g
     };
-    conns.insert(
+    state.conns.insert(
         owner.clone(),
         ConnEntry {
             handle,
@@ -199,18 +198,17 @@ pub enum ClaimError {
 /// race in between, so the claim is guarded and atomic under the caller's
 /// locks. Returns the new per-owner-key generation.
 ///
-/// Locking: caller holds `conns` and `generations`.
+/// Locking: caller holds the Registry lock (#264).
 pub fn claim_after_arbitration(
-    conns: &mut HashMap<Arc<Owner>, ConnEntry>,
-    generations: &mut HashMap<Arc<Owner>, u64>,
+    state: &mut RegistryState,
     owner: &Arc<Owner>,
     conn_id: ConnId,
     handle: ConnHandle,
 ) -> Result<u64, ClaimError> {
-    if conns.contains_key(owner) {
+    if state.conns.contains_key(owner) {
         return Err(ClaimError::KeyClaimedElsewhere);
     }
-    Ok(register_conn(conns, generations, owner, conn_id, handle))
+    Ok(register_conn(state, owner, conn_id, handle))
 }
 
 /// Apply a validated snapshot atomically — WYSIWYG desired-state replace
@@ -224,25 +222,25 @@ pub fn claim_after_arbitration(
 /// is inert (#91 §5 stale-update-in-pipeline). Returns false when stale —
 /// the caller logs and drops the update.
 ///
-/// Locking: caller holds `conns` (shared) and `routes` (exclusive).
+/// Locking: caller holds the Registry lock (#264).
 pub fn apply_snapshot(
-    conns: &HashMap<Arc<Owner>, ConnEntry>,
-    routes: &mut HashMap<RouteKey, RouteEntry>,
+    state: &mut RegistryState,
     owner: &Arc<Owner>,
     conn_id: ConnId,
     generation: u64,
     accepted: &[RouteKey],
     dest: ClientDest,
 ) -> bool {
-    let current = conns
+    let current = state
+        .conns
         .get(owner)
         .is_some_and(|e| e.conn_id == conn_id && e.generation == generation);
     if !current {
         return false;
     }
-    routes.retain(|_, e| e.owner.as_ref() != Some(owner));
+    state.routes.retain(|_, e| e.owner.as_ref() != Some(owner));
     for key in accepted {
-        routes.insert(
+        state.routes.insert(
             key.clone(),
             RouteEntry {
                 owner: Some(owner.clone()),
@@ -258,17 +256,16 @@ pub fn apply_snapshot(
 /// Arc-ptr-equality guard, #17). Returns true when this connection was
 /// the current one and was removed.
 ///
-/// Locking: caller holds `conns` and `routes`.
+/// Locking: caller holds the Registry lock (#264).
 pub fn unregister_if_current(
-    conns: &mut HashMap<Arc<Owner>, ConnEntry>,
-    routes: &mut HashMap<RouteKey, RouteEntry>,
+    state: &mut RegistryState,
     owner: &Arc<Owner>,
     conn_id: ConnId,
 ) -> bool {
-    let still_current = conns.get(owner).is_some_and(|e| e.conn_id == conn_id);
+    let still_current = state.conns.get(owner).is_some_and(|e| e.conn_id == conn_id);
     if still_current {
-        conns.remove(owner);
-        routes.retain(|_, e| e.owner.as_ref() != Some(owner));
+        state.conns.remove(owner);
+        state.routes.retain(|_, e| e.owner.as_ref() != Some(owner));
     }
     still_current
 }
@@ -279,19 +276,18 @@ pub fn unregister_if_current(
 /// signal its shutdown. The generation counter persists until the idle
 /// prune at driver exit (#109).
 ///
-/// Locking: caller holds `conns` and `routes`.
+/// Locking: caller holds the Registry lock (#264).
 pub fn purge_conn(
-    conns: &mut HashMap<Arc<Owner>, ConnEntry>,
-    routes: &mut HashMap<RouteKey, RouteEntry>,
+    state: &mut RegistryState,
     owner: &Arc<Owner>,
     conn_id: ConnId,
 ) -> Option<ConnEntry> {
-    let still_current = conns.get(owner).is_some_and(|e| e.conn_id == conn_id);
+    let still_current = state.conns.get(owner).is_some_and(|e| e.conn_id == conn_id);
     if !still_current {
         return None;
     }
-    routes.retain(|_, e| e.owner.as_ref() != Some(owner));
-    conns.remove(owner)
+    state.routes.retain(|_, e| e.owner.as_ref() != Some(owner));
+    state.conns.remove(owner)
 }
 
 /// #109: prune the generations entry for an owner key that has no live
@@ -305,19 +301,18 @@ pub fn purge_conn(
 /// generation against the live entry; the arbitrator works purely on
 /// conn ids and probe nonces and never reads the counter).
 ///
-/// Locking: caller holds `conns` (liveness check) and `generations`
-/// (conns → generations order). The arbitration check is passed in as a
-/// bool — the arbitrator lock is never held together with conns.
+/// Locking: caller holds the Registry lock (#264). The arbitration
+/// check is passed in as a bool — the arbitrator is an actor and never
+/// takes the Registry lock.
 pub fn prune_generation_if_idle(
-    conns: &HashMap<Arc<Owner>, ConnEntry>,
-    generations: &mut HashMap<Arc<Owner>, u64>,
+    state: &mut RegistryState,
     owner: &Arc<Owner>,
     arbitration_in_progress: bool,
 ) -> bool {
-    if arbitration_in_progress || conns.contains_key(owner) {
+    if arbitration_in_progress || state.conns.contains_key(owner) {
         return false;
     }
-    generations.remove(owner).is_some()
+    state.generations.remove(owner).is_some()
 }
 
 #[cfg(test)]
