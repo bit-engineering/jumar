@@ -1,4 +1,4 @@
-//! Shared model types (#240): the routing key, edge grammar, hostname
+//! Shared model types: the routing key, edge grammar, hostname
 //! matching and the client-label rule — the vocabulary both binaries
 //! share. Role-specific config types live in the owning crates
 //! (server/src/config.rs, client/src/config.rs).
@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::config::ConfigError;
 
-/// Max length of a client-chosen ownership label (#70): bounds the
+/// Max length of a client-chosen ownership label: bounds the
 /// per-connection memory an authenticated client can pin on the server.
 pub const MAX_CLIENT_LABEL_LEN: usize = 128;
 
@@ -16,7 +16,7 @@ pub const MAX_CLIENT_LABEL_LEN: usize = 128;
 /// up to MAX_CLIENT_LABEL_LEN bytes is allowed — internal pseudo-owners
 /// are represented as `None` in the routing table, so they can never
 /// collide with an external label. Header safety is enforced: no CR/LF
-/// or other control characters. #141: also rejects the log-unsafe
+/// or other control characters. also rejects the log-unsafe
 /// Unicode ranges (bidi controls, line separators, zero-width chars) —
 /// labels reach `{:?}` log paths, and Debug escaping does not cover
 /// those categories either.
@@ -38,7 +38,7 @@ pub fn is_valid_client_label(label: &str) -> bool {
 /// Pre-v4 versions were removed in 0.4.0 (flag day, PROTOCOL.md §9).
 pub const CONTROL_PROTOCOL_V4: &str = "jumar-control-v4";
 
-/// Routing key (#66): the edge port plus the optional hostname. Every
+/// Routing key: the edge port plus the optional hostname. Every
 /// route — host-routed or port-only — is keyed by this pair, in the
 /// server's routing table and in the client's route list. Exact lookup
 /// only: no fallback, no any-port wildcard.
@@ -59,11 +59,11 @@ impl RouteKey {
     }
 }
 
-/// Port for host routes without an explicit port (#66): 443 was the only
+/// Port for host routes without an explicit port: 443 was the only
 /// server port when host-only routing existed.
 pub const DEFAULT_ROUTE_PORT: u16 = 443;
 
-/// Strict port rule shared by the route/server/backend parsers (#270):
+/// Strict port rule shared by the route/server/backend parsers:
 /// ASCII digits only, 1-65535 — `u16::from_str` also accepts a leading
 /// '+', which config validation must reject. The Err reason is a fixed
 /// string ("numeric" / "range") that callers map to their own messages.
@@ -80,7 +80,7 @@ pub fn parse_port_strict(port: &str) -> Result<u16, &'static str> {
     }
 }
 
-/// Parse an `edge` config value / route identity (#66):
+/// Parse an `edge` config value / route identity:
 /// - `host`       → host route, port 443 (default-port form)
 /// - `host:port`  → host route on an explicit port
 /// - `:port`      → port-only route (leading colon mandatory, so bare
@@ -104,7 +104,7 @@ pub fn parse_edge(value: &str) -> Result<RouteKey, ConfigError> {
                     "missing port after ':' in {value:?}"
                 )));
             }
-            // #270: shared strict port rule (the client config parsers use
+            // shared strict port rule (the client config parsers use
             // the same) — u16::from_str also accepts a leading '+'.
             let port = parse_port_strict(port).map_err(|reason| match reason {
                 "numeric" => ConfigError::Parse(format!("invalid port {port:?} in {value:?}")),
@@ -147,7 +147,7 @@ pub fn normalize_hostname(host: &str) -> String {
 
 /// Basic hostname sanity check: dot-separated labels of letters, digits and
 /// hyphens (no leading/trailing hyphen), each label ≤ 63 bytes (the DNS
-/// limit — a longer label can never resolve, #80), total length ≤ 253.
+/// limit — a longer label can never resolve), total length ≤ 253.
 pub fn is_valid_hostname(host: &str) -> bool {
     let host = normalize_hostname(host);
     if host.is_empty() || host.len() > 253 || host.contains('*') {
@@ -296,7 +296,7 @@ mod tests {
         assert!(validate_pattern("tool*.example.com").is_err());
         assert!(validate_pattern("").is_err());
         assert!(validate_pattern("-bad-.example.com").is_err());
-        // #80: DNS labels are at most 63 bytes — longer can never resolve.
+        // DNS labels are at most 63 bytes — longer can never resolve.
         assert!(validate_pattern(&format!("{}.example.com", "a".repeat(63))).is_ok());
         assert!(validate_pattern(&format!("{}.example.com", "a".repeat(64))).is_err());
         assert!(validate_pattern(&format!("*.{}", "a".repeat(64))).is_err());
@@ -323,13 +323,13 @@ mod tests {
         assert!(is_valid_client_label("anything at all"));
         assert!(!is_valid_client_label(""));
         assert!(!is_valid_client_label("bad\r\nheader"));
-        // #70: length cap
+        // length cap
         assert!(is_valid_client_label(&"a".repeat(MAX_CLIENT_LABEL_LEN)));
         assert!(!is_valid_client_label(
             &"a".repeat(MAX_CLIENT_LABEL_LEN + 1)
         ));
-        // #141/#158: format-control characters are rejected — including
-        // the previously omitted ones (U+0600, U+180E, tag characters)
+        // format-control characters are rejected — including
+        // U+0600, U+180E, tag characters
         // and ZWJ/variation selectors (emoji ZWJ labels are rejected;
         // labels are operator-chosen identifiers, see CHANGELOG 0.4.0).
         assert!(!is_valid_client_label("bad\u{0600}label"));

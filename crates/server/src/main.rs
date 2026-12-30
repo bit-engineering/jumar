@@ -2,9 +2,9 @@
 //!
 //! Terminates TLS on the configured sni-mode listeners (one or more
 //! wildcard certificates, selected by SNI; unmatched SNI names are refused
-//! at the handshake, #73/#83). Listeners route exclusively by the SNI name
-//! under the (port, optional hostname) key (#66) — the edge never parses
-//! visitor HTTP (#83). The reserved `control` address dispatches to the
+//! at the handshake, /). Listeners route exclusively by the SNI name
+//! under the (port, optional hostname) key — the edge never parses
+//! visitor HTTP. The reserved `control` address dispatches to the
 //! v4 control channel (HTTP Upgrade with Bearer auth + version negotiation
 //! only; identity and routes move into the protobuf control stream, PROTOCOL.md §3)
 //! on its configured port; passthrough listeners pipe raw TCP end-to-end.
@@ -49,7 +49,7 @@ use tls::{build_tls_config, spawn_pem_watcher, PendingReload};
 #[tokio::main]
 async fn main() {
     // Process-level rustls provider (ring) — needed by the TLS stack
-    // and by ureq for the self-update download (#38).
+    // and by ureq for the self-update download.
     // Must be installed before any TLS use, including the flags below.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -65,19 +65,19 @@ async fn main() {
         jumar_common::startup::Action::Config(p) => p,
     };
     let config: ServerConfig = jumar_common::startup::load_config(&path).unwrap_or_else(|e| {
-        // #76: pre-init — no logging subscriber yet, error! would be dropped.
+        // pre-init — no logging subscriber yet, error! would be dropped.
         eprintln!("{e}");
         std::process::exit(1);
     });
     if let Err(e) = validate_config(&config) {
-        // #76: pre-init, see above.
+        // pre-init, see above.
         eprintln!("invalid config {path}: {e}");
         std::process::exit(1);
     }
 
-    // #4: structured logging — installed once the config is known.
+    // structured logging — installed once the config is known.
     jumar_common::logging::init(&config.log);
-    // #84: first log line — build info, so a stale binary is obvious in
+    // first log line — build info, so a stale binary is obvious in
     // logs and test output. The JUMAR_GIT_* vars come from this crate's
     // build.rs (env! only sees the compiling crate's variables).
     jumar_common::build_info::log_build_info(
@@ -86,11 +86,11 @@ async fn main() {
         env!("JUMAR_GIT_COMMITTED_AT"),
         env!("JUMAR_GIT_DIRTY"),
     );
-    // #77: the config holds plaintext tokens — warn if it is readable
+    // the config holds plaintext tokens — warn if it is readable
     // by group/others (after init; pre-init warn! is dropped).
     jumar_common::startup::warn_if_config_exposed(&path);
 
-    // #25/#35: graceful shutdown on SIGTERM/SIGINT — installed early,
+    // graceful shutdown on SIGTERM/SIGINT — installed early,
     // before the certificate retry loop, so docker stop does not wait out the
     // SIGKILL grace period even while certificates are still loading.
     // Exiting directly is fine: the routing table is in-memory and
@@ -119,7 +119,7 @@ async fn main() {
         }
     }
     let tls_config = tls_config.unwrap_or_else(|| std::process::exit(1));
-    // #55: watch PEM certificate files so externally renewed certificates
+    // watch PEM certificate files so externally renewed certificates
     // are picked up without a restart. The watcher loop never exits
     // normally, so any exit means reloads stopped (e.g. a panic).
     // #272 (decision 7 of 9): ExitProcess — a dead watcher means certificate
@@ -133,7 +133,7 @@ async fn main() {
         );
     }
 
-    // #66: the control route is preseeded under its (port, hostname) key —
+    // the control route is preseeded under its (port, hostname) key —
     // exactly one route, on its configured sni-mode port. Lookups on
     // other ports or modes simply miss it (structural, no special-casing).
     let control_host = normalize_hostname(
@@ -156,8 +156,8 @@ async fn main() {
         },
     );
     let limits = config.limits.clone();
-    // #58: token → principal lookup table, keyed by SHA-256(token) so raw
-    // tokens never appear in map keys or debug output. #211: a rule may
+    // token → principal lookup table, keyed by SHA-256(token) so raw
+    // tokens never appear in map keys or debug output. a rule may
     // configure the hash directly (token_sha256) instead of the plaintext. The principal id is
     // the rule's explicit `id`, defaulting to its array position (do not
     // reorder [[auth]] rules across a config reload).
@@ -172,10 +172,10 @@ async fn main() {
             },
         );
     }
-    // #62: port → listener mode, for registration-time allowlist checks.
+    // port → listener mode, for registration-time allowlist checks.
     let listener_modes: HashMap<u16, ListenerMode> =
         config.listeners.iter().map(|l| (l.port, l.mode)).collect();
-    // #174: ports whose admission is control_only — routes on them are
+    // ports whose admission is control_only — routes on them are
     // rejected at snapshot validation (port_not_routable).
     let control_only_ports: std::collections::HashSet<u16> = config
         .listeners
@@ -215,11 +215,11 @@ async fn main() {
         limits,
     });
 
-    // #183: one timer for all fixed-reason edge rejection summaries. The
+    // one timer for all fixed-reason edge rejection summaries. The
     // task owns only the aggregator, not Shared, and flushes final partial
     // windows even when the flood stops.
     let edge_log = shared.edge_log.clone();
-    // #225: supervise — a dead flusher silently stops all edge rejection
+    // supervise — a dead flusher silently stops all edge rejection
     // logging; log it (non-critical, no exit).
     jumar_common::startup::supervise(
         "edge-log-flusher",
@@ -263,7 +263,7 @@ async fn main() {
     // failed handshake can be logged with the requested SNI (see tls.rs).
     let tls_config = Arc::new(tls_config);
 
-    // #62: one accept loop per configured listener, each dispatching by
+    // one accept loop per configured listener, each dispatching by
     // its fixed mode. Bind failures are fatal (fail fast).
     for l in &config.listeners {
         let addr = l.bind_addr();
@@ -276,7 +276,7 @@ async fn main() {
         let mode = l.mode;
         let port = l.port;
         let admission = l.admission;
-        // #225: supervise — a panicked accept loop currently kills that
+        // supervise — a panicked accept loop currently kills that
         // listener silently while main parks forever; exit so the
         // operator's supervisor restarts the server.
         jumar_common::startup::supervise(
@@ -291,6 +291,6 @@ async fn main() {
     info!("listening.");
 
     // The accept loops run in their own tasks; park forever. SIGTERM/SIGINT
-    // exit directly (#25).
+    // exit directly.
     std::future::pending::<()>().await;
 }

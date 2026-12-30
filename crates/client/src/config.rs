@@ -1,4 +1,4 @@
-//! Client configuration and validation (#240): moved from jumar_common
+//! Client configuration and validation: moved from jumar_common
 //! (lib.rs / config.rs) to the owning crate — the server never uses
 //! these types.
 
@@ -13,18 +13,18 @@ use jumar_common::{
 
 /// Client-side configuration (`jumar client`).
 ///
-/// Debug is hand-written (#77): the derived impl would print the plaintext
+/// Debug is hand-written: the derived impl would print the plaintext
 /// token — a latent leak if anyone ever logs `{config:?}`.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
     /// The server's address, e.g. "jumar.example.com" (port defaults to
     /// 443) or "jumar.example.com:8443". IPv6 literals use brackets:
-    /// "[::1]:443" (#80). The host part is used for DNS, TCP, TLS SNI
+    /// "[::1]:443". The host part is used for DNS, TCP, TLS SNI
     /// and the Host header of the control handshake.
     pub server_addr: String,
     /// This client's ownership label (sent in the v4 Hello message). Chosen
-    /// by the client; part of the (principal, client_id) owner key (#58).
+    /// by the client; part of the (principal, client_id) owner key.
     pub client_id: String,
     /// Bearer token authenticating against the server's [[auth]] rules.
     pub token: String,
@@ -32,27 +32,27 @@ pub struct ClientConfig {
     /// (needed for private/test CAs; public CAs use the built-in roots).
     pub ca_cert: Option<String>,
     /// Trust ONLY the configured `ca_cert` CA, dropping the built-in
-    /// public roots (#212). Requires `ca_cert`. Meaningful for private
+    /// public roots. Requires `ca_cert`. Meaningful for private
     /// CAs (incl. the demo quickstart); no effect on public-CA
     /// deployments, whose CA is already a public root. This restricts
     /// trust to the CA — it does not pin the server key, so cert
     /// renewal keeps working.
     #[serde(default)]
     pub ca_cert_only: bool,
-    /// Timeout for connecting to a local backend (#22). Must be > 0.
+    /// Timeout for connecting to a local backend. Must be > 0.
     #[serde(default = "default_backend_connect_timeout_secs")]
     pub backend_connect_timeout_secs: u64,
-    /// Liveness timeout of the v4 control channel (#114): ping interval
+    /// Liveness timeout of the v4 control channel: ping interval
     /// is timeout/3; no Pong within the timeout declares the server
     /// dead. Must be > 0. NOT negotiated with the server — the operator
     /// aligns it with the server's limits.liveness_timeout_secs.
     #[serde(default = "default_liveness_timeout_secs")]
     pub liveness_timeout_secs: u64,
-    /// Idle timeout of the backend pipe (#128): no bytes in either
+    /// Idle timeout of the backend pipe: no bytes in either
     /// direction for this many seconds tears the stream down, so a
     /// malicious server cannot park request tasks/backend sockets
     /// indefinitely. Mirrors the server's limits.stream_idle_timeout_secs
-    /// (#22). Default 300 s; 0 opts out explicitly (long-lived streams:
+    ///. Default 300 s; 0 opts out explicitly (long-lived streams:
     /// WebSockets, downloads, SSE).
     #[serde(default = "default_stream_idle_timeout_secs")]
     pub stream_idle_timeout_secs: u64,
@@ -64,10 +64,10 @@ pub struct ClientConfig {
     /// second, ≈ the pre-0.5 defaults of 256 / 500).
     #[serde(default = "default_expected_visitors_per_client")]
     pub expected_visitors_per_client: usize,
-    /// Logging format and level (#4). Optional — human/info by default.
+    /// Logging format and level. Optional — human/info by default.
     #[serde(default)]
     pub log: LogConfig,
-    /// Routes this client serves (#66): one unified list. Each route's
+    /// Routes this client serves: one unified list. Each route's
     /// `edge` value is the route key — `host`, `host:port` or `:port`.
     pub routes: Vec<RouteConfig>,
 }
@@ -101,12 +101,12 @@ fn default_backend_connect_timeout_secs() -> u64 {
 
 fn default_liveness_timeout_secs() -> u64 {
     // Matches machine::Config::default() and the server's
-    // limits.liveness_timeout_secs default (#114).
+    // limits.liveness_timeout_secs default.
     15
 }
 
 fn default_stream_idle_timeout_secs() -> u64 {
-    // Matches the server's limits.stream_idle_timeout_secs default (#22/#72).
+    // Matches the server's limits.stream_idle_timeout_secs default.
     300
 }
 
@@ -130,7 +130,7 @@ impl ClientConfig {
     }
 
     /// Derived cap on concurrently live inbound (visitor) streams per
-    /// control connection: 4×V (#107/#137). Bounds what a
+    /// control connection: 4×V. Bounds what a
     /// malicious server can pin (buffers, tasks, backend sockets); the
     /// effective end-to-end limit is min(server-derived pool, this).
     pub fn max_inbound_streams(&self) -> usize {
@@ -138,7 +138,7 @@ impl ClientConfig {
     }
 
     /// Derived sustained rate limit for inbound (data-plane) stream
-    /// opens: 8×V per second (#167/#196); the burst
+    /// opens: 8×V per second; the burst
     /// allowance equals max_inbound_streams(). Bounds what a MALICIOUS
     /// SERVER can churn (tasks, backend dials, logs) — the concurrency
     /// cap alone does not bound the RATE. Sized so honest visitor
@@ -153,7 +153,7 @@ impl ClientConfig {
 /// Parse a numeric port string; must be 1-65535. `addr` is the full
 /// address, used for the error message.
 fn parse_port(addr: &str, port: &str) -> Result<u16, ConfigError> {
-    // #270: shared strict port rule from the common model; the fixed
+    // shared strict port rule from the common model; the fixed
     // reasons map to this file's existing messages.
     parse_port_strict(port).map_err(|reason| match reason {
         "numeric" => ConfigError::Parse(format!("invalid address {addr:?}: port must be numeric")),
@@ -166,7 +166,7 @@ fn parse_port(addr: &str, port: &str) -> Result<u16, ConfigError> {
 /// typo'd port must fail at startup, not connect to the wrong port or
 /// loop on DNS errors forever.
 ///
-/// IPv6 literals use the bracket form (#80): `[::1]:443` → `("::1", 443)`,
+/// IPv6 literals use the bracket form: `[::1]:443` → `("::1", 443)`,
 /// `[::1]` → `("::1", 443)`. A bare IPv6 address is rejected with a clear
 /// message — its colons make host/port splitting ambiguous.
 pub fn parse_server_addr(addr: &str) -> Result<(String, u16), ConfigError> {
@@ -218,7 +218,7 @@ pub fn parse_server_addr(addr: &str) -> Result<(String, u16), ConfigError> {
         }
     }
 }
-/// One route (#66): an edge address mapped to a local backend.
+/// One route: an edge address mapped to a local backend.
 ///
 /// Client-side only — never sent over the wire in this form. The route
 /// identity is the [`RouteKey`] in `edge`; the backend address stays in
@@ -235,7 +235,7 @@ pub struct RouteConfig {
     pub edge: RouteKey,
     /// Local backend, e.g. "127.0.0.1:3000".
     pub backend: String,
-    /// PROXY protocol header prepended to the backend connection (#52):
+    /// PROXY protocol header prepended to the backend connection:
     /// off | v1 | v2 | v2-ssl. The legacy bool keeps working:
     /// `proxy_protocol = true` means v1. Default off — backends that don't
     /// expect a PROXY line would reject it with 400.
@@ -243,7 +243,7 @@ pub struct RouteConfig {
     pub proxy_protocol: ProxyMode,
 }
 
-/// Per-route PROXY protocol emission mode (#52). Client→backend interface
+/// Per-route PROXY protocol emission mode. Client→backend interface
 /// only — not part of the server↔client wire protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProxyMode {
@@ -253,7 +253,7 @@ pub enum ProxyMode {
     V2,
     /// v2 with the PP2_CLIENT_SSL TLV: "visitor→edge was TLS, edge→backend
     /// is plaintext". The flag is set only when the stream frame says the
-    /// edge terminated the visitor's TLS (#61) — over passthrough listeners
+    /// edge terminated the visitor's TLS — over passthrough listeners
     /// it stays off because the backend terminates TLS itself.
     V2Ssl,
 }
@@ -324,7 +324,7 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), ConfigError> 
             config.client_id, MAX_CLIENT_LABEL_LEN
         )));
     }
-    // #77: the token is interpolated raw into the Authorization header —
+    // the token is interpolated raw into the Authorization header —
     // control characters would be header injection (self-harm via one's
     // own config, but fail fast). The 32-char minimum is enforced
     // server-side too; the client should fail at startup with a clear
@@ -340,11 +340,11 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), ConfigError> 
             config.token.len()
         )));
     }
-    // #212: ca_cert_only without ca_cert would trust nothing at all —
+    // ca_cert_only without ca_cert would trust nothing at all —
     // every dial would fail. Fail fast at startup instead.
     if config.ca_cert_only && config.ca_cert.is_none() {
         return Err(ConfigError::Validation(
-            "ca_cert_only requires ca_cert (#212)".to_string(),
+            "ca_cert_only requires ca_cert".to_string(),
         ));
     }
     if config.routes.is_empty() {
@@ -352,7 +352,7 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), ConfigError> 
             "at least one [[routes]] entry is required".to_string(),
         ));
     }
-    // #208/#262: the shared duration bound check (common::config::
+    // the shared duration bound check (common::config::
     // check_secs). stream_idle_timeout_secs may be 0 (explicit
     // opt-out), so only the upper bound applies to it.
     jumar_common::config::check_secs(
@@ -360,14 +360,14 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), ConfigError> 
         config.backend_connect_timeout_secs,
         false,
     )?;
-    // #114: the client's liveness timeout is configurable now.
+    // the client's liveness timeout is configurable now.
     jumar_common::config::check_secs("liveness_timeout_secs", config.liveness_timeout_secs, false)?;
     jumar_common::config::check_secs(
         "stream_idle_timeout_secs",
         config.stream_idle_timeout_secs,
         true,
     )?;
-    // #137: the base knob must be positive (0 would derive
+    // the base knob must be positive (0 would derive
     // a zero inbound cap and drop every visitor stream silently), and
     // the DERIVED cap must fit Tokio's semaphore permit bound.
     if config.expected_visitors_per_client == 0 {
@@ -379,18 +379,18 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), ConfigError> 
         "expected_visitors_per_client (derived max_inbound_streams = 4×)",
         config.max_inbound_streams(),
     )?;
-    // #226: the same derived cap also feeds a u32 token-bucket burst in
+    // the same derived cap also feeds a u32 token-bucket burst in
     // the client connection (connection.rs) — above u32::MAX it was
     // silently clamped there with unwrap_or(u32::MAX), contradicting the
     // documented "burst allowance equals max_inbound_streams()". Validate
-    // the consumer bound explicitly (mirroring #184).
+    // the consumer bound explicitly (mirroring).
     if config.max_inbound_streams() > u32::MAX as usize {
         return Err(ConfigError::Validation(format!(
             "expected_visitors_per_client must be <= {} (derived max_inbound_streams = 4×V must fit its u32 consumer)",
             u32::MAX as usize / 4
         )));
     }
-    // #66: unified routes — hostname (if present) must be valid, route
+    // unified routes — hostname (if present) must be valid, route
     // keys must be unique, backends must parse. (Server-side listener and
     // grant checks happen at registration.)
     let mut keys = std::collections::HashSet::new();
@@ -402,7 +402,7 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), ConfigError> 
                 )));
             }
         }
-        // #142: compare NORMALIZED keys — case/trailing-dot variants of the
+        // compare NORMALIZED keys — case/trailing-dot variants of the
         // same host must not pass as distinct routes (lookups, conflicts and
         // backend resolution all use the normalized canonical form).
         if !keys.insert(r.edge.normalized()) {
@@ -466,14 +466,14 @@ mod tests {
 
     #[test]
     fn derived_cap_fits_its_u32_consumer() {
-        // #226: the derived 4×V cap becomes a u32 token-bucket burst in
+        // the derived 4×V cap becomes a u32 token-bucket burst in
         // the client connection; above u32::MAX it was silently clamped.
         let mut c = valid();
         c.expected_visitors_per_client = u32::MAX as usize / 4;
         assert!(validate_client_config(&c).is_ok());
         c.expected_visitors_per_client = u32::MAX as usize / 4 + 1;
         let error = validate_client_config(&c).unwrap_err();
-        // #249: callers can match the failure CLASS, not the string.
+        // callers can match the failure CLASS, not the string.
         assert!(matches!(error, ConfigError::Validation(_)));
         let error = error.to_string();
         assert!(error.contains("expected_visitors_per_client"), "{error}");
@@ -518,7 +518,7 @@ mod tests {
 
     #[test]
     fn rejects_token_with_control_characters() {
-        // #77: the token is interpolated raw into the Authorization
+        // the token is interpolated raw into the Authorization
         // header — CRLF would be header injection.
         let mut c = valid();
         c.token = "0123456789abcdef0123456789ab\r\nX-Evil: 1".to_string();
@@ -530,7 +530,7 @@ mod tests {
 
     #[test]
     fn rejects_short_token() {
-        // #77: the 32-char minimum is enforced server-side; the client
+        // the 32-char minimum is enforced server-side; the client
         // fails fast at startup instead of looping on a 401.
         let mut c = valid();
         c.token = "short".to_string();
@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn rejects_ca_cert_only_without_ca_cert() {
-        // #212: ca_cert_only without ca_cert would trust nothing at all.
+        // ca_cert_only without ca_cert would trust nothing at all.
         let mut c = valid();
         c.ca_cert_only = true;
         assert!(validate_client_config(&c)
@@ -556,7 +556,7 @@ mod tests {
 
     #[test]
     fn rejects_zero_liveness_timeout() {
-        // #114: the client liveness knob must be > 0.
+        // the client liveness knob must be > 0.
         let mut c = valid();
         c.liveness_timeout_secs = 0;
         assert!(validate_client_config(&c)
@@ -567,7 +567,7 @@ mod tests {
 
     #[test]
     fn rejects_overflowing_durations() {
-        // #208: a duration typo (u64::MAX) would panic Instant
+        // a duration typo (u64::MAX) would panic Instant
         // arithmetic in connection tasks — validation must reject it.
         for (name, set) in [
             (
@@ -604,7 +604,7 @@ mod tests {
 
     #[test]
     fn debug_output_redacts_the_token() {
-        // #77: a derived Debug would print the plaintext token.
+        // a derived Debug would print the plaintext token.
         let c = valid();
         let dbg = format!("{c:?}");
         assert!(!dbg.contains(&c.token), "Debug leaked the token: {dbg}");
@@ -633,7 +633,7 @@ mod tests {
 
     #[test]
     fn backend_connect_timeout_defaults_to_10s() {
-        // #22: TOML without the knob must deserialize with the default.
+        // TOML without the knob must deserialize with the default.
         let toml = r#"
 server_addr = "jumar.example.com"
 client_id = "stack-a"
@@ -650,7 +650,7 @@ backend = "127.0.0.1:3000"
 
     #[test]
     fn log_config_parses_and_defaults() {
-        // #4: [log] section optional; human/info defaults; bad values rejected.
+        // [log] section optional; human/info defaults; bad values rejected.
         let base = r#"
 server_addr = "jumar.example.com"
 client_id = "stack-a"
@@ -675,7 +675,7 @@ backend = "127.0.0.1:3000"
 
     #[test]
     fn proxy_mode_parses_legacy_bool_and_strings() {
-        // #52: backward compatible — existing `proxy_protocol = true`
+        // backward compatible — existing `proxy_protocol = true`
         // configs keep meaning v1.
         fn mode(toml_field: &str) -> Result<ProxyMode, String> {
             let toml = format!(
@@ -741,7 +741,7 @@ backend = "127.0.0.1:3000"
 
     #[test]
     fn accepts_port_only_routes() {
-        // #66: a client may serve only port-only (passthrough) routes.
+        // a client may serve only port-only (passthrough) routes.
         let mut c = valid();
         c.routes.clear();
         c.routes.push(RouteConfig {
@@ -778,7 +778,7 @@ backend = "127.0.0.1:3000"
             .unwrap_err()
             .to_string()
             .contains("duplicate route edge"));
-        // #142: semantically identical keys (case / trailing-dot variants)
+        // semantically identical keys (case / trailing-dot variants)
         // must also be rejected — they normalize to the same RouteKey.
         let mut c = valid();
         c.routes.push(RouteConfig {
@@ -794,7 +794,7 @@ backend = "127.0.0.1:3000"
 
     #[test]
     fn malformed_edge_fails_at_deserialize() {
-        // #66: grammar errors fail the config load with a clear message.
+        // grammar errors fail the config load with a clear message.
         for bad in ["host:", ":", ":abc", "host:0"] {
             let toml = format!(
                 r#"
@@ -827,7 +827,7 @@ backend = "127.0.0.1:3000"
             parse_server_addr("127.0.0.1:17100").unwrap(),
             ("127.0.0.1".to_string(), 17100)
         );
-        // #80: bracketed IPv6 literals
+        // bracketed IPv6 literals
         assert_eq!(
             parse_server_addr("[::1]:8443").unwrap(),
             ("::1".to_string(), 8443)
@@ -842,7 +842,7 @@ backend = "127.0.0.1:3000"
         );
         // Bare IPv6 is rejected with a clear message, not misparsed.
         let err = parse_server_addr("::1").unwrap_err();
-        // #249: a parse-class failure, matchable without string matching.
+        // a parse-class failure, matchable without string matching.
         assert!(matches!(err, ConfigError::Parse(_)));
         assert!(err.to_string().contains("bracketed"));
         assert!(parse_server_addr("::1:443")

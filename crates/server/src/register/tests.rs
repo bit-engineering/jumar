@@ -27,7 +27,7 @@ fn key(host: &str, port: u16) -> RouteKey {
 }
 
 /// Owned test fixture; `as_policy()` lends the borrowed RoutePolicy
-/// (#247) the validation functions take.
+/// the validation functions take.
 struct TestPolicy {
     allowed_hostnames: Vec<String>,
     allowed_tcp_ports: Vec<u16>,
@@ -101,7 +101,7 @@ fn route_entry(owner: &Arc<Owner>) -> RouteEntry {
 
 #[test]
 fn validate_rejects_routes_on_control_only_ports() {
-    // #174: a route on a control_only port is rejected at snapshot
+    // a route on a control_only port is rejected at snapshot
     // validation (port_not_routable) instead of being acked as accepted
     // while dispatch closes every visitor as misconfiguration.
     let mut p = policy();
@@ -149,13 +149,13 @@ fn validate_rejection_reasons_and_codes() {
             "no_listener",
         ),
         // hostname route on a passthrough port (granted hostname, so the
-        // mode is disclosed #189)
+        // mode is disclosed)
         (
             key("a.example.com", 25),
             ErrorCode::IdentityUnsupported,
             "mode_passthrough",
         ),
-        // #189: a port-only route on a host-routed port the principal is
+        // a port-only route on a host-routed port the principal is
         // NOT granted for TCP reveals nothing about the listener — it is
         // a plain authorization failure (was: mode_sni).
         (key("", 443), ErrorCode::GrantMissing, "not_authorized"),
@@ -187,7 +187,7 @@ fn validate_rejection_reasons_and_codes() {
 
 #[test]
 fn validate_unauthorized_probes_get_uniform_not_authorized() {
-    // #189 ordering regression: a probe outside the principal's grants
+    // ordering regression: a probe outside the principal's grants
     // must return the SAME rejection regardless of whether the port
     // exists, its listener mode, or its admission policy — otherwise any
     // token holder could enumerate the server's listener table.
@@ -224,7 +224,7 @@ fn validate_unauthorized_probes_get_uniform_not_authorized() {
 
 #[test]
 fn validate_listener_details_only_for_granted_routes() {
-    // #189: once the grants pass, the precise listener reasons are
+    // once the grants pass, the precise listener reasons are
     // still returned (operators and legit clients keep the granularity).
     let mut p = policy();
     p.allowed_tcp_ports = vec![25, 443];
@@ -320,7 +320,7 @@ fn register_conn_assigns_incrementing_generations() {
     let g1 = register_conn(&mut state, &o, 1, handle());
     assert_eq!(g1, 1);
     // After unregister, the next registration gets the next generation —
-    // the counter persists until the idle prune at driver exit (#109).
+    // the counter persists until the idle prune at driver exit.
     unregister_if_current(&mut state, &o, 1);
     let g2 = register_conn(&mut state, &o, 2, handle());
     assert_eq!(g2, 2);
@@ -330,7 +330,7 @@ fn register_conn_assigns_incrementing_generations() {
 
 #[test]
 fn prune_generation_only_when_fully_idle() {
-    // #109: the generations entry is pruned only when no live connection
+    // the generations entry is pruned only when no live connection
     // and no in-progress arbitration can reference the owner key.
     let mut state = RegistryState::default();
     let o = owner("p", "label-a");
@@ -425,7 +425,7 @@ fn apply_same_snapshot_preserves_route_set() {
     let (mut state, o) = registered();
     let desired = vec![key("a.example.com", 443), key("", 25)];
     assert!(apply_snapshot(&mut state, &o, 1, 1, &desired, dest()));
-    // #236: compare as a set — HashMap iteration order is not a
+    // compare as a set — HashMap iteration order is not a
     // contractual idempotency property.
     let first: HashSet<_> = state.routes.keys().cloned().collect();
     // The same snapshot again changes nothing (PROTOCOL.md §4.2: idempotent).
@@ -476,7 +476,7 @@ fn apply_rejects_stale_updates_from_purged_connections() {
 
 #[test]
 fn stale_update_in_pipeline_is_inert_after_re_registration() {
-    // #100 required test: a purged connection's in-flight snapshot must
+    // required test: a purged connection's in-flight snapshot must
     // not clobber the new registration.
     let mut state = RegistryState::default();
     let o = owner("p", "a");
@@ -529,7 +529,7 @@ fn unregister_only_removes_the_current_connection() {
         .routes
         .insert(key("a.example.com", 443), route_entry(&o));
 
-    // Stale conn id: nothing removed (#17 guard).
+    // Stale conn id: nothing removed (guard).
     assert!(!unregister_if_current(&mut state, &o, 99));
     assert!(state.conns.contains_key(&o));
     assert!(state.routes.contains_key(&key("a.example.com", 443)));
@@ -560,7 +560,7 @@ fn purge_removes_routes_and_returns_the_entry() {
 
 #[test]
 fn claim_after_arbitration_registers_the_winner() {
-    // #102: the incumbent was purged, the key is free — the contender
+    // the incumbent was purged, the key is free — the contender
     // claims it and gets the next generation.
     let mut state = RegistryState::default();
     let o = owner("p", "a");
@@ -575,7 +575,7 @@ fn claim_after_arbitration_registers_the_winner() {
 
 #[test]
 fn claim_after_arbitration_refuses_to_overwrite_a_racing_claim() {
-    // #102 third-Hello race: another connection claimed the key between
+    // third-Hello race: another connection claimed the key between
     // the purge and this claim — the loser must fail, not overwrite.
     let mut state = RegistryState::default();
     let o = owner("p", "a");

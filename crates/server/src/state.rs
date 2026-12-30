@@ -26,7 +26,7 @@ use jumar_common::control::machine::RejectedRoute;
 /// unrepresentable instead of a defensive wildcard arm.
 pub type ReaderMsg = channel::ReaderMsg<MachineEvent>;
 
-/// Messages on a driver's ARBITRATION channel (#243): from the arbiter
+/// Messages on a driver's ARBITRATION channel: from the arbiter
 /// actor (remote routing and caller-targeted replies). Channel-specific,
 /// so a reader lifecycle notice here is unrepresentable.
 pub enum ArbMsg {
@@ -38,12 +38,12 @@ pub enum ArbMsg {
     ArbitrationWon { incumbent: ConnId },
 }
 
-/// Route owner (#58): the authenticated principal plus the client-chosen
+/// Route owner: the authenticated principal plus the client-chosen
 /// label. Ownership is the PAIR — a different principal using the same
 /// label is a different owner (conflict, never eviction).
 ///
 /// One `Owner` is created per control connection and shared via `Arc`
-/// (#70): every route entry of that connection points at the same
+/// every route entry of that connection points at the same
 /// allocation instead of cloning the strings per route. Equality stays
 /// value-based (Arc delegates PartialEq/Eq/Hash to the inner Owner), so
 /// a reconnect with the same principal + label is still the same owner
@@ -82,16 +82,16 @@ pub enum Dest {
 }
 
 /// A client connection as a routing destination. `streams` bounds the
-/// number of concurrent request streams (issue #13).
+/// number of concurrent request streams.
 #[derive(Clone)]
 pub struct ClientDest {
     pub open: mpsc::Sender<OpenRequest>,
     pub streams: Arc<Semaphore>,
-    /// #201: per-visitor-IP stream budget within this client connection
+    /// per-visitor-IP stream budget within this client connection
     /// — one source cannot fill the shared per-client stream pool and
     /// starve the client's other routes.
     pub ip_streams: Arc<crate::limits::IpStreamBudget>,
-    /// #187: terminal watch value set during this control connection's
+    /// terminal watch value set during this control connection's
     /// cleanup. Visitor pipes select on it so idle-timeout=0 cannot leave
     /// tasks/permits parked after the owning client disappears. Unlike
     /// Notify::notify_waiters, late subscribers also observe the value.
@@ -123,19 +123,19 @@ pub struct ConnEntry {
     pub generation: u64,
 }
 
-/// One authenticated principal (#58): a stable id plus the hostnames and
+/// One authenticated principal: a stable id plus the hostnames and
 /// TCP ports its tokens may register. Built from the [[auth]] rules at
 /// startup.
 #[derive(Clone)]
 pub struct Principal {
     pub id: String,
     pub allowed_hostnames: Vec<String>,
-    /// Raw-TCP ports this principal may register (#62, strict allowlist).
+    /// Raw-TCP ports this principal may register (strict allowlist).
     pub allowed_tcp_ports: Vec<u16>,
 }
 
 /// The mutable registry state under the Registry's single lock
-/// (#264). The register.rs pure functions operate on this type; the
+///. The register.rs pure functions operate on this type; the
 /// Registry methods below are the only way production code touches
 /// the maps, so the old lock-order contract (conns → routes →
 /// generations) is enforced by construction instead of by comments.
@@ -144,20 +144,20 @@ pub struct RegistryState {
     /// owner → live control connection (one per owner key; duplicates go
     /// through probe-first arbitration, PROTOCOL.md §4.3).
     pub conns: HashMap<Arc<Owner>, ConnEntry>,
-    /// (port, optional hostname) → destination (#66). Ownership,
+    /// (port, optional hostname) → destination. Ownership,
     /// conflict, eviction and cleanup semantics are identical for host
     /// routes and port-only passthrough routes.
     pub routes: HashMap<RouteKey, RouteEntry>,
     /// Per-owner-key generation counter (PROTOCOL.md §4.5). Retained across
     /// unregisters so generations never repeat while a connection or
     /// arbitration can still reference the key; pruned once the owner
-    /// key is fully idle (#109 — repeats after a prune are safe because
+    /// key is fully idle (— repeats after a prune are safe because
     /// all staleness guards are conn_id-based and conn ids are never
     /// reused).
     pub generations: HashMap<Arc<Owner>, u64>,
 }
 
-/// The routing registry (#264): ONE lock over all mutable registry
+/// The routing registry: ONE lock over all mutable registry
 /// state. Pre-seeded with the control route; host routes and port-only
 /// passthrough routes live in the same table under the same key type.
 pub struct Registry {
@@ -222,7 +222,7 @@ impl Registry {
             .map(|e| e.dest.clone())
     }
 
-    /// The Hello domain decision (#186): duplicate owner key →
+    /// The Hello domain decision: duplicate owner key →
     /// probe-first arbitration against the live incumbent; free key →
     /// registration (after the arbiter's registration_allowed check).
     ///
@@ -231,7 +231,7 @@ impl Registry {
     /// takes this lock, its processing is synchronous, and the reply
     /// does not depend on any other driver processing routed messages
     /// — so the hold cannot deadlock. It serializes third-Hello
-    /// registration against arbitration insertion (#186: dropping the
+    /// registration against arbitration insertion (dropping the
     /// lock here let a third connection register before the
     /// arbitration existed, leaving the driver with a stale incumbent
     /// id).
@@ -266,7 +266,7 @@ impl Registry {
                 .await;
             return HelloOutcome::Arbitration { msgs };
         }
-        // #186: no conns entry does NOT necessarily mean the key is
+        // no conns entry does NOT necessarily mean the key is
         // free — cleanup may have unregistered the incumbent while a
         // contender's claim is still pending. Check while holding the
         // lock so a new arbitration cannot be inserted between this
@@ -327,7 +327,7 @@ impl Registry {
     }
 
     /// Teardown: prune the generation entry when no live connection
-    /// and no arbitration/claim can reference the owner key (#109).
+    /// and no arbitration/claim can reference the owner key.
     pub async fn prune_generation_if_idle(
         &self,
         owner: &Arc<Owner>,
@@ -348,51 +348,51 @@ impl Registry {
 }
 
 pub struct Shared {
-    /// The routing registry (#264): one lock over conns, routes and
+    /// The routing registry: one lock over conns, routes and
     /// generations — the lock-order contract is enforced by
     /// construction. Pre-seeded with the control route.
     pub registry: Registry,
-    /// token_key → principal, built from config at startup (#58). Raw
+    /// token_key → principal, built from config at startup. Raw
     /// tokens are not stored here — only their SHA-256 keys.
     pub principals: HashMap<String, Principal>,
-    /// port → configured listener mode, from [[listeners]] (#62). Used at
+    /// port → configured listener mode, from [[listeners]]. Used at
     /// registration time to enforce the strict TCP-port allowlist.
     pub listener_modes: HashMap<u16, ListenerMode>,
     /// Duplicate-owner arbitration coordinator (PROTOCOL.md §4.3), shared across
-    /// all control connections. #177 step 1: a handle to the arbiter
+    /// all control connections. step 1: a handle to the arbiter
     /// ACTOR task that solely owns the `Arbitrator` — no more shared
-    /// `Mutex<Arbitrator>` (design decisions in issue #177, D1–D4).
+    /// `Mutex<Arbitrator>` (design decisions in issue, D1–D4).
     pub arbiter: Arbiter,
     /// Globally unique connection ids (never reused).
     pub next_conn_id: AtomicU64,
-    /// #174: ports whose admission is control_only — routes on them can
+    /// ports whose admission is control_only — routes on them can
     /// never serve visitors (dispatch closes them as misconfiguration,
-    /// #149), so snapshot validation rejects them as port_not_routable.
+    ///), so snapshot validation rejects them as port_not_routable.
     pub control_only_ports: std::collections::HashSet<u16>,
-    /// Global backstop on live control connections (#70): one permit per
+    /// Global backstop on live control connections: one permit per
     /// in-flight control handshake/connection, across all principals.
     /// Size derived: 8× expected_clients.
     pub control_semaphore: Arc<Semaphore>,
-    /// Global backstop on live VISITOR connections (#125):
+    /// Global backstop on live VISITOR connections:
     /// one permit per dispatched visitor connection, held for the
     /// connection task's lifetime — bounds task/socket accumulation
     /// across many source IPs. Acquired at visitor dispatch (post-SNI),
     /// never by control connections. Size derived: 16×C×V.
     pub data_semaphore: Arc<Semaphore>,
-    /// #169: global backstop on PRE-DISPATCH handshakes
+    /// global backstop on PRE-DISPATCH handshakes
     /// across all listeners — acquired at accept, released at the
     /// dispatch swap (visitor) or the post-auth swap (control).
     /// Unauthenticated peers hold only handshake-phase slots, never
     /// authenticated control slots (control_semaphore) or data slots
     /// (data_semaphore). Size derived: 256× expected_clients.
     pub handshake_semaphore: Arc<Semaphore>,
-    /// #129: principal id → live control connections (pre-registration
+    /// principal id → live control connections (pre-registration
     /// connections count too), capped per principal so one token cannot
     /// park the global control slots with pre-Hello connections. std
     /// Mutex in an Arc: the critical section never awaits and the RAII
     /// guard must decrement synchronously on drop.
     pub principal_conns: std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
-    /// #183: bounded, fixed-reason aggregation for high-volume edge rejects.
+    /// bounded, fixed-reason aggregation for high-volume edge rejects.
     pub edge_log: Arc<EdgeLog>,
     /// Edge hardening limits and their per-IP trackers.
     pub limits: LimitsConfig,
@@ -413,7 +413,7 @@ impl Shared {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// #129: count one more live control connection for this principal
+    /// count one more live control connection for this principal
     /// (pre-registration connections count too, so one token cannot park
     /// the global slots with connections that never send a Hello).
     /// Returns None when the per-principal cap is reached; the cap is
@@ -439,7 +439,7 @@ impl Shared {
     }
 }
 
-/// #129: RAII guard for one live control connection of a principal.
+/// RAII guard for one live control connection of a principal.
 /// Decrements the count on drop (connection end, any reason).
 pub struct PrincipalConnGuard {
     principal: String,

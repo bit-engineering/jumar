@@ -12,7 +12,7 @@
 //! - Silence past the deadline (or a demonstrable close) → the incumbent is
 //!   purged and the contender gets the final HelloAck{wait:0}.
 //! - A third connection during arbitration or the winner's pending claim is
-//!   rejected (serialized per key, #186).
+//!   rejected (serialized per key).
 //! - A contender that dies mid-arbitration aborts it; the incumbent keeps
 //!   everything. A winner that dies before claiming releases the reservation.
 //!
@@ -31,14 +31,14 @@ use jumar_common::control::proto::ErrorCode;
 /// conn id, so a purged connection's late messages are inert.
 pub type ConnId = u64;
 
-/// Owner key = (principal, client_id) (#58; PROTOCOL.md §4.1).
+/// Owner key = (principal, client_id) (PROTOCOL.md §4.1).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OwnerKey {
     pub principal: String,
     pub client_id: String,
 }
 
-/// One arbitration event (#243): nested by delivery mode — `Tell`
+/// One arbitration event: nested by delivery mode — `Tell`
 /// events are fire-and-forget (their arms never emit actions), `Ask`
 /// events go round-trip (their arms can emit actions and need the
 /// reply channel). The nesting replaces the old flat enum plus two
@@ -53,16 +53,16 @@ pub enum ArbEvent {
     },
 }
 
-/// Events sent fire-and-forget via `Arbiter::tell` (#243): their arms
+/// Events sent fire-and-forget via `Arbiter::tell`: their arms
 /// never emit actions, so the type enforces what the old doc comment
 /// only requested ("events whose arm can emit actions must NOT use
 /// tell").
 #[derive(Clone, Debug)]
 pub enum TellEvent {
-    /// #163: a Pong frame ARRIVED on a connection — recorded by the
+    /// a Pong frame ARRIVED on a connection — recorded by the
     /// reader at read time so a timely Pong cannot lose to another
     /// driver's post-deadline tick while still queued in the incumbent's
-    /// driver channel (the #110 race-2 arrival-time fix only protected
+    /// driver channel (the race-2 arrival-time fix only protected
     /// the incumbent's own tick). Resolution still happens via the
     /// driver-processed Pong or the Tick arm, which checks this record.
     PongArrived {
@@ -70,7 +70,7 @@ pub enum TellEvent {
         nonce: u64,
         at: Instant,
     },
-    /// #181: the probe write completed successfully. The arbitration
+    /// the probe write completed successfully. The arbitration
     /// response deadline starts here, not when the probe was queued.
     ProbeSent {
         key: OwnerKey,
@@ -78,13 +78,13 @@ pub enum TellEvent {
         nonce: u64,
         now: Instant,
     },
-    /// #186: the winner finished its atomic purge+claim (or failed). The
+    /// the winner finished its atomic purge+claim (or failed). The
     /// owner key stays reserved between ContenderWon and this event so a
     /// third Hello cannot register in the cleanup/claim window.
     ClaimFinished { key: OwnerKey, conn: ConnId },
 }
 
-/// Events sent round-trip via `Arbiter::handle` (#243): their arms can
+/// Events sent round-trip via `Arbiter::handle`: their arms can
 /// emit actions, so they need the reply channel for caller-targeted
 /// parts.
 #[derive(Clone, Debug)]
@@ -106,7 +106,7 @@ pub enum AskEvent {
         nonce: u64,
         now: Instant,
     },
-    /// #181: the adapter is starting the actual probe write. This is the
+    /// the adapter is starting the actual probe write. This is the
     /// lower bound for a valid Pong arrival, not the queue/enqueue time.
     ProbeSending {
         key: OwnerKey,
@@ -138,7 +138,7 @@ pub enum ArbAction {
     },
     /// Incumbent proved live: the contender gets Result{SUPERSEDED}.
     SupersedeContender { contender: ConnId },
-    /// #181: the probe never started writing within the outer queue
+    /// the probe never started writing within the outer queue
     /// timeout. Keep the incumbent, cancel the queued probe's liveness
     /// effect, and resolve the deferred contender as Superseded rather
     /// than leaving the owner key locked forever.
@@ -157,7 +157,7 @@ pub enum ArbAction {
         contender: ConnId,
     },
     /// A third connection during arbitration or a pending winner claim:
-    /// reject it (serialized per key, #186).
+    /// reject it (serialized per key).
     RejectThird {
         contender: ConnId,
         /// The contender's Hello seq (Result correlation).
@@ -174,40 +174,40 @@ pub enum ArbAction {
     },
 }
 
-/// Arbitration phase (#243): the phase was encoded in independent
+/// Arbitration phase: the phase was encoded in independent
 /// Options (probe_started_at, deadline) plus the awaiting_claim bool,
 /// with resolution logic reading those combinations in several paths.
 /// One enum makes invalid combinations unrepresentable. The Pong
-/// arrival record (#182) lives only in the phases where it is
-/// meaningful — Sending and AwaitingPong (#274).
+/// arrival record lives only in the phases where it is
+/// meaningful — Sending and AwaitingPong.
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     /// Probe emitted; the write has not started. Bounded by
-    /// created_at + liveness_timeout (the queue bound, #181).
+    /// created_at + liveness_timeout (the queue bound).
     Queued,
-    /// Write started; ProbeSent not yet processed (#181: valid Pong
+    /// Write started; ProbeSent not yet processed (valid Pong
     /// proof must not predate the write start).
     Sending {
         started_at: Instant,
-        /// #182: reader-recorded arrival for THIS probe only.
+        /// reader-recorded arrival for THIS probe only.
         pong_arrival: Option<Instant>,
     },
-    /// Probe sent; the response deadline is armed (#181).
+    /// Probe sent; the response deadline is armed.
     AwaitingPong {
         started_at: Instant,
         deadline: Instant,
-        /// #182: reader-recorded arrival for THIS probe only.
+        /// reader-recorded arrival for THIS probe only.
         pong_arrival: Option<Instant>,
     },
     /// ContenderWon was emitted; the owner key stays reserved until the
-    /// winner claims it or dies (#186). Tick/Pong/probe events are inert.
+    /// winner claims it or dies. Tick/Pong/probe events are inert.
     AwaitingClaim,
 }
 
 struct Arbitration {
     incumbent: ConnId,
     contender: ConnId,
-    /// #181: Hello/arbitration creation bounds the time a probe may sit
+    /// Hello/arbitration creation bounds the time a probe may sit
     /// queued before its write starts.
     created_at: Instant,
     probe_nonce: u64,
@@ -218,11 +218,11 @@ pub struct Arbitrator {
     liveness_timeout: Duration,
     next_nonce: u64,
     in_progress: HashMap<OwnerKey, Arbitration>,
-    /// #182: O(1) lookup from an active probe to its owner key. Entries
+    /// O(1) lookup from an active probe to its owner key. Entries
     /// are inserted with `in_progress` and removed by `remove_arbitration`,
     /// so this index is bounded by the active arbitrations themselves.
     active_probes: HashMap<(ConnId, u64), OwnerKey>,
-    /// #163: last probe emission per owner key — the cooldown bound.
+    /// last probe emission per owner key — the cooldown bound.
     last_probe: HashMap<OwnerKey, Instant>,
 }
 
@@ -246,14 +246,14 @@ impl Arbitrator {
         n
     }
 
-    /// #109: is an arbitration in progress for this owner key? Used by
+    /// is an arbitration in progress for this owner key? Used by
     /// the server's generation-entry pruning to avoid pruning mid-
     /// arbitration.
     pub fn in_progress(&self, key: &OwnerKey) -> bool {
         self.in_progress.contains_key(key)
     }
 
-    /// #186: may a connection register this owner when `conns` has no
+    /// may a connection register this owner when `conns` has no
     /// entry? False during probing AND between ContenderWon and the
     /// winner's claim finishing, closing the cleanup/registration window.
     pub fn registration_allowed(&self, key: &OwnerKey) -> bool {
@@ -281,7 +281,7 @@ impl Arbitrator {
 
     /// Remove an arbitration and its active-probe index entry together.
     /// Every resolution path uses this helper so arrival/index state cannot
-    /// outlive the arbitration (#182). Callers check membership first.
+    /// outlive the arbitration. Callers check membership first.
     fn remove_arbitration(&mut self, key: &OwnerKey) -> Arbitration {
         let arb = self
             .in_progress
@@ -348,7 +348,7 @@ impl Arbitrator {
                 detail: "arbitration already in progress for this owner".into(),
             }];
         }
-        // #163: per-owner-key probe cooldown. Without it,
+        // per-owner-key probe cooldown. Without it,
         // contender churn (close → immediate re-Hello) emits
         // unbounded probes at the incumbent: frame-bucket drain
         // killing the live incumbent (→ ContenderWon, route
@@ -390,7 +390,7 @@ impl Arbitrator {
             },
             ArbAction::WaitHint {
                 contender,
-                // #181: queue (1×) + bounded write (1×) + fresh
+                // queue (1×) + bounded write (1×) + fresh
                 // response window (1×), plus one timeout of
                 // scheduling margin so the client cannot abort
                 // just before the server's latest resolution.
@@ -411,7 +411,7 @@ impl Arbitrator {
         if conn != arb.incumbent || nonce != arb.probe_nonce {
             return vec![];
         }
-        // #181: a Pong cannot resolve an arbitration before the
+        // a Pong cannot resolve an arbitration before the
         // probe was actually written and its deadline armed —
         // only the AwaitingPong phase carries both.
         let Phase::AwaitingPong {
@@ -422,7 +422,7 @@ impl Arbitrator {
         else {
             return vec![];
         };
-        // #180: prefer the reader's arrival record over the later
+        // prefer the reader's arrival record over the later
         // driver-processing timestamp. `now` remains a fallback for
         // direct/synthetic events without a reader record.
         let arrived_at = pong_arrival.unwrap_or(now);
@@ -437,12 +437,12 @@ impl Arbitrator {
             }]
         } else {
             // Late Pong: the deadline already decided. Keep the key
-            // reserved until the winner's claim finishes (#186).
+            // reserved until the winner's claim finishes.
             self.contender_won(&key)
         }
     }
 
-    /// #163/#180/#182/#181: record only an arrival for an ACTIVE,
+    /// record only an arrival for an ACTIVE,
     /// already-transmitting probe. The index makes this an O(1)
     /// lookup; unmatched and pre-transmission Pongs are ignored.
     /// Keep the EARLIEST valid arrival: a duplicate nonce spray must
@@ -489,7 +489,7 @@ impl Arbitrator {
         {
             return vec![];
         }
-        // #181: enforce the queue bound at the transmission event
+        // enforce the queue bound at the transmission event
         // itself, not only on Tick. A stalled driver processes its
         // pending Probe before its next Tick; without this check a
         // late write could bypass the queue timeout and arm a fresh
@@ -524,7 +524,7 @@ impl Arbitrator {
             if arb.incumbent == conn && arb.probe_nonce == nonce {
                 // Arm only from Sending; a duplicate ProbeSent in
                 // AwaitingPong is INERT — repeated/stale feedback must
-                // not extend the established response window (#274).
+                // not extend the established response window.
                 if let Phase::Sending {
                     started_at,
                     pong_arrival,
@@ -580,8 +580,8 @@ impl Arbitrator {
     }
 
     fn on_tick(&mut self, now: Instant) -> Vec<ArbAction> {
-        // #163: cooldown records past their window no longer bind.
-        // Pong arrival state needs no global retention pass (#182):
+        // cooldown records past their window no longer bind.
+        // Pong arrival state needs no global retention pass:
         // it is stored on, and removed with, each active arbitration.
         self.last_probe
             .retain(|_, ts| now.saturating_duration_since(*ts) < self.liveness_timeout);
@@ -592,7 +592,7 @@ impl Arbitrator {
             .filter(|(_, a)| match a.phase {
                 Phase::AwaitingClaim => false,
                 Phase::AwaitingPong { deadline, .. } => now > deadline,
-                // #181: a probe that never started writing gets a
+                // a probe that never started writing gets a
                 // bounded, fail-safe contender rejection. Once
                 // writing started, the bounded write/close path owns
                 // the outcome.
@@ -621,7 +621,7 @@ impl Arbitrator {
                 });
                 continue;
             };
-            // #163/#180/#181: a Pong that ARRIVED after write start
+            // a Pong that ARRIVED after write start
             // and before the deadline wins even when driver
             // processing lags past it (cross-driver tick race).
             let timely_pong = match pong_arrival {

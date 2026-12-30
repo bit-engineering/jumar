@@ -1,5 +1,5 @@
 //! The per-listener accept loop: connection limits before any protocol
-//! work, then dispatch by listener mode (#62/#176).
+//! work, then dispatch by listener mode.
 
 use jumar_common::logging::warn;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use crate::edge_log::EdgeRejectReason;
 use crate::state::Shared;
 use crate::tls::SniRecorder;
 
-/// #87: delay before retrying a failed accept — 10 ms, doubling with each
+/// delay before retrying a failed accept — 10 ms, doubling with each
 /// consecutive failure up to a 1 s cap, so a persistent error (EMFILE: fd
 /// exhaustion) cannot spin the loop at 100% CPU and flood the logs.
 /// Reset by the next successful accept.
@@ -20,7 +20,7 @@ fn accept_retry_delay(consecutive_failures: u32) -> Duration {
     Duration::from_millis(10u64 << shift).min(Duration::from_secs(1))
 }
 
-/// Accept loop for one configured listener (#62). Applies the per-IP
+/// Accept loop for one configured listener. Applies the per-IP
 /// connection limits before any protocol work, then dispatches by mode.
 /// The pre-dispatch budget (per-IP conn guard + handshake-phase guards)
 /// is acquired once at accept in the admission module; the
@@ -34,7 +34,7 @@ pub(crate) async fn accept_loop(
     tls_config: Arc<rustls::ServerConfig>,
 ) {
     let mut accept_errors = 0u32;
-    // #97: with several listeners configured (#62), the failing one must
+    // with several listeners configured, the failing one must
     // be identifiable in the accept-failed warning below.
     let local = listener
         .local_addr()
@@ -45,7 +45,7 @@ pub(crate) async fn accept_loop(
             Ok((stream, peer_addr)) => {
                 accept_errors = 0;
                 let ip = peer_addr.ip();
-                // #3: connection-rate limit per source IP — before TLS, the
+                // connection-rate limit per source IP — before TLS, the
                 // most expensive part. Excess connections are dropped.
                 // (Stateless check; ALL permit/guard acquisition lives in
                 // the admission module.)
@@ -53,7 +53,7 @@ pub(crate) async fn accept_loop(
                     shared.edge_log.record(EdgeRejectReason::ConnectionRate, ip);
                     continue;
                 }
-                // #125/#169: the pre-dispatch budget — per-IP
+                // the pre-dispatch budget — per-IP
                 // conn guard plus handshake-phase guards (derived caps) —
                 // acquired in ONE place; the data permit follows only at
                 // visitor dispatch (post-SNI), the control permit only
@@ -62,7 +62,7 @@ pub(crate) async fn accept_loop(
                     continue;
                 };
                 // TCP keepalive so silently dead control/data connections
-                // are noticed (issue #8). Best effort.
+                // are noticed. Best effort.
                 let keepalive = socket2::TcpKeepalive::new()
                     .with_time(jumar_common::timing::TCP_KEEPALIVE_TIME)
                     .with_interval(jumar_common::timing::TCP_KEEPALIVE_INTERVAL);
@@ -82,7 +82,7 @@ pub(crate) async fn accept_loop(
                         // the handshake guards for the data permit; a
                         // control_only policy here means control_only on a
                         // passthrough listener — config validation rejects
-                        // it, the admission module defends anyway (#169).
+                        // it, the admission module defends anyway.
                         match budget.into_visitor(&shared, ip, None) {
                             Ok(visitor) => {
                                 crate::edge::handle_passthrough(
@@ -102,7 +102,7 @@ pub(crate) async fn accept_loop(
                     let mut conn_config = (*tls_config).clone();
                     conn_config.cert_resolver = Arc::new(recorder);
                     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(conn_config));
-                    // #13: the TLS handshake gets the pre-auth
+                    // the TLS handshake gets the pre-auth
                     // deadline (shared with the header read below).
                     let tls =
                         match tokio::time::timeout_at(pre_auth_deadline, acceptor.accept(stream))
@@ -126,9 +126,9 @@ pub(crate) async fn accept_loop(
                                 return;
                             }
                         };
-                    // #83: single TLS-terminating mode — SNI routing, no
+                    // single TLS-terminating mode — SNI routing, no
                     // visitor HTTP parsing on data routes.
-                    // #242: the accept budget moves into
+                    // the accept budget moves into
                     // handle_sni together with the pre-auth deadline,
                     // which passes both to handle_control on the control
                     // dispatch (pre-auth; the handshake guards are
@@ -144,7 +144,7 @@ pub(crate) async fn accept_loop(
                     )
                     .await;
                 });
-                // #258 (D5): a panicked connection task skips the domain
+                // (D5): a panicked connection task skips the domain
                 // cleanup (arbiter deregistration, route removal,
                 // generation pruning, visitor shutdown) — fatal, so the
                 // process restart clears the stranded state. Ordinary
@@ -155,7 +155,7 @@ pub(crate) async fn accept_loop(
                 );
             }
             Err(e) => {
-                // #87: backoff instead of an instant retry (see
+                // backoff instead of an instant retry (see
                 // accept_retry_delay); transient errors cost one small
                 // sleep, persistent ones back off to the cap.
                 accept_errors = accept_errors.saturating_add(1);

@@ -5,9 +5,9 @@
 //!
 //! Terminates TLS on the configured sni-mode listeners (one or more
 //! wildcard certificates, selected by SNI; unmatched SNI names are refused
-//! at the handshake, #73/#83). Listeners route exclusively by the SNI name
-//! under the (port, optional hostname) key (#66) — the edge never parses
-//! visitor HTTP (#83). The reserved `control` address dispatches to the
+//! at the handshake, /). Listeners route exclusively by the SNI name
+//! under the (port, optional hostname) key — the edge never parses
+//! visitor HTTP. The reserved `control` address dispatches to the
 //! v4 control channel (HTTP Upgrade with Bearer auth + version negotiation
 //! only; identity and routes move into the protobuf control stream, PROTOCOL.md §3)
 //! on its configured port; passthrough listeners pipe raw TCP end-to-end.
@@ -41,7 +41,7 @@ use tokio_util::compat::TokioAsyncReadCompatExt;
 
 /// Handle a request to the reserved control address: authenticate via
 /// Bearer token, negotiate jumar-control-v4, answer 101, then run the v4
-/// control channel. Dispatched by SNI (#83), so the handshake header
+/// control channel. Dispatched by SNI, so the handshake header
 /// block is read here.
 pub(crate) async fn handle_control(
     mut tls: tokio_rustls::server::TlsStream<TcpStream>,
@@ -52,20 +52,20 @@ pub(crate) async fn handle_control(
     // gets only the REMAINING budget, so a slowloris drip cannot get
     // 2× the time by splitting across phases.
     pre_auth_deadline: tokio::time::Instant,
-    // #242: the connection's pre-auth budget, acquired at
+    // the connection's pre-auth budget, acquired at
     // accept in the admission module; the post-auth swap below moves it
     // to the authed budget — every permit/guard transition lives there.
     budget: PreAuthBudget,
 ) {
-    // #16: canonicalize (::ffff:a.b.c.d → a.b.c.d) so IPv4 visitors on a
+    // canonicalize (::ffff:a.b.c.d → a.b.c.d) so IPv4 visitors on a
     // dual-stack listener appear as plain IPv4 — in logs.
     let peer = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port()).to_string();
     let ip = peer_addr.ip();
-    // #165: deadline for every post-header handshake WRITE — a
+    // deadline for every post-header handshake WRITE — a
     // backpressured peer must not hold the task's permits indefinitely.
     let write_timeout = shared.limits.handshake_timeout();
 
-    // #83: read the handshake header block here. Same caps as before: one
+    // read the handshake header block here. Same caps as before: one
     // total deadline (the REMAINING pre-auth budget),
     // 64 KiB, 64 headers.
     let remaining = pre_auth_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -85,7 +85,7 @@ pub(crate) async fn handle_control(
             return;
         }
         Err(HeaderReadError::Closed) => return,
-        // #208: local misconfiguration (validation rejects
+        // local misconfiguration (validation rejects
         // overflowing durations at startup) — fail closed.
         Err(HeaderReadError::InvalidTimeout) => return,
     };
@@ -105,7 +105,7 @@ pub(crate) async fn handle_control(
     }
     let headers = &headers[..];
 
-    // #3: per-IP handshake rate limit, before any auth work.
+    // per-IP handshake rate limit, before any auth work.
     if !shared.control_rate.allow(ip) {
         shared
             .edge_log
@@ -126,7 +126,7 @@ pub(crate) async fn handle_control(
     match header(headers, "upgrade") {
         Some(CONTROL_PROTOCOL_V4) => {}
         other => {
-            // #165: fixed response without reflecting the offered value
+            // fixed response without reflecting the offered value
             // (backpressure permit-hold + log-forging vector), written
             // under the handshake write deadline; the log field is
             // sanitized and capped.
@@ -145,14 +145,14 @@ pub(crate) async fn handle_control(
         }
     }
 
-    // Authenticate: SHA-256(token) lookup into the principal table (#58).
+    // Authenticate: SHA-256(token) lookup into the principal table.
     // The principal — not the client label — is what ownership binds to.
     let principal = header(headers, "authorization")
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim)
         .and_then(|t| shared.principals.get(&crate::config::token_key(t)).cloned());
     let Some(principal) = principal else {
-        // #5: count bad-token failures per source IP; over the threshold
+        // count bad-token failures per source IP; over the threshold
         // the response changes from 401 to 429. Valid tokens are unaffected.
         if shared.auth_failures.record(ip) {
             shared.edge_log.record(EdgeRejectReason::AuthThrottled, ip);
@@ -206,10 +206,10 @@ pub(crate) async fn handle_control(
     // Data plane: yamux over the TLS stream. The client opens exactly one
     // stream — the control stream; the server opens one stream per
     // incoming visitor connection.
-    // #190: a client may pipeline its first yamux bytes with the Upgrade
+    // a client may pipeline its first yamux bytes with the Upgrade
     // request; read_headers can consume them past the terminator, so they
     // are prepended to the stream yamux reads instead of being discarded
-    // (the client already does the same for the 101 response, #10).
+    // (the client already does the same for the 101 response).
     let io = PrefixedStream {
         prefix: std::io::Cursor::new(buf[header_end..].to_vec()),
         inner: tls,

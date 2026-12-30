@@ -65,14 +65,14 @@ impl std::fmt::Display for ServerTeardown {
     }
 }
 
-/// Registration state (#243): the owner-key lifecycle was encoded in
+/// Registration state: the owner-key lifecycle was encoded in
 /// `owner`/`hello_owner` Options plus a generation field, where invalid
 /// combinations were representable and cleanup had to infer state from
-/// Option patterns — exactly where the #102/#103/#186 bugs lived.
+/// Option patterns — exactly where the / / bugs lived.
 pub(super) enum Registration {
     /// No Hello received yet.
     None,
-    /// Hello received: the owner key is known (#102/#103) but not
+    /// Hello received: the owner key is known but not
     /// claimed — a deferred arbitration contender or a rejected Hello.
     /// Cleanup must still report the death to the arbitrator.
     HelloReceived { owner: Arc<Owner> },
@@ -82,7 +82,7 @@ pub(super) enum Registration {
 
 impl Registration {
     /// The Hello owner key in every state that has seen a Hello
-    /// (#102/#103: a deferred contender knows its key before it is
+    /// (a deferred contender knows its key before it is
     /// registered, and cleanup must report its death even when it never
     /// registered).
     pub(super) fn hello_owner(&self) -> Option<&Arc<Owner>> {
@@ -103,12 +103,12 @@ impl Registration {
     }
 }
 
-/// Control-stream state (#243): "stream open" was encoded three times —
+/// Control-stream state: "stream open" was encoded three times —
 /// the `control_w` Option, the reader-handle Option and the select!
 /// guards — so invalid combinations were representable.
 pub(super) enum ControlStream {
     /// The client has not opened its control stream yet. Holds the reader
-    /// sender until the stream opens (#257: the sender lives HERE, not in
+    /// sender until the stream opens (the sender lives HERE, not in
     /// the drive loop — a retained clone would keep the channel open after
     /// a reader panic and mask the reader's death from `recv()`).
     Awaiting { tx: Option<mpsc::Sender<ReaderMsg>> },
@@ -120,7 +120,7 @@ pub(super) enum ControlStream {
 }
 
 /// The v4 control-connection driver: thin adapter around the sans-I/O
-/// machine (#100). Owns the machine, the control-stream write half and
+/// machine. Owns the machine, the control-stream write half and
 /// the domain state; the reader task turns control-stream bytes into
 /// machine events.
 pub(super) struct ControlDriver {
@@ -130,12 +130,12 @@ pub(super) struct ControlDriver {
     pub(super) conn_id: ConnId,
     pub(super) cfg: machine::Config,
     pub(super) machine: machine::ServerMachine,
-    /// Control-stream state (#243).
+    /// Control-stream state.
     pub(super) stream: ControlStream,
     /// Self-targeted feedback events (domain decisions, arbitration
     /// resolutions) — processed at the top of the driver loop.
     pub(super) pending: VecDeque<machine::ServerEvent>,
-    /// Registration state (#243): one enum instead of the
+    /// Registration state: one enum instead of the
     /// owner/hello_owner/generation field combination.
     pub(super) registration: Registration,
     pub(super) dest: ClientDest,
@@ -143,7 +143,7 @@ pub(super) struct ControlDriver {
     /// PROTOCOL.md §3.3: unknown message types are logged first, then
     /// every 64th with the running total.
     pub(super) unknown_logs: LogBudget,
-    /// #115: per-connection cap on logged peer-controlled Result details
+    /// per-connection cap on logged peer-controlled Result details
     /// (flooding protection — see the ResultReceived arm).
     pub(super) result_logs: LogBudget,
 }
@@ -163,7 +163,7 @@ impl ControlDriver {
             match action {
                 machine::ServerAction::Send { seq, msg } => {
                     let payload = msg.encode();
-                    // #104: never emit a frame beyond the protocol cap —
+                    // never emit a frame beyond the protocol cap —
                     // the peer would protocol-error us anyway. This is an
                     // internal-bug guard; acks are bounded by the snapshot
                     // hard cap.
@@ -175,7 +175,7 @@ impl ControlDriver {
                         );
                         return false;
                     }
-                    // #181: top-bit nonces are arbitration probes. Capture
+                    // top-bit nonces are arbitration probes. Capture
                     // the owner key before borrowing the write half; regular
                     // machine pings keep their existing schedule timestamps.
                     let probe = match &msg {
@@ -192,7 +192,7 @@ impl ControlDriver {
                         _ => None,
                     };
                     if let Some((nonce, key)) = &probe {
-                        // #177 step 4: round-trip (this arm can emit
+                        // step 4: round-trip (this arm can emit
                         // ProbeDeliveryTimeout); self-targeted parts come
                         // back pre-mapped as DriverMsg, remote parts are
                         // already routed by the actor.
@@ -222,7 +222,7 @@ impl ControlDriver {
                         warn!("control {}: send before control stream open", self.peer);
                         return false;
                     };
-                    // #246: shared bounded write (cap backstop + #106
+                    // shared bounded write (cap backstop +
                     // stall bound); the log text stays role-specific.
                     if let Err(e) = channel::write_frame(
                         w,
@@ -243,21 +243,21 @@ impl ControlDriver {
                                 warn!("control {}: control stream write failed: {e}", self.peer)
                             }
                             channel::WriteError::Stalled => warn!(
-                                "control {}: control stream write stalled for {:?} (peer not reading) — closing (#106)",
+                                "control {}: control stream write stalled for {:?} (peer not reading) — closing",
                                 self.peer, self.cfg.liveness_timeout
                             ),
                         }
                         return false;
                     }
                     if let Some((nonce, key)) = probe {
-                        // #181: only a successful write arms the arbitration
+                        // only a successful write arms the arbitration
                         // deadline and starts the machine's response window.
                         // If the arbitration aborted before/during the write,
                         // these events are no-ops; the already-sequenced Ping
                         // remains a valid ordinary liveness ping, so no seq
                         // gap is introduced.
                         let sent_at = Instant::now();
-                        // #177 step 3: the ProbeSent arm never emits
+                        // step 3: the ProbeSent arm never emits
                         // actions (deadline arming is actor-state only) —
                         // fire-and-forget. Mailbox FIFO orders this
                         // before any later Tick, so the armed deadline
@@ -358,7 +358,7 @@ impl ControlDriver {
                     detail,
                     in_reply_to,
                 } => {
-                    // #115: peer-controlled detail — sanitized (no log
+                    // peer-controlled detail — sanitized (no log
                     // forging via control chars, no oversized fields) and
                     // rate-limited per connection (no journald flooding).
                     match self.result_logs.check() {
@@ -371,7 +371,7 @@ impl ControlDriver {
                         }
                         LogDecision::Suppress => {
                             warn!(
-                                "control {}: further Result details from this client are not logged (#115)",
+                                "control {}: further Result details from this client are not logged",
                                 self.peer
                             );
                         }
@@ -405,13 +405,13 @@ impl ControlDriver {
             principal: self.principal.id.clone(),
             label: client_id,
         });
-        // #102/#103: remember the owner key in BOTH Hello paths — a
+        // remember the owner key in BOTH Hello paths — a
         // deferred contender must be registerable on arbitration win and
         // must report its death to the arbitrator on teardown.
         self.registration = Registration::HelloReceived {
             owner: owner.clone(),
         };
-        // The Hello domain decision lives in the Registry (#264): one
+        // The Hello domain decision lives in the Registry: one
         // lock over conns/routes/generations, held across the arbiter
         // round-trips exactly as the old conns lock was (see
         // Registry::hello for the safety argument).
@@ -488,7 +488,7 @@ impl ControlDriver {
             return false;
         };
         // Purge + claim atomically under the Registry's one lock
-        // (#264); conn_id-guarded: a no-op when the incumbent is
+        // conn_id-guarded: a no-op when the incumbent is
         // already gone or a third connection holds the key (the claim
         // below fails then).
         let handle = ConnHandle {
@@ -504,7 +504,7 @@ impl ControlDriver {
                 "control {}: purged conn {incumbent} (owner {}/{}, gen {}) — arbitration loss",
                 self.peer, owner.principal, owner.label, entry.generation
             );
-            // #23: notify_one stores a permit when no one is waiting, so
+            // notify_one stores a permit when no one is waiting, so
             // the signal cannot be lost.
             entry.handle.shutdown.notify_one();
         }
@@ -528,9 +528,9 @@ impl ControlDriver {
                 false
             }
         };
-        // #186: conns/routes/generations are already released. Only now may
+        // conns/routes/generations are already released. Only now may
         // a no-incumbent Hello pass the registration gate.
-        // #177 step 3: the ClaimFinished arm never emits actions —
+        // step 3: the ClaimFinished arm never emits actions —
         // fire-and-forget. A concurrent Hello whose registration query
         // overtakes this tell still sees the reservation and is rejected
         // with OwnerConflict (retry path) — same race as the old mutex.
@@ -556,13 +556,13 @@ impl ControlDriver {
         let Some((owner, generation)) = self.registration.registered().map(|(o, g)| (o.clone(), g))
         else {
             // The machine only emits SnapshotReceived after HelloAccept —
-            // defensive. #231: drop the correlation entry either way.
+            // defensive. drop the correlation entry either way.
             warn!("control {}: snapshot before registration", self.peer);
             self.pending
                 .push_back(machine::ServerEvent::SnapshotDropped { seq });
             return;
         };
-        // #247: borrowed policy — no per-snapshot deep clones of the
+        // borrowed policy — no per-snapshot deep clones of the
         // grants or the listener table.
         let policy = crate::register::RoutePolicy {
             allowed_hostnames: &self.principal.allowed_hostnames,
@@ -571,7 +571,7 @@ impl ControlDriver {
             control_only_ports: &self.shared.control_only_ports,
             max_routes: self.shared.limits.max_routes_per_snapshot(),
         };
-        // Validate + apply under the Registry's one lock (#264).
+        // Validate + apply under the Registry's one lock.
         let outcome = self
             .shared
             .registry
@@ -593,7 +593,7 @@ impl ControlDriver {
         if !applied {
             // Stale update from a purged connection — inert (PROTOCOL.md §4.5). The
             // purge path tears this connection down; drop the update and
-            // its correlation entry (#231).
+            // its correlation entry.
             warn!(
                 "control {}: stale snapshot seq {seq} from conn {} — inert",
                 self.peer, self.conn_id
@@ -602,7 +602,7 @@ impl ControlDriver {
                 .push_back(machine::ServerEvent::SnapshotDropped { seq });
             return;
         }
-        // #133: cap + sanitize the echoed rejected list — the keys and
+        // cap + sanitize the echoed rejected list — the keys and
         // details are peer-controlled and were logged unbounded (up to
         // ~1 MiB per snapshot line, no rate limit). Mirrors the client's
         // 512-byte cap; the count stays in the message.
@@ -634,7 +634,7 @@ impl ControlDriver {
 
     /// Process one arbitration-channel message — from the actor's
     /// registry routing (arb_rx) or a handle() reply (self-targeted
-    /// parts, #177 step 4 / D5). Returns Some(reason) when the
+    /// parts, step 4 / D5). Returns Some(reason) when the
     /// connection must be torn down.
     pub(super) async fn on_arb_msg(&mut self, msg: ArbMsg) -> Option<ServerTeardown> {
         match msg {

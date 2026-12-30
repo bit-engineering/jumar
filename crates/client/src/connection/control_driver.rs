@@ -1,4 +1,4 @@
-//! The client-side control-channel driver (#239): owns the sans-I/O
+//! The client-side control-channel driver: owns the sans-I/O
 //! machine, the control-stream writer, the pending queue, the desired
 //! routes, the config and the log budgets for one live connection — the
 //! client counterpart of the server's ControlDriver. The writer is
@@ -58,7 +58,7 @@ pub enum ConnCommand {
     /// down first; the main loop redials (PROTOCOL.md §8: a live old
     /// connection would win arbitration or leak its routes).
     Shutdown,
-    /// #121/#151: non-route timing config changed on reload → apply to the
+    /// non-route timing config changed on reload → apply to the
     /// live task without dropping visitor streams (new streams get the new
     /// backend connect timeout and stream idle timeout immediately; the
     /// machine's liveness timeout updates in place). Existing streams keep
@@ -108,8 +108,8 @@ pub struct ClientDriver<W> {
     routes: Arc<Vec<RouteConfig>>,
     inbound: InboundGate,
     unknown_logs: LogBudget,
-    /// #134: per-connection cap on logged server-controlled Result
-    /// details, mirroring the server's #115 counter — a malicious server
+    /// per-connection cap on logged server-controlled Result
+    /// details, mirroring the server's counter — a malicious server
     /// must not be able to flood the client log with nonterminal Result
     /// frames.
     result_logs: LogBudget,
@@ -155,7 +155,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
         for a in actions {
             if let machine::ClientAction::Send { seq, msg } = a {
                 let payload = msg.encode();
-                // #246: shared bounded write (#104 cap + #106 stall bound);
+                // shared bounded write (cap + stall bound);
                 // the log text stays role-specific.
                 if let Err(e) = channel::write_frame(
                     &mut self.ctrl_w,
@@ -176,7 +176,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                             warn!("control stream to {host}:{port}: write failed: {e}")
                         }
                         channel::WriteError::Stalled => warn!(
-                            "control stream to {host}:{port}: write stalled for {:?} (peer not reading) — reconnecting (#106)",
+                            "control stream to {host}:{port}: write stalled for {:?} (peer not reading) — reconnecting",
                             self.cfg.liveness_timeout
                         ),
                     }
@@ -238,7 +238,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                 }
                 machine::ClientAction::SnapshotApplied { accepted, rejected } => {
                     if !accepted.is_empty() {
-                        // #115: the ack echoes come from the server — a
+                        // the ack echoes come from the server — a
                         // malicious server controls these strings, so the
                         // joined line is sanitized before logging.
                         let joined = accepted
@@ -251,7 +251,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                     if !rejected.is_empty() {
                         // Loud and precise: the client keeps its config as the
                         // truth and re-pushes on the next change (PROTOCOL.md
-                        // §4.2 — no rollback, KISS). #115: sanitized —
+                        // §4.2 — no rollback, KISS). sanitized —
                         // keys and details arrive from the server.
                         let joined = rejected
                             .iter()
@@ -266,8 +266,8 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                     detail,
                     in_reply_to,
                 } => {
-                    // #134: server-controlled detail — sanitized and
-                    // rate-limited per connection (mirrors the server's #115),
+                    // server-controlled detail — sanitized and
+                    // rate-limited per connection (mirrors the server's),
                     // so a malicious server cannot flood the log with
                     // nonterminal Result frames.
                     match self.result_logs.check() {
@@ -279,7 +279,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                         }
                         LogDecision::Suppress => {
                             warn!(
-                                "connection to {host}:{port}: further Result details from this server are not logged (#134)"
+                                "connection to {host}:{port}: further Result details from this server are not logged"
                             );
                         }
                         LogDecision::Silent => {}
@@ -327,14 +327,14 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                 liveness_timeout_secs,
                 stream_idle_timeout_secs,
             } => {
-                // #121/#151: apply non-route timing changes to the live
+                // apply non-route timing changes to the live
                 // task — new inbound streams get the new backend
                 // connect timeout and stream idle timeout immediately
                 // (read per spawn from this config); the machine's
                 // liveness timeout updates in place (outstanding
                 // pings keep their send timestamps). No visitor
                 // stream is dropped; existing streams keep their
-                // spawn-time idle timeout. #247: the open-frame
+                // spawn-time idle timeout. the open-frame
                 // deadline is NOT live-mutable — it is the fixed
                 // OPEN_FRAME_TIMEOUT, decoupled from liveness.
                 self.config.backend_connect_timeout_secs = backend_connect_timeout_secs;
@@ -345,7 +345,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                 self.machine
                     .set_liveness_timeout(self.cfg.liveness_timeout, Instant::now());
                 info!(
-                    "timing config applied on the live connection (#121/#151): backend_connect_timeout_secs={backend_connect_timeout_secs}, liveness_timeout_secs={liveness_timeout_secs}, stream_idle_timeout_secs={stream_idle_timeout_secs}"
+                    "timing config applied on the live connection: backend_connect_timeout_secs={backend_connect_timeout_secs}, liveness_timeout_secs={liveness_timeout_secs}, stream_idle_timeout_secs={stream_idle_timeout_secs}"
                 );
             }
         }
@@ -399,13 +399,13 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                 _ = tick.tick() => {
                     self.pending
                         .push_back(machine::ClientEvent::Tick { now: Instant::now() });
-                    // #128: reap finished request tasks so the set does not
+                    // reap finished request tasks so the set does not
                     // grow for the whole connection lifetime.
                     self.inbound.reap();
                 }
                 item = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)) => {
                     match item {
-                        // A visitor stream from the server (#61/#63).
+                        // A visitor stream from the server.
                         Some(Ok(stream)) => self.inbound.accept(stream.compat()),
                         Some(Err(e)) => return Teardown::ConnectionError(e.to_string()).into(),
                         None => return Teardown::ConnectionClosedByPeer.into(),

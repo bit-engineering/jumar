@@ -1,4 +1,4 @@
-//! The per-connection v4 control driver (#100/#176): domain state
+//! The per-connection v4 control driver: domain state
 //! ([`domain`]), the drive loop and teardown ([`run`]) and the bounded
 //! stream-open queue ([`outbound`]).
 
@@ -10,7 +10,7 @@ pub(crate) use run::drive_control_v4;
 
 #[cfg(test)]
 mod tests {
-    //! Adapter tests for the v4 control driver (#248). The fixture builds
+    //! Adapter tests for the v4 control driver. The fixture builds
     //! a REAL `ControlDriver` — constructed field-for-field like
     //! `drive_control_v4` — whose `ControlStream::Open` write half is one
     //! half of a REAL yamux stream over an in-memory `tokio::io::duplex`,
@@ -152,7 +152,7 @@ mod tests {
         }
     }
 
-    /// A minimal Shared mirroring main.rs construction (#248): one
+    /// A minimal Shared mirroring main.rs construction: one
     /// principal, the listener table, the preseeded control route and a
     /// REAL Arbiter::spawn actor handle.
     fn test_shared() -> Arc<Shared> {
@@ -165,7 +165,7 @@ mod tests {
         principals.insert("test-token-key".to_string(), principal());
         let listener_modes =
             HashMap::from([(443, ListenerMode::Sni), (25, ListenerMode::Passthrough)]);
-        // #66: the control route is preseeded exactly like main.rs.
+        // the control route is preseeded exactly like main.rs.
         let mut routes = HashMap::new();
         routes.insert(
             route_key("control.example.com", 443),
@@ -235,7 +235,7 @@ mod tests {
             let cfg = machine::Config {
                 liveness_timeout: shared.limits.liveness_timeout(),
                 max_snapshot_routes: u32::try_from(shared.limits.max_routes_per_snapshot())
-                    .expect("derived cap fits u32 (#184)"),
+                    .expect("derived cap fits u32"),
                 hello_timeout: shared.limits.handshake_timeout(),
                 ..machine::Config::default()
             };
@@ -342,7 +342,7 @@ mod tests {
                 unknown_logs: LogBudget::every_k(64),
                 result_logs: LogBudget::first_then_suppress(8),
             };
-            // #129: production arms the Hello deadline when the control
+            // production arms the Hello deadline when the control
             // stream opens.
             driver.machine.arm_hello_deadline(Instant::now());
 
@@ -441,7 +441,7 @@ mod tests {
 
     #[test]
     fn registration_states_expose_owner_key_consistently() {
-        // #243: the owner-key lifecycle encoded in ONE enum — every state
+        // the owner-key lifecycle encoded in ONE enum — every state
         // that saw a Hello knows its key (cleanup reports the death), and
         // only the claimed state exposes a generation.
         let o = owner("stack-a");
@@ -610,7 +610,7 @@ mod tests {
             incumbent_id
         );
         // The probe was routed to the incumbent's arbitration channel,
-        // with the top-bit nonce (#181).
+        // with the top-bit nonce.
         let nonce = match inc_rx.try_recv().expect("probe routed to incumbent") {
             ArbMsg::Event(machine::ServerEvent::Probe { nonce }) => nonce,
             _ => panic!("expected Probe on the incumbent channel"),
@@ -881,7 +881,7 @@ mod tests {
     #[tokio::test]
     async fn snapshot_before_registration_is_dropped_defensively() {
         // The machine only emits SnapshotReceived after HelloAccept, but
-        // the adapter rejects uniformly anyway (#231): an unregistered
+        // the adapter rejects uniformly anyway: an unregistered
         // driver drops the snapshot and its correlation entry.
         let mut fx = Fixture::new().await;
         let good = route_key("a.example.com", 443);
@@ -970,10 +970,10 @@ mod tests {
 
     #[tokio::test]
     async fn frame_sink_maps_reader_outcomes_to_driver_messages() {
-        // #243: the reader sink maps each outcome to exactly one channel
+        // the reader sink maps each outcome to exactly one channel
         // message type — a frame becomes Event(Frame) with the read
         // timestamp, EOF and protocol errors their own variants, and a
-        // gone receiver stops the reader (on_frame false, #105).
+        // gone receiver stops the reader (on_frame false).
         let shared = test_shared();
         let (tx, mut rx) = mpsc::channel(8);
         let mut sink = channel::ChannelSink::new(
@@ -1018,7 +1018,7 @@ mod tests {
             ReaderMsg::ProtocolError(e) => assert_eq!(e, "bad frame"),
             _ => panic!("expected a protocol error message"),
         }
-        // A gone receiver stops the reader task (#105 backpressure).
+        // A gone receiver stops the reader task (backpressure).
         drop(rx);
         assert!(
             !sink
@@ -1034,7 +1034,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_hook_stamps_pong_arrival_at_the_arbiter() {
-        // #163 through the real sink: on_read_hook decodes a Pong payload
+        // through the real sink: on_read_hook decodes a Pong payload
         // and records its ARRIVAL at the arbiter at read time — so a Pong
         // that arrived before the deadline wins even when the
         // driver-processed Pong event is handled long after it.
@@ -1088,8 +1088,8 @@ mod tests {
             })
             .await;
 
-        // The reader's read-time hook records the Pong arrival (#163);
-        // #256: the timestamp is the reader's read-completion stamp —
+        // The reader's read-time hook records the Pong arrival;
+        // the timestamp is the reader's read-completion stamp —
         // t0 here, a timely arrival within the probe deadline.
         let (tx, _rx) = mpsc::channel(8);
         let mut sink = channel::ChannelSink::new(tx, server_event, PongHook { shared, conn_id: 1 });

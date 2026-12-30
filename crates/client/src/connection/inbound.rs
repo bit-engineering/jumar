@@ -1,4 +1,4 @@
-//! The inbound (visitor) side of one connection (#239): the data-plane
+//! The inbound (visitor) side of one connection: the data-plane
 //! stream-open rate limit, the concurrency permit, request-task
 //! supervision and the shared data-plane config. A malicious server must
 //! be throttled here — never able to kill the tunnel, spawn unbounded
@@ -20,23 +20,23 @@ pub struct InboundGate {
     host: String,
     port: u16,
     data_plane: DataPlaneConfig,
-    /// #167: stream-open RATE limit (token bucket). The
+    /// stream-open RATE limit (token bucket). The
     /// semaphore below bounds concurrency only — without the bucket a
     /// malicious server could churn tasks/backend dials/logs at an
     /// unbounded rate.
     rate: frame::FrameRateLimit,
-    /// #107/#137: bound concurrent inbound streams (derived
+    /// bound concurrent inbound streams (derived
     /// from expected_visitors_per_client) — without it a malicious server
     /// pins ~1 MiB per stalled open frame plus task overhead.
     streams: Arc<Semaphore>,
     max_inbound: usize,
     max_inbound_per_sec: u64,
-    /// #265: shared LogBudget (first 8 events, one suppression notice,
+    /// shared LogBudget (first 8 events, one suppression notice,
     /// then silence) instead of hand-rolled counters — the saturating
-    /// count inside LogBudget covers #143's overflow concern.
+    /// count inside LogBudget covers 's overflow concern.
     rate_logs: LogBudget,
     stream_logs: LogBudget,
-    /// #128/#247: a JoinSet reaps finished tasks itself (try_join_next on
+    /// a JoinSet reaps finished tasks itself (try_join_next on
     /// the tick) and aborts all remaining tasks on teardown/drop.
     tasks: tokio::task::JoinSet<()>,
 }
@@ -75,14 +75,14 @@ impl InboundGate {
         backend_connect_timeout: Duration,
         stream_idle_timeout: Duration,
     ) -> Self {
-        // #168/#192: per-connection budget for ALL stream-open warnings in
+        // per-connection budget for ALL stream-open warnings in
         // handle_request (a malicious server must not flood the client log
         // via repeated StreamOpenV4 frames on any warning path).
         let proxy_log_budget = Arc::new(jumar_common::logging::LogTokens::new(8));
         Self {
             host,
             port,
-            // #247: one data-plane config cloned into every inbound stream
+            // one data-plane config cloned into every inbound stream
             // task; the open-frame bound is its own constant, decoupled
             // from the control liveness knob (backend.rs::OPEN_FRAME_TIMEOUT).
             data_plane: DataPlaneConfig {
@@ -112,29 +112,29 @@ impl InboundGate {
     {
         let host = &self.host;
         let port = self.port;
-        // #167: charge the data-plane rate bucket first — exceeding drops
+        // charge the data-plane rate bucket first — exceeding drops
         // the stream with a rate-limited warn (NOT a connection kill).
         if !self.rate.charge() {
-            // #265: shared LogBudget policy instead of a hand-rolled counter.
+            // shared LogBudget policy instead of a hand-rolled counter.
             match self.rate_logs.check() {
                 LogDecision::Log { .. } => warn!(
-                    "connection to {host}:{port}: inbound stream rate limit ({} /s) exceeded — dropping stream (#167)",
+                    "connection to {host}:{port}: inbound stream rate limit ({} /s) exceeded — dropping stream",
                     self.max_inbound_per_sec
                 ),
                 LogDecision::Suppress => warn!(
-                    "connection to {host}:{port}: further inbound stream rate rejections not logged (#167)"
+                    "connection to {host}:{port}: further inbound stream rate rejections not logged"
                 ),
                 LogDecision::Silent => {}
             }
             return;
         }
-        // #107: acquire the inbound-stream permit BEFORE spawning — no
+        // acquire the inbound-stream permit BEFORE spawning — no
         // task, no buffer, unless capacity exists. The open-frame deadline
-        // (the fixed OPEN_FRAME_TIMEOUT, #247) bounds how long a permit
+        // (the fixed OPEN_FRAME_TIMEOUT) bounds how long a permit
         // can be held by a stalled stream.
         match self.streams.clone().try_acquire_owned() {
             Ok(permit) => {
-                // #128: the JoinSet holds the task — teardown aborts all
+                // the JoinSet holds the task — teardown aborts all
                 // request tasks (yamux's Drop does not wake parked streams
                 // in the Closing state, so without this the tasks would
                 // leak across reconnects).
@@ -144,11 +144,11 @@ impl InboundGate {
             Err(_) => {
                 match self.stream_logs.check() {
                     LogDecision::Log { .. } => warn!(
-                        "connection to {host}:{port}: inbound stream limit ({}) reached — dropping stream (#107)",
+                        "connection to {host}:{port}: inbound stream limit ({}) reached — dropping stream",
                         self.max_inbound
                     ),
                     LogDecision::Suppress => warn!(
-                        "connection to {host}:{port}: further inbound stream rejections not logged (#107)"
+                        "connection to {host}:{port}: further inbound stream rejections not logged"
                     ),
                     LogDecision::Silent => {}
                 }
@@ -157,7 +157,7 @@ impl InboundGate {
     }
 
     /// Reap finished request tasks so the set does not grow for the whole
-    /// connection lifetime (#128). #259: consume the JoinResult — a
+    /// connection lifetime. consume the JoinResult — a
     /// panicked request task must not disappear silently at the next tick.
     pub fn reap(&mut self) {
         while let Some(result) = self.tasks.try_join_next() {
@@ -182,7 +182,7 @@ impl InboundGate {
         self.data_plane.routes = routes;
     }
 
-    /// #121/#151: non-route timing changes apply to NEW inbound streams
+    /// non-route timing changes apply to NEW inbound streams
     /// immediately; existing streams keep their spawn-time timeouts.
     pub fn update_timing(&mut self, config: &ClientConfig) {
         self.data_plane.backend_connect_timeout = config.backend_connect_timeout();
@@ -264,7 +264,7 @@ mod tests {
 
     #[tokio::test]
     async fn abort_all_reaps_every_request_task() {
-        // #128 teardown contract: no request task survives the connection.
+        // teardown contract: no request task survives the connection.
         let mut g = gate(4, 100, 1000.0);
         let (a, _a_held) = tokio::io::duplex(64);
         g.accept(a);
@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn update_timing_applies_to_new_streams() {
-        // #121/#151: reloaded timeouts reach the data-plane config; the
+        // reloaded timeouts reach the data-plane config; the
         // open-frame bound stays the fixed constant.
         let mut g = gate(4, 4, 8.0);
         let mut config = base_config();

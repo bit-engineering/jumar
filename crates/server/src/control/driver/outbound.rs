@@ -1,4 +1,4 @@
-//! The bounded stream-open request queue (#150): a dumb container with
+//! The bounded stream-open request queue: a dumb container with
 //! push and poll_outbound only — no other behavior. The cap equals the
 //! per-client stream limit: every queued request corresponds to a
 //! visitor holding a stream permit, so legitimate load never reaches it.
@@ -13,7 +13,7 @@ use crate::state::OpenRequest;
 /// Bounded queue of pending stream-open requests. Timed-out visitors
 /// leave their OpenRequest behind (the oneshot receiver is dropped), so
 /// without a cap a slow driver plus visitor churn would accumulate
-/// entries without bound (#150).
+/// entries without bound.
 pub(super) struct OutboundOpener {
     pending: VecDeque<OpenRequest>,
     cap: usize,

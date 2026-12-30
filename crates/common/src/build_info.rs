@@ -1,4 +1,4 @@
-//! Compile-time build information (#84): git commit, commit time and
+//! Compile-time build information: git commit, commit time and
 //! working-tree state, captured by each binary's `build.rs` (shared logic
 //! in `crates/build-support/git_info.rs`, included via `include!`) and
 //! exported as `JUMAR_GIT_*` env vars.
@@ -57,7 +57,7 @@ impl BuildInfo {
     }
 }
 
-/// Log the build info as the first line after `logging::init` (#84).
+/// Log the build info as the first line after `logging::init`.
 /// The binary passes its own `JUMAR_GIT_*` env vars in (see module docs).
 pub fn log_build_info(app: &str, commit: &str, committed_at: &str, dirty: &str) {
     crate::logging::info!(

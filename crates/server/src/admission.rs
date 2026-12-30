@@ -1,5 +1,5 @@
 //! ONE home for every permit and guard a connection holds
-//! (#242: typestate transitions).
+//! (typestate transitions).
 //!
 //! Rule: everything that RETURNS a permit/guard is acquired here —
 //! semaphore permits, per-IP connection/handshake/stream guards, the
@@ -9,7 +9,7 @@
 //! driver until knob derivation (step 4).
 //!
 //! The budget TYPES make the connection's current phase explicit in the
-//! type system (#242): transitions are methods on the concrete budget
+//! type system: transitions are methods on the concrete budget
 //! (`AcceptBudget::into_visitor`, `PreAuthBudget::into_authed`,
 //! `VisitorBudget::into_streaming`), so a wrong transition does not
 //! compile instead of looking like a limit rejection. Every swap
@@ -20,7 +20,7 @@
 //! per-IP conn guard plus HANDSHAKE-phase guards (per-IP handshake cap +
 //! global backstop) until dispatch — before TLS/SNI nothing distinguishes
 //! visitors from clients, so the data permit is never spent at accept
-//! (#130). Visitor dispatch swaps the handshake guards for the data
+//!. Visitor dispatch swaps the handshake guards for the data
 //! permit, acquired only now, post-SNI; control dispatch keeps the
 //! handshake guards until the post-auth swap secures the control permit.
 
@@ -35,7 +35,7 @@ use crate::edge_log::EdgeRejectReason;
 use crate::limits::{ConnGuard, IpStreamPermit};
 use crate::state::{ClientDest, PrincipalConnGuard, Shared};
 
-/// A refused transition (#242): the reason was already aggregate-logged
+/// A refused transition: the reason was already aggregate-logged
 /// at the point of refusal, so the marker carries no data. Unlike the
 /// old `Result<Phase, ()>`, it can never be confused with a wrong-phase
 /// mistake — those no longer compile.
@@ -62,13 +62,13 @@ pub struct AcceptBudget {
     handshake: HandshakeBudget,
     /// Listener policy, needed at dispatch: visitor routes are refused
     /// on control_only listeners (defense in depth — config and snapshot
-    /// validation already prevent routes there, #174).
+    /// validation already prevent routes there).
     policy: AdmissionPolicy,
 }
 
 /// Control route dispatched, authentication pending: the same guards as
 /// Accepted; the listener policy is only needed for visitor dispatch and
-/// is dropped at the transition (#242).
+/// is dropped at the transition.
 pub struct PreAuthBudget {
     conn: ConnGuard,
     handshake: HandshakeBudget,
@@ -98,14 +98,14 @@ pub struct StreamBudget {
 }
 
 /// Accept phase: per-IP connection guard + handshake-phase guards
-/// (#13/#125/#169). Records the matching edge-log reason on
+///. Records the matching edge-log reason on
 /// every rejection. Rate checks stay at the call site (stateless).
 pub fn accept(
     shared: &Arc<Shared>,
     ip: IpAddr,
     policy: AdmissionPolicy,
 ) -> Result<AcceptBudget, Reject> {
-    // #13: concurrent connection limit per source IP. The guard lives as
+    // concurrent connection limit per source IP. The guard lives as
     // long as the connection (moves through the budget chain).
     let Some(conn) = shared.conn_limiter.try_acquire(ip) else {
         shared
@@ -117,7 +117,7 @@ pub fn accept(
     // handshake-phase guards — per-IP cap plus global backstop — never
     // by the data permit. Before TLS/SNI nothing distinguishes visitors
     // from clients, so spending the data permit here would let a visitor
-    // flood block reconnecting clients at accept (#130). The per-IP cap
+    // flood block reconnecting clients at accept. The per-IP cap
     // is derived (2×C), one shared limiter for all
     // listeners.
     let Some(per_ip) = shared.handshake_limiter.try_acquire(ip) else {
@@ -143,7 +143,7 @@ pub fn accept(
 }
 
 impl AcceptBudget {
-    /// Control dispatch (#242): the budget moves to the pre-auth phase
+    /// Control dispatch: the budget moves to the pre-auth phase
     /// unchanged — NO permit release at dispatch, the handshake guards
     /// are released only after auth succeeded and the control permit is
     /// secured, so pre-auth handshakes stay globally bounded. Control
@@ -159,9 +159,9 @@ impl AcceptBudget {
     /// `data_capped` listeners the handshake guards are swapped for the
     /// DATA permit — acquired only now, after SNI identified the route,
     /// so control connections never touch the data cap and a data-cap
-    /// flood cannot drop client reconnects (#130). A visitor
+    /// flood cannot drop client reconnects. A visitor
     /// route on a `control_only` listener is operator misconfiguration
-    /// (config + snapshot validation already reject it, #174); refuse it
+    /// (config + snapshot validation already reject it); refuse it
     /// loudly rather than letting visitors consume control slots. `host`
     /// selects the log detail (sni paths log the hostname, passthrough
     /// does not).
@@ -194,7 +194,7 @@ impl AcceptBudget {
 }
 
 impl PreAuthBudget {
-    /// Post-auth swap (#129/#154/#70/#169): the per-principal
+    /// Post-auth swap: the per-principal
     /// cap, then the global control backstop — secured FIRST, then the
     /// handshake guards are released, so the connection never holds
     /// neither. The per-IP conn guard moves into the authed budget (held
@@ -207,7 +207,7 @@ impl PreAuthBudget {
         principal_id: &str,
         ip: IpAddr,
     ) -> Result<AuthedBudget, Reject> {
-        // #129/#154: per-principal cap on live control connections —
+        // per-principal cap on live control connections —
         // pre-Hello connections count too, so one token cannot park the
         // global slots with connections that never send a Hello.
         let Some(principal_guard) = shared.try_acquire_principal_conn(
@@ -219,7 +219,7 @@ impl PreAuthBudget {
                 .record(EdgeRejectReason::PrincipalConnectionLimit, ip);
             return Err(Reject);
         };
-        // #70: global backstop on live control connections, across all
+        // global backstop on live control connections, across all
         // principals. Fail fast rather than queue behind the cap.
         let Ok(control) = shared.control_semaphore.clone().try_acquire_owned() else {
             shared
@@ -239,10 +239,10 @@ impl PreAuthBudget {
 }
 
 impl VisitorBudget {
-    /// Streaming phase (#242): visitor budget + per-IP stream guard +
+    /// Streaming phase: visitor budget + per-IP stream guard +
     /// per-stream permit, held for the pipe lifetime. Infallible — only
-    /// a VisitorBudget can stream, so the old silent wrong-phase swallow
-    /// (`streaming` returned non-visitor phases unchanged) is gone.
+    /// a VisitorBudget can stream — wrong-phase transitions are
+    /// unrepresentable (typestate), not silently swallowed.
     pub fn into_streaming(
         self,
         ip_stream: IpStreamPermit,
@@ -256,7 +256,7 @@ impl VisitorBudget {
     }
 }
 
-/// #201: per-source stream budget within one client connection — one
+/// per-source stream budget within one client connection — one
 /// address cannot fill the shared per-client pool and starve the
 /// client's other routes. Records StreamLimitPerIp on refusal.
 pub fn ip_stream_permit(
@@ -276,11 +276,10 @@ pub fn ip_stream_permit(
     }
 }
 
-/// #13: per-client concurrent stream permit — acquired before any send,
+/// per-client concurrent stream permit — acquired before any send,
 /// so the limit is answered instantly. No logging here; the caller maps
 /// the error to its OpenError and records the reason.
-/// #271: records its own rejection like its siblings (ip_stream_permit
-/// etc.) — previously the only admission function whose caller recorded.
+/// records its own rejection like its siblings (ip_stream_permit etc.).
 pub fn stream_permit(
     dest: &ClientDest,
     ip: IpAddr,
@@ -465,7 +464,7 @@ mod tests {
         );
     }
 
-    /// Invariant (step 3, the #130 fix): a FULL data cap refuses visitor
+    /// Invariant (step 3, the fix): a FULL data cap refuses visitor
     /// dispatch but never control — a visitor flood holding every data
     /// slot cannot block client reconnects.
     #[tokio::test]

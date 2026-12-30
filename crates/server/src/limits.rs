@@ -1,4 +1,4 @@
-//! Edge limiters (issues #13, #3, #5): per-source-IP connection limits,
+//! Edge limiters: per-source-IP connection limits,
 //! token-bucket rate limits, and auth-failure tracking.
 //!
 //! all per-IP budgets are HIERARCHICAL for IPv6 — a source
@@ -17,14 +17,14 @@ use std::time::{Duration, Instant};
 
 /// Upper bound for per-IP tracker maps (rate buckets, failure windows) so a
 /// botnet cannot grow memory without bound. On overflow the OLDEST entries
-/// are evicted (#74) — never a wholesale clear, which would reset every
+/// are evicted — never a wholesale clear, which would reset every
 /// client's rate bucket and auth-failure counter at once. With /64 keying
-/// (#20) reaching this needs 10k distinct /64 networks, not 10k addresses;
+/// reaching this needs 10k distinct /64 networks, not 10k addresses;
 /// hierarchical keying adds up to two shared coarser entries
 /// per IPv6 source, which are shared across many /64s and grow far slower.
 const MAX_TRACKED_IPS: usize = 10_000;
 
-/// Evict the oldest ~10% of entries when the map is over the cap (#74).
+/// Evict the oldest ~10% of entries when the map is over the cap.
 /// `age` extracts the recency timestamp from a value. Evicting a batch
 /// (not one entry) keeps the O(n) scan off the hot path while over the
 /// cap. Idle entries go first — an active attacker's bucket stays recent
@@ -45,7 +45,7 @@ where
     }
 }
 
-/// Limiter key for a source address (#20): canonicalize FIRST (IPv4-mapped
+/// Limiter key for a source address: canonicalize FIRST (IPv4-mapped
 /// IPv6 ::ffff:a.b.c.d → a.b.c.d, so IPv4 visitors on a dual-stack listener
 /// do not all collapse into one bucket), then key IPv6 by /64 network — a
 /// host normally controls a whole /64, so keying by full address lets one
@@ -167,7 +167,7 @@ impl HierCounter {
     pub fn acquire(self: &Arc<Self>, ip: IpAddr) -> Option<HierPermit> {
         if self.limit == 0 {
             // Disabled budget: a permit with no keys — Drop's decrement
-            // loop over empty keys is a no-op (#273: no `armed` flag).
+            // loop over empty keys is a no-op (no `armed` flag).
             return Some(HierPermit {
                 counter: Arc::clone(self),
                 keys: Vec::new(),
@@ -201,7 +201,7 @@ impl HierCounter {
 
 impl Drop for HierPermit {
     fn drop(&mut self) {
-        // #273: no `armed` flag — the disabled-budget permit carries empty
+        // no `armed` flag — the disabled-budget permit carries empty
         // keys, so this loop is a no-op for it.
         let mut counts = self.counter.counts.lock();
         for key in &self.keys {
@@ -216,10 +216,10 @@ impl Drop for HierPermit {
 }
 
 // ---------------------------------------------------------------------------
-// Per-source stream budget within one client connection (#201)
+// Per-source stream budget within one client connection
 // ---------------------------------------------------------------------------
 
-/// #201: per-source-IP stream budget WITHIN one client connection. The
+/// per-source-IP stream budget WITHIN one client connection. The
 /// per-client stream pool (`max_streams_per_client`) is shared by ALL of
 /// the client's routes — without a per-source cap, a few addresses
 /// holding idle (passthrough) streams fill the pool and starve every
@@ -260,7 +260,7 @@ impl IpStreamBudget {
 }
 
 // ---------------------------------------------------------------------------
-// Edge limiters (issues #13, #3, #5)
+// Edge limiters (issues,)
 // ---------------------------------------------------------------------------
 
 /// Per-source-IP concurrent connection limit. The guard decrements on drop,
@@ -291,7 +291,7 @@ impl ConnLimiter {
 
     /// Acquire one connection slot for `ip`. Checks every hierarchy
     /// level first and increments only when all have budget, so a
-    /// source needs room at /64, /56 and /48 simultaneously (#176
+    /// source needs room at /64, /56 and /48 simultaneously (
     /// step 2). IPv4 keeps its single-level behavior.
     pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
         self.inner
@@ -336,7 +336,7 @@ impl RateLimiter {
         self.allow_at(ip, Instant::now())
     }
 
-    /// `allow` at an injected time (#248: injected-time API matching the
+    /// `allow` at an injected time (injected-time API matching the
     /// machine paradigm — tests drive the clock instead of sleeping).
     pub fn allow_at(&self, ip: IpAddr, now: Instant) -> bool {
         let keys = hier_keys(ip);
@@ -365,7 +365,7 @@ impl RateLimiter {
     }
 }
 
-/// Per-source-IP bad-token failure counter over a fixed window (issue #5).
+/// Per-source-IP bad-token failure counter over a fixed window.
 /// Over the threshold, bad-token handshakes get 429 instead of 401; valid
 /// tokens are never affected (a successful auth resets the counter).
 pub struct FailureTracker {
@@ -388,7 +388,7 @@ impl FailureTracker {
         }
     }
 
-    /// Threshold for one hierarchy level (#227): usize throughout via the
+    /// Threshold for one hierarchy level: usize throughout via the
     /// saturating level_cap helper — the old `(threshold × mult) as u32`
     /// cast truncated large configured thresholds.
     fn level_threshold(&self, level: usize) -> usize {
@@ -401,7 +401,7 @@ impl FailureTracker {
         self.record_at(ip, Instant::now())
     }
 
-    /// `record` at an injected time (#248: injected-time API matching the
+    /// `record` at an injected time (injected-time API matching the
     /// machine paradigm — tests drive the clock instead of sleeping).
     pub fn record_at(&self, ip: IpAddr, now: Instant) -> bool {
         let keys = hier_keys(ip);
@@ -418,7 +418,7 @@ impl FailureTracker {
                 w.count = 0;
                 w.start = now;
             }
-            // #227: saturating — the old u32 `count += 1` panicked in
+            // saturating — the old u32 `count += 1` panicked in
             // debug and wrapped in release at the ceiling.
             w.count = w.count.saturating_add(1);
             if w.count > threshold {
@@ -491,7 +491,7 @@ mod tests {
 
     #[test]
     fn rate_limiter_refills_over_time() {
-        // 1 token/sec -> burst = max(5, 1*10) = 10. #248: injected time
+        // 1 token/sec -> burst = max(5, 1*10) = 10. injected time
         // (allow_at), no real sleeps.
         let t0 = Instant::now();
         let limiter = RateLimiter::new(1.0);
@@ -523,7 +523,7 @@ mod tests {
 
     #[test]
     fn failure_tracker_threshold_does_not_truncate() {
-        // #227: the level threshold is computed in usize via level_cap —
+        // the level threshold is computed in usize via level_cap —
         // the old `(threshold × mult) as u32` cast truncated large
         // configured thresholds (u32::MAX × 16 wrapped mod 2^32).
         let tracker = FailureTracker::new(u32::MAX, Duration::from_secs(60));
@@ -534,7 +534,7 @@ mod tests {
 
     #[test]
     fn failure_tracker_counter_saturates_instead_of_overflowing() {
-        // #227 regression: white-box — pin the counter at the old u32
+        // regression: white-box — pin the counter at the old u32
         // ceiling and record once more. The old u32 `count += 1` panicked
         // in debug and wrapped in release; usize + saturating_add must not.
         let tracker = FailureTracker::new(5, Duration::from_secs(60));
@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn failure_tracker_window_expires() {
-        // #248: injected time (record_at), no real sleeps.
+        // injected time (record_at), no real sleeps.
         let t0 = Instant::now();
         let tracker = FailureTracker::new(1, Duration::from_millis(50));
         assert!(!tracker.record_at(ip(1), t0));
@@ -568,7 +568,7 @@ mod tests {
 
     #[test]
     fn failure_tracker_overflow_evicts_oldest_not_all() {
-        // #74: overflow must not wipe every counter. A recently active IP
+        // overflow must not wipe every counter. A recently active IP
         // keeps its failure count across evictions; only idle entries go.
         let tracker = FailureTracker::new(2, Duration::from_secs(3600));
         for i in 0..(MAX_TRACKED_IPS as u32 + 100) {
@@ -597,7 +597,7 @@ mod tests {
 
     #[test]
     fn rate_limiter_overflow_evicts_oldest_not_all() {
-        // #74: an exhausted bucket of a recently active IP must not be
+        // an exhausted bucket of a recently active IP must not be
         // reset to a full burst by overflow evictions.
         let limiter = RateLimiter::new(0.0001); // burst = max(5, ...) = 5
                                                 // Fill past the cap first (triggering evictions), so the IPs
@@ -660,7 +660,7 @@ mod tests {
 
     #[test]
     fn ipv6_rotation_within_64_shares_one_bucket() {
-        // #20: rotating source addresses inside a /64 must not bypass limits.
+        // rotating source addresses inside a /64 must not bypass limits.
         let limiter = Arc::new(ConnLimiter::new(1));
         let _g = limiter.try_acquire(v6(1)).unwrap();
         assert!(
@@ -688,7 +688,7 @@ mod tests {
 
     #[test]
     fn mapped_ipv4_visitors_do_not_collapse_into_one_bucket() {
-        // The #20 trap: without canonicalizing first, ::ffff:a.b.c.d and
+        // The trap: without canonicalizing first, ::ffff:a.b.c.d and
         // ::ffff:e.f.g.h would both mask to ::/64 and share every limit.
         let limiter = Arc::new(ConnLimiter::new(1));
         let a: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
@@ -707,7 +707,7 @@ mod tests {
 
     #[test]
     fn handshake_cap_boot_burst_converges_in_batches() {
-        // #169: 25 same-IP clients (a docker-host boot burst) against a
+        // 25 same-IP clients (a docker-host boot burst) against a
         // handshake cap of 8, fail-fast + retry rounds (mirrors the
         // client's reconnect backoff): every client connects within
         // ceil(25/8) = 4 rounds, never more than 8 handshakes at once.
@@ -737,7 +737,7 @@ mod tests {
 
     #[test]
     fn handshake_cap_flood_isolation_per_ip_and_per_64() {
-        // #169: one source's flood holds only its OWN handshake slots —
+        // one source's flood holds only its OWN handshake slots —
         // it cannot block clients connecting from other IPs (/64s).
         let limiter = Arc::new(ConnLimiter::new(8));
         // Attacker fills all 8 slots of its IPv4 address.
@@ -770,7 +770,7 @@ mod tests {
 
     #[test]
     fn ip_stream_budget_caps_per_source_and_releases_on_drop() {
-        // #201: one source holds at most `limit` streams on a client
+        // one source holds at most `limit` streams on a client
         // connection; dropping permits frees slots again.
         let budget = Arc::new(IpStreamBudget::new(2));
         let a = ip(1);
@@ -812,7 +812,7 @@ mod tests {
 
     #[test]
     fn ip_stream_budget_zero_disables() {
-        // #201: limit 0 = off — every acquire succeeds, nothing counted.
+        // limit 0 = off — every acquire succeeds, nothing counted.
         let budget = Arc::new(IpStreamBudget::new(0));
         let held: Vec<_> = (0..100).map(|_| budget.acquire(ip(1)).unwrap()).collect();
         assert_eq!(held.len(), 100);
@@ -821,7 +821,7 @@ mod tests {
 
     #[test]
     fn ip_stream_budget_canonicalizes_mapped_addresses() {
-        // #201: ::ffff:a.b.c.d and a.b.c.d share one budget (#20 keying).
+        // :ffff:a.b.c.d and a.b.c.d share one budget (keying).
         let budget = Arc::new(IpStreamBudget::new(1));
         let v4: IpAddr = "203.0.113.7".parse().unwrap();
         let mapped: IpAddr = "::ffff:203.0.113.7".parse().unwrap();

@@ -1,4 +1,4 @@
-//! The role-independent channel mechanics (#244): seq enforcement, the
+//! The role-independent channel mechanics: seq enforcement, the
 //! ping schedule, the liveness deadline and the bounded send path. Both
 //! role machines own one `ChannelCore`; everything role-specific lives
 //! in the machines themselves ([`super::client`], [`super::server`]).
@@ -122,9 +122,9 @@ impl ChannelCore {
     }
 
     /// The shared frame prelude: the closed check, strict +1 seq
-    /// enforcement, the receiver-side seq-exhaustion rule (#112), the raw
-    /// snapshot hard cap BEFORE decoding (#104/#164), the role's
-    /// wrong-direction rejection by header (#164) and the decode itself.
+    /// enforcement, the receiver-side seq-exhaustion rule, the raw
+    /// snapshot hard cap BEFORE decoding, the role's
+    /// wrong-direction rejection by header and the decode itself.
     /// `forbidden_types` is the role's wrong-direction list.
     pub(crate) fn frame_prelude<A: From<CoreAction>>(
         &mut self,
@@ -148,7 +148,7 @@ impl ChannelCore {
         }
         self.seq_recv = self.seq_recv.wrapping_add(1);
 
-        // #112: receiver-side seq-exhaustion enforcement, symmetric with
+        // receiver-side seq-exhaustion enforcement, symmetric with
         // the sender (PROTOCOL.md §4.5): beyond the close threshold the only
         // acceptable frame is the SEQ_EXHAUSTED farewell (unsolicited
         // Result, in_reply_to == 0). Anything else — including a wrapped
@@ -171,7 +171,7 @@ impl ChannelCore {
             }
         }
 
-        // #104/#164: bound the work an adversarial snapshot message can
+        // bound the work an adversarial snapshot message can
         // force BEFORE decoding — count repeated elements on the raw
         // bytes with an early bail, for BOTH snapshot types and BOTH
         // roles. Hard cap: 4× the soft cap, min 256; SnapshotAck counts
@@ -208,7 +208,7 @@ impl ChannelCore {
             _ => {}
         }
 
-        // #164: reject known wrong-direction message types by header
+        // reject known wrong-direction message types by header
         // BEFORE payload decode — same external behavior as the
         // role/state match (protocol-error close) without the
         // allocation.
@@ -221,7 +221,7 @@ impl ChannelCore {
         }
 
         match proto::decode_message(msg_type, payload) {
-            // #267: Ping is answered in every state, both roles — the
+            // Ping is answered in every state, both roles — the
             // dispatch lives here once instead of duplicated in each role
             // machine (Pong carries the same nonce; Pong is never answered).
             Ok(Some(Message::Ping(l))) => {
@@ -286,7 +286,7 @@ impl ChannelCore {
             }
         }
         // Liveness: the oldest unanswered ping older than the timeout → dead.
-        // #230: ONE termination action — Close carries the reason.
+        // ONE termination action — Close carries the reason.
         if let Some((_, sent)) = self.outstanding_pings.front() {
             if now.saturating_duration_since(*sent) > self.cfg.liveness_timeout {
                 actions.push(CoreAction::Close(CloseReason::PeerDead).into());
@@ -297,14 +297,15 @@ impl ChannelCore {
         true
     }
 
-    /// #121/#166: update the liveness timeout on a LIVE machine. Outstanding
+    /// update the liveness timeout on a LIVE machine. Outstanding
     /// pings keep their send timestamps; the new value applies to subsequent
-    /// deadline checks immediately. #166: the ping SCHEDULE is rescheduled
-    /// too — previously next_ping_at stayed on the old interval, so a lowered
-    /// timeout was silently inactive until the old schedule fired. When no
+    /// deadline checks immediately. the ping SCHEDULE is rescheduled
+    /// too — the ping schedule is rescheduled as well, so a lowered
+    /// timeout takes effect immediately instead of waiting for the
+    /// previous schedule to fire. When no
     /// ping is outstanding, a probe is armed at once so the new timeout is
     /// enforced from now. Role machines wrap this with their own deadline
-    /// recomputation (the client's arbitration wait, #181).
+    /// recomputation (the client's arbitration wait).
     pub(crate) fn set_liveness_timeout(&mut self, timeout: Duration, now: Instant) {
         self.cfg.liveness_timeout = timeout;
         let interval = self.cfg.ping_interval();

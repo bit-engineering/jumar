@@ -1,10 +1,10 @@
 //! Backend piping: one inbound stream read from the tunnel, then raw bytes
 //! piped to the local backend — with the opt-in PROXY protocol header
-//! carrying the visitor address (#52/#63).
+//! carrying the visitor address.
 //!
 //! Protocol v4 (PROTOCOL.md §6): every stream opens with a protobuf StreamOpenV4
 //! frame (u32 LE length + payload) carrying edge-side facts. The route
-//! identity is the (port, optional hostname) key (#66) — the client maps
+//! identity is the (port, optional hostname) key — the client maps
 //! it to its configured backend locally; the backend address never leaves
 //! the client.
 
@@ -21,14 +21,14 @@ use crate::config::{ProxyMode, RouteConfig};
 use jumar_common::control::proto::StreamOpenV4;
 use jumar_common::{format_edge, RouteKey};
 
-/// #191: stream-open frames are tiny (a real one is well under 200
+/// stream-open frames are tiny (a real one is well under 200
 /// bytes); cap the payload far below the general 1 MiB
 /// `MAX_FRAME_PAYLOAD` so a compromised server cannot amplify each open
 /// into large transient allocations and decode CPU before any route
 /// lookup or log capping happens.
 const MAX_OPEN_FRAME_PAYLOAD: u32 = 4096;
 
-/// #191: DNS name limit (253 octets) for the server-controlled hostname —
+/// DNS name limit (253 octets) for the server-controlled hostname —
 /// checked before the value is cloned, Unicode-normalized and looked up.
 const MAX_HOSTNAME_LEN: usize = 253;
 
@@ -50,7 +50,7 @@ async fn read_open_frame<S: tokio::io::AsyncRead + Unpin>(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-/// #191: validate the server-controlled hostname against the DNS length
+/// validate the server-controlled hostname against the DNS length
 /// limit before it reaches normalization, route lookup and logging.
 /// Pure; unit-tested.
 fn check_hostname(hostname: &Option<String>) -> Result<(), &'static str> {
@@ -63,11 +63,11 @@ fn check_hostname(hostname: &Option<String>) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// #168: cap for the server-controlled peer string (a real socket
+/// cap for the server-controlled peer string (a real socket
 /// address is ≤ ~60 chars; 128 is generous).
 const MAX_PEER_LEN: usize = 128;
 
-/// #168: validate the server-controlled peer string before it reaches
+/// validate the server-controlled peer string before it reaches
 /// the PROXY builders. Only checked when PROXY is on — otherwise the
 /// peer is unused. Pure; unit-tested.
 fn check_peer(peer: &str, mode: ProxyMode) -> Result<(), &'static str> {
@@ -77,7 +77,7 @@ fn check_peer(peer: &str, mode: ProxyMode) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// #247: the open-frame read bound is its own constant, DECOUPLED from
+/// the open-frame read bound is its own constant, DECOUPLED from
 /// the control-channel liveness knob — a malicious server that opens a
 /// stream and never sends the frame must not hold a permit and task for
 /// the whole (operator-configurable) liveness timeout, and a short
@@ -86,7 +86,7 @@ fn check_peer(peer: &str, mode: ProxyMode) -> Result<(), &'static str> {
 /// 10 s is generous for real networks.
 pub const OPEN_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Per-connection data-plane parameters for [`handle_request`] (#247):
+/// Per-connection data-plane parameters for [`handle_request`]:
 /// one struct instead of nine arguments, so a new knob cannot be
 /// forgotten at a call site and the live-reload path updates exactly
 /// the fields that are live-mutable.
@@ -101,21 +101,21 @@ pub struct DataPlaneConfig {
     /// production; a field so tests can use small values.
     pub open_frame_timeout: Duration,
     pub stream_idle_timeout: Duration,
-    /// #168/#192: per-connection warning budget shared by all stream
+    /// per-connection warning budget shared by all stream
     /// tasks of this connection.
     pub proxy_log_budget: Arc<LogTokens>,
 }
 
 /// One inbound stream: read the StreamOpenV4 frame, resolve the route by
-/// its exact (port, optional hostname) key (#66), dial the local backend,
+/// its exact (port, optional hostname) key, dial the local backend,
 /// optionally prepend a PROXY header, then pipe raw bytes.
 ///
-/// #107: the open-frame read is bounded (a malicious server must not pin
+/// the open-frame read is bounded (a malicious server must not pin
 /// a buffer + task by declaring a length and sending nothing); `_permit`
 /// is the inbound-stream semaphore permit, held for the whole stream
-/// lifetime. #128: the idle timeout bounds the pipe itself (0 disables) —
+/// lifetime. the idle timeout bounds the pipe itself (0 disables) —
 /// without it a malicious server could park the task and its backend
-/// socket indefinitely. #168/#192: the proxy log budget is the
+/// socket indefinitely. the proxy log budget is the
 /// per-connection warning budget — EVERY warning in this handler is
 /// gated by it, because every one is triggered by server-controlled
 /// stream-open frames (a compromised server must not flood the client
@@ -146,7 +146,7 @@ pub async fn handle_request<S>(
         Err(_) => {
             if proxy_log_budget.take() {
                 warn!(
-                    "stream-open frame not received within {open_frame_timeout:?} — dropping stream (#107)"
+                    "stream-open frame not received within {open_frame_timeout:?} — dropping stream"
                 );
             }
             return;
@@ -158,13 +158,13 @@ pub async fn handle_request<S>(
         }
         return;
     }
-    // #191: the hostname is server-controlled; enforce the DNS length
+    // the hostname is server-controlled; enforce the DNS length
     // limit before cloning/normalizing it (static reason, length only —
     // the value itself never reaches the log raw).
     if let Err(reason) = check_hostname(&open.hostname) {
         if proxy_log_budget.take() {
             warn!(
-                "stream-open frame with {reason} ({} bytes) — dropping stream (#191)",
+                "stream-open frame with {reason} ({} bytes) — dropping stream",
                 open.hostname.as_deref().map_or(0, str::len)
             );
         }
@@ -175,7 +175,7 @@ pub async fn handle_request<S>(
         hostname: open.hostname.clone(),
     }
     .normalized();
-    // #134: the label derives from the server-controlled StreamOpenV4
+    // the label derives from the server-controlled StreamOpenV4
     // (port + hostname) and is only used for logging — sanitize and cap
     // it here so every log site below is safe (a malicious server must
     // not be able to flood or forge the client log via oversized or
@@ -189,19 +189,19 @@ pub async fn handle_request<S>(
     };
     let backend = route.backend;
     let mode = route.proxy_protocol;
-    // #168: the peer string is server-controlled (a StreamOpenV4 field,
+    // the peer string is server-controlled (a StreamOpenV4 field,
     // up to ~1 MiB). Reject oversized values before they reach the PROXY
     // builders and their error paths (log flooding / Unicode forging).
     if let Err(reason) = check_peer(&open.peer, mode) {
         if proxy_log_budget.take() {
             warn!(
-                "request for {label:?}: {reason} ({} bytes) — dropping stream (#168)",
+                "request for {label:?}: {reason} ({} bytes) — dropping stream",
                 open.peer.len()
             );
         }
         return;
     }
-    // #22: bound the backend connect so a dead backend cannot hold the
+    // bound the backend connect so a dead backend cannot hold the
     // stream (and the visitor) indefinitely.
     match tokio::time::timeout(connect_timeout, TcpStream::connect(&backend)).await {
         Ok(Ok(mut backend_stream)) => {
@@ -222,7 +222,7 @@ pub async fn handle_request<S>(
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    // #168: e is a static message (no peer content); the
+                    // e is a static message (no peer content); the
                     // budget only bounds log volume.
                     if proxy_log_budget.take() {
                         warn!("request for {label:?}: cannot build PROXY header: {e}");
@@ -230,8 +230,8 @@ pub async fn handle_request<S>(
                     return;
                 }
             }
-            // #128: idle timeout on the client pipe too (mirrors the
-            // server's #22) — a malicious server must not be able to park
+            // idle timeout on the client pipe too (mirrors the
+            // server's) — a malicious server must not be able to park
             // this task and its backend socket indefinitely.
             let _ = jumar_common::pipe::pipe_with_idle_timeout(
                 &mut stream,
@@ -257,7 +257,7 @@ pub async fn handle_request<S>(
 
 /// Build the PROXY header bytes for `mode` (None = off). Destination is
 /// the edge address the visitor connected to: the edge IP (from the
-/// control connection) plus the frame's edge port (#61) — not the control
+/// control connection) plus the frame's edge port — not the control
 /// port. For v2-ssl the PP2_CLIENT_SSL flag follows reality: set only
 /// when the edge terminated the visitor's TLS (frame.tls_terminated);
 /// over passthrough listeners the backend terminates TLS itself, so a
@@ -281,10 +281,10 @@ fn proxy_header_bytes(
     }))
 }
 
-/// Parsed and validated PROXY addresses (#247): the server-controlled
+/// Parsed and validated PROXY addresses: the server-controlled
 /// visitor string is split, parsed and canonicalized exactly once, here;
 /// the v1/v2 builders only serialize. A family mismatch or a missing
-/// destination becomes the same-family zero placeholder (#16/#32), so
+/// destination becomes the same-family zero placeholder, so
 /// `src` and `dst` always share a family.
 struct ProxyAddresses {
     src: IpAddr,
@@ -299,7 +299,7 @@ impl ProxyAddresses {
         if src_ip.is_empty() {
             return Err("empty visitor address");
         }
-        // #69: strict like both builders were — the visitor address is
+        // strict like both builders were — the visitor address is
         // server-authoritative (a real SocketAddr), so it must parse. A
         // text line must never carry garbage: unparseable input (CRLF,
         // spaces, extra fields) would be interpolated verbatim and allow
@@ -309,7 +309,7 @@ impl ProxyAddresses {
         let src = src_ip
             .parse::<IpAddr>()
             .map_err(|_| {
-                // #168: static message — the visitor address is
+                // static message — the visitor address is
                 // server-controlled and must never reach a log line raw.
                 "unparseable visitor address"
             })?
@@ -336,7 +336,7 @@ impl ProxyAddresses {
 /// `PROXY TCP4|TCP6 <src-ip> <dst-ip> <src-port> <dst-port>\r\n`.
 /// Source = visitor (from the stream frame, server-authoritative), dest =
 /// the edge address the visitor connected to. Pure serialization of
-/// already-parsed addresses (#247).
+/// already-parsed addresses.
 fn proxy_line_v1(addrs: &ProxyAddresses) -> String {
     let family = match addrs.src {
         IpAddr::V4(_) => "TCP4",
@@ -353,13 +353,13 @@ const V2_SIGNATURE: [u8; 12] = [
     0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
 ];
 
-/// Serialize a PROXY protocol v2 binary header (#52): signature, ver/cmd
+/// Serialize a PROXY protocol v2 binary header: signature, ver/cmd
 /// (0x21), family+protocol (0x11 TCP4 / 0x21 TCP6), length, src/dst
 /// addresses and ports, and — when `ssl` — the PP2_TYPE_SSL TLV with the
 /// PP2_CLIENT_SSL bit set ("visitor→edge was TLS, edge→backend is
-/// plaintext"). Pure serialization of already-parsed addresses (#247);
-/// the family-mismatch placeholder (#16) and missing-destination handling
-/// (#32) were resolved by `ProxyAddresses::parse`.
+/// plaintext"). Pure serialization of already-parsed addresses;
+/// the family-mismatch placeholder and missing-destination handling
+/// were resolved by `ProxyAddresses::parse`.
 fn proxy_header_v2(addrs: &ProxyAddresses, ssl: bool) -> Vec<u8> {
     // parse() guarantees src and dst share a family; the mismatched arms
     // are kept total so a future change to that invariant degrades to a
@@ -409,7 +409,7 @@ fn proxy_header_v2(addrs: &ProxyAddresses, ssl: bool) -> Vec<u8> {
 }
 
 /// Split "ip:port" (IPv6 bracketed) into (ip, port); missing port → 0.
-/// #270: intentionally NOT the shared config port rule — this parses the
+/// intentionally NOT the shared config port rule — this parses the
 /// server-serialized peer string from the stream-open frame (wire data
 /// that always carries a port); the "0" fallback is defensive only.
 fn split_host_port(addr: &str) -> (String, String) {
@@ -453,7 +453,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_frame_rejects_oversized_payload_before_allocation() {
-        // #191: the length check happens before any allocation, so a
+        // the length check happens before any allocation, so a
         // declared 1 MiB payload is refused after the 4-byte header.
         let (mut a, mut b) = tokio::io::duplex(64);
         b.write_u32_le(MAX_OPEN_FRAME_PAYLOAD + 1).await.unwrap();
@@ -489,7 +489,6 @@ mod tests {
 
     #[test]
     fn check_hostname_enforces_the_dns_length_limit() {
-        // #191
         assert!(check_hostname(&None).is_ok());
         assert!(check_hostname(&Some("a.example.com".into())).is_ok());
         assert!(check_hostname(&Some("a".repeat(253))).is_ok());
@@ -515,7 +514,7 @@ mod tests {
 
     #[test]
     fn proxy_line_family_mismatch_uses_placeholder() {
-        // IPv4 visitor, IPv6 edge -> TCP4 with placeholder dst (#16); the
+        // IPv4 visitor, IPv6 edge -> TCP4 with placeholder dst; the
         // frame's edge port is still emitted.
         assert_eq!(
             v1("203.0.113.7:51234", v4("2001:db8::10"), 465).unwrap(),
@@ -530,7 +529,7 @@ mod tests {
 
     #[test]
     fn proxy_line_canonicalizes_mapped_addresses() {
-        // Dual-stack listener shows IPv4 visitors as ::ffff:a.b.c.d (#16).
+        // Dual-stack listener shows IPv4 visitors as ::ffff:a.b.c.d.
         assert_eq!(
             v1("[::ffff:203.0.113.7]:51234", v4("192.0.2.10"), 443).unwrap(),
             "PROXY TCP4 203.0.113.7 192.0.2.10 51234 443\r\n"
@@ -544,7 +543,7 @@ mod tests {
 
     #[test]
     fn proxy_line_v1_rejects_garbage_visitor_addresses() {
-        // #69: a buggy or malicious server must not be able to inject
+        // a buggy or malicious server must not be able to inject
         // CRLF, spaces or extra fields into the text line.
         assert!(v1("not-an-ip:1234", v4("192.0.2.10"), 443).is_err());
         // CRLF in the IP position → unparseable → error, stream dropped.
@@ -555,7 +554,7 @@ mod tests {
 
     #[test]
     fn proxy_line_v1_sanitizes_non_numeric_port() {
-        // #69: like the v2 path — a non-numeric port becomes 0, never
+        // like the v2 path — a non-numeric port becomes 0, never
         // interpolated raw into the line. A CRLF payload in the port
         // position is neutralized the same way: the emitted line is clean.
         assert_eq!(
@@ -575,7 +574,7 @@ mod tests {
 
     #[test]
     fn proxy_line_missing_destination_uses_placeholder() {
-        // #32: edge IP unknown (peer_addr() failed) -> placeholder IP, but
+        // edge IP unknown (peer_addr() failed) -> placeholder IP, but
         // the frame's edge port is still emitted.
         assert_eq!(
             v1("203.0.113.7:51234", None, 2525).unwrap(),
@@ -618,7 +617,7 @@ mod tests {
 
     #[test]
     fn proxy_v2_family_mismatch_and_missing_destination_use_placeholder() {
-        // #16/#32 carry over: v4 visitor + v6 edge → TCP4 with 0.0.0.0 dst.
+        // carry over: v4 visitor + v6 edge → TCP4 with 0.0.0.0 dst.
         let h = v2("203.0.113.7:51234", v4("2001:db8::10"), 443, false).unwrap();
         assert_eq!(&h[13], &0x11);
         assert_eq!(&h[20..24], &[0, 0, 0, 0]);
@@ -647,7 +646,7 @@ mod tests {
 
     #[test]
     fn proxy_v2_canonicalizes_mapped_and_rejects_bad_visitor() {
-        // Dual-stack listener shows IPv4 visitors as ::ffff:a.b.c.d (#16).
+        // Dual-stack listener shows IPv4 visitors as ::ffff:a.b.c.d.
         let h = v2("[::ffff:203.0.113.7]:51234", v4("192.0.2.10"), 443, false).unwrap();
         assert_eq!(&h[13], &0x11, "mapped visitor must encode as TCP4");
         assert_eq!(&h[16..20], &[203, 0, 113, 7]);
@@ -666,7 +665,7 @@ mod tests {
 
     #[test]
     fn proxy_header_bytes_v2ssl_flag_follows_tls_terminated() {
-        // #61/#63: the PP2_CLIENT_SSL flag is set only when the edge
+        // the PP2_CLIENT_SSL flag is set only when the edge
         // terminated the visitor's TLS. Edge-terminated (https/sni)
         // -> flag set; passthrough (TLS end-to-end) -> plain v2 header.
         let terminated = proxy_header_bytes(
@@ -706,7 +705,7 @@ mod tests {
 
     #[test]
     fn proxy_line_unparseable_visitor_static_error() {
-        // #168: the error must not embed the server-controlled address
+        // the error must not embed the server-controlled address
         // (log flooding / Unicode forging via a malicious server).
         let evil = "evil\u{2028}\u{202e}forged\r\nPROXY TCP4 1.2.3.4 5.6.7.8 1 443";
         let err = v1(evil, v4("192.0.2.10"), 443).unwrap_err();
@@ -716,7 +715,7 @@ mod tests {
 
     #[test]
     fn proxy_v2_unparseable_visitor_static_error() {
-        // #168: same for the binary v2 path.
+        // same for the binary v2 path.
         let evil = "evil\u{2028}forged";
         let err = v2(evil, v4("192.0.2.10"), 443, false).unwrap_err();
         assert_eq!(err.to_string(), "unparseable visitor address");
@@ -725,7 +724,6 @@ mod tests {
 
     #[test]
     fn check_peer_caps_oversized_only_when_proxy_on() {
-        // #168
         assert!(check_peer("203.0.113.7:51234", ProxyMode::V1).is_ok());
         assert!(check_peer("[2001:db8::7]:51234", ProxyMode::V2).is_ok());
         // Unused when PROXY is off — no false drops.
@@ -739,7 +737,7 @@ mod tests {
 
     #[test]
     fn log_budget_saturates_and_never_wraps() {
-        // #168: warnings stop once the budget is exhausted; the counter
+        // warnings stop once the budget is exhausted; the counter
         // saturates at 0 instead of wrapping to a huge value.
         let b = LogTokens::new(2);
         assert!(b.take());
@@ -750,7 +748,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // #192: flood regression — every server-controlled warning path in
+    // flood regression — every server-controlled warning path in
     // handle_request must draw from the per-connection budget.
     // ------------------------------------------------------------------
 
@@ -833,7 +831,7 @@ mod tests {
         }
         flooded(&budget);
 
-        // Read-failure path (declared length beyond the #191 cap).
+        // Read-failure path (declared length beyond the cap).
         let budget = Arc::new(LogTokens::new(2));
         for _ in 0..4 {
             run_one_stream(
@@ -846,7 +844,7 @@ mod tests {
         }
         flooded(&budget);
 
-        // Oversized-hostname path (#191).
+        // Oversized-hostname path.
         let budget = Arc::new(LogTokens::new(2));
         for _ in 0..4 {
             run_one_stream(

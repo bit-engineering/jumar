@@ -1,11 +1,11 @@
-//! The sans-I/O wire v4 control-channel state machines (PROTOCOL.md §3/§4, #244).
+//! The sans-I/O wire v4 control-channel state machines (PROTOCOL.md §3/§4).
 //!
 //! `handle(Event) -> Vec<Action>` — pure and deterministic: the machines
 //! never read a clock (all times arrive with events) and never do I/O.
 //! The tokio/yamux adapters in the server and client crates are thin:
 //! read frames → events, drain actions → write/close/apply.
 //!
-//! Since #244 the protocol machine is split by role:
+//! Since the protocol machine is split by role:
 //!
 //! - [`client`]: [`ClientMachine`] — the Hello/HelloAck choreography, the
 //!   arbitration wait, snapshot push and SnapshotAck correlation.
@@ -39,22 +39,22 @@ use std::time::Duration;
 use crate::control::frame;
 use crate::RouteKey;
 
-/// Injected constants (#100): tests lower these and drive a manual clock
+/// Injected constants: tests lower these and drive a manual clock
 /// (all times arrive with events — the machines never call `Instant::now`).
 #[derive(Clone, Debug)]
 pub struct Config {
     /// No Pong within this timeout → peer dead. Ping interval = timeout/3.
     /// Also the post-transmission arbitration response deadline; the
-    /// HelloAck wait hint is 4× this value (#181).
+    /// HelloAck wait hint is 4× this value.
     pub liveness_timeout: Duration,
     /// Max frame payload accepted (oversize → protocol-error close).
     pub max_frame_payload: u32,
-    /// Soft cap on routes per RouteSnapshot (#104/#70): the server
+    /// Soft cap on routes per RouteSnapshot: the server
     /// adapter injects `limits.max_routes_per_snapshot`; beyond it
     /// routes are rejected per-route as `too_many_routes` (register.rs).
     /// The receiver additionally enforces a hard cap of 4× this
     /// (min 256) on the RAW bytes before decoding, closing the
-    /// connection on abuse. Since #164 this hard cap also covers
+    /// connection on abuse. Since this hard cap also covers
     /// SnapshotAck (accepted+rejected counted collectively, both
     /// roles); the client self-tunes this value from the snapshots it
     /// sends (on_push_snapshot) so legit acks always fit.
@@ -65,9 +65,9 @@ pub struct Config {
     pub seq_close_threshold: u32,
     /// Additional absolute cap on the client arbitration wait. The
     /// effective cap is min(hint, max_wait_secs, 4× liveness_timeout),
-    /// so it scales with timing config and live reloads (#181).
+    /// so it scales with timing config and live reloads.
     pub max_wait_secs: u32,
-    /// #129: server — no Hello within this timeout after the control
+    /// server — no Hello within this timeout after the control
     /// stream opens (armed by the adapter via arm_hello_deadline) →
     /// protocol-error close. Pre-Hello connections answer pings and
     /// would otherwise hold their permits indefinitely. Injected by the
@@ -85,7 +85,7 @@ impl Default for Config {
             max_frame_payload: frame::MAX_FRAME_PAYLOAD,
             max_snapshot_routes: 64,
             seq_close_threshold: u32::MAX - 7, // 2^32 − 8
-            // #181: no separate absolute cap by default; the effective
+            // no separate absolute cap by default; the effective
             // cap below is 4× liveness_timeout (60 s at the default 15 s).
             max_wait_secs: u32::MAX,
             hello_timeout: Duration::from_secs(10),
@@ -99,7 +99,7 @@ impl Config {
         self.liveness_timeout / 3
     }
 
-    /// #181: bound a server wait hint by both the additional absolute cap
+    /// bound a server wait hint by both the additional absolute cap
     /// and 4× the LOCAL liveness timeout. The latter covers queue + bounded
     /// write + response + margin and automatically follows live timing
     /// reloads; a malicious server cannot extend the wait beyond it.
@@ -113,7 +113,7 @@ impl Config {
     }
 }
 
-/// The action variants both roles share (#244): emitted by the
+/// The action variants both roles share: emitted by the
 /// [`ChannelCore`](core::ChannelCore) and converted into the role action
 /// enums via `From`. Adapters match on [`ClientAction`]/[`ServerAction`],
 /// never on this enum directly.
@@ -160,7 +160,7 @@ pub enum CloseReason {
 pub struct RejectedRoute {
     pub key: RouteKey,
     /// Parsed code — None when the peer sent a code this binary does not
-    /// know (#232: never substitute Ok for an unknown code).
+    /// know (never substitute Ok for an unknown code).
     pub code: Option<crate::control::proto::ErrorCode>,
     /// Raw wire code, preserved so unknown codes round-trip unchanged.
     pub raw_code: i32,

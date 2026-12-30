@@ -1,8 +1,8 @@
-//! Bidirectional piping with an optional idle timeout (#22).
+//! Bidirectional piping with an optional idle timeout.
 //!
-//! Shared by the server edge (#22) and the client backend pipe (#128:
-//! the client previously used a plain copy_bidirectional, so a malicious
-//! server could park request tasks indefinitely).
+//! Shared by the server edge and the client backend pipe. The idle
+//! timeout bounds every pipe, so a malicious server cannot park request
+//! tasks indefinitely.
 
 use crate::logging::info;
 use std::io;
@@ -16,8 +16,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Pipe `a` <-> `b` bidirectionally. If `idle` is zero this is a plain
 /// copy_bidirectional. Otherwise the pipe is torn down when no bytes have
-/// moved in either direction for `idle` (#22): idle connections must not
-/// hold the per-client stream budget forever. The default is 300 s (#72);
+/// moved in either direction for `idle`: idle connections must not
+/// hold the per-client stream budget forever. The default is 300 s;
 /// 0 opts out explicitly for long-lived streams (WebSockets, downloads,
 /// SSE).
 pub async fn pipe_with_idle_timeout<A, B>(
@@ -55,7 +55,7 @@ where
                     .elapsed()
                     .saturating_sub(Duration::from_millis(last.load(Ordering::Relaxed)));
                 if silent >= idle {
-                    info!("pipe: no traffic for {silent:?}, tearing down (#22)");
+                    info!("pipe: no traffic for {silent:?}, tearing down");
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "idle timeout"));
                 }
             }

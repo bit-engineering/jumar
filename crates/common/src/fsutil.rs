@@ -1,8 +1,8 @@
-//! Capped file reads (#161/#171): a huge or sparse file at a configured
+//! Capped file reads: a huge or sparse file at a configured
 //! path (CA bundle, certificate) must not be read whole into memory on
 //! every watcher poll or dial.
 //!
-//! #193/#205: reads reject non-regular files and bound the whole
+//! reads reject non-regular files and bound the whole
 //! operation (open + fstat + read) by `READ_TIMEOUT`, so a stalled
 //! filesystem cannot park a watcher or dial task and stop later
 //! revocation polls. The type check happens via fstat on the OPENED
@@ -18,25 +18,25 @@
 //! blocking syscall already issued on a blocking thread. A permanently
 //! stalled filesystem (e.g. dead NFS) can therefore still accumulate
 //! blocked threads at the poll rate; the watcher itself keeps polling
-//! and later revocations are not stopped (#193's goal).
+//! and later revocations are not stopped ('s goal).
 
 use std::io::Read as _;
 use std::time::Duration;
 
-/// Cap for PEM / trust-root files (1 MiB, mirrors the server's #161 cap).
+/// Cap for PEM / trust-root files (1 MiB, mirrors the server's cap).
 pub const MAX_PEM_BYTES: u64 = 1 << 20;
 
-/// #206: cap for client config files (1 MiB, mirrors MAX_PEM_BYTES) —
+/// cap for client config files (1 MiB, mirrors MAX_PEM_BYTES) —
 /// a huge or sparse file at the config path must not be read whole into
 /// memory at startup or on a reload poll. Over-cap reads fail like any
-/// other read failure (reload: fail-closed, same as #173 read errors).
+/// other read failure (reload: fail-closed, same as read errors).
 pub const MAX_CONFIG_BYTES: u64 = 1 << 20;
 
-/// #193: bound for every watcher/dial file read — a stalled filesystem
+/// bound for every watcher/dial file read — a stalled filesystem
 /// must not park the async task awaiting the read indefinitely.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Failure classes of the capped-read layer (#249): callers can match on
+/// Failure classes of the capped-read layer: callers can match on
 /// the variant instead of matching error strings. Display renders the
 /// EXACT message text the layer always produced, so log output and
 /// existing string assertions are unchanged.
@@ -47,15 +47,15 @@ pub enum FsError {
     /// `io::ErrorKind::TimedOut`).
     #[error("{0}")]
     Io(String),
-    /// The path opened but is not a regular file (#205).
+    /// The path opened but is not a regular file.
     #[error("{0}")]
     NotRegularFile(String),
-    /// The file exceeds the configured size cap (#161/#171/#206).
+    /// The file exceeds the configured size cap.
     #[error("{0}")]
     TooLarge(String),
 }
 
-/// Open `path` for reading without ever blocking on a FIFO (#205).
+/// Open `path` for reading without ever blocking on a FIFO.
 /// On unix O_NONBLOCK makes opening a FIFO succeed immediately (reads
 /// would return EAGAIN, but non-regular files are rejected via fstat
 /// before any read); for regular files the flag is ignored. On non-unix
@@ -73,7 +73,7 @@ fn open_nonblocking(path: &str) -> Result<std::fs::File, FsError> {
         .map_err(|e| FsError::Io(format!("cannot open {path}: {e}")))
 }
 
-/// fstat on the OPENED descriptor: the authoritative type check (#205).
+/// fstat on the OPENED descriptor: the authoritative type check.
 fn opened_file_type(f: &std::fs::File, path: &str) -> Result<(), FsError> {
     let meta = f
         .metadata()
@@ -88,9 +88,9 @@ fn opened_file_type(f: &std::fs::File, path: &str) -> Result<(), FsError> {
 
 /// Read a file with a hard size cap: at most `max_bytes + 1` bytes are
 /// read; over-cap or unreadable → Err naming the path. Mirror of the
-/// server's `read_pem_capped` (#161), shared with the client (#171).
+/// server's `read_pem_capped`, shared with the client.
 ///
-/// #205: non-regular files (FIFO, socket, device) are rejected via fstat
+/// non-regular files (FIFO, socket, device) are rejected via fstat
 /// on the opened descriptor after a nonblocking open — no path-metadata
 /// TOCTOU window, and opening a FIFO never blocks.
 pub fn read_file_capped(path: &str, max_bytes: u64) -> Result<Vec<u8>, FsError> {
@@ -108,7 +108,7 @@ pub fn read_file_capped(path: &str, max_bytes: u64) -> Result<Vec<u8>, FsError> 
     Ok(buf)
 }
 
-/// #193/#205: async variant of `read_file_capped` for watcher/dial
+/// async variant of `read_file_capped` for watcher/dial
 /// contexts. The whole operation — nonblocking open, fstat on the opened
 /// descriptor, capped read — runs inside ONE `READ_TIMEOUT` deadline, so
 /// a stalled filesystem returns an error instead of parking the awaiting
@@ -124,7 +124,7 @@ pub async fn read_file_capped_async(path: &str, max_bytes: u64) -> Result<Vec<u8
             .open(path)
             .await
             .map_err(|e| FsError::Io(format!("cannot open {path}: {e}")))?;
-        // fstat on the OPENED descriptor (#205): the type check cannot be
+        // fstat on the OPENED descriptor: the type check cannot be
         // raced by swapping the path after a metadata call.
         let meta = f
             .metadata()
@@ -160,7 +160,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn capped_read_rejects_fifo_without_blocking() {
-        // #193/#205: a FIFO at the path must be rejected, not opened
+        // a FIFO at the path must be rejected, not opened
         // (a blocking open would hang until a writer appears). The test
         // itself would hang forever on a regression — run the read on a
         // thread and bound the join.
@@ -182,7 +182,7 @@ mod tests {
             "FIFO open blocked"
         );
         let err = result.unwrap_err();
-        // #249: the failure class is matchable, the text unchanged.
+        // the failure class is matchable, the text unchanged.
         assert!(matches!(err, FsError::NotRegularFile(_)));
         assert!(err.to_string().contains("not a regular file"));
         let _ = std::fs::remove_file(&fifo);

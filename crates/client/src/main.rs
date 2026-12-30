@@ -21,7 +21,7 @@ use jumar_common::logging::info;
 #[tokio::main]
 async fn main() {
     // Process-level rustls provider (ring) — also used by ureq for the
-    // self-update download (#38). Must be installed before any TLS use.
+    // self-update download. Must be installed before any TLS use.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -35,11 +35,11 @@ async fn main() {
         jumar_common::startup::Action::ExitFailure => std::process::exit(1),
         jumar_common::startup::Action::Config(p) => p,
     };
-    // #152: read the config ONCE and parse the very bytes read — the same
+    // read the config ONCE and parse the very bytes read — the same
     // bytes seed the reload watcher's baseline, so a write racing the
     // watcher startup is detected as a change instead of being latched
-    // as "already applied" (the #140 pattern, applied at initialization).
-    // #205/#206: async capped read — a huge/sparse file at the config
+    // as "already applied" (the pattern, applied at initialization).
+    // async capped read — a huge/sparse file at the config
     // path must not be read whole into memory at startup either.
     let raw_config = match jumar_common::fsutil::read_file_capped_async(
         &path,
@@ -48,31 +48,31 @@ async fn main() {
     .await
     {
         Ok(bytes) => String::from_utf8(bytes).unwrap_or_else(|e| {
-            // #76: pre-init — no logging subscriber yet, error! would be dropped.
+            // pre-init — no logging subscriber yet, error! would be dropped.
             eprintln!("config {path} is not valid UTF-8: {e}");
             std::process::exit(1);
         }),
         Err(e) => {
-            // #76: pre-init — no logging subscriber yet, error! would be dropped.
+            // pre-init — no logging subscriber yet, error! would be dropped.
             eprintln!("{e}");
             std::process::exit(1);
         }
     };
     let config: ClientConfig = jumar_common::startup::load_config_str(&raw_config, &path)
         .unwrap_or_else(|e| {
-            // #76: pre-init — no logging subscriber yet, error! would be dropped.
+            // pre-init — no logging subscriber yet, error! would be dropped.
             eprintln!("{e}");
             std::process::exit(1);
         });
     if let Err(e) = crate::config::validate_client_config(&config) {
-        // #76: pre-init, see above.
+        // pre-init, see above.
         eprintln!("invalid config {path}: {e}");
         std::process::exit(1);
     }
 
-    // #4: structured logging — installed once the config is known.
+    // structured logging — installed once the config is known.
     jumar_common::logging::init(&config.log);
-    // #84: first log line — build info, so a stale binary is obvious in
+    // first log line — build info, so a stale binary is obvious in
     // logs and test output. The JUMAR_GIT_* vars come from this crate's
     // build.rs (env! only sees the compiling crate's variables).
     jumar_common::build_info::log_build_info(
@@ -81,11 +81,11 @@ async fn main() {
         env!("JUMAR_GIT_COMMITTED_AT"),
         env!("JUMAR_GIT_DIRTY"),
     );
-    // #77: the config holds the plaintext token — warn if it is
+    // the config holds the plaintext token — warn if it is
     // readable by group/others (after init; pre-init warn! is dropped).
     jumar_common::startup::warn_if_config_exposed(&path);
 
-    // #34: graceful shutdown on SIGTERM/SIGINT. The client usually runs as
+    // graceful shutdown on SIGTERM/SIGINT. The client usually runs as
     // PID 1 in its container, and the kernel only delivers signals to PID 1
     // when a handler is installed — without this, docker stop waits out the
     // full SIGKILL grace period. Direct exit is fine: the client is
@@ -103,7 +103,7 @@ async fn main() {
         );
     }
 
-    // #6/#245: live config reload. The watcher pushes validated new
+    // live config reload. The watcher pushes validated new
     // configs as events on a BOUNDED mpsc queue; main drains each batch
     // and folds it into one notice (last config wins, CA flag OR-ed) — a
     // save storm coalesces instead of causing redundant reconnects.
@@ -113,14 +113,14 @@ async fn main() {
     // a live old connection would win probe-first arbitration or leak its
     // routes under a new label (PROTOCOL.md §8).
     let (reload_tx, reload_rx) = tokio::sync::mpsc::channel::<reload::ReloadEvent>(8);
-    // #152: the CA bytes this startup loaded seed the watcher's CA
+    // the CA bytes this startup loaded seed the watcher's CA
     // baseline — a change racing the watcher startup is detected as an
     // identity change instead of being latched as already-applied.
     // (Connections re-read the CA file per dial; a difference from these
     // bytes surfaces as a watcher notice and a teardown+redial.)
-    // #171: capped read (mirrors the server's #161) — a huge/sparse file
+    // capped read (mirrors the server's) — a huge/sparse file
     // at the CA path must not be read whole at startup either.
-    // #205: async variant — the whole open+fstat+read runs inside one
+    // async variant — the whole open+fstat+read runs inside one
     // deadline with a race-free non-regular-file check.
     let initial_ca = match config.ca_cert.as_deref() {
         Some(p) => {
@@ -130,7 +130,7 @@ async fn main() {
         }
         None => None,
     };
-    // #225: supervise the watcher — #224 exits when its sender drops;
+    // supervise the watcher — exits when its sender drops;
     // this additionally logs a panic itself before the exit.
     jumar_common::startup::supervise(
         "config-watcher",

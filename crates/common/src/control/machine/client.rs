@@ -1,4 +1,4 @@
-//! The client-role protocol machine (#244): the Hello/HelloAck
+//! The client-role protocol machine: the Hello/HelloAck
 //! choreography, the arbitration wait, snapshot push and SnapshotAck
 //! correlation. Sans-I/O like the server machine: `handle(Event) ->
 //! Vec<Action>`, all times arrive with events, no I/O, no clock reads.
@@ -12,8 +12,7 @@ use crate::RouteKey;
 use super::core::{ChannelCore, Prelude};
 use super::{CloseReason, Config, CoreAction, RejectedRoute};
 
-/// Client-role events (#244): the subset of the old shared `Event` the
-/// client adapter can send.
+/// Client-role events: the events the client adapter can send.
 #[derive(Clone, Debug)]
 pub enum ClientEvent {
     /// One complete frame arrived (header already validated by the adapter
@@ -28,14 +27,14 @@ pub enum ClientEvent {
     /// and the arbitration wait cap.
     Tick { now: Instant },
     /// Local desired state changed → push a snapshot.
-    /// DROPPED unless the connection is Established (not "held", #229) —
+    /// DROPPED unless the connection is Established (not "held") —
     /// the client adapter re-sends the current routes when it receives
     /// ReadyForSnapshot at establishment, so the latest desired state
     /// always wins and nothing is lost.
     PushSnapshot { routes: Vec<RouteKey> },
 }
 
-/// Client-role actions (#244): no server-only variants, so the client
+/// Client-role actions: no server-only variants, so the client
 /// adapter needs no unreachable arms.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientAction {
@@ -88,15 +87,15 @@ impl From<CoreAction> for ClientAction {
     }
 }
 
-/// Client arbitration wait (#243): the deadline, original start and
+/// Client arbitration wait: the deadline, original start and
 /// server hint were three independent fields meaningful only in the
 /// AwaitFinalAck state — one struct makes the combination explicit and
-/// unrepresentable elsewhere. Since #244 the wait lives INSIDE the
+/// unrepresentable elsewhere. Since the wait lives INSIDE the
 /// state (`ClientState::AwaitFinalAck { wait }`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ClientWait {
     /// Original wait start — the deadline recomputes from HERE when the
-    /// local cap changes (#181), not from a frozen HelloAck-time deadline.
+    /// local cap changes, not from a frozen HelloAck-time deadline.
     started_at: Instant,
     /// The server's wait hint (bounded by the local cap).
     hint_secs: u32,
@@ -106,7 +105,7 @@ struct ClientWait {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClientState {
     AwaitHelloAck,
-    /// Deferred by arbitration; the wait data lives in the state (#244).
+    /// Deferred by arbitration; the wait data lives in the state.
     AwaitFinalAck {
         wait: ClientWait,
     },
@@ -120,7 +119,7 @@ pub struct ClientMachine {
     state: ClientState,
     /// Seqs of snapshots awaiting their SnapshotAck (FIFO).
     outstanding_snapshots: VecDeque<u32>,
-    /// Seq of our Hello, for Result correlation (#113).
+    /// Seq of our Hello, for Result correlation.
     hello_seq: u32,
 }
 
@@ -146,7 +145,7 @@ impl ClientMachine {
             }),
             &mut actions,
         );
-        // #113: remember the Hello's seq so a terminal Result can be
+        // remember the Hello's seq so a terminal Result can be
         // correlated against it (in_reply_to).
         if let Some(ClientAction::Send { seq, .. }) = actions.last() {
             m.hello_seq = *seq;
@@ -158,8 +157,8 @@ impl ClientMachine {
         self.core.is_closed()
     }
 
-    /// #121/#166: update the liveness timeout on a LIVE machine (adapter
-    /// command channel on config reload). #181: an existing deferred
+    /// update the liveness timeout on a LIVE machine (adapter
+    /// command channel on config reload). an existing deferred
     /// client wait uses the NEW local cap from its ORIGINAL start, not a
     /// deadline frozen at HelloAck time.
     pub fn set_liveness_timeout(&mut self, timeout: Duration, now: Instant) {
@@ -193,7 +192,7 @@ impl ClientMachine {
         payload: &[u8],
         actions: &mut Vec<ClientAction>,
     ) {
-        // #164: wrong-direction types rejected by header before decode.
+        // wrong-direction types rejected by header before decode.
         const FORBIDDEN: &[u8] = &[proto::msg_type::HELLO, proto::msg_type::ROUTE_SNAPSHOT];
         let msg = match self
             .core
@@ -203,7 +202,7 @@ impl ClientMachine {
             Prelude::Handled | Prelude::Closed => return,
         };
 
-        // Ping is answered in the shared prelude (#267); Pong/Result are
+        // Ping is answered in the shared prelude; Pong/Result are
         // handled in every state here.
         match &msg {
             Message::Pong(l) => {
@@ -211,7 +210,7 @@ impl ClientMachine {
                 if !self.core.match_ping(l.nonce) {
                     return;
                 }
-                // #110: carry the frame-arrival time (on_frame's `now`,
+                // carry the frame-arrival time (on_frame's `now`,
                 // stamped by the reader at TCP read) through to the adapter.
                 actions.push(ClientAction::PongMatched {
                     nonce: l.nonce,
@@ -252,7 +251,7 @@ impl ClientMachine {
                 }
             }
             (ClientState::Established, Message::SnapshotAck(ack)) => {
-                // #113: SnapshotAck carries no in_reply_to — correlation
+                // SnapshotAck carries no in_reply_to — correlation
                 // is FIFO over the ordered control stream (one ack per
                 // snapshot, in order). This assumption is documented in
                 // PROTOCOL.md; the popped seq is discarded by design.
@@ -285,7 +284,7 @@ impl ClientMachine {
             // The peer's seq-exhaustion farewell: log and reconnect.
             (_, Some(ErrorCode::SeqExhausted)) => Some(CloseReason::SeqExhausted),
             // A rejected Hello is terminal for the client — but only
-            // when the Result actually answers OUR Hello (#113:
+            // when the Result actually answers OUR Hello (
             // correlation via in_reply_to). An uncorrelated Result is
             // surfaced via ResultReceived but must not terminate the
             // negotiation. (The unsolicited SEQ_EXHAUSTED farewell,
@@ -325,13 +324,13 @@ impl ClientMachine {
     }
 
     fn on_push_snapshot(&mut self, routes: Vec<RouteKey>, actions: &mut Vec<ClientAction>) {
-        // #229: dropped unless Established — the adapter re-sends the
+        // dropped unless Established — the adapter re-sends the
         // current routes on ReadyForSnapshot, so a deferred contender's
         // newer desired state is picked up at establishment.
         if self.state != ClientState::Established {
             return;
         }
-        // #164: self-tune the inbound SnapshotAck hard cap from the
+        // self-tune the inbound SnapshotAck hard cap from the
         // snapshots we actually send — a legit ack's element total equals
         // its snapshot's route count, so the cap (4× this, min 256)
         // always accommodates legit acks with 4x margin while bounding
@@ -362,7 +361,7 @@ fn rejected_route(r: &proto::Rejected) -> RejectedRoute {
             port: 0,
             hostname: None,
         }),
-        // #232: unknown codes stay unknown (None) with the raw value
+        // unknown codes stay unknown (None) with the raw value
         // preserved — never misreported as Ok.
         code: ErrorCode::from_raw(r.code),
         raw_code: r.code,

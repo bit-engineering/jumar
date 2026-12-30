@@ -1,11 +1,11 @@
-//! Self-update for bare-metal installs (#38).
+//! Self-update for bare-metal installs.
 //!
 //! Downloads the latest release binary from GitHub, verifies it against
 //! the release checksums, and atomically replaces the own executable.
 //! Docker images update by pulling a newer tag instead — this is for
 //! binary installs only.
 //!
-//! #57: an update that crosses a breaking line (docs/PROTOCOL.md
+//! an update that crosses a breaking line (docs/PROTOCOL.md
 //! versioning: pre-1.0 `0.a.b` with `a` the breaking line, from 1.0 the
 //! major version) is refused unless `--force` is given.
 
@@ -39,7 +39,7 @@ pub enum UpdateOutcome {
         to: String,
     },
     /// The update crosses a breaking line and `--force` was not given
-    /// (#57): refused; the caller prints breaking_refusal_message() and
+    /// refused; the caller prints breaking_refusal_message() and
     /// exits non-zero.
     RefusedBreaking {
         from: String,
@@ -48,7 +48,7 @@ pub enum UpdateOutcome {
     },
 }
 
-/// Failure classes of the self-update layer (#249): callers can match on
+/// Failure classes of the self-update layer: callers can match on
 /// the variant instead of matching error strings. Display renders the
 /// EXACT message text the layer always produced, so the caller's output
 /// (`self-update failed: {e}`) is unchanged.
@@ -74,7 +74,7 @@ pub enum UpdateError {
 /// Fetch the latest release and replace the own executable if it is newer.
 /// `binary` is the release asset prefix, "jumar-server" or "jumar-client".
 /// The new binary takes effect on the next start. `force` permits crossing
-/// a breaking line (#57); without it the update is refused.
+/// a breaking line; without it the update is refused.
 pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, UpdateError> {
     let triple = target_triple().ok_or_else(|| {
         UpdateError::UnsupportedPlatform(format!(
@@ -95,7 +95,7 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, UpdateErr
         .map(str::to_string)
         .unwrap_or_else(|| format!("https://github.com/{REPO}/releases/tag/{tag}"));
     // Only upgrade, never downgrade (a build from main may be ahead of
-    // the last tag); refuse crossing a breaking line without --force (#57).
+    // the last tag); refuse crossing a breaking line without --force.
     match decide(latest, VERSION, force) {
         Decision::AlreadyLatest => return Ok(UpdateOutcome::AlreadyLatest),
         Decision::RefuseBreaking => {
@@ -140,7 +140,7 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, UpdateErr
     // Atomic replace: write next to the own executable (same filesystem),
     // then rename over it — works while the old binary is running on Linux.
     //
-    // #138/#162: the temp name is unpredictable (pid + nanoseconds) and
+    // the temp name is unpredictable (pid + nanoseconds) and
     // the file is created with create_new (O_EXCL) — a local attacker
     // cannot PRE-PLACE a symlink at a predictable path to redirect the
     // write. Scope of the guarantee, stated honestly: create_new guards
@@ -163,7 +163,7 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, UpdateErr
     let write_result = (|| -> Result<(), UpdateError> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
-        // #170: create 0600 regardless of umask — under a permissive
+        // create 0600 regardless of umask — under a permissive
         // umask (e.g. 000) or a setgid shared-group install directory the
         // temp file would otherwise be group/other-writable between
         // creation and the chmod, letting a local reader hold a writable
@@ -178,7 +178,7 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, UpdateErr
             .map_err(|e| UpdateError::Install(format!("cannot create {}: {e}", tmp.display())))?;
         file.write_all(&bytes)
             .map_err(|e| UpdateError::Install(format!("cannot write {}: {e}", tmp.display())))?;
-        // #170: final permissions through the OPEN descriptor, before it
+        // final permissions through the OPEN descriptor, before it
         // is dropped — there is no window with umask-derived permissions.
         #[cfg(unix)]
         {
@@ -248,7 +248,7 @@ enum Decision {
     RefuseBreaking,
 }
 
-/// Pure update decision (#57): only clean x.y.z versions compare — anything
+/// Pure update decision: only clean x.y.z versions compare — anything
 /// unparseable on either side (pre-release tags like v0.2.0-rc1, dev builds)
 /// is never "newer", so it cannot install an rc over a stable release or
 /// downgrade a dev build. Never downgrades; refuses to cross a breaking
@@ -266,7 +266,7 @@ fn decide(latest: &str, current: &str, force: bool) -> Decision {
     Decision::Proceed
 }
 
-/// The refusal message for a breaking-line crossing without --force (#57).
+/// The refusal message for a breaking-line crossing without --force.
 pub fn breaking_refusal_message(app: &str, from: &str, to: &str, url: &str) -> String {
     let lines = match (version_tuple(from), version_tuple(to)) {
         (Some(f), Some(t)) => format!("breaking line {} -> {}", breaking_line(f), breaking_line(t)),
@@ -413,7 +413,7 @@ mod tests {
 
     #[test]
     fn target_triple_matches_release_assets() {
-        // The CI release job publishes exactly these triples (#37).
+        // The CI release job publishes exactly these triples.
         #[cfg(target_arch = "x86_64")]
         assert_eq!(target_triple(), Some("x86_64-unknown-linux-gnu"));
     }

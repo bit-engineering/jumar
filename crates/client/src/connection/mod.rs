@@ -22,7 +22,7 @@ use connect::Established;
 
 /// One connection attempt. Returns (was_connected, server_retry_after):
 /// the second element is the server-directed reconnect delay from a
-/// Retry-After header on 429/503 (#21), if any.
+/// Retry-After header on 429/503, if any.
 pub async fn run_connection(
     config: ClientConfig,
     routes: Arc<Vec<RouteConfig>>,
@@ -40,8 +40,8 @@ pub async fn run_connection(
     };
     let (ctrl_rd, ctrl_w) = tokio::io::split(control);
 
-    // The sans-I/O machine (#100): construction emits the Hello.
-    // #114: the liveness timeout is configurable (was hardcoded 15 s via
+    // The sans-I/O machine: construction emits the Hello.
+    // the liveness timeout is configurable (was hardcoded 15 s via
     // Config::default()); the operator aligns it with the server's
     // limits.liveness_timeout_secs — the value is not negotiated.
     let cfg = machine::Config {
@@ -50,7 +50,7 @@ pub async fn run_connection(
     };
     let (machine, initial) =
         machine::ClientMachine::new(cfg.clone(), Instant::now(), config.client_id.clone(), 0);
-    // #105: bounded — a flooding server backs up against TCP instead of
+    // bounded — a flooding server backs up against TCP instead of
     // growing this queue without bound.
     let (ctrl_tx, ctrl_rx) = mpsc::channel(32);
     let reader = control_driver::spawn_control_reader(ctrl_rd, ctrl_tx, cfg.max_frame_payload);
@@ -78,7 +78,7 @@ pub async fn run_connection(
     // Intentionally duplicated with the server's drain-and-close
     // (server/src/control/driver.rs, "Flush + graceful close"): common
     // stays transport-agnostic (no yamux dependency), so a close-
-    // handshake fix must land in BOTH copies (#266).
+    // handshake fix must land in BOTH copies.
     let flush = async {
         while let Some(Ok(_)) = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await {}
     };
@@ -90,7 +90,7 @@ pub async fn run_connection(
     .await;
 
     reader.abort();
-    // #128: abort all request tasks — yamux's Drop for Connection does
+    // abort all request tasks — yamux's Drop for Connection does
     // not wake parked streams in the Closing/Closed states, so without
     // this the tasks (and their backend sockets/permits) would survive
     // the teardown and leak across reconnects. (JoinSet's own Drop would

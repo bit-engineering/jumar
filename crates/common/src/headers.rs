@@ -1,8 +1,8 @@
 //! Reading HTTP/1.1 header blocks off a stream, shared by the server
 //! (control handshake request — visitor HTTP is never parsed on data
-//! routes, #83) and the client (control handshake response). One
+//! routes) and the client (control handshake response). One
 //! implementation so the deadline and byte-cap hardening cannot drift
-//! apart between the two sides (#33 added the cap on one side only).
+//! apart between the two sides (added the cap on one side only).
 
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ pub enum HeaderReadError {
     Deadline,
     /// More than `cap` bytes without a complete header block.
     TooLarge,
-    /// #208: the timeout overflows the representable Instant range
+    /// the timeout overflows the representable Instant range
     /// (`Instant::now() + timeout` would panic). A local
     /// misconfiguration — config validation rejects such values at
     /// startup (MAX_CONFIG_DURATION_SECS); this is defense in depth.
@@ -27,7 +27,7 @@ pub enum HeaderReadError {
 /// Read until the `\r\n\r\n` header terminator, within one total
 /// `timeout` and at most `cap` bytes. Returns the buffer and the offset
 /// just past the terminator (bytes after it belong to the next protocol
-/// layer — e.g. the first yamux frame, #10 client / #190 server — and must
+/// layer — e.g. the first yamux frame, client / server — and must
 /// be handed over via `prefixed::PrefixedStream`, not discarded).
 ///
 /// The cap is checked before the terminator, so an over-long block is
@@ -37,7 +37,7 @@ pub async fn read_headers<S: AsyncRead + Unpin>(
     timeout: Duration,
     cap: usize,
 ) -> Result<(Vec<u8>, usize), HeaderReadError> {
-    // #208: checked_add — a config-derived timeout that overflows the
+    // checked_add — a config-derived timeout that overflows the
     // representable Instant range must fail closed with an error, not
     // panic the connection task.
     let deadline = match Instant::now().checked_add(timeout) {
@@ -127,7 +127,7 @@ mod tests {
 
     #[tokio::test]
     async fn overflowing_timeout_fails_closed_without_panicking() {
-        // #208: Instant::now() + timeout panicked on overflow; a
+        // Instant::now() + timeout panicked on overflow; a
         // config typo (u64::MAX secs) must return an error instead of
         // panicking the connection task.
         let (mut a, _b) = tokio::io::duplex(256);

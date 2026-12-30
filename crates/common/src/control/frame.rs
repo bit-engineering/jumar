@@ -57,18 +57,18 @@ impl std::fmt::Display for FrameError {
     }
 }
 
-/// #249: FrameError keeps its manual Display (message texts unchanged)
+/// FrameError keeps its manual Display (message texts unchanged)
 /// and additionally implements std::error::Error, so it can be used as an
 /// error source / boxed error like the other layer enums.
 impl std::error::Error for FrameError {}
 
-/// Per-connection inbound control-frame rate limit (#148/#153): ONE token
+/// Per-connection inbound control-frame rate limit: ONE token
 /// bucket over ALL incoming control-channel frames, flat cost 1 per frame
 /// — no per-type weighting (KISS). Burst 64, sustained refill 10 tokens/s;
 /// an empty bucket means the peer is flooding and the connection is closed
 /// as a protocol error. Both sides enforce it in their control-reader
 /// loop, so a frame flood can neither starve the driver's tick/out_rx
-/// branches (#148) nor drive unthrottled snapshot work (#153).
+/// branches nor drive unthrottled snapshot work.
 ///
 /// Legitimate traffic stays far below the bucket: one Pong per ping
 /// interval, occasional Result frames, and rare RouteSnapshots (initial
@@ -91,7 +91,7 @@ impl FrameRateLimit {
         Self::with_limits(Self::BURST, Self::REFILL_PER_SEC)
     }
 
-    /// #167: configurable bucket — used for the client data-plane
+    /// configurable bucket — used for the client data-plane
     /// stream-open rate limit (knob-driven burst/refill) in addition to
     /// the fixed control-channel defaults above.
     pub fn with_limits(burst: u32, refill_per_sec: f64) -> Self {
@@ -105,12 +105,12 @@ impl FrameRateLimit {
 
     /// Charge one incoming control frame. Returns false when the bucket
     /// is empty — the caller must close the connection as a protocol
-    /// error (#148/#153).
+    /// error.
     pub fn charge(&mut self) -> bool {
         self.charge_at(std::time::Instant::now())
     }
 
-    /// Charge one frame at an injected time (#248: injected-time API
+    /// Charge one frame at an injected time (injected-time API
     /// matching the machine paradigm — tests drive the clock instead of
     /// sleeping or mutating private fields).
     pub fn charge_at(&mut self, now: std::time::Instant) -> bool {
@@ -140,7 +140,7 @@ pub fn encode_header(msg_type: u8, seq: u32, payload_len: u32, out: &mut Vec<u8>
 }
 
 /// Decode a control-frame header from the front of `buf`. `max_payload` is
-/// the injected cap (#100: tests shrink it).
+/// the injected cap (tests shrink it).
 pub fn decode_header(buf: &[u8], max_payload: u32) -> Result<FrameHeader, FrameError> {
     if buf.len() < HEADER_LEN {
         return Err(FrameError::TruncatedHeader);
@@ -202,7 +202,7 @@ pub fn decode_data_frame(buf: &[u8], max_payload: u32) -> Result<(usize, &[u8]),
 // length-compare). These helpers walk the wire format directly.
 
 /// Read a varint at `pos`; returns (value, new_pos). None on truncation
-/// or u64 overflow (#122: the 10th byte may carry only the low bit —
+/// or u64 overflow (the 10th byte may carry only the low bit —
 /// prost rejects larger payloads; we must too, rather than silently
 /// wrapping). NOTE: overlong (non-minimal) encodings are NOT rejected
 /// here — non-canonical Identity encodings are caught separately by
@@ -227,7 +227,7 @@ fn read_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
     }
 }
 
-/// One field encountered during a raw walk (#241).
+/// One field encountered during a raw walk.
 struct Field<'a> {
     /// Field number (key >> 3).
     number: u32,
@@ -236,12 +236,12 @@ struct Field<'a> {
     value: Option<&'a [u8]>,
 }
 
-/// Walk every field of `buf`, invoking `on_field` for each (#241: ONE
+/// Walk every field of `buf`, invoking `on_field` for each (ONE
 /// walker behind `wire_clean` / `length_delimited_fields` /
 /// `count_fields_capped` — the three copies had drifted: `wire_clean`
 /// missed the oversized-key check the other two had).
 ///
-/// Returns None — FAIL-CLOSED (#179/#204) — on malformed input, field
+/// Returns None — FAIL-CLOSED — on malformed input, field
 /// zero, oversized keys (prost rejects them), groups and invalid wire
 /// types; `Some` means the WHOLE buffer walked cleanly, so every field was
 /// seen. The callback returns None to bail early (the count cap). All
@@ -309,7 +309,7 @@ fn walk_fields<'a>(buf: &'a [u8], mut on_field: impl FnMut(Field<'a>) -> Option<
 /// Walk all fields of a protobuf message; true when the entire buffer is
 /// consumed by well-formed fields (varint / fixed64 / length-delimited /
 /// fixed32). Groups, invalid wire types, field zero and oversized keys
-/// → false. All arithmetic is checked (#122): safe on arbitrary input by
+/// → false. All arithmetic is checked: safe on arbitrary input by
 /// construction.
 pub fn wire_clean(buf: &[u8]) -> bool {
     walk_fields(buf, |_| Some(())).is_some()
@@ -317,11 +317,11 @@ pub fn wire_clean(buf: &[u8]) -> bool {
 
 /// Raw bytes of every occurrence of a length-delimited field in `buf`.
 ///
-/// #179/#204: FAIL-CLOSED like `count_fields_capped` — malformed input,
+/// FAIL-CLOSED like `count_fields_capped` — malformed input,
 /// field zero, oversized keys, groups and invalid wire types all return
 /// `None`. Returning partial results let a group inside a Route hide
 /// Identity occurrences from the duplicate/unknown-content checks while
-/// prost skipped the group and decoded them (#204). `Some` means the
+/// prost skipped the group and decoded them. `Some` means the
 /// WHOLE buffer walked cleanly, so every occurrence was collected.
 pub fn length_delimited_fields(buf: &[u8], field_number: u32) -> Option<Vec<&[u8]>> {
     let mut out = Vec::new();
@@ -337,11 +337,11 @@ pub fn length_delimited_fields(buf: &[u8], field_number: u32) -> Option<Vec<&[u8
 }
 
 /// Count length-delimited occurrences of `field_number` in `buf`, bailing
-/// early with `None` once the count exceeds `cap` (#104: bounds the work an
+/// early with `None` once the count exceeds `cap` (bounds the work an
 /// adversarial snapshot can force *before* decoding — this runs on raw,
 /// not yet prost-validated bytes, so all arithmetic is checked).
 ///
-/// #179: the walk is FAIL-CLOSED. Malformed input, field zero, keys prost
+/// the walk is FAIL-CLOSED. Malformed input, field zero, keys prost
 /// would reject, groups, and invalid wire types all return `None`. Stopping
 /// at a group and returning the count so far let prost skip the group and
 /// decode an unbounded number of routes following it.
@@ -366,7 +366,7 @@ pub fn count_fields_capped(buf: &[u8], field_number: u32, cap: usize) -> Option<
 /// unknown content inside `Identity` → reject that route with
 /// IDENTITY_UNSUPPORTED. Spec-literal length-compare.
 ///
-/// #241: takes the ALREADY-DECODED message, so a caller that decoded the
+/// takes the ALREADY-DECODED message, so a caller that decoded the
 /// enclosing message once (RouteSnapshot → Route → Identity) does not
 /// decode the raw bytes a second time.
 pub fn reencode_len_differs<M: Message>(decoded: &M, raw: &[u8]) -> bool {
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn rate_limit_allows_burst_then_blocks() {
-        // #148/#153: burst 64 frames instantly, the 65th is refused.
+        // burst 64 frames instantly, the 65th is refused.
         let mut l = FrameRateLimit::new();
         for _ in 0..FrameRateLimit::BURST {
             assert!(l.charge(), "burst frame must be allowed");
@@ -389,8 +389,8 @@ mod tests {
 
     #[test]
     fn rate_limit_refills_sustained_rate() {
-        // #148/#153: 10 tokens/s — after exhausting the burst, 100 ms
-        // buys exactly one more frame, not two. #248: injected time
+        // 10 tokens/s — after exhausting the burst, 100 ms
+        // buys exactly one more frame, not two. injected time
         // (charge_at), no real sleeps, no private-field mutation.
         let t0 = std::time::Instant::now();
         let mut l = FrameRateLimit::new();
@@ -414,7 +414,7 @@ mod tests {
 
     #[test]
     fn rate_limit_with_custom_limits() {
-        // #167: the client data-plane bucket uses knob-driven limits.
+        // the client data-plane bucket uses knob-driven limits.
         let mut l = FrameRateLimit::with_limits(4, 2.0);
         for _ in 0..4 {
             assert!(l.charge(), "custom burst allowed");
@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn rate_limit_never_exceeds_burst() {
-        // #148/#153: idle time accumulates at most up to the burst cap.
+        // idle time accumulates at most up to the burst cap.
         let mut l = FrameRateLimit::new();
         for _ in 0..FrameRateLimit::BURST {
             assert!(l.charge());
@@ -528,9 +528,9 @@ mod tests {
         let mut truncated = hello.clone();
         truncated.truncate(hello.len() - 1);
         assert!(!wire_clean(&truncated));
-        // #241 drift fix: oversized keys (field numbers beyond u32, which
-        // prost rejects) are fail-closed in ALL walkers now — previously
-        // wire_clean missed this check the other two had. Key = 2^32
+        // oversized keys (field numbers beyond u32, which prost
+        // rejects) are fail-closed in ALL walkers, wire_clean included.
+        // Key = 2^32
         // (varint 0x80 0x80 0x80 0x80 0x10), wire type 0, value 1.
         let oversized_key = [0x80, 0x80, 0x80, 0x80, 0x10, 0x01];
         assert!(!wire_clean(&oversized_key));
@@ -570,7 +570,7 @@ mod tests {
 
     #[test]
     fn length_delimited_fields_fails_closed() {
-        // #179/#204: groups, field zero, truncated and invalid wire types
+        // groups, field zero, truncated and invalid wire types
         // must yield None — partial results let prost decode past them.
         // field 1, wire type 2, len 3, "abc".
         let good: &[u8] = &[0x0a, 0x03, b'a', b'b', b'c'];
@@ -628,7 +628,7 @@ mod tests {
         assert!(Identity::decode(&[0xFF][..]).is_err());
     }
 
-    /// Fuzz entry point (#100): arbitrary bytes must never panic the
+    /// Fuzz entry point: arbitrary bytes must never panic the
     /// walker/decoder — only clean Err/Ok outcomes.
     #[test]
     fn fuzz_walker_never_panics() {
@@ -656,7 +656,7 @@ mod tests {
         }
     }
 
-    /// #122: overflowing varints and lengths must be rejected cleanly —
+    /// overflowing varints and lengths must be rejected cleanly —
     /// no silent wrap, no debug-build panic, no non-progress loop.
     #[test]
     fn walker_rejects_overflow_cleanly() {
@@ -698,7 +698,7 @@ mod tests {
         assert_eq!(count_fields_capped(&snap, 1, 2), None, "bails over cap");
         assert_eq!(count_fields_capped(&snap, 2, 10), Some(0), "other field");
         assert_eq!(count_fields_capped(&[], 1, 10), Some(0));
-        // #179: malformed trailing bytes fail closed before decoding.
+        // malformed trailing bytes fail closed before decoding.
         assert_eq!(count_fields_capped(&[0x0a, 0x00, 0xff], 1, 10), None);
         // Overflow-safe: a huge length varint must not wrap the arithmetic.
         let huge = vec![
@@ -709,9 +709,9 @@ mod tests {
 
     #[test]
     fn count_fields_capped_fails_closed_on_groups_and_invalid_keys() {
-        // #179: an unknown empty group (field 15, start/end) used to stop
-        // the raw walk with Some(0). prost skips the group and then decodes
-        // every route following it, bypassing the pre-decode cap.
+        // an unknown empty group (field 15, start/end) fails the raw walk
+        // closed; prost skips the group and decodes every route following
+        // it, so the pre-decode cap must count them.
         let mut grouped = vec![0x7b, 0x7c];
         grouped.extend([0x0a, 0x00].repeat(300));
         assert_eq!(count_fields_capped(&grouped, 1, 256), None);

@@ -1,4 +1,4 @@
-//! Shared timing constants (#247): values used by both binaries live
+//! Shared timing constants: values used by both binaries live
 //! here once, so the server and client adapters cannot drift apart.
 
 use std::time::Duration;
@@ -15,7 +15,7 @@ pub const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
 /// …then bound the close itself before the socket is dropped.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// TCP keepalive parameters (issue #8): detect silently dead peers (NAT
+/// TCP keepalive parameters: detect silently dead peers (NAT
 /// idle timeouts, router reconnects) on accepted edge sockets and the
 /// client's control connection alike. Best effort — the v4 ping/pong
 /// liveness is the primary mechanism (PROTOCOL.md §4.4).

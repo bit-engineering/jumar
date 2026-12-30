@@ -1,6 +1,6 @@
 //! Tests for the duplicate-owner arbitrator (PROTOCOL.md §4.3,
-//! #109/#110/#163/#180/#181/#182/#186/#243), moved out of the inline
-//! `#[cfg(test)] mod tests` in `arbitration.rs` into this module (#248).
+//! / / / / / / /), moved out of the inline
+//! `#[cfg(test)] mod tests` in `arbitration.rs` into this module.
 //! `use super::*` resolves exactly as before: this file is still the
 //! `tests` child module of `arbitration`.
 //!
@@ -9,7 +9,7 @@
 //! `in_progress`). Private-field reads are the documented exception,
 //! used only where the field IS the behavior: memory hygiene. The
 //! `active_probes` index must not accumulate entries for resolved
-//! arbitrations (#182); that bounding is not observable through
+//! arbitrations; that bounding is not observable through
 //! actions, so those `is_empty()` reads stay.
 
 use super::*;
@@ -176,7 +176,7 @@ fn late_pong_loses() {
 
 #[test]
 fn driver_pong_uses_reader_arrival_not_later_processing_time() {
-    // #180: t1 is before the deadline, t2 after it. The driver-processed
+    // t1 is before the deadline, t2 after it. The driver-processed
     // Pong must not discard the reader's timely arrival proof.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
@@ -227,7 +227,7 @@ fn silence_past_deadline_purges_the_incumbent() {
         })
         .is_empty());
     // Past it: the contender wins (purge+claim is delegated to the
-    // winner's driver as one atomic action, #110).
+    // winner's driver as one atomic action).
     let actions = a.handle(ArbEvent::Tick {
         now: now + Duration::from_secs(16),
     });
@@ -412,7 +412,7 @@ fn incumbent_death_reserves_the_key_until_the_winner_claims() {
         now,
     }));
     // Incumbent closes first: the contender-wins action reserves the key
-    // until the winner claims it (#186).
+    // until the winner claims it.
     let first = a.handle(ArbEvent::Ask(AskEvent::Closed {
         key: key(),
         conn: 1,
@@ -433,7 +433,7 @@ fn winner_death_before_claiming_releases_the_key() {
         now,
     }));
     // Incumbent closes first: the contender-wins action reserves the key
-    // until the winner claims it (#186).
+    // until the winner claims it.
     let first = a.handle(ArbEvent::Ask(AskEvent::Closed {
         key: key(),
         conn: 1,
@@ -453,7 +453,7 @@ fn winner_death_before_claiming_releases_the_key() {
 
 #[test]
 fn pending_winner_claim_blocks_registration_and_late_ticks() {
-    // #186: incumbent 1 dies, contender 2 wins — between ContenderWon and
+    // incumbent 1 dies, contender 2 wins — between ContenderWon and
     // the winner's atomic claim the owner key stays reserved, and expiry
     // and late events are inert while the claim is pending.
     let (mut a, now) = awaiting_claim();
@@ -469,7 +469,7 @@ fn pending_winner_claim_blocks_registration_and_late_ticks() {
 
 #[test]
 fn third_connection_during_a_pending_claim_is_rejected() {
-    // #186: third connection 3 arrives after unregistration but before
+    // third connection 3 arrives after unregistration but before
     // 2's atomic claim — refused (serialized per key).
     let (mut a, now) = awaiting_claim();
     let actions = a.handle(ArbEvent::Ask(AskEvent::DuplicateHello {
@@ -663,7 +663,7 @@ fn mark_probe_sent(a: &mut Arbitrator, key: OwnerKey, conn: ConnId, nonce: u64, 
 
 /// Drive a fresh arbitrator into the AwaitingClaim phase: duplicate
 /// Hello, probe sent, incumbent silent past the deadline → ContenderWon
-/// emitted and the owner key reserved for the winner (#186).
+/// emitted and the owner key reserved for the winner.
 fn awaiting_claim() -> (Arbitrator, Instant) {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
@@ -688,7 +688,7 @@ fn awaiting_claim() -> (Arbitrator, Instant) {
 
 #[test]
 fn probe_cooldown_rejects_contender_churn_within_window() {
-    // #163: contender close aborts the arbitration, but an immediate
+    // contender close aborts the arbitration, but an immediate
     // re-Hello must NOT start a new probe — the cooldown bounds the
     // probe rate that could drain the incumbent's frame bucket.
     let mut a = Arbitrator::new(&cfg());
@@ -742,7 +742,7 @@ fn probe_cooldown_rejects_contender_churn_within_window() {
 
 #[test]
 fn probe_cooldown_expires_after_one_liveness_timeout() {
-    // #163: after the cooldown window a new contender may probe again.
+    // after the cooldown window a new contender may probe again.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
     a.handle(ArbEvent::Ask(AskEvent::DuplicateHello {
@@ -777,7 +777,7 @@ fn probe_cooldown_expires_after_one_liveness_timeout() {
 
 #[test]
 fn unsent_probe_times_out_without_takeover() {
-    // #181: if the probe never starts writing, the incumbent keeps the
+    // if the probe never starts writing, the incumbent keeps the
     // key and the deferred contender is rejected instead of winning by
     // default or leaving the key locked forever.
     let mut a = Arbitrator::new(&cfg());
@@ -808,7 +808,7 @@ fn unsent_probe_times_out_without_takeover() {
 
 #[test]
 fn delayed_probe_gets_a_full_window_from_transmission() {
-    // #181: the write starts at t+10 (inside the queue bound), so the
+    // the write starts at t+10 (inside the queue bound), so the
     // response window ends at t+25 — beyond the original Hello+15 deadline.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
@@ -884,7 +884,7 @@ fn pre_transmission_pong_is_not_liveness_proof() {
 
 #[test]
 fn duplicate_pong_cannot_overwrite_the_earliest_valid_arrival() {
-    // #180/#181: a timely Pong followed by a duplicate nonce spray after
+    // a timely Pong followed by a duplicate nonce spray after
     // the deadline must still prove liveness. Overwriting the first
     // arrival with the later duplicate would purge a live incumbent.
     let mut a = Arbitrator::new(&cfg());
@@ -928,7 +928,7 @@ fn duplicate_pong_cannot_overwrite_the_earliest_valid_arrival() {
 
 #[test]
 fn late_probe_send_is_rejected_even_without_a_prior_tick() {
-    // #181: a stalled driver can drain Probe before its next Tick. The
+    // a stalled driver can drain Probe before its next Tick. The
     // transmission event itself must enforce the queue deadline.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
@@ -1011,7 +1011,7 @@ fn send_feedback_after_abort_has_no_arbitration_effect() {
 
 #[test]
 fn pre_probe_pong_arrival_is_ignored() {
-    // #182: the next probe nonce is predictable, but a record made
+    // the next probe nonce is predictable, but a record made
     // BEFORE the arbitration exists must not prove liveness for it.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
@@ -1049,7 +1049,7 @@ fn pre_probe_pong_arrival_is_ignored() {
 
 #[test]
 fn unmatched_pong_arrivals_are_not_recorded() {
-    // #182: arrivals for the wrong connection or the wrong nonce must
+    // arrivals for the wrong connection or the wrong nonce must
     // not populate the active arbitration's arrival record.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
@@ -1132,7 +1132,7 @@ fn a_valid_pong_arrival_is_recorded() {
 
 #[test]
 fn timely_recorded_pong_arrival_beats_a_cross_driver_tick() {
-    // #163: the Pong ARRIVED before the deadline (recorded by the
+    // the Pong ARRIVED before the deadline (recorded by the
     // reader at read time) but the incumbent's driver has not
     // processed it yet; another driver's post-deadline tick must not
     // award the contender — the arrival record decides.
@@ -1167,7 +1167,7 @@ fn timely_recorded_pong_arrival_beats_a_cross_driver_tick() {
 
 #[test]
 fn timely_arrival_survives_a_very_late_tick() {
-    // #180: the old global retention pass deleted this record before
+    // the old global retention pass deleted this record before
     // the expiry check once it was older than 2×liveness (30 s).
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
@@ -1197,7 +1197,7 @@ fn timely_arrival_survives_a_very_late_tick() {
 
 #[test]
 fn late_recorded_pong_arrival_still_loses() {
-    // #163: a Pong arriving AFTER the deadline does not save the
+    // a Pong arriving AFTER the deadline does not save the
     // incumbent — semantics unchanged from before the arrival record.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
@@ -1226,10 +1226,10 @@ fn late_recorded_pong_arrival_still_loses() {
 
 #[test]
 fn duplicate_probe_sent_does_not_rearm_the_deadline() {
-    // #274: a repeated ProbeSent in AwaitingPong is inert — stale or
+    // a repeated ProbeSent in AwaitingPong is inert — stale or
     // duplicated feedback must not extend the established response
     // window. Drive to AwaitingPong with the deadline at t+15, send a
-    // duplicate ProbeSent at t+10 (which the old code would re-arm to
+    // duplicate ProbeSent at t+10 (a re-arm would extend the window to
     // t+25), then tick at t+16: the arbitration must expire on the
     // ORIGINAL deadline.
     let mut a = Arbitrator::new(&cfg());
@@ -1253,7 +1253,7 @@ fn duplicate_probe_sent_does_not_rearm_the_deadline() {
     }));
 
     // t+16 is past the original t+15 deadline but inside the re-armed
-    // t+25 window the old code would have created.
+    // t+25 window a duplicate ProbeSent would create.
     let actions = a.handle(ArbEvent::Tick {
         now: now + Duration::from_secs(16),
     });

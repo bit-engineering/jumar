@@ -17,7 +17,7 @@ mod reload;
 use reload::read_pair;
 pub use reload::{spawn_pem_watcher, PendingReload};
 
-/// Failure classes of the server TLS layer (#249): domain errors are no
+/// Failure classes of the server TLS layer: domain errors are no
 /// longer packed into `std::io::Error` (InvalidData/InvalidInput/other);
 /// callers can match on the variant instead. Display renders the EXACT
 /// message text the layer always produced, so log output is unchanged.
@@ -37,10 +37,10 @@ pub enum TlsError {
     #[error("{0}")]
     Read(String),
     /// Structural pair failures: unparseable PEM, empty chain,
-    /// unsupported key, key/cert mismatch (#24/#55).
+    /// unsupported key, key/cert mismatch.
     #[error("{0}")]
     Certificate(String),
-    /// #199 leaf content refusal: unparseable, not-yet-valid, expired.
+    /// leaf content refusal: unparseable, not-yet-valid, expired.
     #[error("{0}")]
     Leaf(String),
     /// The rustls config builder rejected the stack setup (e.g. no safe
@@ -53,7 +53,7 @@ pub enum TlsError {
 // TLS: certificate selection by SNI
 // ---------------------------------------------------------------------------
 
-/// One swappable certificate slot: the PEM file watcher (#55) replaces
+/// One swappable certificate slot: the PEM file watcher replaces
 /// the key in place when a fresh certificate arrives.
 #[derive(Debug)]
 struct CertSlot {
@@ -63,8 +63,8 @@ struct CertSlot {
 
 #[derive(Debug)]
 struct SniResolver {
-    /// Certificate slots. Since #83 there is no default slot: an SNI name
-    /// matching no zone is refused at the handshake (strict, #73).
+    /// Certificate slots. Since there is no default slot: an SNI name
+    /// matching no zone is refused at the handshake (strict).
     slots: Vec<CertSlot>,
 }
 
@@ -85,7 +85,7 @@ impl ResolvesServerCert for SniResolver {
                 return Some(slot.key.read().clone());
             }
         }
-        // #73/#83: strict — an SNI name matching no configured zone is
+        // strict — an SNI name matching no configured zone is
         // refused. No default-certificate fallback: routing and certificate
         // validity bind to the same name.
         None
@@ -129,7 +129,7 @@ impl SniLog {
 /// before delegating, so a failed handshake can be logged with the domain
 /// that was asked for. Without this, "no server certificate chain
 /// resolved" is indistinguishable in the logs between "no SNI sent",
-/// "SNI matched no configured zone" (#73/#83 strict refusal) and
+/// "SNI matched no configured zone" (/ strict refusal) and
 /// "connection closed before any ClientHello".
 #[derive(Debug)]
 pub struct SniRecorder {
@@ -163,9 +163,9 @@ impl ResolvesServerCert for SniRecorder {
 }
 
 /// Load a certificate/key pair — STRUCTURAL checks only (PEM parse,
-/// non-empty chain, supported key, key matches leaf). The #199 leaf
+/// non-empty chain, supported key, key matches leaf). The leaf
 /// content check (validity period, SAN coverage) is deliberately NOT
-/// done here: since #203 each caller applies its own policy via
+/// done here: since each caller applies its own policy via
 /// `check_leaf_certificate` — startup serves an invalid leaf with a
 /// loud warning (one bad zone must not take down all zones + control),
 /// reload refuses it (keeps the previous certificate).
@@ -175,8 +175,8 @@ fn load_certified_key(
     cert_file: &str,
     key_file: &str,
 ) -> Result<Arc<CertifiedKey>, TlsError> {
-    // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile (#42).
-    // #139: load from the exact bytes the caller read — the watcher
+    // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile.
+    // load from the exact bytes the caller read — the watcher
     // compares CONTENT, so the loaded pair and the comparison baseline
     // must be the same bytes.
     let certs: Vec<CertificateDer> = CertificateDer::pem_slice_iter(cert_pem)
@@ -192,7 +192,7 @@ fn load_certified_key(
     let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
         .map_err(|e| TlsError::Certificate(format!("unsupported key: {e}")))?;
     let ck = CertifiedKey::new(certs, signing_key);
-    // #24/#55: never load a pair whose private key does not match the leaf
+    // never load a pair whose private key does not match the leaf
     // certificate. At startup this fails fast; at reload time the caller
     // keeps the previous certificate (see poll_pem_slot).
     ck.keys_match().map_err(|e| {
@@ -203,19 +203,19 @@ fn load_certified_key(
     Ok(Arc::new(ck))
 }
 
-/// #199: warn when the leaf expires within this many days — flags a
+/// warn when the leaf expires within this many days — flags a
 /// broken ACME renewal early. Fixed constant, not a config knob (keep
 /// the configuration surface minimal).
 const EXPIRY_WARN_DAYS: i64 = 14;
 
-/// #199: warnings from the pure leaf check, logged by the caller.
+/// warnings from the pure leaf check, logged by the caller.
 #[derive(Debug, PartialEq)]
 struct LeafWarnings {
     san_mismatch: bool,
     days_to_expiry: i64,
 }
 
-/// #199: pure leaf-certificate checks against an injectable `now`
+/// pure leaf-certificate checks against an injectable `now`
 /// (unix seconds) — unit-tested without waiting on real time.
 ///
 /// Hard refusals (Err): unparseable leaf, not-yet-valid, expired — a
@@ -263,9 +263,9 @@ fn check_leaf_at(leaf: &CertificateDer, zone: &str, now_ts: i64) -> Result<LeafW
     })
 }
 
-/// #199: do the certificate's DNS SANs cover the configured zone?
+/// do the certificate's DNS SANs cover the configured zone?
 ///
-/// The strict SNI resolver (#73/#83) matches the CONFIGURED zone, so
+/// The strict SNI resolver matches the CONFIGURED zone, so
 /// coverage is what clients will actually validate:
 /// - exact zone `app.example.com`: covered by an exact SAN of the same
 ///   name or a wildcard SAN that matches it (`*.example.com`);
@@ -281,11 +281,11 @@ fn san_covers_zone(sans: &[String], zone: &str) -> bool {
     }
 }
 
-/// #199: hard refusals from `check_leaf_at` become `LeafStatus::Invalid`
-/// carrying the message (startup serves with a loud warning per #203;
+/// hard refusals from `check_leaf_at` become `LeafStatus::Invalid`
+/// carrying the message (startup serves with a loud warning per ;
 /// reload keeps the previous certificate), warnings are logged.
-/// #203: outcome of the #199 leaf check. Callers apply their own policy
-/// (decision A, #203): startup serves an `Invalid` leaf with a loud
+/// outcome of the leaf check. Callers apply their own policy
+/// (decision A): startup serves an `Invalid` leaf with a loud
 /// warning, reload refuses it and keeps the previous certificate.
 enum LeafStatus {
     Valid,
@@ -293,7 +293,7 @@ enum LeafStatus {
     Invalid(String),
 }
 
-/// #199/#203: X.509 leaf content check — warns on SAN/zone mismatch and
+/// X.509 leaf content check — warns on SAN/zone mismatch and
 /// approaching expiry (both paths), reports expired / not-yet-valid as
 /// `LeafStatus::Invalid` for the caller's policy decision.
 fn check_leaf_certificate(leaf: &CertificateDer, zone: &str, cert_file: &str) -> LeafStatus {
@@ -305,12 +305,12 @@ fn check_leaf_certificate(leaf: &CertificateDer, zone: &str, cert_file: &str) ->
         Ok(w) => {
             if w.san_mismatch {
                 warn!(
-                    "tls: certificate {cert_file} SANs do not cover the configured zone {zone:?} — clients will reject it (#199)"
+                    "tls: certificate {cert_file} SANs do not cover the configured zone {zone:?} — clients will reject it"
                 );
             }
             if w.days_to_expiry < EXPIRY_WARN_DAYS {
                 warn!(
-                    "tls: certificate {cert_file} for zone {zone:?} expires in {} day(s) — check the ACME renewal (#199)",
+                    "tls: certificate {cert_file} for zone {zone:?} expires in {} day(s) — check the ACME renewal",
                     w.days_to_expiry
                 );
             }
@@ -329,7 +329,7 @@ pub async fn build_tls_config(
         validate_pattern(&c.zone).map_err(|e| TlsError::Config(format!("zone: {e}")))?;
         let key: Arc<RwLock<Arc<CertifiedKey>>> = match (&c.cert_file, &c.key_file) {
             (Some(cf), Some(kf)) => {
-                // #118/#139: read the pair BEFORE loading and carry the
+                // read the pair BEFORE loading and carry the
                 // exact bytes into the watcher — it must compare against
                 // what was actually loaded (a replace between load and
                 // watcher init would otherwise stick unnoticed), and
@@ -344,16 +344,16 @@ pub async fn build_tls_config(
                     )));
                 };
                 let key = load_certified_key(cert_pem, key_pem, cf, kf)?;
-                // #203 (decision A): at startup a leaf failing only the
-                // #199 validity check is served ANYWAY with a loud
+                // (decision A): at startup a leaf failing only the
+                // validity check is served ANYWAY with a loud
                 // warning — one expired zone must not take down all
                 // zones + the control port (clients reject this zone
-                // until renewed; the pre-#199 blast radius). Structural
+                // until renewed; the pre- blast radius). Structural
                 // errors above still fail startup fast.
                 if let LeafStatus::Invalid(msg) = check_leaf_certificate(&key.cert[0], &c.zone, cf)
                 {
                     warn!(
-                        "tls: zone {:?}: {msg} — serving anyway at startup; clients will reject this zone until the certificate is renewed (#203)",
+                        "tls: zone {:?}: {msg} — serving anyway at startup; clients will reject this zone until the certificate is renewed",
                         c.zone
                     );
                 }
@@ -389,7 +389,7 @@ pub async fn build_tls_config(
         .map_err(|e| TlsError::Builder(e.to_string()))?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(SniResolver::new(slots)));
-    // #89: no ALPN advertisement. The edge serves a single protocol and
+    // no ALPN advertisement. The edge serves a single protocol and
     // http/1.1 is the implicit fallback when no ALPN happens, so the
     // advertisement bought nothing; on mail ports it was also semantically
     // wrong. (Empirically, rustls 0.23 completes handshakes on ALPN
@@ -416,7 +416,7 @@ mod tests {
 
     #[test]
     fn pem_reads_are_size_capped() {
-        // #161: a huge substituted PEM must not be read fully on every
+        // a huge substituted PEM must not be read fully on every
         // poll — over-cap files read as None (failed reload, previous
         // certificate keeps serving); at/under the cap reads normally.
         let dir = temp_dir("cap");
@@ -470,7 +470,7 @@ mod tests {
     fn pem_slot(cert_file: &Path, key_file: &Path) -> (PemSlot, Arc<CertifiedKey>) {
         let cert_file = cert_file.to_string_lossy().into_owned();
         let key_file = key_file.to_string_lossy().into_owned();
-        // #118/#139: mirror build_tls_config — read before loading.
+        // mirror build_tls_config — read before loading.
         let loaded_content = read_pair(&cert_file, &key_file);
         let loaded = load_certified_key(
             loaded_content.0.as_deref().unwrap(),
@@ -534,7 +534,7 @@ mod tests {
 
     #[test]
     fn leaf_check_refuses_expired_and_not_yet_valid() {
-        // #199: hard refusals — a deploy mix-up must not be served.
+        // hard refusals — a deploy mix-up must not be served.
         let dir = temp_dir("leaf-dates");
         let (expired, _) = gen_pair_dates(
             &dir,
@@ -545,7 +545,7 @@ mod tests {
         );
         let pem = std::fs::read(&expired).unwrap();
         let err = check_leaf_at(&leaf_of(&pem), "a.test", NOW_TS).unwrap_err();
-        // #249: the failure class is matchable, the text unchanged.
+        // the failure class is matchable, the text unchanged.
         assert!(matches!(err, TlsError::Leaf(_)));
         assert!(err.to_string().contains("expired"), "{err}");
         let (future, _) = gen_pair_dates(
@@ -564,7 +564,7 @@ mod tests {
 
     #[test]
     fn leaf_check_flags_san_mismatch_and_approaching_expiry() {
-        // #199: warnings, not refusals (decision A).
+        // warnings, not refusals (decision A).
         let dir = temp_dir("leaf-warn");
         let (wrong, _) = gen_pair_dates(
             &dir,
@@ -622,7 +622,7 @@ mod tests {
 
     #[tokio::test]
     async fn leaf_policy_split_startup_serves_reload_refuses() {
-        // #199/#203: load_certified_key is structural-only; the leaf
+        // load_certified_key is structural-only; the leaf
         // policy lives in the callers. Startup (build_tls_config) serves
         // an expired zone with a warning (decision A — one bad zone must
         // not take down all zones + control); reload (poll_pem_slot)
@@ -673,7 +673,7 @@ mod tests {
         ));
 
         // Startup policy: build_tls_config with one EXPIRED zone and one
-        // valid zone must SUCCEED (serve-anyway) — the #203 regression
+        // valid zone must SUCCEED (serve-anyway) — the regression
         // test: before this fix the expired zone failed the whole build.
         let (b_cert, b_key) =
             gen_pair_dates(&dir, "b", vec!["b.test".into()], (2020, 1, 1), (2035, 1, 1));
@@ -701,7 +701,7 @@ mod tests {
         };
         let (tls, reloads) = build_tls_config(&cfg)
             .await
-            .expect("startup must not fail on an expired zone (#203)");
+            .expect("startup must not fail on an expired zone");
         assert_eq!(reloads.len(), 2, "both zones loaded and watched");
         drop(tls);
         let _ = std::fs::remove_dir_all(&dir);
@@ -712,7 +712,7 @@ mod tests {
         let dir = temp_dir("mismatch");
         let (cert_a, _) = gen_pair(&dir, "a", "a.test");
         let (_, key_b) = gen_pair(&dir, "b", "b.test");
-        // #24/#55: cert from A with key from B must not load.
+        // cert from A with key from B must not load.
         let cert_pem = std::fs::read(&cert_a).unwrap();
         let key_pem = std::fs::read(&key_b).unwrap();
         assert!(
@@ -775,7 +775,7 @@ mod tests {
 
     #[test]
     fn mtime_only_change_is_not_a_reload() {
-        // #139 inverse: detection is content-based, so rewriting the SAME
+        // inverse: detection is content-based, so rewriting the SAME
         // bytes (new mtime) must NOT reload — and conversely a
         // timestamp-preserving replace (same mtime, new content) IS
         // detected, which mtime-only watching missed. The code no longer
@@ -795,7 +795,7 @@ mod tests {
 
     #[test]
     fn replace_between_load_and_watcher_init_is_detected() {
-        // #118/#139: the watcher must compare against the content of what
+        // the watcher must compare against the content of what
         // was loaded, not re-read at init — otherwise a replace in the gap
         // between build_tls_config's load and watcher init sticks
         // unnoticed (slot holds the old pair, last_ok the new content).

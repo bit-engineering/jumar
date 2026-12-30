@@ -1,4 +1,4 @@
-// Shared build-script logic (#84): capture git state at compile time and
+// Shared build-script logic: capture git state at compile time and
 // export it as JUMAR_GIT_* env vars for the compiling crate. Included by
 // crates/server/build.rs and crates/client/build.rs via include! so the
 // logic lives in exactly one place. (Plain comments, not //!: include!

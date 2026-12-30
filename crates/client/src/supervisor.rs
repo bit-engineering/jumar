@@ -1,4 +1,4 @@
-//! The client supervisor (#263): the dial/backoff/connected state
+//! The client supervisor: the dial/backoff/connected state
 //! machine that owns the connection task and applies live config
 //! reloads. `main` only builds the context and loops
 //! `state = state.step(&mut ctx).await`.
@@ -13,11 +13,11 @@ use crate::reload;
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
-/// Upper bound for a server-directed Retry-After delay (#21), so a
+/// Upper bound for a server-directed Retry-After delay, so a
 /// malicious server cannot park the client indefinitely.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 
-/// #111/#120: does this reload notice change the connection identity
+/// does this reload notice change the connection identity
 /// (server/token/label/CA path, or CA content at the same path)? Identity
 /// changes tear the connection down first; routes-only changes are pushed
 /// on the live stream.
@@ -31,7 +31,7 @@ fn is_identity_change(notice: &reload::ReloadNotice, config: &ClientConfig) -> b
         || notice.ca_content_changed
 }
 
-/// #121/#151: how a reloaded config affects the live connection.
+/// how a reloaded config affects the live connection.
 /// Classified BEFORE the config assignment in the main loop.
 /// - identity change (server/token/label/CA) or an
 ///   expected_visitors_per_client change → reconnect (Shutdown + redial):
@@ -48,19 +48,19 @@ fn is_identity_change(notice: &reload::ReloadNotice, config: &ClientConfig) -> b
 struct ReloadImpact {
     identity_changed: bool,
     inbound_limit_changed: bool,
-    /// #247: the route list itself changed — only then is a snapshot
+    /// the route list itself changed — only then is a snapshot
     /// push warranted (a timing- or logging-only reload must not push
     /// an identical snapshot and claim a routes reload).
     timing_changed: bool,
     routes_changed: bool,
-    /// #172: logging (level/format) is installed ONCE at startup — a
+    /// logging (level/format) is installed ONCE at startup — a
     /// live reload cannot apply it, so it is classified separately and
     /// warned about instead of being misreported as a routes-only
     /// reload.
     logging_changed: bool,
 }
 
-/// What a reload requires on the LIVE connection (#247): one explicit
+/// What a reload requires on the LIVE connection: one explicit
 /// plan derived from the impact, so a timing- or logging-only change
 /// cannot fall through to an unconditional route push.
 enum ReloadPlan {
@@ -106,7 +106,7 @@ fn reload_impact(notice: &reload::ReloadNotice, config: &ClientConfig) -> Reload
     }
 }
 
-/// #172/#194: classify a reload AND warn when it changes logging
+/// classify a reload AND warn when it changes logging
 /// (level/format are installed once at startup — a live reload cannot
 /// apply them, so the operator must be told a restart is required).
 /// Used by EVERY config-assignment path so no path misreports a
@@ -116,13 +116,13 @@ fn classify_reload(notice: &reload::ReloadNotice, config: &ClientConfig) -> Relo
     let impact = reload_impact(notice, config);
     if impact.logging_changed {
         warn!(
-            "logging config changed — restart required to apply (level/format are installed once at startup, #172)"
+            "logging config changed — restart required to apply (level/format are installed once at startup)"
         );
     }
     impact
 }
 
-/// #194: apply a reload notice while NO connection task exists (the
+/// apply a reload notice while NO connection task exists (the
 /// no-task pickup and the backoff interruption) — the next dial uses
 /// the new config directly, so only classification and the logging
 /// warning matter. Returns the impact for the caller's log message.
@@ -137,7 +137,7 @@ fn pickup_reload(
     impact
 }
 
-/// #245: fold a drained batch of watcher events into the single
+/// fold a drained batch of watcher events into the single
 /// ReloadNotice main classifies — drain-and-fold coalescing replaces
 /// the watch channel's latest-value semantics. The LAST event's config
 /// wins (a save storm must not apply intermediate configs) and the CA
@@ -161,20 +161,20 @@ pub(crate) fn fold_reload_events(events: Vec<reload::ReloadEvent>) -> reload::Re
     }
 }
 
-/// #224/#245: marker for "the config watcher is gone" (all senders
+/// marker for "the config watcher is gone" (all senders
 /// dropped). Every supervisor path treats it identically: log loudly
 /// and exit(1) so the operator's supervisor (Docker/systemd) restarts
 /// the client — a dead watcher must never spin the select loop or
 /// silently disable reloads. Exiting without applying still-queued
 /// events loses nothing: the restart re-reads the config and CA bytes
-/// from disk at startup (#152 seeding) and every dial re-reads the CA
+/// from disk at startup (seeding) and every dial re-reads the CA
 /// file, so the restarted client converges on the on-disk state.
 #[derive(Debug)]
 struct WatcherGone;
 
-/// #245: drain every event queued after `first` and fold the whole
+/// drain every event queued after `first` and fold the whole
 /// batch into one notice. Returns Err(WatcherGone) when the queue is
-/// fully drained and all senders are gone (#224).
+/// fully drained and all senders are gone.
 fn fold_drained(
     first: reload::ReloadEvent,
     rx: &mut tokio::sync::mpsc::Receiver<reload::ReloadEvent>,
@@ -193,7 +193,7 @@ fn fold_drained(
     }
 }
 
-/// #245: non-blocking drain of the whole reload queue (the Dial state,
+/// non-blocking drain of the whole reload queue (the Dial state,
 /// which has no received event to start from). `None` = nothing queued
 /// right now.
 fn drain_reload_queue(
@@ -206,20 +206,19 @@ fn drain_reload_queue(
     }
 }
 
-/// #224: the watcher is gone — exit loudly so the supervisor restarts
+/// the watcher is gone — exit loudly so the supervisor restarts
 /// the client (and with it the watcher).
 fn exit_watcher_gone() -> ! {
     error!("config watcher gone — exiting so the supervisor restarts the client");
     std::process::exit(1);
 }
 
-/// Supervisor state (#243): "no task" meant both the initial dial and
-/// the post-backoff redial, and the backoff slept inline inside the
-/// task-completed arm. One enum makes the three states explicit.
+/// Supervisor state machine: dial, backoff and connected are explicit
+/// variants (no implicit "no task" encoding).
 pub enum Supervisor {
     /// No connection task: dial now (initial or post-backoff).
     Dial,
-    /// Sleeping before the redial; reloads still apply (#120).
+    /// Sleeping before the redial; reloads still apply.
     Backoff { deadline: std::time::Instant },
     /// Connection task live.
     Connected {
@@ -265,16 +264,15 @@ impl Supervisor {
 /// No live connection: pick up queued reloads, then (re)dial with the
 /// current config.
 async fn dial(ctx: &mut SupervisorCtx) -> Supervisor {
-    // #245: pick up reloads queued while backing off — non-blocking
+    // pick up reloads queued while backing off — non-blocking
     // drain-and-fold (the mpsc replacement for the watch channel's
-    // has_changed/borrow_and_update). Unlike the old Dial path (which
-    // silently ignored a gone watcher via has_changed().unwrap_or(false)),
-    // a gone watcher is loud here too (#224).
+    // has_changed/borrow_and_update). A gone watcher is loud here too
+    // (no silent has_changed().unwrap_or(false) swallow).
     match drain_reload_queue(&mut ctx.reload_rx) {
         None => {}
         Some(Err(WatcherGone)) => exit_watcher_gone(),
         Some(Ok(notice)) => {
-            // #194: classify + warn consistently with the connected
+            // classify + warn consistently with the connected
             // path — a logging-only change must not pass silently here
             // either.
             let _ = pickup_reload(&notice, &mut ctx.config, &mut ctx.routes);
@@ -286,7 +284,7 @@ async fn dial(ctx: &mut SupervisorCtx) -> Supervisor {
     Supervisor::Connected { task, cmd_tx: tx }
 }
 
-/// #120: sleeping before the redial; reloads still apply. An IDENTITY
+/// sleeping before the redial; reloads still apply. An IDENTITY
 /// change (corrected token/CA/server/label) interrupts the backoff — the
 /// operator must not wait out up to MAX_RETRY_AFTER for a credential fix;
 /// routes-only changes apply without defeating the backoff.
@@ -303,7 +301,7 @@ async fn backoff(ctx: &mut SupervisorCtx, deadline: Instant) -> Supervisor {
     }
     match reload_fired {
         None => Supervisor::Dial,
-        // #224: all senders dropped — exit loudly so the supervisor
+        // all senders dropped — exit loudly so the supervisor
         // restarts the client (silently sleeping on would leave reload
         // dead).
         Some(None) => exit_watcher_gone(),
@@ -311,16 +309,16 @@ async fn backoff(ctx: &mut SupervisorCtx, deadline: Instant) -> Supervisor {
             match fold_drained(event, &mut ctx.reload_rx) {
                 Err(WatcherGone) => exit_watcher_gone(),
                 Ok(notice) => {
-                    // #194: same classification as the connected path — a
+                    // same classification as the connected path — a
                     // logging-only change must not be reported as an applied
                     // routes reload.
                     let impact = pickup_reload(&notice, &mut ctx.config, &mut ctx.routes);
                     if impact.identity_changed {
-                        info!("identity config reloaded during backoff — reconnecting immediately (#120)");
+                        info!("identity config reloaded during backoff — reconnecting immediately");
                         ctx.backoff = MIN_BACKOFF;
                         Supervisor::Dial
                     } else {
-                        info!("config reloaded during backoff — applied, backoff continues (#120)");
+                        info!("config reloaded during backoff — applied, backoff continues");
                         Supervisor::Backoff { deadline }
                     }
                 }
@@ -348,7 +346,7 @@ async fn connected(
         let (was_connected, retry_after) = match res {
             Ok(v) => v,
             Err(e) => {
-                // #225: a panicked connection task was silently treated
+                // a panicked connection task was silently treated
                 // as an ordinary failed dial.
                 error!("connection task failed: {e}");
                 (false, None)
@@ -357,7 +355,7 @@ async fn connected(
         if was_connected {
             ctx.backoff = MIN_BACKOFF; // reset after a successful connection
         }
-        // #21: a server-directed Retry-After wins over the exponential
+        // a server-directed Retry-After wins over the exponential
         // backoff (clamped to a sane range); otherwise back off
         // exponentially.
         let delay = match retry_after {
@@ -365,7 +363,7 @@ async fn connected(
             None => ctx.backoff,
         };
         info!("reconnecting in {delay:?}");
-        // #243: the next backoff value is fixed now; an identity reload
+        // the next backoff value is fixed now; an identity reload
         // during the Backoff state resets it to MIN_BACKOFF there (the
         // old `interrupted` flag).
         ctx.backoff = if retry_after.is_some() {
@@ -379,20 +377,19 @@ async fn connected(
     }
     if let Some(res) = reload_fired {
         match res {
-            // #224: all senders dropped — a dead watcher would
+            // all senders dropped — a dead watcher would
             // otherwise make recv() return None immediately forever and
             // spin the select loop at 100% CPU.
             None => exit_watcher_gone(),
             Some(event) => match fold_drained(event, &mut ctx.reload_rx) {
                 Err(WatcherGone) => exit_watcher_gone(),
                 Ok(notice) => {
-                    // #263: the connected path uses the same
+                    // the connected path uses the same
                     // pickup_reload helper as dial/backoff —
                     // classification, logging warning and config
-                    // assignment in one place (previously duplicated by
-                    // hand here).
+                    // assignment in one place.
                     let impact = pickup_reload(&notice, &mut ctx.config, &mut ctx.routes);
-                    // #247: one explicit plan — a timing- or logging-only
+                    // one explicit plan — a timing- or logging-only
                     // reload must not push an identical route snapshot.
                     match impact.plan() {
                         ReloadPlan::Reconnect { identity_changed } => {
@@ -400,12 +397,12 @@ async fn connected(
                             // §8): a live old connection would win
                             // arbitration against the new one, and a new
                             // label is a new owner key whose old routes
-                            // would leak (#88 class).
+                            // would leak (class).
                             if identity_changed {
                                 info!("config reloaded with new identity — tearing down and redialing");
                             } else {
                                 info!(
-                                    "expected_visitors_per_client changed — tearing down and redialing (#151)"
+                                    "expected_visitors_per_client changed — tearing down and redialing"
                                 );
                             }
                             let _ = cmd_tx.send(ConnCommand::Shutdown).await;
@@ -481,7 +478,7 @@ mod tests {
 
     #[test]
     fn watcher_gone_is_a_first_class_state_not_a_no_op() {
-        // #224/#245 regression: once all senders are dropped, recv()
+        // regression: once all senders are dropped, recv()
         // returns None and try_recv() returns Disconnected immediately on
         // EVERY poll — treating that as "no notice" spins the supervisor
         // select loop at 100% CPU. Every drain path must classify it as
@@ -515,7 +512,7 @@ mod tests {
 
     #[test]
     fn fold_reload_events_coalesces_a_batch() {
-        // #245: a drained batch folds into ONE notice — the last config
+        // a drained batch folds into ONE notice — the last config
         // wins (the watch channel's latest-value semantics) and the CA
         // flag is OR-ed, so a save storm causes one classification and at
         // most one teardown.
@@ -551,7 +548,7 @@ mod tests {
 
     #[test]
     fn drain_reload_queue_coalesces_queued_events_into_one_notice() {
-        // #245: several events queued before main drains (a save storm)
+        // several events queued before main drains (a save storm)
         // come out of one drain call as a single folded notice, and the
         // queue is empty afterwards.
         let (tx, mut rx) = tokio::sync::mpsc::channel::<reload::ReloadEvent>(8);
@@ -597,7 +594,7 @@ mod tests {
 
     #[test]
     fn pickup_reload_logging_only_change_is_classified_and_applied() {
-        // #194: the no-task/backoff pickup must classify a logging-only
+        // the no-task/backoff pickup must classify a logging-only
         // change exactly like the connected path (warn: restart
         // required) instead of silently applying it.
         let mut cfg = base_config();
@@ -612,7 +609,7 @@ mod tests {
 
     #[test]
     fn pickup_reload_routes_only_change_is_not_a_logging_change() {
-        // #194: a routes-only change through the no-task/backoff pickup
+        // a routes-only change through the no-task/backoff pickup
         // must NOT raise the logging warning and must update the routes.
         let mut cfg = base_config();
         let mut routes = Arc::new(cfg.routes.clone());
@@ -627,7 +624,7 @@ mod tests {
 
     #[test]
     fn reload_impact_logging_change_is_classified_not_ignored() {
-        // #172: a log-level/format edit must be classified as
+        // a log-level/format edit must be classified as
         // logging_changed (warned: restart required) — not silently
         // misreported as a routes-only reload.
         let cfg = base_config();
@@ -641,7 +638,7 @@ mod tests {
 
     #[test]
     fn reload_plan_timing_only_change_does_not_push_routes() {
-        // #247: a timing-only reload updates timing on the live task but
+        // a timing-only reload updates timing on the live task but
         // must NOT push an identical route snapshot.
         let cfg = base_config();
         let mut new = base_config();
@@ -663,7 +660,7 @@ mod tests {
 
     #[test]
     fn reload_plan_logging_only_change_needs_no_live_action() {
-        // #247: a logging-only reload warns (restart required) and does
+        // a logging-only reload warns (restart required) and does
         // nothing on the live connection — in particular no route push.
         let cfg = base_config();
         let mut new = base_config();
@@ -683,7 +680,7 @@ mod tests {
 
     #[test]
     fn reload_plan_routes_only_change_pushes_snapshot() {
-        // #247: a routes-only reload pushes exactly one snapshot and
+        // a routes-only reload pushes exactly one snapshot and
         // touches neither timing nor the connection.
         let cfg = base_config();
         let mut new = base_config();
@@ -716,7 +713,7 @@ mod tests {
 
     #[test]
     fn reload_impact_stream_idle_timeout_is_live_timing() {
-        // #151: the idle timeout goes through UpdateTiming — new streams
+        // the idle timeout goes through UpdateTiming — new streams
         // get the new value, no reconnect.
         let cfg = base_config();
         let mut new = base_config();
@@ -739,7 +736,7 @@ mod tests {
 
     #[test]
     fn reload_impact_expected_visitors_reconnects() {
-        // #151/#167: the derived inbound limits back
+        // the derived inbound limits back
         // once-created state (the semaphore / the rate bucket) — a
         // change of the base knob reconnects (without being an
         // identity change).

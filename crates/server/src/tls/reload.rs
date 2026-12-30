@@ -1,6 +1,6 @@
-//! The PEM certificate watcher (#55): picks up externally renewed
+//! The PEM certificate watcher: picks up externally renewed
 //! certificate/key pairs without a restart. Content-compared polling
-//! (#118/#139) on the blocking threadpool.
+//! on the blocking threadpool.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,22 +13,22 @@ use jumar_common::logging::{info, warn};
 
 use super::{check_leaf_certificate, load_certified_key, LeafStatus};
 
-/// One PEM-sourced certificate slot to watch for file changes (#55).
+/// One PEM-sourced certificate slot to watch for file changes.
 pub struct PendingReload {
     pub zone: String,
     pub cert_file: String,
     pub key_file: String,
     pub slot: Arc<RwLock<Arc<CertifiedKey>>>,
-    /// #118/#139: CONTENT of the pair as loaded by build_tls_config (read
+    /// CONTENT of the pair as loaded by build_tls_config (read
     /// BEFORE the load). The watcher compares content against these bytes —
     /// not a fresh read at init — so a replace between load and watcher
     /// init is still detected on the first poll, and timestamp-preserving
     /// replaces (cp -p, rsync -t) are detected too; mtime-only watching
-    /// missed those (#139).
+    /// missed those.
     pub loaded_content: (Option<Vec<u8>>, Option<Vec<u8>>),
 }
 
-/// How often PEM certificate files are checked for changes (#55). Renewal
+/// How often PEM certificate files are checked for changes. Renewal
 /// cycles are ~60 days, so a minute of pickup delay is irrelevant.
 const PEM_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -55,14 +55,14 @@ pub(super) struct PemSlot {
     pub(super) last_ok: (Option<Vec<u8>>, Option<Vec<u8>>),
 }
 
-/// Max PEM file size the loader will read (#161): a local writer
+/// Max PEM file size the loader will read: a local writer
 /// substituting a huge or sparse file must not make every 60 s poll
 /// read it fully (memory + CPU on the blocking thread, retried forever
 /// on parse failure). Larger files are treated as unreadable — a failed
 /// reload that keeps the previous certificate serving.
 /// Read the current content of a cert/key pair (None when unreadable or
-/// over the size cap, #161). #247: uses the shared capped reader, which
-/// additionally rejects non-regular files (#205) — strictly stronger
+/// over the size cap). uses the shared capped reader, which
+/// additionally rejects non-regular files — strictly stronger
 /// than the old local plain-open reader.
 pub(super) fn read_pair(cert_file: &str, key_file: &str) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     (
@@ -72,7 +72,7 @@ pub(super) fn read_pair(cert_file: &str, key_file: &str) -> (Option<Vec<u8>>, Op
 }
 
 impl PemSlot {
-    /// #118/#139: build watcher state from a PendingReload, comparing
+    /// build watcher state from a PendingReload, comparing
     /// against the content of what build_tls_config actually loaded — not
     /// a fresh read at init (a replace in between would otherwise stick).
     pub(super) fn from_pending(p: PendingReload) -> Self {
@@ -87,7 +87,7 @@ impl PemSlot {
 }
 
 pub(super) fn poll_pem_slot(state: &mut PemSlot) -> PollOutcome {
-    // #139: CONTENT comparison, not mtime — a timestamp-preserving replace
+    // CONTENT comparison, not mtime — a timestamp-preserving replace
     // (cp -p, rsync -t, some ACME hooks) must still trigger a reload.
     let cur = read_pair(&state.cert_file, &state.key_file);
     if cur == state.last_ok {
@@ -104,7 +104,7 @@ pub(super) fn poll_pem_slot(state: &mut PemSlot) -> PollOutcome {
     };
     match load_certified_key(cert_pem, key_pem, &state.cert_file, &state.key_file) {
         Ok(ck) => {
-            // #203 (decision A): reload stays STRICT — an expired or
+            // (decision A): reload stays STRICT — an expired or
             // not-yet-valid new pair is not swapped in; the previous
             // certificate keeps serving and the attempt is retried on
             // the next poll (last_ok stays unchanged).
@@ -112,7 +112,7 @@ pub(super) fn poll_pem_slot(state: &mut PemSlot) -> PollOutcome {
                 check_leaf_certificate(&ck.cert[0], &state.zone, &state.cert_file)
             {
                 warn!(
-                    "tls: reload of {} from {} refused: {msg}; keeping previous certificate (#203)",
+                    "tls: reload of {} from {} refused: {msg}; keeping previous certificate",
                     state.zone, state.cert_file
                 );
                 return PollOutcome::Failed(msg);
@@ -138,7 +138,7 @@ pub(super) fn poll_pem_slot(state: &mut PemSlot) -> PollOutcome {
 }
 
 /// Background task: pick up externally renewed PEM certificates without a
-/// restart (#55). Spawned once, after the TLS config builds successfully.
+/// restart. Spawned once, after the TLS config builds successfully.
 ///
 /// the watcher is pure blocking I/O (stat + read + parse once a
 /// minute) — it runs on the blocking threadpool via spawn_blocking, so

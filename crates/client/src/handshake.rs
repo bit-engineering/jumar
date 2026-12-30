@@ -23,7 +23,7 @@ pub fn build_handshake_request(host: &str, token: &str) -> String {
 pub enum HandshakeOutcome {
     /// 101 with our protocol version echoed back.
     Upgraded,
-    /// 429/503: reconnect after `retry_after` (Retry-After honored, #21).
+    /// 429/503: reconnect after `retry_after` (Retry-After honored).
     /// `status` is kept as received so log output stays unchanged.
     Throttled {
         status: Option<u16>,
@@ -31,7 +31,7 @@ pub enum HandshakeOutcome {
     },
 }
 
-/// Failure classes of the handshake-response parse (#249): callers can
+/// Failure classes of the handshake-response parse: callers can
 /// match on the variant instead of matching error strings. Display
 /// renders the EXACT log message the parse always produced, so the
 /// connection layer's log output is unchanged.
@@ -96,7 +96,7 @@ pub fn parse_handshake_response(buf: &[u8]) -> Result<HandshakeOutcome, Handshak
                 .unwrap_or_default()
         ))),
         Some(429) | Some(503) => {
-            // #21: honor the server's Retry-After (seconds) as the
+            // honor the server's Retry-After (seconds) as the
             // reconnect delay instead of the exponential backoff.
             let retry_after = header("retry-after")
                 .and_then(|v| v.trim().parse::<u64>().ok())
@@ -146,7 +146,7 @@ mod tests {
         let buf =
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: jumar-control-v3\r\n\r\n".to_string();
         let err = parse_handshake_response(buf.as_bytes()).unwrap_err();
-        // #249: the failure class is matchable, the text unchanged.
+        // the failure class is matchable, the text unchanged.
         assert!(matches!(err, HandshakeError::Negotiation(_)));
         assert!(err.to_string().contains("did not negotiate"), "{err}");
         assert!(

@@ -2,7 +2,7 @@
 //! unknown types/fields, malformed frames, arbitration-adjacent flows,
 //! stale seq, snapshot identity rule, seq exhaustion), rewritten from the
 //! pre-split shared suite against the ClientMachine/ClientEvent/
-//! ClientAction API (#244). Same scenarios, same assertions. All times
+//! ClientAction API. Same scenarios, same assertions. All times
 //! are manual — the machine never reads a clock.
 
 use std::time::{Duration, Instant};
@@ -91,9 +91,9 @@ fn client_handshake_flow() {
 
 #[test]
 fn push_snapshot_contract_drop_until_established_then_latest_wins() {
-    // #229: PushSnapshot is DROPPED unless Established (the old comment
-    // claimed "held"). The client adapter re-sends the current routes on
-    // ReadyForSnapshot at establishment, so the latest desired state wins.
+    // PushSnapshot is DROPPED unless Established. The client adapter
+    // re-sends the current routes on ReadyForSnapshot at establishment,
+    // so the latest desired state wins.
     let now = t0();
     let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
 
@@ -120,7 +120,7 @@ fn push_snapshot_contract_drop_until_established_then_latest_wins() {
 
 #[test]
 fn snapshot_ack_unknown_reject_code_is_preserved_not_mapped_to_ok() {
-    // #232: a rejection code this binary does not know must stay unknown
+    // a rejection code this binary does not know must stay unknown
     // (code: None) with the raw value preserved — never misreported as Ok.
     let now = t0();
     let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
@@ -151,10 +151,10 @@ fn snapshot_ack_unknown_reject_code_is_preserved_not_mapped_to_ok() {
 
 #[test]
 fn arbitration_wait_cap_scales_with_liveness_and_keeps_absolute_cap() {
-    // #181: default 15 s → 60 s; non-default 30 s → 120 s. The separate
+    // default 15 s → 60 s; non-default 30 s → 120 s. The separate
     // absolute cap still wins when lower, and huge server hints cannot
     // extend either bound. (Config-only test — the wait cap is enforced
-    // by the client machine, so it lives on the client side since #244.)
+    // by the client machine, so it lives on the client side since .)
     let mut cfg = cfg();
     assert_eq!(cfg.arbitration_wait_cap(120), 60);
     cfg.liveness_timeout = Duration::from_secs(30);
@@ -165,7 +165,7 @@ fn arbitration_wait_cap_scales_with_liveness_and_keeps_absolute_cap() {
 
 #[test]
 fn live_timing_reload_rescales_an_existing_arbitration_wait() {
-    // #181: the deadline is not frozen when HelloAck arrives. Raising and
+    // the deadline is not frozen when HelloAck arrives. Raising and
     // lowering the local timeout recomputes it from the ORIGINAL start.
     // Asserted observably — the stored deadline is never read: a Tick at
     // or after the (recomputed) deadline closes with WaitExpired, a Tick
@@ -228,7 +228,7 @@ fn client_deferred_flow_and_wait_cap() {
     });
     assert!(
         sends(&actions).is_empty(),
-        "dropped while deferred — the adapter re-sends on ReadyForSnapshot (#229)"
+        "dropped while deferred — the adapter re-sends on ReadyForSnapshot"
     );
 
     // Wait cap: hint 15 < max 60 → deadline at +15 s.
@@ -298,7 +298,7 @@ fn client_result_rejects_the_hello() {
 }
 
 // ---------------------------------------------------------------------------
-// seq enforcement (#100: stale/replayed/wrapped seq)
+// seq enforcement (stale/replayed/wrapped seq)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -377,8 +377,8 @@ fn malformed_known_type_is_a_protocol_error() {
 
 #[test]
 fn unexpected_message_in_state_is_a_protocol_error() {
-    // Client half of the old shared test: the client receives a
-    // RouteSnapshot (a client→server message).
+    // Client-role test: the client receives a RouteSnapshot
+    // (a client→server message).
     let now = t0();
     let (mut c, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
     let snap = Message::RouteSnapshot(RouteSnapshot { routes: vec![] });
@@ -390,7 +390,7 @@ fn unexpected_message_in_state_is_a_protocol_error() {
 }
 
 // ---------------------------------------------------------------------------
-// ping/pong liveness (#100: arbitration timing variants use the same path)
+// ping/pong liveness (arbitration timing variants use the same path)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -424,7 +424,7 @@ fn ping_schedule_and_pong_matching() {
     );
 
     // A Pong matching the outstanding ping → PongMatched (carrying the
-    // frame-arrival time, #110), and NOT answered.
+    // frame-arrival time), and NOT answered.
     let actions = m.handle(frame(
         now + Duration::from_secs(6),
         2,
@@ -503,7 +503,7 @@ fn pongs_keep_the_connection_alive() {
 }
 
 // ---------------------------------------------------------------------------
-// seq exhaustion (#100: graceful disconnect with lowered threshold)
+// seq exhaustion (graceful disconnect with lowered threshold)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -559,7 +559,7 @@ fn seq_exhausted_farewell_from_the_peer_closes_us() {
 }
 
 // ---------------------------------------------------------------------------
-// snapshot identity rule (#100: unknown fields / identity content)
+// snapshot identity rule (unknown fields / identity content)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -581,7 +581,7 @@ fn snapshot_ack_without_outstanding_is_a_protocol_error() {
 
 #[test]
 fn push_snapshot_is_dropped_until_established() {
-    // #229: dropped, not "held" — the adapter re-sends on ReadyForSnapshot.
+    // dropped, not "held" — the adapter re-sends on ReadyForSnapshot.
     let now = t0();
     let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
     // Before the HelloAck: dropped.
@@ -599,7 +599,7 @@ fn push_snapshot_is_dropped_until_established() {
 
 #[test]
 fn snapshot_ack_group_prefix_cannot_bypass_hard_cap() {
-    // #179: same bypass on the client's valid-direction SnapshotAck path.
+    // same bypass on the client's valid-direction SnapshotAck path.
     let now = t0();
     let (mut c, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
     c.handle(frame(now, 1, &hello_ack(0))); // → Established
@@ -620,9 +620,9 @@ fn snapshot_ack_group_prefix_cannot_bypass_hard_cap() {
 
 #[test]
 fn wrong_direction_types_are_rejected_by_header_before_decode() {
-    // Client half of the old shared test (#164): known wrong-direction
-    // types close on the header alone — same external behavior as the
-    // role/state match, no allocation.
+    // Client-role test: known wrong-direction types close on the
+    // header alone — same external behavior as the role/state match,
+    // no allocation.
     let now = t0();
     let (mut c, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
     let actions = c.handle(frame(now, 1, &hello("evil")));
@@ -634,8 +634,7 @@ fn wrong_direction_types_are_rejected_by_header_before_decode() {
 
 #[test]
 fn client_route_snapshot_over_cap_is_rejected() {
-    // #164: the client role previously decoded RouteSnapshot unbounded
-    // (the #104 cap was server-role-only). Now capped on both roles.
+    // RouteSnapshot decode is capped on both roles (client and server).
     let now = t0();
     let (mut c, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
     let payload = snapshot_payload(vec![ld_field(1, &[]); 300]);
@@ -653,7 +652,7 @@ fn client_route_snapshot_over_cap_is_rejected() {
 
 #[test]
 fn legit_large_snapshot_ack_within_self_tuned_cap_is_applied() {
-    // #164: end-to-end — client sends a 300-route snapshot, receives the
+    // end-to-end — client sends a 300-route snapshot, receives the
     // matching 300-element ack: applied, not closed (the self-tuned cap
     // accommodates it with 4x margin). 300 routes exceed the default
     // hard cap (4×64 = 256), so without the self-tune the same ack would
@@ -701,10 +700,10 @@ fn legit_large_snapshot_ack_within_self_tuned_cap_is_applied() {
 
 #[test]
 fn liveness_timeout_update_reschedules_the_ping_schedule() {
-    // #166: lowering the timeout on reload must take effect immediately —
-    // previously next_ping_at stayed on the old schedule, delaying
-    // dead-peer detection by up to the old interval. Asserted observably:
-    // the pings ticks emit at injected times, never the stored schedule.
+    // lowering the timeout on reload takes effect immediately: the ping
+    // schedule is rescheduled, so dead-peer detection never waits on the
+    // previous interval. Asserted observably: the ping ticks emit at
+    // injected times, never the stored schedule.
     let now = t0();
     let cfg = Config {
         liveness_timeout: Duration::from_secs(3600),
@@ -742,7 +741,7 @@ fn liveness_timeout_update_reschedules_the_ping_schedule() {
 
 #[test]
 fn liveness_timeout_update_with_outstanding_ping_enforces_new_deadline() {
-    // #166: with a ping outstanding, the new (smaller) timeout applies to
+    // with a ping outstanding, the new (smaller) timeout applies to
     // the deadline check at the next tick, and the schedule is pulled in
     // to at most the new interval. Asserted observably: the pings the
     // ticks emit and the closes they produce.
@@ -784,7 +783,7 @@ fn liveness_timeout_update_with_outstanding_ping_enforces_new_deadline() {
 }
 
 // ---------------------------------------------------------------------------
-// #112: receiver-side seq-exhaustion enforcement
+// receiver-side seq-exhaustion enforcement
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -856,7 +855,7 @@ fn receiver_rejects_farewell_shaped_impostor_beyond_threshold() {
 }
 
 // ---------------------------------------------------------------------------
-// #113: correlation validation
+// correlation validation
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -894,7 +893,7 @@ fn uncorrelated_result_does_not_terminate_hello_negotiation() {
 
 #[test]
 fn liveness_timeout_retunes_on_a_live_machine() {
-    // #121: the adapter can retune liveness via the command channel
+    // the adapter can retune liveness via the command channel
     // without reconnecting. Outstanding pings keep their send
     // timestamps; the new timeout applies to deadline checks.
     let now = t0();

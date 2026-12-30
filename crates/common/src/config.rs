@@ -1,8 +1,8 @@
-//! Shared config-validation helpers (#240): the bounds both sides'
+//! Shared config-validation helpers: the bounds both sides'
 //! startup validation relies on. Role-specific validation lives in the
 //! owning crates (server/src/config.rs, client/src/config.rs).
 
-/// Failure classes of the config/startup/parse layer (#249): callers can
+/// Failure classes of the config/startup/parse layer: callers can
 /// match on the variant instead of matching error strings. Display
 /// renders the EXACT message text the layer always produced, so log
 /// output and existing string assertions are unchanged.
@@ -19,7 +19,7 @@ pub enum ConfigError {
     Read(String),
 }
 
-/// #185: validate a value used as `tokio::sync::Semaphore::new` permits.
+/// validate a value used as `tokio::sync::Semaphore::new` permits.
 /// Tokio panics above MAX_PERMITS; centralize the bound so startup and
 /// reload reject the named knob instead of crashing or crash-looping.
 pub fn validate_semaphore_permits(name: &str, value: usize) -> Result<(), ConfigError> {
@@ -32,7 +32,7 @@ pub fn validate_semaphore_permits(name: &str, value: usize) -> Result<(), Config
     Ok(())
 }
 
-/// #208/#262: shared bound check for every config-derived duration.
+/// shared bound check for every config-derived duration.
 /// `Instant` arithmetic panics on overflow, so every duration must fit
 /// MAX_CONFIG_DURATION_SECS; it must also be > 0 unless `allow_zero`
 /// (an explicit opt-out like stream_idle_timeout_secs = 0). Both
@@ -49,7 +49,7 @@ pub fn check_secs(name: &str, v: u64, allow_zero: bool) -> Result<(), ConfigErro
     Ok(())
 }
 
-/// #208: upper bound for every config-derived duration (seconds).
+/// upper bound for every config-derived duration (seconds).
 ///
 /// `Instant::now() + duration` (and tokio's timers, which add the
 /// duration to the current instant internally) PANIC when the sum
@@ -68,7 +68,7 @@ mod tests {
 
     #[test]
     fn check_secs_bounds_are_enforced() {
-        // #262: the shared duration bound both validators rely on.
+        // the shared duration bound both validators rely on.
         assert!(check_secs("t", 1, false).is_ok());
         assert!(check_secs("t", MAX_CONFIG_DURATION_SECS, false).is_ok());
         assert!(check_secs("t", 0, true).is_ok(), "allow_zero opts out");

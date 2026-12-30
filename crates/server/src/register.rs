@@ -21,8 +21,8 @@ use jumar_common::{is_authorized, is_valid_hostname, RouteKey};
 
 use crate::state::{ClientDest, ConnEntry, ConnHandle, Dest, Owner, RegistryState, RouteEntry};
 
-/// Operator policy for snapshot validation (#62/#66): the principal's
-/// grants, the server's listener table and the limits. Borrowed (#247)
+/// Operator policy for snapshot validation: the principal's
+/// grants, the server's listener table and the limits. Borrowed
 /// so validating a snapshot never deep-clones the grants or the listener
 /// table; the driver builds it from the authenticated principal and the
 /// shared listener table.
@@ -34,10 +34,10 @@ pub struct RoutePolicy<'a> {
     pub allowed_tcp_ports: &'a [u16],
     /// port → configured listener mode, from [[listeners]].
     pub listener_modes: &'a HashMap<u16, ListenerMode>,
-    /// #174: ports whose admission is control_only — routes on them can
+    /// ports whose admission is control_only — routes on them can
     /// never serve visitors and are rejected as `port_not_routable`.
     pub control_only_ports: &'a std::collections::HashSet<u16>,
-    /// Max routes accepted per snapshot (#70); excess are rejected
+    /// Max routes accepted per snapshot; excess are rejected
     /// per-route as `too_many_routes` (ErrorCode::RouteLimit).
     pub max_routes: usize,
 }
@@ -46,15 +46,15 @@ pub struct RoutePolicy<'a> {
 /// keys (normalized) and per-route rejections with an ErrorCode plus the
 /// precise detail string (keeps the granularity the v3 header reasons had).
 ///
-/// Check order (#189): identity validity and the principal's GRANTS come
+/// Check order: identity validity and the principal's GRANTS come
 /// BEFORE any listener-table lookup, so an unauthorized probe receives the
 /// same `not_authorized` no matter whether the port exists, which mode it
 /// has, or whether it is control_only — listener existence, mode and
 /// admission policy are only disclosed for routes the principal is
 /// actually granted. After the grants, fail-fast on keys that could never
-/// match a visitor (#66): a hostname route on a passthrough port, a
+/// match a visitor: a hostname route on a passthrough port, a
 /// port-only route on a host-routed port, any route on an unconfigured
-/// port, #174: any route on a control_only port. Conflicts are checked
+/// port, : any route on a control_only port. Conflicts are checked
 /// against the CURRENT routing table — routes owned by a different owner
 /// conflict; the owner's own previous routes are replaced, not conflicted.
 pub fn validate_snapshot(
@@ -77,7 +77,7 @@ pub fn validate_snapshot(
                 detail: detail.to_string(),
             });
         };
-        // #189: grants before listener disclosure (see fn doc).
+        // grants before listener disclosure (see fn doc).
         match &key.hostname {
             Some(host) => {
                 if !is_valid_hostname(host) {
@@ -100,8 +100,8 @@ pub fn validate_snapshot(
                 }
             }
         }
-        // Fail fast on keys that could never match a visitor (#66) —
-        // only reached for routes the principal is granted (#189).
+        // Fail fast on keys that could never match a visitor —
+        // only reached for routes the principal is granted.
         match policy.listener_modes.get(&key.port) {
             None => {
                 reject(ErrorCode::IdentityUnsupported, "no_listener", &mut rejected);
@@ -119,8 +119,8 @@ pub fn validate_snapshot(
                 }
             }
         }
-        // #174: a route on a control_only port can never serve visitors
-        // (dispatch closes them as misconfiguration, #149) — reject it
+        // a route on a control_only port can never serve visitors
+        // (dispatch closes them as misconfiguration) — reject it
         // here so the client learns the route is not live instead of
         // believing the SnapshotAck accepted it. The dispatch-time
         // warn+close stays as defense in depth.
@@ -141,7 +141,7 @@ pub fn validate_snapshot(
             reject(ErrorCode::OwnerConflict, "conflict", &mut rejected);
             continue;
         }
-        // #70: cap the routes one snapshot can pin in the table.
+        // cap the routes one snapshot can pin in the table.
         if accepted.len() >= policy.max_routes {
             reject(ErrorCode::RouteLimit, "too_many_routes", &mut rejected);
             continue;
@@ -161,7 +161,7 @@ pub fn validate_snapshot(
 /// connection cap (2×C) always applies first and every owner needs a
 /// live connection. Registration is therefore infallible here.
 ///
-/// Locking: caller holds the Registry lock (#264).
+/// Locking: caller holds the Registry lock.
 pub fn register_conn(
     state: &mut RegistryState,
     owner: &Arc<Owner>,
@@ -193,12 +193,12 @@ pub enum ClaimError {
     KeyClaimedElsewhere,
 }
 
-/// Claim an owner key for a contender that WON arbitration (#102): the
+/// Claim an owner key for a contender that WON arbitration: the
 /// incumbent was purged, so the key should be free — but a third Hello can
 /// race in between, so the claim is guarded and atomic under the caller's
 /// locks. Returns the new per-owner-key generation.
 ///
-/// Locking: caller holds the Registry lock (#264).
+/// Locking: caller holds the Registry lock.
 pub fn claim_after_arbitration(
     state: &mut RegistryState,
     owner: &Arc<Owner>,
@@ -222,7 +222,7 @@ pub fn claim_after_arbitration(
 /// is inert (PROTOCOL.md §4.5). Returns false when stale —
 /// the caller logs and drops the update.
 ///
-/// Locking: caller holds the Registry lock (#264).
+/// Locking: caller holds the Registry lock.
 pub fn apply_snapshot(
     state: &mut RegistryState,
     owner: &Arc<Owner>,
@@ -253,10 +253,10 @@ pub fn apply_snapshot(
 
 /// Remove a connection and its routes, but only if it is still the
 /// registered one for its owner key (conn_id guard — replaces the v3
-/// Arc-ptr-equality guard, #17). Returns true when this connection was
+/// Arc-ptr-equality guard). Returns true when this connection was
 /// the current one and was removed.
 ///
-/// Locking: caller holds the Registry lock (#264).
+/// Locking: caller holds the Registry lock.
 pub fn unregister_if_current(
     state: &mut RegistryState,
     owner: &Arc<Owner>,
@@ -274,9 +274,9 @@ pub fn unregister_if_current(
 /// still be open (arbitration loss, liveness death of a silently-dead
 /// peer). Guarded by conn_id. Returns the removed entry so the caller can
 /// signal its shutdown. The generation counter persists until the idle
-/// prune at driver exit (#109).
+/// prune at driver exit.
 ///
-/// Locking: caller holds the Registry lock (#264).
+/// Locking: caller holds the Registry lock.
 pub fn purge_conn(
     state: &mut RegistryState,
     owner: &Arc<Owner>,
@@ -290,7 +290,7 @@ pub fn purge_conn(
     state.conns.remove(owner)
 }
 
-/// #109: prune the generations entry for an owner key that has no live
+/// prune the generations entry for an owner key that has no live
 /// connection and no in-progress arbitration — bounds the map against
 /// label-cycling growth (connect with a fresh valid label, disconnect,
 /// repeat), which previously grew it without bound until process exit.
@@ -301,7 +301,7 @@ pub fn purge_conn(
 /// generation against the live entry; the arbitrator works purely on
 /// conn ids and probe nonces and never reads the counter).
 ///
-/// Locking: caller holds the Registry lock (#264). The arbitration
+/// Locking: caller holds the Registry lock. The arbitration
 /// check is passed in as a bool — the arbitrator is an actor and never
 /// takes the Registry lock.
 pub fn prune_generation_if_idle(

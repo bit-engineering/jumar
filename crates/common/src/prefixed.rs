@@ -1,8 +1,8 @@
 //! A stream that first yields `prefix` bytes, then delegates to the inner
 //! stream — hands bytes read past the HTTP header terminator to the next
 //! protocol layer (yamux) instead of discarding them. The client needs it
-//! for bytes past the 101 response (issue #10), the server for bytes a
-//! client pipelines after its Upgrade request (#190). One implementation
+//! for bytes past the 101 response, the server for bytes a
+//! client pipelines after its Upgrade request. One implementation
 //! in common so the two sides cannot drift apart.
 
 pub struct PrefixedStream<S> {
@@ -86,7 +86,7 @@ mod tests {
 
     #[tokio::test]
     async fn pipelined_bytes_past_the_header_terminator_reach_the_next_layer() {
-        // #190 integration pattern (both roles): a peer pipelines its
+        // integration pattern (both roles): a peer pipelines its
         // first yamux bytes with the HTTP Upgrade request/response. One
         // write carries headers + pipelined bytes; read_headers may
         // consume all of them, so the bytes past the terminator must be

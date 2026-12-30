@@ -1,4 +1,4 @@
-//! Dial, TLS and the control handshake (#239): everything up to the
+//! Dial, TLS and the control handshake: everything up to the
 //! established yamux data plane with the client-opened control stream,
 //! before any control-stream traffic flows.
 
@@ -46,7 +46,7 @@ pub struct Established {
 
 /// A failed attempt: whether a connection existed (drives the backoff
 /// cadence) and the server-directed reconnect delay from a Retry-After
-/// header on 429/503 (#21), if any.
+/// header on 429/503, if any.
 pub struct ConnectFailed {
     pub was_connected: bool,
     pub retry_after: Option<Duration>,
@@ -73,12 +73,12 @@ pub async fn tls_connector(
     ca_cert: &Option<String>,
     ca_cert_only: bool,
 ) -> Result<tokio_rustls::TlsConnector, ConfigError> {
-    // #212: ca_cert_only drops the built-in public roots — trust is
+    // ca_cert_only drops the built-in public roots — trust is
     // restricted to the configured CA. Fail closed if it is set without
     // a CA (validation rejects this at startup; defense in depth here).
     if ca_cert_only && ca_cert.is_none() {
         return Err(ConfigError::Validation(
-            "ca_cert_only requires ca_cert (#212)".to_string(),
+            "ca_cert_only requires ca_cert".to_string(),
         ));
     }
     let mut roots = if ca_cert_only {
@@ -87,18 +87,18 @@ pub async fn tls_connector(
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
     };
     if let Some(path) = ca_cert {
-        // #171: capped read (mirrors the server's #161) — a huge/sparse
+        // capped read (mirrors the server's) — a huge/sparse
         // file at the CA path must not be read whole on every dial.
-        // #193: bounded async read — a FIFO at the CA path (open blocks
+        // bounded async read — a FIFO at the CA path (open blocks
         // until a writer appears) or a stalled filesystem must not park
         // the dial task.
         let pem =
             jumar_common::fsutil::read_file_capped_async(path, jumar_common::fsutil::MAX_PEM_BYTES)
                 .await
-                // #249: FsError's Display is the exact message this
+                // FsError's Display is the exact message this
                 // function always returned; the dial path only logs it.
                 .map_err(|e| ConfigError::Read(e.to_string()))?;
-        // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile (#42).
+        // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile.
         let certs: Vec<_> = CertificateDer::pem_slice_iter(&pem)
             .collect::<Result<_, _>>()
             .map_err(|e| ConfigError::Parse(format!("cannot parse {path}: {e}")))?;
@@ -146,7 +146,7 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, ConnectFail
             return Err(ConnectFailed::dial());
         }
     };
-    // TCP keepalive (issue #8): detect silently dead peers (NAT idle
+    // TCP keepalive: detect silently dead peers (NAT idle
     // timeouts, router reconnects). Best effort — the v4 ping/pong
     // liveness is the primary mechanism (PROTOCOL.md §4.4).
     let keepalive = socket2::TcpKeepalive::new()
@@ -171,7 +171,7 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, ConnectFail
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, stream)).await
         {
             Ok(Ok(t)) => t,
-            // #95: log the actual error — cert validation, reset and
+            // log the actual error — cert validation, reset and
             // timeout must be distinguishable in the logs.
             Ok(Err(e)) => {
                 warn!("tls handshake with {host}:{port} failed: {e}");
@@ -186,15 +186,15 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, ConnectFail
     // Control handshake (v4): HTTP/1.1 Upgrade with Bearer auth and the
     // version offer only (PROTOCOL.md §3.1).
     let request = build_handshake_request(&host, &config.token);
-    // #95: a failed write was previously silent — log it.
+    // a failed write is logged, not silent.
     if let Err(e) = tls.write_all(request.as_bytes()).await {
         warn!("cannot send handshake request to {host}:{port}: {e}");
         return Err(ConnectFailed::dial());
     }
 
     // Read the response headers; keep any bytes past the header terminator
-    // — they may already be the server's first yamux frame (issue #10).
-    // #33: total byte cap, mirroring the server's header cap — a
+    // — they may already be the server's first yamux frame.
+    // total byte cap, mirroring the server's header cap — a
     // malicious/buggy server must not grow this buffer without bound.
     let (buf, header_end) = match read_headers(&mut tls, HANDSHAKE_TIMEOUT, 64 * 1024).await {
         Ok(r) => r,
@@ -203,7 +203,7 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, ConnectFail
             return Err(ConnectFailed::dial());
         }
         Err(e) => {
-            // #95: keep the reason — Closed vs Deadline look identical
+            // keep the reason — Closed vs Deadline look identical
             // without it (HeaderReadError is Debug-only).
             warn!("no handshake response from {host}:{port}: {e:?}");
             return Err(ConnectFailed::dial());
@@ -225,8 +225,8 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, ConnectFail
             });
         }
         Err(msg) => {
-            // #115: msg can embed the server-controlled X-Jumar-Error
-            // header — sanitize before logging. #249: HandshakeError's
+            // msg can embed the server-controlled X-Jumar-Error
+            // header — sanitize before logging. HandshakeError's
             // Display is the exact message the parse always produced.
             warn!(
                 "handshake with {host}:{port} failed: {}",
@@ -281,7 +281,7 @@ mod tests {
 
     #[tokio::test]
     async fn ca_cert_only_without_ca_fails_closed() {
-        // #212: defense in depth — validation rejects this at startup,
+        // defense in depth — validation rejects this at startup,
         // the connector refuses it too (trusting nothing would break
         // every dial silently).
         let err = match tls_connector(&None, true).await {

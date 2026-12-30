@@ -2,7 +2,7 @@
 //! unknown types/fields, malformed frames, arbitration-adjacent flows,
 //! stale seq, snapshot identity rule, seq exhaustion), rewritten from the
 //! pre-split shared suite against the ServerMachine/ServerEvent/
-//! ServerAction API (#244). Same scenarios, same assertions. All times
+//! ServerAction API. Same scenarios, same assertions. All times
 //! are manual — the machine never reads a clock.
 
 use std::time::{Duration, Instant};
@@ -308,7 +308,7 @@ fn capabilities_intersection() {
 
 #[test]
 fn unexpected_message_in_state_is_a_protocol_error() {
-    // Server half of the old shared test: the server receives HelloAck
+    // Server-role test: the server receives HelloAck
     // (a server→client message).
     let now = t0();
     let mut m = ServerMachine::new(cfg(), now);
@@ -335,7 +335,7 @@ fn probe_event_sends_ping_with_the_given_nonce() {
     );
     m.handle(ServerEvent::ProbeSent { nonce: probe_nonce });
     // The Pong for it is surfaced as PongMatched (adapter → arbitrator),
-    // carrying the frame-arrival time (#110).
+    // carrying the frame-arrival time.
     let actions = m.handle(frame(
         now,
         1,
@@ -352,7 +352,7 @@ fn probe_event_sends_ping_with_the_given_nonce() {
 
 #[test]
 fn probe_sent_enables_matching_without_generic_peer_dead() {
-    // #181: queueing does not age a probe. ProbeSent enables Pong matching,
+    // queueing does not age a probe. ProbeSent enables Pong matching,
     // but ONLY the arbitrator owns the transmission deadline and expiry.
     // Asserted observably — Send/PongMatched actions and closes, never the
     // internal probe/ping lists.
@@ -379,7 +379,7 @@ fn probe_sent_enables_matching_without_generic_peer_dead() {
 
     // ProbeSent enables matching: a Pong for the probe nonce is surfaced
     // as PongMatched (adapter → arbitrator), carrying the frame-arrival
-    // time (#110).
+    // time.
     m.handle(ServerEvent::ProbeSent { nonce });
     let actions = m.handle(frame(t20, seq, &Message::Pong(Liveness { nonce })));
     seq += 1;
@@ -395,7 +395,7 @@ fn probe_sent_enables_matching_without_generic_peer_dead() {
 
 #[test]
 fn abort_before_send_feedback_retracts_the_queued_probe() {
-    // #181: an abort before the send feedback retracts the queued probe;
+    // an abort before the send feedback retracts the queued probe;
     // a late ProbeSent must not recreate matching state. Asserted
     // observably: the retracted nonce no longer matches and never ages
     // into PeerDead.
@@ -433,7 +433,7 @@ fn abort_before_send_feedback_retracts_the_queued_probe() {
 
 #[test]
 fn abort_after_send_feedback_removes_the_outstanding_probe() {
-    // #181: an abort after the send feedback removes the outstanding
+    // an abort after the send feedback removes the outstanding
     // probe's matching state. Asserted observably with an A/B on the same
     // nonce: while outstanding it matches (PongMatched); after the abort
     // the same Pong is ignored.
@@ -471,7 +471,7 @@ fn abort_after_send_feedback_removes_the_outstanding_probe() {
 
 #[test]
 fn abort_then_stale_probe_and_sent_is_inert() {
-    // #181: adapter cross-driver ordering can deliver Abort before the
+    // adapter cross-driver ordering can deliver Abort before the
     // stale Probe. The nonce floor rejects both later events in constant
     // memory; even without it, no generic PeerDead or arbitrator deadline
     // could result. Asserted observably: the stale Probe emits no Ping
@@ -506,16 +506,14 @@ fn abort_then_stale_probe_and_sent_is_inert() {
 
 #[test]
 fn outstanding_probes_cap_holds_without_evicting_ordinary_pings() {
-    // #163/#181: probe matching state is capped independently. A probe
+    // probe matching state is capped independently. A probe
     // flood can neither grow it without bound nor evict ordinary liveness.
     // Asserted observably: after 70 probes (cap 64), a Pong for an early
     // (evicted) nonce yields no PongMatched while a Pong for a recent
     // nonce does, and the ordinary ping still matches (no PeerDead close).
     //
-    // #244 role note: the old role-parameterized machine accepted Probe
-    // events on a client-role machine (its probe handlers had no role
-    // check); since the split, probes are server-only events, so this
-    // test drives a ServerMachine. The scenario (one ordinary outstanding
+    // Probes are server-only events (ServerEvent), so this test drives a
+    // ServerMachine. The scenario (one ordinary outstanding
     // ping + a 70-probe flood) and every assertion are unchanged.
     let now = t0();
     let mut m = ServerMachine::new(cfg(), now);
@@ -585,12 +583,12 @@ fn outstanding_probes_cap_holds_without_evicting_ordinary_pings() {
 }
 
 // ---------------------------------------------------------------------------
-// snapshot identity rule (#100: unknown fields / identity content)
+// snapshot identity rule (unknown fields / identity content)
 // ---------------------------------------------------------------------------
 
 #[test]
 fn snapshot_dropped_removes_correlation_entry() {
-    // #231: a deliberately dropped snapshot must not leave its seq in
+    // a deliberately dropped snapshot must not leave its seq in
     // awaiting_decision — a later decision for it is uncorrelated.
     let (mut m, now) = server_ready();
     let snap = Message::RouteSnapshot(RouteSnapshot {
@@ -701,7 +699,7 @@ fn unknown_fields_in_hello_are_ignored() {
 
 #[test]
 fn snapshot_hard_cap_closes_on_abuse_before_decoding() {
-    // #104: beyond the hard cap (4× the soft cap, min 256) the connection
+    // beyond the hard cap (4× the soft cap, min 256) the connection
     // closes on the raw byte count — bounded work for an adversarial
     // snapshot, no 300-route decode.
     let (mut m, now) = server_ready();
@@ -721,7 +719,7 @@ fn snapshot_hard_cap_closes_on_abuse_before_decoding() {
 
 #[test]
 fn snapshot_between_soft_and_hard_cap_is_processed_normally() {
-    // #104: between the soft cap (64) and the hard cap (256) the normal
+    // between the soft cap (64) and the hard cap (256) the normal
     // per-route rejection path applies — no connection close.
     let (mut m, now) = server_ready();
     let payload = snapshot_payload(vec![ld_field(1, &[]); 100]);
@@ -740,7 +738,7 @@ fn snapshot_between_soft_and_hard_cap_is_processed_normally() {
 
 #[test]
 fn snapshot_ack_over_hard_cap_is_rejected_before_decoding() {
-    // #164: SnapshotAck's repeated fields are unbounded in prost — the
+    // SnapshotAck's repeated fields are unbounded in prost — the
     // raw element cap must fire BEFORE decode on both roles. Server
     // receives a wrong-direction SnapshotAck with 300 empty Rejected
     // elements (each `0x12 0x00`): closed on the raw count, no
@@ -762,7 +760,7 @@ fn snapshot_ack_over_hard_cap_is_rejected_before_decoding() {
 
 #[test]
 fn snapshot_ack_cap_counts_accepted_and_rejected_collectively() {
-    // #164: 200 accepted + 100 rejected are each under the 256 hard cap
+    // 200 accepted + 100 rejected are each under the 256 hard cap
     // but 300 together — the collective count must close the connection.
     let (mut m, now) = server_ready();
     let mut payload = [0x0a, 0x00].repeat(200); // tag 1 (accepted)
@@ -782,8 +780,8 @@ fn snapshot_ack_cap_counts_accepted_and_rejected_collectively() {
 
 #[test]
 fn snapshot_group_prefix_cannot_bypass_hard_cap() {
-    // #179: the raw walker used to stop at this unknown empty group and
-    // return Some(0); prost skipped it and decoded all 300 following routes.
+    // the raw walk fails closed at this unknown empty group, so the 300
+    // following routes are still counted against the hard cap.
     let (mut m, now) = server_ready();
     let mut payload = vec![0x7b, 0x7c]; // field 15, empty group
     payload.extend([0x0a, 0x00].repeat(300));
@@ -802,8 +800,8 @@ fn snapshot_group_prefix_cannot_bypass_hard_cap() {
 
 #[test]
 fn wrong_direction_types_are_rejected_by_header_before_decode() {
-    // Server half of the old shared test (#164): known wrong-direction
-    // types close on the header alone — same external behavior as the
+    // Server-role test: known wrong-direction types close on the
+    // header alone — same external behavior as the
     // role/state match, no allocation.
     let (mut m, now) = server_ready();
     let actions = m.handle(frame(now, 2, &hello_ack(0)));
@@ -814,7 +812,7 @@ fn wrong_direction_types_are_rejected_by_header_before_decode() {
 }
 
 // ---------------------------------------------------------------------------
-// #113: correlation validation
+// correlation validation
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -874,7 +872,7 @@ fn server_snapshot_decision_correlated_sends_ack() {
 }
 
 // ---------------------------------------------------------------------------
-// #108: duplicate Identity occurrences are rejected outright
+// duplicate Identity occurrences are rejected outright
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -919,15 +917,14 @@ fn duplicate_identity_occurrences_are_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// #204: nested groups must not bypass the identity checks
+// nested groups must not bypass the identity checks
 // ---------------------------------------------------------------------------
 
 #[test]
 fn nested_groups_cannot_bypass_identity_checks() {
-    // A group inside the Route bytes used to break the raw walk early
-    // (partial results), so prost decoded past it and the
-    // duplicate/unknown-content checks never ran. The walk is now
-    // fail-closed: group-carrying routes are rejected as malformed_route.
+    // A group inside the Route bytes breaks the raw walk fail-closed:
+    // group-carrying routes are rejected as malformed_route, so the
+    // duplicate/unknown-content checks always run on what prost decodes.
     let (mut m, now) = server_ready();
     let good = proto::Identity {
         listen_match: "a.example.com".into(),
@@ -947,7 +944,7 @@ fn nested_groups_cannot_bypass_identity_checks() {
     let mut r1 = vec![0x13, 0x14];
     r1.extend_from_slice(&ld_field(1, &good));
     // Route 2: identity, then a group, then a second identity carrying
-    // unknown content — the group used to hide the duplicate.
+    // unknown content — the group cannot hide the duplicate (fail-closed walk).
     let mut r2 = ld_field(1, &good);
     r2.extend_from_slice(&[0x13, 0x14]);
     r2.extend_from_slice(&ld_field(1, &sneaky));
@@ -987,13 +984,13 @@ fn nested_groups_cannot_bypass_identity_checks() {
 }
 
 // ---------------------------------------------------------------------------
-// #123: invalid-port echo must not truncate into a wrong port
+// invalid-port echo must not truncate into a wrong port
 // ---------------------------------------------------------------------------
 
 #[test]
 fn invalid_port_echo_does_not_truncate() {
     let (mut m, now) = server_ready();
-    // Port 65537 does not fit u16; the old `as u16` cast echoed port 1.
+    // Port 65537 does not fit u16; the port is rejected instead of truncating.
     let identity = proto::Identity {
         listen_match: "a.example.com".into(),
         listen_port: 65537,
@@ -1024,12 +1021,12 @@ fn invalid_port_echo_does_not_truncate() {
 }
 
 // ---------------------------------------------------------------------------
-// #129: the pre-Hello deadline
+// the pre-Hello deadline
 // ---------------------------------------------------------------------------
 
 #[test]
 fn hello_deadline_closes_pre_hello_connection() {
-    // #129: a server connection whose control stream opened but never
+    // a server connection whose control stream opened but never
     // received a Hello must be closed at the deadline — even though it
     // answers every ping (pre-Hello connections must not hold permits
     // indefinitely).
@@ -1064,7 +1061,7 @@ fn hello_deadline_closes_pre_hello_connection() {
 
 #[test]
 fn hello_deadline_disarms_once_hello_arrives() {
-    // #129: once the Hello is received the deadline no longer applies —
+    // once the Hello is received the deadline no longer applies —
     // the connection moves to AwaitHelloDecision/AwaitSnapshot.
     let mut m = ServerMachine::new(cfg(), t0());
     let start = t0();

@@ -24,13 +24,13 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 /// Server read-time hook: records Pong arrivals at the arbitrator when
 /// the frame is read, before it queues in the driver channel, so a
 /// timely Pong cannot lose to a cross-driver tick while still queued
-/// in the incumbent's driver channel (#163). Fire-and-forget `tell` —
+/// in the incumbent's driver channel. Fire-and-forget `tell` —
 /// no round-trip await on the read path; mailbox FIFO orders this
 /// record before the driver-processed Pong that depends on it
-/// (#177 step 2, #163/#180). The timestamp is the reader's
+/// (step 2, /). The timestamp is the reader's
 /// read-completion stamp (passed in), not a fresh now() — a post-hook
 /// stamp could post-date a probe start and defeat the pre-transmission
-/// Pong guard (#256, #181).
+/// Pong guard.
 pub(super) struct PongHook {
     pub(super) shared: Arc<Shared>,
     pub(super) conn_id: ConnId,
@@ -91,40 +91,40 @@ pub(crate) async fn drive_control_v4(
     let cfg = machine::Config {
         liveness_timeout: shared.limits.liveness_timeout(),
         max_snapshot_routes: u32::try_from(shared.limits.max_routes_per_snapshot())
-            .expect("derived max_routes_per_snapshot is validated to fit u32 (#184)"),
-        // #129: a control stream that never receives a Hello is closed
+            .expect("derived max_routes_per_snapshot is validated to fit u32"),
+        // a control stream that never receives a Hello is closed
         // after this deadline (pre-Hello connections must not hold their
         // permits indefinitely).
         hello_timeout: shared.limits.handshake_timeout(),
         ..machine::Config::default()
     };
     let (out_tx, mut out_rx) = mpsc::channel::<OpenRequest>(64);
-    // #13: bounds concurrent request streams on this connection.
+    // bounds concurrent request streams on this connection.
     let streams = Arc::new(Semaphore::new(shared.limits.max_streams_per_client()));
-    // #201: per-source stream budget within this connection — a few
+    // per-source stream budget within this connection — a few
     // addresses holding idle streams cannot starve the client's other
     // routes (round-5 M1).
     let ip_streams = Arc::new(crate::limits::IpStreamBudget::new(
         shared.limits.max_streams_per_ip_per_client(),
     ));
-    // #105: reader events (floodable, payload-bearing) go through a BOUNDED
+    // reader events (floodable, payload-bearing) go through a BOUNDED
     // channel — a flooding peer backs up against TCP instead of growing
-    // memory without bound. Arbitration feedback (tiny, and since #163
+    // memory without bound. Arbitration feedback (tiny, and since
     // rate-limited by the arbitrator's per-owner-key probe cooldown:
     // ≤1 probe per owner key per liveness timeout) goes through the
     // unbounded arbitration channel, so it is never dropped or blocked
     // behind a flood — dropping a probe could unfairly purge a live
     // incumbent, and a blocked cross-driver send could deadlock two
-    // flooded drivers. (Before #163 the cooldown did not exist and this
-    // channel WAS floodable via contender churn — see #163.)
-    // #177 step 4 (D5): the channel is registered with the arbiter ACTOR,
+    // flooded drivers. (Before the cooldown did not exist and this
+    // channel WAS floodable via contender churn — see .)
+    // step 4 (D5): the channel is registered with the arbiter ACTOR,
     // which owns the routing registry — no drivers map lock. Registration
     // happens before this driver can become an arbitration target
     // (mailbox FIFO orders it before any later event naming conn_id).
     let (driver_tx, mut driver_rx) = mpsc::channel::<ReaderMsg>(32);
     let (arb_tx, mut arb_rx) = mpsc::unbounded_channel::<ArbMsg>();
     shared.arbiter.register_conn(conn_id, arb_tx).await;
-    // #187: watch (not Notify) retains the terminal value for visitor tasks
+    // watch (not Notify) retains the terminal value for visitor tasks
     // that subscribed just before cleanup or inherit a cloned route dest.
     let (visitor_shutdown, _) = watch::channel(false);
 
@@ -151,7 +151,7 @@ pub(crate) async fn drive_control_v4(
         result_logs: LogBudget::first_then_suppress(8),
     };
 
-    // #150: bounded queue for stream-open requests (see
+    // bounded queue for stream-open requests (see
     // [`OutboundOpener`]). The cap equals the per-client stream limit:
     // every queued request corresponds to a visitor holding a stream
     // permit, so legitimate load never reaches it.
@@ -165,7 +165,7 @@ pub(crate) async fn drive_control_v4(
     let reason: ServerTeardown = 'drive: loop {
         // Process self-targeted feedback first.
         while let Some(ev) = driver.pending.pop_front() {
-            // #110: an ArbitrationResolved::Accept event only enters
+            // an ArbitrationResolved::Accept event only enters
             // pending AFTER the winner's purge+claim succeeded (arb_rx
             // arm), so the claim-before-HelloAck invariant holds here.
             if !driver.process(ev).await {
@@ -186,7 +186,7 @@ pub(crate) async fn drive_control_v4(
             // answers. Deadline expiry only matters for dead incumbents,
             // whose drivers are not flooded and keep ticking.
             msg = arb_rx.recv() => {
-                // #105: arbitration feedback channel — tiny, rate-limited
+                // arbitration feedback channel — tiny, rate-limited
                 // messages that must not queue behind a reader flood.
                 match msg {
                     Some(m) => {
@@ -211,7 +211,7 @@ pub(crate) async fn drive_control_v4(
                 }
             }
             _ = tick.tick(), if matches!(driver.stream, ControlStream::Open { .. }) => {
-                // #177 step 4 (D3): the machine tick stays per-driver;
+                // step 4 (D3): the machine tick stays per-driver;
                 // the ARBITRATION clock moved into the arbiter actor
                 // (500 ms interval, MissedTickBehavior::Skip) — drivers
                 // no longer send ArbEvent::Tick.
@@ -241,12 +241,12 @@ pub(crate) async fn drive_control_v4(
                             break 'drive ServerTeardown::SecondClientStream;
                         }
                         let (rd, wr) = tokio::io::split(stream.compat());
-                        // #129: the Hello deadline starts when the control
+                        // the Hello deadline starts when the control
                         // stream opens — until then the client may still
                         // be setting up, and the accept-time deadline
                         // covered that phase.
                         driver.machine.arm_hello_deadline(Instant::now());
-                        // #257: MOVE the reader sender out of the Awaiting
+                        // MOVE the reader sender out of the Awaiting
                         // state into the reader task — no clone remains in
                         // the drive loop, so a reader panic drops the last
                         // sender and `recv()` returns None (reader death
@@ -295,7 +295,7 @@ impl ControlDriver {
         let peer = &self.peer;
         let conn_id = self.conn_id;
 
-        // #187: cancel visitor pipes BEFORE the graceful control close. Their
+        // cancel visitor pipes BEFORE the graceful control close. Their
         // accept tasks then return and release stream/data permits even when
         // stream_idle_timeout_secs=0. The watch value remains true for late
         // subscribers holding a cloned destination.
@@ -309,7 +309,7 @@ impl ControlDriver {
         // Intentionally duplicated with the client's drain-and-close
         // (client/src/connection/mod.rs, "Flush + graceful close"): common
         // stays transport-agnostic (no yamux dependency), so a close-
-        // handshake fix must land in BOTH copies (#266).
+        // handshake fix must land in BOTH copies.
         let flush = async {
             while let Some(Ok(_)) = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await
             {
@@ -337,18 +337,18 @@ impl ControlDriver {
         } else {
             warn!("control {peer}: connection ended before registration ({reason})");
         }
-        // #103: report the death to the arbitrator whenever this connection
+        // report the death to the arbitrator whenever this connection
         // ever sent a Hello — a deferred contender's death must ABORT the
         // arbitration (incumbent keeps everything), not leave it running to
         // the deadline, where it would purge a possibly-live incumbent.
         if let Some(owner) = self.registration.hello_owner().cloned() {
-            // #235: specialized cleanup notification — the caller is dead and
+            // specialized cleanup notification — the caller is dead and
             // has no reply channel; nothing is routed back into the
             // tearing-down driver (remote Aborted/ContenderWon still route).
             shared.arbiter.closed(owner.key(), conn_id).await;
         }
 
-        // #109/#186: bound the generations map — prune the entry when no live
+        // bound the generations map — prune the entry when no live
         // connection and no arbitration/claim can reference the owner key. Use
         // hello_owner (set on BOTH Hello paths), so a deferred winner that dies
         // before registration also prunes after releasing its claim reservation.
@@ -360,7 +360,7 @@ impl ControlDriver {
                 .await
             {
                 info!(
-                    "control {peer}: pruned idle generation entry for {}/{} (#109)",
+                    "control {peer}: pruned idle generation entry for {}/{}",
                     owner.principal, owner.label
                 );
             }

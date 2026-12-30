@@ -16,20 +16,20 @@ use jumar_common::{
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
-    /// Listener table (#62): one entry per port, each with a fixed mode.
+    /// Listener table: one entry per port, each with a fixed mode.
     /// The control channel is served on the sni-mode listener named by
     /// `control`. Replaces the old `https_addr` — breaking config change
     /// in 0.3.0.
     pub listeners: Vec<ListenerConfig>,
-    /// Control channel address (#66): `host` or `host:port` in the same
+    /// Control channel address: `host` or `host:port` in the same
     /// grammar as a route `edge` value (port default 443). The hostname is
     /// reserved — it dispatches to the control channel on its sni-mode
-    /// listener (dispatch is by SNI, #83) and must be covered by one of
+    /// listener (dispatch is by SNI) and must be covered by one of
     /// the certificate zones.
     pub control: RouteKey,
     /// Certificates the edge terminates TLS with. Each entry covers one
-    /// wildcard zone and is selected by SNI name. Since #83 an SNI name
-    /// matching no zone is refused at the handshake (strict, #73) — there
+    /// wildcard zone and is selected by SNI name. Since an SNI name
+    /// matching no zone is refused at the handshake (strict) — there
     /// is no default-certificate fallback.
     pub certificates: Vec<CertificateConfig>,
     /// Authentication rules: token → allowed hostnames. No per-client
@@ -39,12 +39,12 @@ pub struct ServerConfig {
     /// suit a typical single-host setup and can be overridden per deployment.
     #[serde(default)]
     pub limits: LimitsConfig,
-    /// Logging format and level (#4). Optional — human/info by default.
+    /// Logging format and level. Optional — human/info by default.
     #[serde(default)]
     pub log: jumar_common::logging::LogConfig,
 }
 
-/// One edge listener (#62): a port plus its fixed routing mode.
+/// One edge listener: a port plus its fixed routing mode.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListenerConfig {
@@ -57,7 +57,7 @@ pub struct ListenerConfig {
     /// testing.
     #[serde(default = "default_listener_address")]
     pub address: String,
-    /// Admission policy (#147/#149): whether this listener
+    /// Admission policy: whether this listener
     /// may dispatch visitor routes. Defaults to `data_capped`.
     #[serde(default)]
     pub admission: AdmissionPolicy,
@@ -73,19 +73,19 @@ impl ListenerConfig {
     }
 }
 
-/// Listener routing mode (#62, #83). Fixed per port in the server config —
+/// Listener routing mode. Fixed per port in the server config —
 /// a client requesting a mismatched mode gets a clear conflict error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ListenerMode {
     /// TLS terminated at the edge, routed by the TLS SNI name under the
-    /// (port, hostname) key (#66). The only host-routed mode; hosts the
-    /// control channel on its configured port. Since #83 the edge never
+    /// (port, hostname) key. The only host-routed mode; hosts the
+    /// control channel on its configured port. Since the edge never
     /// parses visitor HTTP — SNI is the only routing input, and unmatched
-    /// SNI names are refused at the handshake (strict, #73).
+    /// SNI names are refused at the handshake (strict).
     Sni,
     /// Raw TCP piped end-to-end, routed by the port-only route key
-    /// (`(port, None)`, #66).
+    /// (`(port, None)`).
     Passthrough,
 }
 
@@ -98,9 +98,9 @@ impl ListenerMode {
     }
 }
 
-/// Edge admission policy (#147/#149): whether a listener
+/// Edge admission policy: whether a listener
 /// may dispatch visitor routes. The pre-dispatch budget is the same on
-/// both policies (per-IP conn guard + handshake-phase guards, #176
+/// both policies (per-IP conn guard + handshake-phase guards,
 /// step 3) — the policy decides what dispatch may do with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -109,17 +109,17 @@ pub enum AdmissionPolicy {
     /// data permit is acquired at dispatch, post-SNI, and held for the
     /// visitor connection's lifetime. Control connections
     /// never touch the data cap, so a visitor flood holding every data
-    /// slot cannot block client reconnects (#130). Pre-auth control
+    /// slot cannot block client reconnects. Pre-auth control
     /// handshakes hold handshake-phase slots until the post-auth swap.
     #[default]
     DataCapped,
     /// Dedicated control listener: visitor dispatch is refused (config
     /// and snapshot validation already prevent visitor routes here,
-    /// #174). Pre-auth handshakes hold only handshake-phase slots — a
+    ///). Pre-auth handshakes hold only handshake-phase slots — a
     /// per-IP cap (limits-derived, 2× expected_clients) plus a global
     /// backstop (limits-derived, 256× expected_clients) — and the real control
     /// permit is acquired only after auth, at the post-auth swap
-    /// (#169): unauthenticated peers can never spend authenticated
+    /// unauthenticated peers can never spend authenticated
     /// control slots. Only valid on sni-mode listeners.
     ControlOnly,
 }
@@ -179,13 +179,13 @@ pub struct LimitsConfig {
     /// bucket). Explicit: abuse semantics, not capacity.
     pub conn_rate_per_sec: u32,
     /// Idle timeout for piped streams: no traffic in either direction for
-    /// this many seconds tears the pipe down (#22, default changed to 300
-    /// in #72). 0 disables it explicitly — long-lived streams (WebSockets,
+    /// this many seconds tears the pipe down (default changed to 300
+    /// in). 0 disables it explicitly — long-lived streams (WebSockets,
     /// downloads, SSE) are legitimate, so operators serving them can opt
     /// out. The default bounds how long a silent connection can hold a
-    /// per-client stream permit (#72). Protocol-semantic, stays explicit.
+    /// per-client stream permit. Protocol-semantic, stays explicit.
     pub stream_idle_timeout_secs: u64,
-    /// Liveness timeout of the v4 control channel (PROTOCOL.md §4.4, #181): the ping
+    /// Liveness timeout of the v4 control channel (PROTOCOL.md §4.4): the ping
     /// interval is timeout/3; no Pong within the timeout declares the peer
     /// dead. The arbitration response deadline starts at actual probe
     /// transmission and the HelloAck wait hint is 4× this timeout. Worst-case
@@ -222,8 +222,8 @@ impl LimitsConfig {
     pub fn max_streams_per_client(&self) -> usize {
         self.expected_visitors_per_client.saturating_mul(4)
     }
-    /// #201: max concurrent streams per source IP WITHIN one client
-    /// connection: max(4, V/8), capped at pool−1 (#228) — one source can
+    /// max concurrent streams per source IP WITHIN one client
+    /// connection: max(4, V/8), capped at pool−1 — one source can
     /// never fill the shared per-client pool alone, so idle passthrough
     /// streams cannot starve the client's other routes. At V=1 the raw
     /// max(4, V/8) equalled the whole 4×V pool; the cap restores the
@@ -245,7 +245,7 @@ impl LimitsConfig {
     }
     /// Per-principal cap on live control connections: 2×C — counts
     /// pre-Hello connections too, so one token cannot park the global
-    /// slots with connections that never send a Hello (#129/#154).
+    /// slots with connections that never send a Hello.
     pub fn max_control_connections_per_principal(&self) -> usize {
         self.expected_clients.saturating_mul(2)
     }
@@ -288,21 +288,21 @@ impl LimitsConfig {
 /// One authentication rule: a bearer token and the hostnames/ports it may
 /// register (exact hosts or single-level wildcards).
 ///
-/// Debug is hand-written (#77): the derived impl would print the plaintext
+/// Debug is hand-written: the derived impl would print the plaintext
 /// token — a latent leak if anyone ever logs `{config:?}`.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthRule {
-    /// Stable principal identity (#58). Optional; defaults to the rule's
+    /// Stable principal identity. Optional; defaults to the rule's
     /// position in the [[auth]] array. Do not reorder rules across a
     /// config reload — positions are principal identities then.
     pub id: Option<String>,
-    /// Plaintext token (#58). Exactly one of `token` / `token_sha256`
-    /// must be set (#211); an absent or empty `token` means "use the
+    /// Plaintext token. Exactly one of `token` / `token_sha256`
+    /// must be set; an absent or empty `token` means "use the
     /// hash". The server only ever needs the SHA-256 at runtime.
     #[serde(default)]
     pub token: String,
-    /// SHA-256 hex of the token (#211) — configure this instead of
+    /// SHA-256 hex of the token — configure this instead of
     /// `token` to keep the plaintext out of the server config. Print
     /// with `openssl dgst -sha256`. 64 hex characters, case-insensitive
     /// (normalized to lowercase for lookup). Client configs still hold
@@ -311,7 +311,7 @@ pub struct AuthRule {
     #[serde(default)]
     pub token_sha256: Option<String>,
     pub allowed_hostnames: Vec<String>,
-    /// Raw-TCP ports this principal may register (#62). Strict allowlist:
+    /// Raw-TCP ports this principal may register. Strict allowlist:
     /// only configured passthrough listener ports can be granted.
     #[serde(default)]
     pub allowed_tcp_ports: Vec<u16>,
@@ -333,7 +333,7 @@ impl std::fmt::Debug for AuthRule {
 }
 
 impl AuthRule {
-    /// Lookup key for the token → principal table (#58, #211): the
+    /// Lookup key for the token → principal table: the
     /// configured hash (normalized to lowercase) or the SHA-256 of the
     /// plaintext token. Call after config validation, which enforces
     /// exactly one of `token` / `token_sha256` and the hash format.
@@ -347,8 +347,8 @@ impl AuthRule {
 
 /// One certificate: a wildcard zone plus its PEM files. Certificates are
 /// renewed by an external ACME client (acme.sh, lego, certbot, ...) and
-/// picked up automatically by the file watcher (#55); native ACME was
-/// removed in 0.3 (#56).
+/// picked up automatically by the file watcher; native ACME was
+/// removed in 0.3.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CertificateConfig {
@@ -361,7 +361,7 @@ pub struct CertificateConfig {
     pub key_file: Option<String>,
 }
 
-/// Lookup key for the token → principal table (#58): hex SHA-256 of the
+/// Lookup key for the token → principal table: hex SHA-256 of the
 /// token. Raw tokens never appear in map keys or debug output.
 pub fn token_key(token: &str) -> String {
     use sha2::Digest;
@@ -371,7 +371,7 @@ pub fn token_key(token: &str) -> String {
         .collect()
 }
 
-/// The principal id of an auth rule (#58): the explicit `id` if set,
+/// The principal id of an auth rule: the explicit `id` if set,
 /// otherwise the rule's position in the [[auth]] array as a string.
 pub fn principal_id(rule: &AuthRule, index: usize) -> String {
     rule.id.clone().unwrap_or_else(|| index.to_string())
@@ -393,7 +393,7 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), ConfigError> {
 /// control channel lives on it). Returns the port → mode map the
 /// control and auth sections check against.
 fn validate_listeners(config: &ServerConfig) -> Result<HashMap<u16, ListenerMode>, ConfigError> {
-    // #62/#83: listener table — one entry per port, at least one sni-mode
+    // listener table — one entry per port, at least one sni-mode
     // listener (the control channel lives on it).
     if config.listeners.is_empty() {
         return Err(ConfigError::Validation(
@@ -421,7 +421,7 @@ fn validate_listeners(config: &ServerConfig) -> Result<HashMap<u16, ListenerMode
                 l.mode.as_str()
             )));
         }
-        // #147/#149: a control_only listener never dispatches visitor
+        // a control_only listener never dispatches visitor
         // routes, which only passthrough/sni data paths serve — and
         // passthrough never dispatches to the control route at all.
         if l.admission == AdmissionPolicy::ControlOnly && l.mode != ListenerMode::Sni {
@@ -460,7 +460,7 @@ fn validate_certificates(config: &ServerConfig) -> Result<(), ConfigError> {
             )));
         }
     }
-    // #117: distinct zones can still overlap — an exact host covered by
+    // distinct zones can still overlap — an exact host covered by
     // a configured wildcard zone. (Under single-level wildcard semantics
     // two distinct wildcards never overlap: a host matching `*.a.b` has
     // two labels before `b`, which `*.b` does not match.) SNI picks the
@@ -490,7 +490,7 @@ fn validate_control(
     config: &ServerConfig,
     listener_modes: &HashMap<u16, ListenerMode>,
 ) -> Result<(), ConfigError> {
-    // #66/#83: the control channel address is a route key — hostname
+    // the control channel address is a route key — hostname
     // mandatory, port default 443 — and its port must be an sni-mode
     // listener (the only TLS-terminating mode).
     let Some(control_host) = config.control.hostname.as_deref() else {
@@ -538,7 +538,7 @@ fn validate_auth(
     config: &ServerConfig,
     listener_modes: &HashMap<u16, ListenerMode>,
 ) -> Result<(), ConfigError> {
-    // #58: principal ids must be unique across rules — the explicit `id`
+    // principal ids must be unique across rules — the explicit `id`
     // or, when absent, the rule's array position. Two rules sharing a
     // principal would silently share route ownership.
     let mut principal_ids = std::collections::HashSet::new();
@@ -557,18 +557,18 @@ fn validate_auth(
                 )));
             }
         }
-        // #211: exactly one of `token` / `token_sha256` must be set; the
+        // exactly one of `token` / `token_sha256` must be set; the
         // lookup key is the configured hash or the SHA-256 of the
         // plaintext (the server never needs the plaintext at runtime).
         let key = match (&rule.token_sha256, rule.token.is_empty()) {
             (Some(_), false) => {
                 return Err(ConfigError::Validation(format!(
-                    "auth rule {pid:?} sets both token and token_sha256 (#211): set exactly one"
+                    "auth rule {pid:?} sets both token and token_sha256: set exactly one"
                 )))
             }
             (None, true) => {
                 return Err(ConfigError::Validation(format!(
-                    "auth rule {pid:?} with empty token (#211): set token or token_sha256"
+                    "auth rule {pid:?} with empty token: set token or token_sha256"
                 )))
             }
             (Some(h), true) => {
@@ -580,18 +580,18 @@ fn validate_auth(
                 rule.lookup_key()
             }
             (None, false) => {
-                // #116: candidate tokens are trimmed before hashing while rule
+                // candidate tokens are trimmed before hashing while rule
                 // tokens are hashed raw — a whitespace-padded rule token would
                 // resolve as its trimmed twin (credential confusion between two
                 // rules). Reject at validation, fail fast. The token itself is
-                // never echoed in the error (#115: tokens never logged).
+                // never echoed in the error (tokens never logged).
                 if rule.token.trim() != rule.token {
                     return Err(ConfigError::Validation(format!(
                         "auth rule {pid:?} token has leading/trailing whitespace"
                     )));
                 }
-                // #31: short tokens are brute-forceable within the rate limits.
-                // #124: the minimum is 32 BYTES (UTF-8), not characters — the
+                // short tokens are brute-forceable within the rate limits.
+                // the minimum is 32 BYTES (UTF-8), not characters — the
                 // message must say bytes (THREAT-MODEL aligned in the docs pass).
                 if rule.token.len() < 32 {
                     return Err(ConfigError::Validation(format!(
@@ -611,7 +611,7 @@ fn validate_auth(
         for p in &rule.allowed_hostnames {
             validate_pattern(p)?;
         }
-        // #62: TCP port grants are a strict allowlist — the port must be a
+        // TCP port grants are a strict allowlist — the port must be a
         // configured passthrough listener.
         for p in &rule.allowed_tcp_ports {
             if *p == 0 {
@@ -634,13 +634,13 @@ fn validate_auth(
                 _ => {}
             }
         }
-        // #80: a token may appear in exactly ONE [[auth]] rule. Two rules
+        // a token may appear in exactly ONE [[auth]] rule. Two rules
         // sharing a token would have different principal ids, and the
         // principals map insert would silently make the last rule win —
         // the token's identity becomes ambiguous. Fail fast instead.
         // (One token shared by several CLIENTS is fine — that is one rule
-        // used by many clients, not two rules.) Compared on the lookup KEY
-        // (#211), so a plaintext rule and a hash rule of the same token
+        // used by many clients, not two rules.) Compared on the lookup KEY,
+        // so a plaintext rule and a hash rule of the same token
         // collide too.
         if !tokens.insert(key) {
             return Err(ConfigError::Validation(
@@ -658,7 +658,7 @@ fn validate_limits(config: &ServerConfig) -> Result<(), ConfigError> {
     // Limits of zero would lock the edge down completely — reject them as
     // config errors instead of silently bricking the server.
     let l = &config.limits;
-    // #208/#262: the shared duration bound check (common::config::
+    // the shared duration bound check (common::config::
     // check_secs) — > 0 and <= MAX_CONFIG_DURATION_SECS, except
     // stream_idle_timeout_secs which may be 0 (explicit opt-out for
     // long-lived streams).
@@ -693,7 +693,7 @@ fn validate_limits(config: &ServerConfig) -> Result<(), ConfigError> {
             )));
         }
     }
-    // #185: every DERIVED value used to size a Tokio semaphore must fit
+    // every DERIVED value used to size a Tokio semaphore must fit
     // Tokio's permit bound — validating the derived values bounds the
     // base knobs against overflow at the same time.
     for (name, value) in [
@@ -704,7 +704,7 @@ fn validate_limits(config: &ServerConfig) -> Result<(), ConfigError> {
     ] {
         jumar_common::config::validate_semaphore_permits(name, value)?;
     }
-    // #184: the control machine stores this cap as u32. Reject values that
+    // the control machine stores this cap as u32. Reject values that
     // would truncate in the adapter instead of silently changing the hard
     // cap (2^32 used to become zero and fall back to the minimum 256).
     if l.max_routes_per_snapshot() > u32::MAX as usize {
@@ -748,7 +748,7 @@ allowed_hostnames = ["*.example.com"]
 "#;
 
     fn check(toml: &str) -> Result<(), String> {
-        // Test-local helper: string assertions below stay unchanged (#249);
+        // Test-local helper: string assertions below stay unchanged;
         // the production callers match on ConfigError variants directly.
         validate_config(&toml::from_str(toml).unwrap()).map_err(|e| e.to_string())
     }
@@ -761,7 +761,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn overflowing_durations_are_rejected() {
-        // #208: a duration typo (u64::MAX) would panic Instant
+        // a duration typo (u64::MAX) would panic Instant
         // arithmetic in connection tasks — validation must reject it.
         for knob in [
             "handshake_timeout_secs",
@@ -806,7 +806,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn rejects_overlapping_zones() {
-        // #117: an exact host covered by a configured wildcard zone
+        // an exact host covered by a configured wildcard zone
         // silently shadows the exact certificate (SNI picks first match).
         let toml = format!("{VALID}\n[[certificates]]\nzone = \"a.example.com\"\ncert_file = \"a\"\nkey_file = \"b\"\n");
         assert!(check(&toml).unwrap_err().contains("overlap"));
@@ -849,7 +849,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn control_port_must_be_sni_mode() {
-        // A passthrough port cannot host the control channel (#83).
+        // A passthrough port cannot host the control channel.
         let toml = format!("{VALID}\n[[listeners]]\nport = 2525\nmode = \"passthrough\"\n")
             .replace(
                 "control = \"jumar.example.com\"",
@@ -875,7 +875,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn rejects_whitespace_padded_tokens() {
-        // #116: candidate tokens are trimmed before hashing but rule
+        // candidate tokens are trimmed before hashing but rule
         // tokens are hashed raw — a padded rule token would resolve as
         // its trimmed twin. Rejected at validation.
         let leading = VALID.replace(
@@ -888,14 +888,14 @@ allowed_hostnames = ["*.example.com"]
             "0123456789abcdef0123456789abcdef ",
         );
         assert!(check(&trailing).unwrap_err().contains("whitespace"));
-        // The error must not echo the token itself (#115).
+        // The error must not echo the token itself.
         let err = check(&trailing).unwrap_err();
         assert!(!err.contains("0123456789abcdef"));
     }
 
     #[test]
     fn rejects_duplicate_principal_ids() {
-        // #58: two rules with the same explicit id would share ownership.
+        // two rules with the same explicit id would share ownership.
         let dup = format!(
             "{VALID}\n[[auth]]\nid = \"dup\"\ntoken = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nallowed_hostnames = [\"a.example.com\"]\n[[auth]]\nid = \"dup\"\ntoken = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\nallowed_hostnames = [\"b.example.com\"]\n"
         );
@@ -904,7 +904,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn rejects_id_colliding_with_array_position() {
-        // #58: VALID's rule sits at position 0 (principal "0"); a second
+        // VALID's rule sits at position 0 (principal "0"); a second
         // rule with explicit id "0" collides with it.
         let collide = format!(
             "{VALID}\n[[auth]]\nid = \"0\"\ntoken = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nallowed_hostnames = [\"a.example.com\"]\n"
@@ -916,7 +916,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn rejects_duplicate_tokens() {
-        // #80: a token in two rules is ambiguous (different principal ids,
+        // a token in two rules is ambiguous (different principal ids,
         // last rule would silently win) — fail fast at startup.
         let dup = format!(
             "{VALID}\n[[auth]]\ntoken = \"0123456789abcdef0123456789abcdef\"\nallowed_hostnames = [\"other.example.com\"]\n"
@@ -931,7 +931,6 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn accepts_token_sha256_rules() {
-        // #211
         let hash = crate::config::token_key("0123456789abcdef0123456789abcdef");
         let toml = VALID.replace(
             "token = \"0123456789abcdef0123456789abcdef\"",
@@ -945,7 +944,6 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn rejects_both_token_and_hash() {
-        // #211
         let hash = crate::config::token_key("0123456789abcdef0123456789abcdef");
         let toml = VALID.replace(
             "allowed_hostnames",
@@ -956,7 +954,6 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn rejects_malformed_hash() {
-        // #211
         let short = VALID.replace(
             "token = \"0123456789abcdef0123456789abcdef\"",
             "token_sha256 = \"abcd\"",
@@ -971,8 +968,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn rejects_duplicate_across_plaintext_and_hash() {
-        // #211
-        // #80 on the lookup key: a plaintext rule and a hash rule of the
+        // on the lookup key: a plaintext rule and a hash rule of the
         // same token collide.
         let hash = crate::config::token_key("0123456789abcdef0123456789abcdef");
         let toml = format!(
@@ -997,7 +993,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn snapshot_route_cap_validates_u32_boundary() {
-        // #184: derived max_routes_per_snapshot = 4×R must
+        // derived max_routes_per_snapshot = 4×R must
         // fit the machine's u32 cap.
         let mut cfg: ServerConfig = toml::from_str(VALID).unwrap();
         cfg.limits.expected_routes_per_client = 0;
@@ -1021,7 +1017,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn semaphore_caps_validate_tokio_upper_bound() {
-        // #185: the DERIVED semaphore caps must fit Tokio's
+        // the DERIVED semaphore caps must fit Tokio's
         // permit bound. The derived caps interact (all scale with the
         // base knobs), so the test pins the OTHER knob small and walks
         // the binding cap to its exact boundary: data = 16×C×V binds
@@ -1080,7 +1076,7 @@ allowed_hostnames = ["*.example.com"]
         assert_eq!(cfg.limits.max_streams_per_ip_per_client(), 4); // max(4, 3/8)
         assert_eq!(cfg.limits.max_routes_per_snapshot(), 20);
 
-        // #228: at V=1 the raw max(4, V/8) equalled the whole 4×V pool —
+        // at V=1 the raw max(4, V/8) equalled the whole 4×V pool —
         // the pool−1 cap restores "one source can never fill the pool".
         let cfg: ServerConfig = toml::from_str(&format!(
             "{VALID}\n[limits]\nexpected_visitors_per_client = 1\n"
@@ -1108,7 +1104,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn requires_an_sni_mode_listener() {
-        // The control channel is served on sni-mode listeners only (#83).
+        // The control channel is served on sni-mode listeners only.
         let toml = VALID.replace("mode = \"sni\"", "mode = \"passthrough\"");
         assert!(check(&toml).unwrap_err().contains("sni-mode"));
     }
@@ -1145,7 +1141,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn rejects_tcp_grant_on_non_passthrough_port() {
-        // VALID's listener 443 is sni-mode (#83).
+        // VALID's listener 443 is sni-mode.
         let toml = format!(
             "{VALID}\n[[auth]]\ntoken = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nallowed_hostnames = [\"a.example.com\"]\nallowed_tcp_ports = [443]\n"
         );
@@ -1162,7 +1158,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn admission_defaults_to_data_capped_and_parses() {
-        // #147/#149: absent → data_capped; explicit values parse.
+        // absent → data_capped; explicit values parse.
         let cfg: ServerConfig = toml::from_str(VALID).unwrap();
         assert_eq!(cfg.listeners[0].admission, AdmissionPolicy::DataCapped);
         let toml = VALID.replace(
@@ -1176,7 +1172,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn rejects_control_only_on_passthrough_listener() {
-        // #147/#149: passthrough never dispatches to the control route.
+        // passthrough never dispatches to the control route.
         let toml = format!(
             "{VALID}\n[[listeners]]\nport = 25\nmode = \"passthrough\"\nadmission = \"control_only\"\n"
         );
@@ -1187,7 +1183,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn handshake_caps_are_derived() {
-        // #169: the handshake-phase caps are derived from
+        // the handshake-phase caps are derived from
         // expected_clients (per-IP 2×C, global backstop 256×C) — no
         // per-listener knob anymore.
         let cfg: ServerConfig = toml::from_str(VALID).unwrap();
@@ -1215,7 +1211,6 @@ mod model_tests {
         );
     }
 
-    // #211
     #[test]
     fn lookup_key_uses_hash_or_plaintext() {
         let mut rule = AuthRule {
@@ -1251,9 +1246,9 @@ mod model_tests {
 
     #[test]
     fn auth_rule_debug_redacts_secrets() {
-        // #77/#211: the plaintext token and the configured hash must
+        // the plaintext token and the configured hash must
         // never appear in Debug output (moved from the client config
-        // tests, #240).
+        // tests).
         let rule = AuthRule {
             id: None,
             token: "0123456789abcdef0123456789abcdef".to_string(),

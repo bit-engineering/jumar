@@ -1,7 +1,7 @@
-//! #177: the arbiter actor — single owner of the `Arbitrator` and of the
+//! the arbiter actor — single owner of the `Arbitrator` and of the
 //! arbitration routing registry.
 //!
-//! Design decisions (issue #177, comments D1–D5):
+//! Design decisions (issue, comments D1–D5):
 //!
 //! - **One global actor task per server** solely owns the `Arbitrator`;
 //!   all events flow through **one bounded mpsc mailbox** with
@@ -9,9 +9,8 @@
 //!   `PongArrived` must not be droppable).
 //! - The actor **never takes `conns`/`routes`/`drivers` locks**: state
 //!   transitions happen synchronously inside the actor; side effects are
-//!   executed afterwards by the connection tasks. Race classes (#110,
-//!   #132, #163, #186) disappear because events are processed
-//!   sequentially, one at a time.
+//!   executed afterwards by the connection tasks. Race classes disappear
+//!   because events are processed sequentially, one at a time.
 //! - **Action routing (D2/D5):** the actor maps every `ArbAction` to
 //!   `(target ConnId, ArbMsg)` parts with ONE mapping function.
 //!   Caller-targeted parts return via the oneshot reply of `handle`;
@@ -22,15 +21,15 @@
 //!   `conns` only via teardown or purge, and both make its driver exit
 //!   → its arbitration channel closes. A failed registry send on a
 //!   `Probe`/`ContenderWon` therefore means the target is dead, and the
-//!   actor resolves internally — the #110 race-1 `conns` revalidation
+//!   actor resolves internally — the race-1 `conns` revalidation
 //!   is redundant by construction.
 //! - **The actor owns the arbitration clock (D3):** `select!` over the
 //!   mailbox and a 500 ms interval (matching the per-driver machine
 //!   tick); `MissedTickBehavior::Skip`. Ticks no longer stop when all
 //!   drivers are flooded, and cannot queue behind an event backlog.
-//! - Registry channels stay **unbounded** (D5 refinement): the #105/#163
+//! - Registry channels stay **unbounded** (D5 refinement): the
 //!   comments document that a blocked cross-driver send can deadlock
-//!   two flooded drivers; the #163 probe cooldown bounds the rate
+//!   two flooded drivers; the probe cooldown bounds the rate
 //!   (≤1 probe per owner key per liveness timeout).
 
 use std::collections::{HashMap, VecDeque};
@@ -96,7 +95,7 @@ impl Arbiter {
     /// Spawn the actor task owning a fresh `Arbitrator` built from `cfg`.
     pub fn spawn(cfg: &machine::Config) -> Self {
         let (tx, rx) = mpsc::channel(MAILBOX_CAP);
-        // #225: supervise — a dead arbiter currently answers every
+        // supervise — a dead arbiter currently answers every
         // registration_allowed with false (misleading "arbitration or
         // claim already in progress"); exit loudly so the operator's
         // supervisor restarts the server.
@@ -110,7 +109,7 @@ impl Arbiter {
 
     /// Round-trip event send: returns the caller-targeted action parts
     /// as `ArbMsg`s (process them like arbitration-channel messages).
-    /// #243: takes `AskEvent` only — action-emitting arms need the reply.
+    /// takes `AskEvent` only — action-emitting arms need the reply.
     /// Remote parts are already routed by the actor. Returns no messages
     /// when the actor is gone (server shutdown).
     pub async fn handle(&self, event: AskEvent, caller: ConnId) -> Vec<ArbMsg> {
@@ -135,22 +134,22 @@ impl Arbiter {
     ///
     /// Ordering guarantee: the send completes (event enqueue) before the
     /// caller's next causal step, so a later round-trip `handle` from
-    /// the same chain is processed AFTER this event — e.g. the #163/#180
+    /// the same chain is processed AFTER this event — e.g. the
     /// arrival record is in place before any resolution depending on it.
     ///
-    /// #243: takes `TellEvent` only — events whose arm can emit actions
+    /// takes `TellEvent` only — events whose arm can emit actions
     /// are unrepresentable here (they need `handle`'s reply channel).
     pub async fn tell(&self, event: TellEvent) {
         let _ = self.tx.send(ArbRequest::Tell(ArbEvent::Tell(event))).await;
     }
 
-    /// #235: cleanup notification for a dead connection. Round-trip like
+    /// cleanup notification for a dead connection. Round-trip like
     /// `handle` (so a subsequent in_progress check observes the processed
     /// event), but the caller is dead and has NO reply channel: any
     /// caller-targeted messages are discarded by contract instead of
-    /// being routed into a tearing-down driver (the old cleanup loop fed
-    /// them to driver.on_arb_msg — a re-entrancy hazard that could
-    /// mutate registration state during teardown). Remote actions
+    /// being routed into a tearing-down driver (feeding them to
+    /// driver.on_arb_msg during teardown would be a re-entrancy hazard
+    /// that could mutate registration state). Remote actions
     /// (Aborted/ContenderWon to other connections) are still routed by
     /// the actor.
     pub async fn closed(&self, key: OwnerKey, conn: ConnId) {
@@ -284,8 +283,8 @@ async fn actor(mut arbitrator: Arbitrator, mut rx: mpsc::Receiver<ArbRequest>) {
     }
 }
 
-/// The action router (#261): bundles the registry, the caller and the
-/// reply buffer that every delivery previously threaded as three
+/// The action router: bundles the registry, the caller and the
+/// reply buffer that every delivery would otherwise thread as three
 /// separate arguments through nine call sites. Caller-targeted parts
 /// go to the reply, remote parts into the target's arbitration channel.
 struct Router<'a> {
@@ -332,7 +331,7 @@ fn route_action(
                 // #110 race 1, structural (D5): the incumbent's driver is
                 // gone — teardown and purge both exit the driver and
                 // close its channel, so send-failure IS the demonstrable
-                // death the old conns revalidation probed for.
+                // death the send-failure itself demonstrates.
                 queue.extend(arbitrator.handle(ArbEvent::Ask(AskEvent::Closed {
                     key,
                     conn: incumbent,
@@ -367,7 +366,7 @@ fn route_action(
             nonce,
         } => {
             warn!(
-                "arbiter: probe delivery timed out — contender {contender} rejected, incumbent keeps the owner key (#181)"
+                "arbiter: probe delivery timed out — contender {contender} rejected, incumbent keeps the owner key"
             );
             router.send(
                 incumbent,
@@ -388,7 +387,7 @@ fn route_action(
             info!("arbiter: incumbent {incumbent} lost — conn {contender} won");
             let delivered = router.send(contender, ArbMsg::ArbitrationWon { incumbent });
             if !delivered {
-                // #186: a winner that cannot receive the claim must not
+                // a winner that cannot receive the claim must not
                 // leave the owner key reserved forever.
                 queue.extend(arbitrator.handle(ArbEvent::Tell(TellEvent::ClaimFinished {
                     key,
@@ -402,7 +401,7 @@ fn route_action(
             code,
             detail,
         } => {
-            // #175: log the ACTUAL rejection reason (#163 reuses this
+            // log the ACTUAL rejection reason (reuses this
             // action for probe-cooldown rejections).
             warn!(
                 "arbiter: conn {contender} Hello rejected ({code:?}): {}",
@@ -495,7 +494,7 @@ mod tests {
 
     #[tokio::test]
     async fn closed_routes_remote_abort_and_no_caller_reply() {
-        // #235: the cleanup notification must not route anything back into
+        // the cleanup notification must not route anything back into
         // the dead driver (debug_assert in closed() pins the contract),
         // while remote routing still happens.
         let arbiter = Arbiter::spawn(&machine::Config::default());
@@ -626,7 +625,7 @@ mod tests {
         assert!(reply.is_empty());
     }
 
-    /// #163/#180 through the actor: a Pong that ARRIVED before the
+    /// through the actor: a Pong that ARRIVED before the
     /// deadline wins even when the driver-processed Pong event is
     /// handled long after it — the fire-and-forget `tell` record is
     /// processed first (mailbox FIFO across the causal chain).

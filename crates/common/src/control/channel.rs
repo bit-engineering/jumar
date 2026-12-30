@@ -1,4 +1,4 @@
-//! Shared control-channel mechanics (#246): the frame reader task and
+//! Shared control-channel mechanics: the frame reader task and
 //! the bounded frame write, used by both the server and client adapters
 //! so protocol changes are made once. Role-specific behavior — event
 //! mapping, log text, arbitration hooks — stays in the role loops.
@@ -90,26 +90,26 @@ pub struct InboundFrame {
     pub seq: u32,
     pub payload: Vec<u8>,
     /// Read timestamp — becomes the machine `Event::Frame` `now`.
-    /// #256: stamped at read completion, BEFORE the read hook runs.
+    /// stamped at read completion, BEFORE the read hook runs.
     pub at: Instant,
 }
 
 /// Sink for the shared reader. Both adapters use the generic
 /// [`ChannelSink`]; the trait remains the extension point for tests and
-/// special sinks. The server records Pong arrivals at READ time (#163)
+/// special sinks. The server records Pong arrivals at READ time
 /// via `on_read_hook`.
 pub trait FrameSink: Send + 'static {
     /// One decoded frame, in read order. Returns false when the
-    /// receiver is gone — the reader then stops (#105: the role's
+    /// receiver is gone — the reader then stops (the role's
     /// channel is bounded, so a flooding peer backs up as TCP
     /// backpressure instead of growing the queue without bound).
     fn on_frame(&mut self, frame: InboundFrame) -> impl Future<Output = bool> + Send;
 
     /// Hook invoked at READ time with the raw frame header type, payload
     /// and the read-completion timestamp, before the frame is delivered
-    /// (#163: the server records Pong arrivals here so a timely Pong cannot
+    /// (the server records Pong arrivals here so a timely Pong cannot
     /// lose to a cross-driver tick while still queued in the incumbent's
-    /// driver channel. #256: `at` is the reader's read-completion stamp —
+    /// driver channel. `at` is the reader's read-completion stamp —
     /// the hook must not substitute a fresh now()).
     fn on_read_hook(
         &mut self,
@@ -128,8 +128,8 @@ pub trait FrameSink: Send + 'static {
     fn on_protocol_error(&mut self, err: String) -> impl Future<Output = ()> + Send;
 }
 
-/// Spawn the shared control-frame reader (#246): header decode with the
-/// payload cap, the #148/#153 rate bucket over ALL inbound frames, the
+/// Spawn the shared control-frame reader: header decode with the
+/// payload cap, the / rate bucket over ALL inbound frames, the
 /// read-time hook, then delivery to the sink. Terminal outcomes go to
 /// the sink exactly once, then the task ends.
 pub fn spawn_reader<R, S>(
@@ -142,7 +142,7 @@ where
     S: FrameSink,
 {
     tokio::spawn(async move {
-        // #148/#153: one token bucket over ALL incoming control-channel
+        // one token bucket over ALL incoming control-channel
         // frames (flat cost 1, burst 64, refill 10/s) — a flooding peer
         // is closed as a protocol error instead of starving the driver's
         // tick/out_rx branches or driving unthrottled snapshot work.
@@ -161,7 +161,7 @@ where
                 }
             };
             if !rate.charge() {
-                sink.on_protocol_error("control frame rate limit exceeded (#148/#153)".to_string())
+                sink.on_protocol_error("control frame rate limit exceeded".to_string())
                     .await;
                 return;
             }
@@ -170,9 +170,9 @@ where
                 sink.on_eof().await;
                 return;
             }
-            // #256: stamp the arrival at READ COMPLETION, before the hook
+            // stamp the arrival at READ COMPLETION, before the hook
             // await — a post-hook stamp can post-date a probe start and
-            // defeat the pre-transmission Pong guard (arbitration #181: a
+            // defeat the pre-transmission Pong guard (arbitration : a
             // Pong that arrived before the probe was written is not
             // liveness proof; the fallback `pong_arrival.unwrap_or(now)`
             // must see the real arrival). The same value goes to the hook
@@ -192,22 +192,22 @@ where
     })
 }
 
-/// Why a control-frame write failed (#246). Each role maps the variants
+/// Why a control-frame write failed. Each role maps the variants
 /// to its own log text — the wording intentionally differs between
 /// server and client.
 #[derive(Debug)]
 pub enum WriteError {
-    /// #104: the payload exceeds the protocol cap (internal-bug guard;
+    /// the payload exceeds the protocol cap (internal-bug guard;
     /// acks are bounded by the snapshot hard cap).
     CapExceeded(usize),
     /// The write itself failed.
     Io(std::io::Error),
-    /// #106: the peer stopped reading; the stall bound fired.
+    /// the peer stopped reading; the stall bound fired.
     Stalled,
 }
 
-/// Encode and write one control frame with the protocol cap (#104) and
-/// the backpressure-stall bound (#106): a peer that stops reading
+/// Encode and write one control frame with the protocol cap and
+/// the backpressure-stall bound: a peer that stops reading
 /// exhausts the yamux send window and poll_write pends on a waker only
 /// the connection poll can fire — a permanent deadlock that would also
 /// stop liveness ticks. Bound the stall by a full liveness timeout.
@@ -264,9 +264,9 @@ mod tests {
 
     #[tokio::test]
     async fn frame_arrival_is_stamped_before_the_read_hook_runs() {
-        // #256 regression: the arrival timestamp must be captured at read
+        // regression: the arrival timestamp must be captured at read
         // completion, BEFORE the hook await. A post-hook stamp can post-date
-        // a probe start and let a pre-transmission Pong pass the #181 guard
+        // a probe start and let a pre-transmission Pong pass the guard
         // (arbitration fallback `pong_arrival.unwrap_or(now)`). With a
         // sleeping hook, a post-hook stamp would land after hook start;
         // the fixed stamp lands before it and is shared with the hook.

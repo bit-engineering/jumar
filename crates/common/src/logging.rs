@@ -1,4 +1,4 @@
-//! Structured logging facade (#4): one [log] config section for both
+//! Structured logging facade: one [log] config section for both
 //! binaries, tracing under the hood, human-readable by default and JSON
 //! on demand. Call sites use the re-exported tracing macros
 //! (`jumar_common::logging::{info, warn, error, ..}`).
@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 pub use tracing::{debug, error, info, trace, warn};
 
-/// Log output format (#4).
+/// Log output format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogFormat {
@@ -18,7 +18,7 @@ pub enum LogFormat {
     Json,
 }
 
-/// Minimum log level (#4).
+/// Minimum log level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogLevel {
@@ -42,7 +42,7 @@ impl From<LogLevel> for tracing::Level {
     }
 }
 
-/// Logging settings, shared by server and client config (#4).
+/// Logging settings, shared by server and client config.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LogConfig {
@@ -70,7 +70,7 @@ pub fn init(log: &LogConfig) {
     }
 }
 
-/// #141: characters that can forge or visually mislead log entries but are
+/// characters that can forge or visually mislead log entries but are
 /// NOT Unicode category Cc (so `char::is_control()` misses them):
 /// - Zl/Zp line/paragraph separators (U+2028/U+2029) — treated as line
 ///   breaks by some consumers
@@ -83,11 +83,11 @@ pub fn init(log: &LogConfig) {
 /// Rust's Debug escaping (`{:?}`) does not escape these either, so log
 /// sites must not rely on `{:?}` for peer-controlled strings.
 pub fn is_log_unsafe_char(c: char) -> bool {
-    // #141/#158: the COMPLETE Unicode Cf (format control) set as of
+    // the COMPLETE Unicode Cf (format control) set as of
     // Unicode 16.0, plus the Mongolian free variation selectors
-    // (U+180B..U+180D, category Mn) the #141 list already covered. The
+    // (U+180B..U+180D, category Mn) the list already covered. The
     // original hand-maintained partial list let U+0600, U+180E, the tag
-    // characters and others through raw into logs and labels (#158).
+    // characters and others through raw into logs and labels.
     // Cf characters are invisible or reordering — they must never reach
     // logs unescaped or labels unvalidated. This includes ZWJ (U+200D)
     // and variation selectors (U+FE00..U+FE0F): labels built from emoji
@@ -121,7 +121,7 @@ pub fn is_log_unsafe_char(c: char) -> bool {
     )
 }
 
-/// #115: sanitize a PEER-CONTROLLED string for logging. Control
+/// sanitize a PEER-CONTROLLED string for logging. Control
 /// characters are escaped visibly (no log forging via embedded
 /// newlines or ANSI escapes) and the result is capped at `max_len`
 /// bytes plus a truncation marker (no flooding via oversized fields).
@@ -160,13 +160,13 @@ pub enum LogDecision {
     Silent,
 }
 
-/// Per-connection log budget (#247): one type for the rate-limit shapes
+/// Per-connection log budget: one type for the rate-limit shapes
 /// used across both binaries, so each site states its policy instead of
 /// hand-rolling counter comparisons.
 ///
 /// - `first_then_suppress(n)`: log the first n events, then one
 ///   suppression notice, then silence — for peer-controlled detail
-///   strings (Result frames, #115/#134).
+///   strings (Result frames, /).
 /// - `every_k(k)`: log the first event, then every k-th, with the
 ///   running total available as `count` — for unknown message types
 ///   (PROTOCOL.md §3.3).
@@ -209,7 +209,7 @@ impl LogBudget {
     }
 }
 
-/// Atomic countdown budget shared across tasks (#168/#192): `take`
+/// Atomic countdown budget shared across tasks: `take`
 /// returns true while budget remains (saturating, never wraps). Used
 /// where one connection's warning budget is drawn from several stream
 /// tasks concurrently.
@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn sanitize_escapes_control_characters() {
-        // #115: no raw newlines/tabs/ANSI escapes may reach the log.
+        // no raw newlines/tabs/ANSI escapes may reach the log.
         assert_eq!(
             sanitize_log_field("a\nb\t\u{1b}[31mred", 256),
             "a\\nb\\t\\u{1b}[31mred"
@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn sanitize_escapes_unicode_separators_and_bidi() {
-        // #141: is_control() covers only Cc — these must be escaped too.
+        // is_control() covers only Cc — these must be escaped too.
         assert_eq!(
             sanitize_log_field("a\u{2028}b\u{2029}c", 256),
             "a\\u{2028}b\\u{2029}c"
@@ -335,8 +335,7 @@ mod tests {
 
     #[test]
     fn sanitize_escapes_the_complete_cf_set() {
-        // #158: the previously omitted Cf characters must be escaped
-        // too — U+0600, U+180E, tag characters, Egyptian hieroglyph
+        // the full Cf range is escaped — U+0600, U+180E, tag characters, Egyptian hieroglyph
         // format controls, shorthand controls, musical controls, …
         for c in [
             '\u{0600}',

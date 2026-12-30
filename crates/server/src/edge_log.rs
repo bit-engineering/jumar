@@ -1,4 +1,4 @@
-//! Bounded aggregation for high-volume edge rejection logs (#183).
+//! Bounded aggregation for high-volume edge rejection logs.
 //!
 //! Per-connection warnings let an unauthenticated flood crowd out legitimate
 //! journald/Docker entries. Call sites record a FIXED reason and source IP;

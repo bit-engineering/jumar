@@ -1,11 +1,11 @@
-//! The edge listeners (#62, #83): terminate the visitor's connection (TLS
+//! The edge listeners: terminate the visitor's connection (TLS
 //! for sni mode, raw TCP for passthrough), route it, and either hand it
 //! to the control channel or forward it raw over the owning client's yamux
 //! connection.
 //!
-//! Since #83 the edge never parses visitor HTTP: sni-mode listeners route
-//! exclusively by the TLS SNI name under the (port, hostname) key (#66),
-//! with strict refusal of unmatched SNI names at the handshake (#73).
+//! Since the edge never parses visitor HTTP: sni-mode listeners route
+//! exclusively by the TLS SNI name under the (port, hostname) key,
+//! with strict refusal of unmatched SNI names at the handshake.
 
 use std::io;
 use std::net::SocketAddr;
@@ -30,22 +30,22 @@ use crate::state::{ClientDest, Dest, Shared};
 // Permit/guard types and ALL acquisition live in the admission module;
 // this file keeps routing, stream establishment and pipes.
 
-/// Why a client stream could not be opened (#13).
+/// Why a client stream could not be opened.
 #[derive(Debug)]
 enum OpenError {
     /// Per-client concurrent stream limit reached.
     Limit,
     /// The owning connection is gone.
     Gone,
-    /// #131: the stream open did not complete within the timeout — the
+    /// the stream open did not complete within the timeout — the
     /// client's yamux window is exhausted (e.g. a malicious client that
     /// stopped reading); visitor tasks must not park indefinitely.
     Timeout,
 }
 
 /// Open a request stream on a client connection. The returned permit must
-/// be held for as long as the stream is in use (#13: bounds concurrent
-/// streams per client connection). #131/#150: ONE `timeout` around send +
+/// be held for as long as the stream is in use (bounds concurrent
+/// streams per client connection). ONE `timeout` around send +
 /// wait — the channel send itself can block when the driver is not
 /// draining `out_rx`, and visitors must not park holding their permits
 /// before the timeout even starts.
@@ -57,7 +57,7 @@ async fn open_stream(
     timeout: Duration,
 ) -> Result<(OwnedSemaphorePermit, Compat<yamux::Stream>), OpenError> {
     // permit acquisition lives in the admission module.
-    // #271: stream_permit records its own rejection like its siblings.
+    // stream_permit records its own rejection like its siblings.
     let permit = admission::stream_permit(dest, ip, host, shared).map_err(|_| OpenError::Limit)?;
     let (resp_tx, resp_rx) = oneshot::channel();
     let open = async {
@@ -74,7 +74,7 @@ async fn open_stream(
     }
 }
 
-/// #187: pipe until either side closes, the optional idle timeout fires,
+/// pipe until either side closes, the optional idle timeout fires,
 /// or the owning control connection tears down. The watch value is
 /// terminal and remains visible to late subscribers, so idle=0 cannot
 /// park visitor tasks/permits after their owner disappears.
@@ -91,7 +91,7 @@ where
     let closed = || {
         io::Error::new(
             io::ErrorKind::ConnectionAborted,
-            "owning control connection closed (#187)",
+            "owning control connection closed",
         )
     };
     let mut rx = shutdown.subscribe();
@@ -138,7 +138,7 @@ where
     stream.write_all(&buf).await
 }
 
-/// #255: bound the open-frame write with the same liveness budget as the
+/// bound the open-frame write with the same liveness budget as the
 /// stream open — a backpressured client (yamux window full, peer not
 /// reading) must not park the visitor task holding its permits indefinitely
 /// before the pipe (and its idle timeout) is ever reached.
@@ -165,18 +165,18 @@ where
     }
 }
 
-/// Look up a route destination under the routes lock (#66: exact key
+/// Look up a route destination under the routes lock (exact key
 /// match — no fallback, no any-port wildcard).
 async fn lookup(shared: &Shared, key: &RouteKey) -> Option<Dest> {
     shared.registry.lookup(key).await
 }
 
-/// Canonical visitor address string (#16: ::ffff:a.b.c.d → a.b.c.d).
+/// Canonical visitor address string (::ffff:a.b.c.d → a.b.c.d).
 fn peer_string(peer_addr: SocketAddr) -> String {
     SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port()).to_string()
 }
 
-/// Write an edge error response and close gracefully (#83/#188). The edge
+/// Write an edge error response and close gracefully. The edge
 /// reads no visitor bytes on data routes, so the request may still be
 /// unread — dropping immediately could turn the close into a TCP RST.
 /// ONE deadline covers write, close_notify, and drain: a zero-window peer
@@ -203,19 +203,19 @@ where
     let _ = tokio::time::timeout(timeout, response).await;
 }
 
-/// Visitor-transport facts for [`dispatch`] (#247): sni (TLS terminated
+/// Visitor-transport facts for [`dispatch`]: sni (TLS terminated
 /// at the edge, SNI host known, HTTP error responses allowed) versus
-/// passthrough (raw TCP, no host, bare close only — #157).
+/// passthrough (raw TCP, no host, bare close only).
 #[derive(Clone, Copy)]
 struct VisitorTransport<'a> {
     host: Option<&'a str>,
     tls_terminated: bool,
 }
 
-/// HTTP response for the sni path (#271): one mapping on the shared
+/// HTTP response for the sni path: one mapping on the shared
 /// EdgeRejectReason enum instead of the deleted duplicate DispatchReject
 /// enum (which had drifted from the logged reasons). Passthrough never
-/// writes bytes into the visitor's raw TCP connection (#157).
+/// writes bytes into the visitor's raw TCP connection.
 fn http_response(reason: EdgeRejectReason) -> Option<&'static [u8]> {
     match reason {
         EdgeRejectReason::StreamLimitPerIp
@@ -226,7 +226,7 @@ fn http_response(reason: EdgeRejectReason) -> Option<&'static [u8]> {
     }
 }
 
-/// Forward one visitor to its client's backend (#247): the shared
+/// Forward one visitor to its client's backend: the shared
 /// implementation of the sni and passthrough data paths — per-source
 /// stream budget, stream open, open frame, then the pipe. Rejections
 /// are aggregate-logged here (with the SNI host when known); the caller
@@ -247,7 +247,7 @@ where
 {
     let host = transport.host;
     let ip = peer_addr.ip();
-    // #201: per-source stream budget within this client — one address
+    // per-source stream budget within this client — one address
     // cannot fill the shared per-client pool and starve the client's
     // other routes. Held for the stream lifetime.
     let ip_permit = admission::ip_stream_permit(dest, ip, host, shared)
@@ -256,7 +256,7 @@ where
         open_stream(dest, ip, host, shared, shared.limits.liveness_timeout())
             .await
             .map_err(|e| match e {
-                // #271: Limit is recorded inside admission::stream_permit
+                // Limit is recorded inside admission::stream_permit
                 // like its siblings — no double record here.
                 OpenError::Limit => EdgeRejectReason::StreamLimit,
                 OpenError::Gone => {
@@ -266,7 +266,7 @@ where
                     EdgeRejectReason::OwnerGone
                 }
                 OpenError::Timeout => {
-                    // #131: the client's yamux window is exhausted — the
+                    // the client's yamux window is exhausted — the
                     // open did not complete within the liveness timeout.
                     shared
                         .edge_log
@@ -274,7 +274,7 @@ where
                     EdgeRejectReason::StreamOpenTimeout
                 }
             })?;
-    // #255: the open-frame write itself can block on a backpressured client
+    // the open-frame write itself can block on a backpressured client
     // (yamux window full, peer not reading) — bounded with the same liveness
     // budget as the open, so visitor tasks never park holding their permits.
     if let Err(reason) = send_open_frame_bounded(
@@ -287,15 +287,15 @@ where
     )
     .await
     {
-        // #271: the bounded write returns the shared reason directly.
+        // the bounded write returns the shared reason directly.
         shared.edge_log.record_opt(reason, ip, host);
         return Err(reason);
     }
-    // #176/#242: the streaming budget holds visitor + ip-stream + stream
+    // the streaming budget holds visitor + ip-stream + stream
     // permits across the pipe.
     let _stream = visitor.into_streaming(ip_permit, stream_permit);
-    // Pipe raw from the first byte — the edge read nothing (#83).
-    // Idle timeout (#22, default 300 s since #72; 0 opts out).
+    // Pipe raw from the first byte — the edge read nothing.
+    // Idle timeout (default 300 s since ; 0 opts out).
     let _ = pipe_with_owner_shutdown(
         io,
         &mut stream,
@@ -306,16 +306,16 @@ where
     Ok(())
 }
 
-/// sni-mode listener (#62, #83): TLS terminated at the edge, routed by the
-/// SNI name under the (port, hostname) key (#66) — the ONLY routing input;
+/// sni-mode listener: TLS terminated at the edge, routed by the
+/// SNI name under the (port, hostname) key — the ONLY routing input;
 /// the edge never parses visitor HTTP, so there is no Host-header confusion
-/// and no header-parsing attack surface on data routes (#67).
+/// and no header-parsing attack surface on data routes.
 ///
 /// Hosts the control channel when the lookup returns the preseeded control
 /// route — which exists only on its configured port, so dispatch needs no
-/// mode knowledge (#83). A covered SNI name without a route is closed after
+/// mode knowledge. A covered SNI name without a route is closed after
 /// the handshake; an SNI name matching no certificate zone never completes
-/// the handshake at all (strict resolver, #73).
+/// the handshake at all (strict resolver).
 pub async fn handle_sni(
     mut tls: tokio_rustls::server::TlsStream<TcpStream>,
     shared: Arc<Shared>,
@@ -326,7 +326,7 @@ pub async fn handle_sni(
     // dispatch. Visitor routes never read headers, so it is unused on
     // the visitor path.
     pre_auth_deadline: tokio::time::Instant,
-    // #242: the connection's accept budget from the
+    // the connection's accept budget from the
     // admission module.
     budget: AcceptBudget,
 ) {
@@ -356,9 +356,9 @@ pub async fn handle_sni(
                 .record_with_detail(EdgeRejectReason::NoRoute, peer_addr.ip(), &host);
         }
         Some(Dest::Control) => {
-            // Reachable only on the control route's configured port (#83:
+            // Reachable only on the control route's configured port (
             // dispatch by SNI, not by Host header).
-            // #242: NO permit release at dispatch — the
+            // NO permit release at dispatch — the
             // budget moves into handle_control (pre-auth), which releases
             // the handshake guards only after auth succeeded and the
             // control permit is secured, so pre-auth handshakes stay
@@ -376,12 +376,12 @@ pub async fn handle_sni(
             // visitor phase construction lives in
             // admission — the control_only misconfiguration check and
             // the post-SNI swap of the handshake guards for the data
-            // permit (#130: a data-cap flood can no longer drop client
+            // permit (a data-cap flood can no longer drop client
             // reconnects).
             let Ok(visitor) = budget.into_visitor(&shared, peer_addr.ip(), Some(&host)) else {
                 return;
             };
-            // #247: one dispatch implementation for both visitor
+            // one dispatch implementation for both visitor
             // transports; only the rejection response differs. tls_
             // terminated: the edge terminated the visitor's TLS.
             if let Err(reject) = dispatch(
@@ -406,15 +406,15 @@ pub async fn handle_sni(
     }
 }
 
-/// passthrough-mode listener (#62): raw TCP, no TLS at the edge. Routed by
-/// the (port, no hostname) key (#66); the visitor's bytes (typically a TLS
+/// passthrough-mode listener: raw TCP, no TLS at the edge. Routed by
+/// the (port, no hostname) key; the visitor's bytes (typically a TLS
 /// session terminated at the backend) pipe end-to-end.
 pub async fn handle_passthrough(
     mut visitor: TcpStream,
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
     port: u16,
-    // #242: the visitor budget from the admission module
+    // the visitor budget from the admission module
     // (constructed by the accept loop, which never dispatches
     // passthrough to the control route).
     budget: VisitorBudget,
@@ -430,10 +430,10 @@ pub async fn handle_passthrough(
             .record(EdgeRejectReason::NoRoute, peer_addr.ip());
         return;
     };
-    // #247: shared dispatch with the sni path. Bare close on any
+    // shared dispatch with the sni path. Bare close on any
     // rejection — passthrough never interprets the visitor's protocol,
     // so HTTP bytes must never be written into a raw-TCP connection
-    // (#157: an SMTP server would see "HTTP/1.1 503…" instead of a 4xx,
+    // (an SMTP server would see "HTTP/1.1 503…" instead of a 4xx,
     // an SSH client protocol garbage). tls_terminated: false — the
     // visitor's TLS (if any) is end-to-end.
     let _ = dispatch(
@@ -456,7 +456,7 @@ mod tests {
     use super::*;
     use tokio::sync::mpsc;
 
-    /// Minimal Shared for the open_stream tests (#271): stream_permit
+    /// Minimal Shared for the open_stream tests: stream_permit
     /// records rejections through shared.edge_log, so the tests need the
     /// full struct (mirrors the driver tests' test_shared).
     fn test_shared() -> Arc<Shared> {
@@ -503,7 +503,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_stream_timeout_covers_the_channel_send() {
-        // #150: with the driver not draining out_rx, the channel send
+        // with the driver not draining out_rx, the channel send
         // itself blocks once the bounded channel is full. The timeout
         // must cover the send too — previously only the recv was
         // bounded, so visitors parked holding permits indefinitely.
@@ -534,8 +534,8 @@ mod tests {
 
     #[tokio::test]
     async fn open_stream_limit_is_reported_before_any_send() {
-        // #13: no permit, no request — the limit is answered instantly.
-        // #271: the rejection is recorded inside admission::stream_permit.
+        // no permit, no request — the limit is answered instantly.
+        // the rejection is recorded inside admission::stream_permit.
         let (tx, _rx) = mpsc::channel::<crate::state::OpenRequest>(1);
         let dest = ClientDest {
             open: tx,
@@ -619,7 +619,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_frame_write_deadline_releases_permits_on_backpressure() {
-        // #255: a backpressured client (peer never reads, buffer full) must
+        // a backpressured client (peer never reads, buffer full) must
         // not park the visitor task holding its permits — the open-frame
         // write hits the liveness budget and the permits come back.
         let semaphore = Arc::new(tokio::sync::Semaphore::new(1));

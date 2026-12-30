@@ -1,4 +1,4 @@
-//! The server-role protocol machine (#244): the Hello choreography with
+//! The server-role protocol machine: the Hello choreography with
 //! the adapter's domain decisions, snapshot validation correlation, the
 //! deferred/arbitration flow and the probe mechanics. Sans-I/O like the
 //! client machine: `handle(Event) -> Vec<Action>`, all times arrive with
@@ -39,8 +39,7 @@ pub enum ArbitrationOutcome {
     Superseded,
 }
 
-/// Server-role events (#244): the subset of the old shared `Event` the
-/// server adapter can send.
+/// Server-role events: the events the server adapter can send.
 #[derive(Clone, Debug)]
 pub enum ServerEvent {
     /// One complete frame arrived (header already validated by the adapter
@@ -64,25 +63,25 @@ pub enum ServerEvent {
     },
     /// Server adapter: a received snapshot was deliberately dropped without
     /// a decision (stale update, defensive pre-registration path) — remove
-    /// its correlation entry (#231).
+    /// its correlation entry.
     SnapshotDropped { seq: u32 },
     /// Server adapter: arbitration resolved for this deferred connection.
     ArbitrationResolved { outcome: ArbitrationOutcome },
     /// Server adapter: arbitration asks this connection to prove liveness
     /// with this exact nonce (top bit set by the arbitrator). No timestamp
-    /// is attached: queueing time is not transmission time (#181).
+    /// is attached: queueing time is not transmission time.
     Probe { nonce: u64 },
     /// Server adapter: the probe Ping was written successfully. The
     /// arbitrator arms its response window; the machine only enables Pong
-    /// correlation for this nonce (#181).
+    /// correlation for this nonce.
     ProbeSent { nonce: u64 },
     /// Server adapter: the arbitration aborted or its queue timeout fired.
     /// Retire this nonce and remove its pending/sent matching state so a
-    /// stale event cannot recreate it (#181).
+    /// stale event cannot recreate it.
     ProbeAborted { nonce: u64 },
 }
 
-/// Server-role actions (#244): no client-only variants, so the server
+/// Server-role actions: no client-only variants, so the server
 /// adapter needs no unreachable arms.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ServerAction {
@@ -146,8 +145,8 @@ impl From<CoreAction> for ServerAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ServerState {
-    /// Waiting for the client's Hello; the #129 deadline lives in the
-    /// state (#244) — None until the adapter arms it.
+    /// Waiting for the client's Hello; the deadline lives in the
+    /// state — None until the adapter arms it.
     AwaitHello {
         hello_deadline: Option<Instant>,
     },
@@ -156,7 +155,7 @@ enum ServerState {
     AwaitHelloDecision,
     AwaitSnapshot,
     /// Deferred by arbitration; the Hello seq for the final Result lives
-    /// in the state (#244).
+    /// in the state.
     Deferred {
         hello_seq: u32,
     },
@@ -169,13 +168,13 @@ pub struct ServerMachine {
     core: ChannelCore,
     state: ServerState,
     /// Seqs of received snapshots awaiting the adapter's
-    /// SnapshotDecision (#113 correlation; membership-checked, not
+    /// SnapshotDecision (correlation; membership-checked, not
     /// strictly FIFO — the adapter may deliberately drop a stale
     /// update without a decision).
     awaiting_decision: VecDeque<u32>,
     /// The client's capabilities from Hello (for the intersection).
     peer_capabilities: u64,
-    /// #181: arbitration probes are matched here but NEVER participate in
+    /// arbitration probes are matched here but NEVER participate in
     /// the generic PeerDead check. Only the arbitrator can resolve their
     /// response deadline, so stale Probe/Sent/Abort orderings cannot purge
     /// an incumbent through the machine's ordinary liveness path.
@@ -185,7 +184,7 @@ pub struct ServerMachine {
     probes_awaiting_send: HashSet<u64>,
     /// Highest aborted probe nonce. Arbitrator nonces increase, so this
     /// constant-memory floor also rejects a stale Probe that overtakes its
-    /// cancellation in the adapter (#181).
+    /// cancellation in the adapter.
     probe_nonce_floor: u64,
 }
 
@@ -209,7 +208,7 @@ impl ServerMachine {
         self.core.is_closed()
     }
 
-    /// #129: arm the Hello deadline (AwaitHello state) — called by the
+    /// arm the Hello deadline (AwaitHello state) — called by the
     /// adapter when the control stream opens. A connection that never
     /// sends a Hello must not hold its permits indefinitely.
     pub fn arm_hello_deadline(&mut self, now: Instant) {
@@ -259,7 +258,7 @@ impl ServerMachine {
         payload: &[u8],
         actions: &mut Vec<ServerAction>,
     ) {
-        // #164: wrong-direction types rejected by header before decode.
+        // wrong-direction types rejected by header before decode.
         const FORBIDDEN: &[u8] = &[proto::msg_type::HELLO_ACK, proto::msg_type::SNAPSHOT_ACK];
         let msg = match self
             .core
@@ -269,7 +268,7 @@ impl ServerMachine {
             Prelude::Handled | Prelude::Closed => return,
         };
 
-        // Ping is answered in the shared prelude (#267); Pong/Result are
+        // Ping is answered in the shared prelude; Pong/Result are
         // handled in every state here.
         match &msg {
             Message::Pong(l) => {
@@ -279,7 +278,7 @@ impl ServerMachine {
                     // Unmatched/late Pong: ignored, never answered.
                     return;
                 }
-                // #110: carry the frame-arrival time (on_frame's `now`,
+                // carry the frame-arrival time (on_frame's `now`,
                 // stamped by the reader at TCP read) through to the adapter.
                 // Probe Pongs go to the arbitrator; ordinary Pongs simply
                 // find no matching arbitration nonce there.
@@ -320,7 +319,7 @@ impl ServerMachine {
             (ServerState::AwaitSnapshot | ServerState::Established, Message::RouteSnapshot(_)) => {
                 match self.parse_snapshot(payload) {
                     Some((routes, malformed)) => {
-                        // #113: track the seq so the adapter's
+                        // track the seq so the adapter's
                         // SnapshotDecision can be correlated.
                         self.awaiting_decision.push_back(seq);
                         actions.push(ServerAction::SnapshotReceived {
@@ -380,12 +379,12 @@ impl ServerMachine {
         let mut routes = Vec::new();
         let mut malformed = Vec::new();
         // RouteSnapshot.routes is field 1 (repeated Route); Route.identity
-        // is field 1. The outer walk is fail-closed (#204) — wire_clean
+        // is field 1. The outer walk is fail-closed — wire_clean
         // above already gates it, this is defense in depth.
         let raw_routes = frame::length_delimited_fields(payload, 1)?;
         for raw_route in raw_routes {
             let echo_key = |identity: Option<&proto::Identity>| RouteKey {
-                // #123: never truncate an out-of-range port into a wrong
+                // never truncate an out-of-range port into a wrong
                 // echo value — echo 0 (clearly invalid) when it does not
                 // fit u16. Accepted routes echo the validated RouteKey.
                 port: identity
@@ -410,7 +409,7 @@ impl ServerMachine {
                     detail: detail.to_string(),
                 });
             };
-            // #204: the nested walk is fail-closed too — a group or
+            // the nested walk is fail-closed too — a group or
             // malformed field inside the Route bytes must not yield
             // partial Identity results that prost then decodes past.
             let Some(identity_raw) = frame::length_delimited_fields(raw_route, 1) else {
@@ -425,7 +424,7 @@ impl ServerMachine {
                 reject("missing_identity", &mut malformed);
                 continue;
             };
-            // #108: reject duplicate Identity occurrences outright —
+            // reject duplicate Identity occurrences outright —
             // prost merges them, so checking only the first occurrence
             // could miss content hidden in a later one (defeats the
             // identity evolution boundary, PROTOCOL.md §4.6).
@@ -434,7 +433,7 @@ impl ServerMachine {
                 continue;
             }
             // Unknown-content check (PROTOCOL.md §4.6) on the raw identity bytes.
-            // #241: decode-once — the Identity was already decoded with the
+            // decode-once — the Identity was already decoded with the
             // Route above (exactly one occurrence, checked before), so the
             // check re-encodes THAT value instead of decoding the raw bytes
             // again. (The old decode-based check's Err arm was unreachable
@@ -458,7 +457,7 @@ impl ServerMachine {
         if !self.core.on_tick(now, actions) {
             return;
         }
-        // #129: Hello deadline — a pre-Hello connection answers pings and
+        // Hello deadline — a pre-Hello connection answers pings and
         // would otherwise hold its permits (control semaphore, drivers
         // entry, data permit) forever.
         if let ServerState::AwaitHello {
@@ -467,7 +466,7 @@ impl ServerMachine {
         {
             if now >= *d {
                 self.core
-                    .protocol_error(actions, "no Hello within the hello deadline (#129)".into());
+                    .protocol_error(actions, "no Hello within the hello deadline".into());
             }
         }
     }
@@ -476,7 +475,7 @@ impl ServerMachine {
     // adapter-driven events
     // ------------------------------------------------------------------
 
-    /// Send the HelloAck (#274): the three build sites differed only in
+    /// Send the HelloAck: the three build sites differed only in
     /// `wait_hint_secs` — one helper so they cannot drift apart.
     fn send_hello_ack(&mut self, wait_hint_secs: u32, actions: &mut Vec<ServerAction>) {
         self.core.send(
@@ -518,7 +517,7 @@ impl ServerMachine {
         }
     }
 
-    /// #231: the adapter deliberately dropped a received snapshot without a
+    /// the adapter deliberately dropped a received snapshot without a
     /// decision — remove its seq from the correlation queue so entries
     /// cannot leak until connection close.
     fn on_snapshot_dropped(&mut self, seq: u32) {
@@ -535,9 +534,9 @@ impl ServerMachine {
         if self.state != ServerState::AwaitSnapshot && self.state != ServerState::Established {
             return;
         }
-        // #113: the decision must correlate to a snapshot we actually
+        // the decision must correlate to a snapshot we actually
         // received (membership, not strict FIFO). Deliberate adapter drops
-        // remove their entry via Event::SnapshotDropped (#231), so an
+        // remove their entry via Event::SnapshotDropped, so an
         // uncorrelated decision is always a protocol error.
         if !self.awaiting_decision.contains(&seq) {
             self.core.protocol_error(
@@ -591,7 +590,7 @@ impl ServerMachine {
     }
 
     fn on_probe(&mut self, nonce: u64, actions: &mut Vec<ServerAction>) {
-        // #181: a stale Probe that overtakes its cancellation is inert.
+        // a stale Probe that overtakes its cancellation is inert.
         // Arbitrator nonces increase, so the floor needs no growing
         // tombstone set. Even without this check, probes never enter the
         // generic PeerDead path and the arbitrator has no active deadline.
@@ -617,7 +616,7 @@ impl ServerMachine {
         if !self.probes_awaiting_send.remove(&nonce) {
             return;
         }
-        // #163/#181: bound probe matching state independently of ordinary
+        // bound probe matching state independently of ordinary
         // pings. Evicting a probe can NEVER evict an ordinary liveness
         // deadline or cause PeerDead; only the arbitrator owns probe expiry.
         const MAX_OUTSTANDING_PROBES: usize = 64;
@@ -628,7 +627,7 @@ impl ServerMachine {
     }
 
     fn on_probe_aborted(&mut self, nonce: u64) {
-        // #181: retire the nonce against stale future Probe/Sent events and
+        // retire the nonce against stale future Probe/Sent events and
         // remove both pending and sent matching state. No ordinary ping is
         // touched, and probe expiry itself belongs only to the arbitrator.
         self.probe_nonce_floor = self.probe_nonce_floor.max(nonce);

@@ -1,4 +1,4 @@
-//! Shared helpers for the machine unit tests (#244): the role-independent
+//! Shared helpers for the machine unit tests: the role-independent
 //! ones (manual clock, config, message builders, raw-payload walker
 //! helpers) live here. The role-dependent ones — `frame`/`sends`/`closes`
 //! over the role's Event/Action enums and `server_ready` — live in each

@@ -13,7 +13,7 @@ pub fn header<'h>(headers: &'h [httparse::Header<'h>], name: &str) -> Option<&'h
         .and_then(|h| std::str::from_utf8(h.value).ok())
 }
 
-/// #165: write with a deadline — a backpressured peer must not hold the
+/// write with a deadline — a backpressured peer must not hold the
 /// handshake task (and its global permit + per-IP guard) indefinitely.
 /// Returns false on timeout or I/O error. Generic over AsyncWrite so the
 /// backpressure behavior is unit-testable with a duplex stream.
@@ -78,7 +78,7 @@ pub const RESP_503: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 3
 // from handle_control so the response shapes are unit-testable without
 // any I/O. Byte-identical to the inline formats they replace.
 
-/// 400 for an unsupported Upgrade version (#165: FIXED response — the
+/// 400 for an unsupported Upgrade version (FIXED response — the
 /// offered value is NOT reflected. A peer-controlled value in a
 /// pre-auth response enabled backpressure permit-holds (Debug escaping
 /// amplifies it up to ~6x past the 64 KiB header cap) and Unicode log
@@ -131,7 +131,7 @@ mod tests {
 
     #[test]
     fn unsupported_version_response_is_fixed_without_reflection() {
-        // #165: no peer-controlled value in the response.
+        // no peer-controlled value in the response.
         let resp = unsupported_version_response();
         assert!(resp.contains("X-Jumar-Error: unsupported protocol version\r\n"));
         assert!(!resp.contains("Some("));
@@ -140,7 +140,7 @@ mod tests {
 
     #[tokio::test]
     async fn write_deadline_releases_on_backpressure() {
-        // #165: a peer that never reads must not hold the writer past
+        // a peer that never reads must not hold the writer past
         // the deadline; a reading peer writes through.
         let (mut w, mut r) = tokio::io::duplex(64);
         // Fill the 64-byte buffer; the peer never reads.

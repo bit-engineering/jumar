@@ -45,8 +45,8 @@ enum ErrorCode {
   SEQ_EXHAUSTED        = 5;
   LABEL_INVALID        = 6;  // added with the A1 handshake split (PROTOCOL.md §3.1)
   OWNER_CAP_EXCEEDED   = 7;  // added with the A1 handshake split (PROTOCOL.md §3.1)
-  ROUTE_LIMIT          = 8;  // per-snapshot route cap (#70)
-  PORT_NOT_ROUTABLE    = 9;  // route on a control_only listener port (#174)
+  ROUTE_LIMIT          = 8;  // per-snapshot route cap
+  PORT_NOT_ROUTABLE    = 9;  // route on a control_only listener port
 }
 message Result {
   uint32    in_reply_to = 1;  // seq of the answered message; 0 = unsolicited (SEQ_EXHAUSTED farewell)
@@ -56,7 +56,7 @@ message Result {
 
 // Data plane (not part of the control stream): the first frame on every
 // visitor stream, framed as u32 LE length + payload (minimal framing,
-// PROTOCOL.md §6). Successor of the v3 JSON StreamOpenV3 (#61).
+// PROTOCOL.md §6). Successor of the v3 JSON StreamOpenV3.
 message StreamOpenV4 {
   uint32 port           = 1;  // edge port; route key part + PROXY destination port
   optional string hostname       = 2;  // SNI name; absent for port-only routes (matches the Rust Option<String>)

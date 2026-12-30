@@ -15,8 +15,8 @@ use crate::VERSION;
 pub enum Action {
     /// A flag (--version / --self-update) was handled; exit successfully.
     Exit,
-    /// Handled, but with a failure — exit non-zero (refused self-update
-    /// #57, invalid flag combination).
+    /// Handled, but with a failure — exit non-zero (refused self-update,
+    /// invalid flag combination).
     ExitFailure,
     /// Continue startup with this config file path.
     Config(String),
@@ -25,14 +25,14 @@ pub enum Action {
 /// Handle the first two arguments shared by both binaries: --version,
 /// --self-update [--force], or a config file path (default per binary).
 /// A failing or refused self-update prints and exits non-zero, exactly as
-/// the per-binary copies did. --force is only valid with --self-update (#57).
+/// the per-binary copies did. --force is only valid with --self-update.
 pub fn parse_arg(
     app: &str,
     arg: Option<String>,
     arg2: Option<String>,
     default_config: &str,
 ) -> Action {
-    // #57: --force is only valid together with --self-update.
+    // --force is only valid together with --self-update.
     let force = match (arg.as_deref(), arg2.as_deref()) {
         (Some("--self-update"), Some("--force")) => true,
         (Some("--self-update"), Some(other)) => {
@@ -78,9 +78,9 @@ pub fn parse_arg(
     }
 }
 
-/// #77: warn if the config file is readable by group/others — it contains
+/// warn if the config file is readable by group/others — it contains
 /// the plaintext token, so file permissions are its only protection.
-/// Call AFTER logging::init (pre-init warn! would be dropped, #76).
+/// Call AFTER logging::init (pre-init warn! would be dropped).
 /// No-op on non-unix platforms.
 pub fn warn_if_config_exposed(path: &str) {
     #[cfg(unix)]
@@ -89,7 +89,7 @@ pub fn warn_if_config_exposed(path: &str) {
         if let Ok(meta) = std::fs::metadata(path) {
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
-                // #81 follow-up: the non-root client image (uid 65534)
+                // follow-up: the non-root client image (uid 65534)
                 // needs its bind-mounted config readable by that uid —
                 // plain "chmod 600" would break it, so name the alternative.
                 warn!(
@@ -106,17 +106,17 @@ pub fn warn_if_config_exposed(path: &str) {
 /// message the binaries printed before this was shared; the caller prints
 /// it and exits.
 ///
-/// #75: parse errors never echo the source line — a typo on a
+/// parse errors never echo the source line — a typo on a
 /// `token = "..."` line would otherwise print the token to stderr
 /// (journald / docker logs). The message + line number are kept for
-/// diagnosability (#76); the source text is not.
+/// diagnosability; the source text is not.
 pub fn load_config<T: DeserializeOwned>(path: &str) -> Result<T, ConfigError> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| ConfigError::Read(format!("cannot read config {path}: {e}")))?;
     load_config_str(&raw, path)
 }
 
-/// Parse a config from a string already read by the caller (#140: the
+/// Parse a config from a string already read by the caller (the
 /// reload watcher compares file CONTENT and must parse the very bytes it
 /// compared — re-reading the path could see different bytes than the
 /// comparison saw, latching an unapplied config after a write race).
@@ -137,7 +137,7 @@ pub fn load_config_str<T: DeserializeOwned>(raw: &str, source: &str) -> Result<T
     })
 }
 
-/// #247 item 4: one shared SIGTERM/SIGINT handler for both binaries.
+/// item 4: one shared SIGTERM/SIGINT handler for both binaries.
 /// Installed early so `docker stop` does not wait out the SIGKILL grace
 /// period (the client usually runs as PID 1, where the kernel delivers
 /// signals only to PID 1 when a handler is installed). Direct exit is
@@ -157,7 +157,7 @@ pub fn spawn_exit_on_signal() {
     });
 }
 
-/// How a supervised long-running task's termination is handled (#225).
+/// How a supervised long-running task's termination is handled.
 pub enum SupervisePolicy {
     /// Log and exit(1) so the operator's supervisor (systemd/Docker)
     /// restarts the process — for critical singletons whose silent death
@@ -167,7 +167,7 @@ pub enum SupervisePolicy {
     LogOnly,
 }
 
-/// Classification of a joined task's end (#225) — pure so it is testable.
+/// Classification of a joined task's end — pure so it is testable.
 pub enum TaskEnd {
     Returned,
     Panicked(String),
@@ -182,10 +182,10 @@ pub fn classify_task_end(result: Result<(), tokio::task::JoinError>) -> TaskEnd 
     }
 }
 
-/// Supervise a long-running spawned task (#225). For these tasks ANY
+/// Supervise a long-running spawned task. For these tasks ANY
 /// termination is abnormal: without supervision a panic degrades silently
 /// (dead arbiter → misleading "arbitration in progress" errors, dead
-/// accept loop → silent listener, dead watcher → the #224 CPU spin).
+/// accept loop → silent listener, dead watcher → the CPU spin).
 /// Panics and unexpected returns are logged at error level; with
 /// ExitProcess the process also exits(1) so systemd/Docker restarts it.
 /// Cancellation is the normal runtime-shutdown path and stays silent.
@@ -208,7 +208,7 @@ pub fn supervise(
     });
 }
 
-/// Supervision for HIGH-VOLUME per-connection tasks (#258): an ordinary
+/// Supervision for HIGH-VOLUME per-connection tasks: an ordinary
 /// return is the expected end of a connection (silent) and cancellation
 /// is the runtime-shutdown path (silent) — only a PANIC is fatal. A
 /// panicked connection task skipped the domain cleanup (arbiter
@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn classify_task_end_distinguishes_return_panic_cancel() {
-        // #225: the supervision decision logic, driven with real JoinErrors.
+        // the supervision decision logic, driven with real JoinErrors.
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -288,7 +288,7 @@ mod tests {
 
     #[test]
     fn force_without_self_update_is_rejected() {
-        // #57: --force alone, with --version, with a config path, or as
+        // --force alone, with --version, with a config path, or as
         // the only argument — all exit non-zero with a clear message.
         assert_eq!(
             parse_arg(
@@ -376,7 +376,7 @@ mod tests {
 
     #[test]
     fn load_config_errors_never_echo_source_lines() {
-        // #75: a typo ON the token line must not print the token — the old
+        // a typo ON the token line must not print the token — the old
         // code echoed the whole source line in the parse error.
         #[derive(serde::Deserialize, Debug)]
         struct C {
@@ -391,7 +391,7 @@ mod tests {
             !err.to_string().contains("sup3r-s3cret-value"),
             "error echoes the source line: {err}"
         );
-        // Diagnosability is kept: message + line number (#76).
+        // Diagnosability is kept: message + line number.
         assert!(err.to_string().contains("line 1"), "{err}");
         std::fs::remove_file(&path).ok();
     }

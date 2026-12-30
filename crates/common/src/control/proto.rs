@@ -102,12 +102,12 @@ pub enum ErrorCode {
     /// Added with the A1 handshake split (PROTOCOL.md §3.1): the label moved
     /// into Hello, so its validation moved post-upgrade.
     LabelInvalid = 6,
-    /// Added with the A1 handshake split: the #70 owner cap is now checked
+    /// Added with the A1 handshake split: the owner cap is now checked
     /// at Hello time, post-upgrade.
     OwnerCapExceeded = 7,
-    /// Per-snapshot route cap (#70, renamed from the handshake-era knob).
+    /// Per-snapshot route cap (renamed from the handshake-era knob).
     RouteLimit = 8,
-    /// #174: the route's port is a control_only listener — such routes
+    /// the route's port is a control_only listener — such routes
     /// can never serve visitors (dispatch closes them as
     /// misconfiguration), so they are rejected at snapshot validation
     /// instead of being acked as accepted.
@@ -148,7 +148,7 @@ pub struct ResultMsg {
 }
 
 /// Data-plane frame: the first frame on every visitor stream, framed as
-/// u32 LE length + payload. Successor of the v3 JSON StreamOpenV3 (#61).
+/// u32 LE length + payload. Successor of the v3 JSON StreamOpenV3.
 /// Carries only edge-side facts — backend addresses never leave the client.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct StreamOpenV4 {
@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn error_code_raw_roundtrip_and_unknown() {
-        // #233: through PortNotRoutable = 9 — the newest variant must not
+        // through PortNotRoutable = 9 — the newest variant must not
         // be left out of the roundtrip again.
         for v in 0..=9 {
             let c = ErrorCode::from_raw(v).unwrap();

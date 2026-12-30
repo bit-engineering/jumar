@@ -3,7 +3,7 @@
 //! - [`proto`]: protobuf messages (hand-written prost structs; the
 //!   `.proto` reference lives in `crates/common/proto/`).
 //! - [`channel`]: the shared frame reader task and bounded frame write
-//!   used by both adapters (#246).
+//!   used by both adapters.
 //! - [`frame`]: wire framing — the 10-byte control header and the minimal
 //!   data-frame prefix, plus the raw-bytes protobuf walker used for
 //!   unknown-identity-content detection.
@@ -12,7 +12,7 @@
 //!
 //! The server-side duplicate-owner coordinator (probe-first takeover,
 //! serialized per owner key) lives in the server crate
-//! (server/src/arbitration.rs) since #240 — only the server uses it.
+//! (server/src/arbitration.rs) since — only the server uses it.
 
 pub mod channel;
 pub mod frame;
