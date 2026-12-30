@@ -102,17 +102,52 @@ pub fn warn_if_config_exposed(path: &str) {
     let _ = path;
 }
 
-/// Read and parse a TOML config file. Display carries context only; the
-/// caller prints the full chain via `logging::error_chain` and exits.
+/// Parse config BYTES: UTF-8 check + TOML decode of the very bytes
+/// given. The reload watcher compares file CONTENT and must parse what
+/// it compared — re-reading the path could see different bytes than
+/// the comparison saw (write race). Shared by both loaders below and
+/// the client reload path, so the UTF-8/parse steps cannot drift.
 ///
 /// parse errors never echo the source line — a typo on a
 /// `token = "..."` line would otherwise print the token to stderr
 /// (journald / docker logs). The message + line number are kept for
 /// diagnosability; the source text is not.
-pub fn load_config<T: DeserializeOwned>(path: &str) -> Result<T, ConfigError> {
-    let raw = std::fs::read_to_string(path)
+pub fn parse_config_bytes<T: DeserializeOwned>(
+    bytes: &[u8],
+    source: &str,
+) -> Result<T, ConfigError> {
+    let raw = std::str::from_utf8(bytes).map_err(|e| {
+        ConfigError::read(format!("config {source} is not valid UTF-8")).caused_by(e)
+    })?;
+    load_config_str(raw, source)
+}
+
+/// Read + parse a config file in one step, sync variant: capped,
+/// FIFO-safe read (fsutil::read_file_capped — nonblocking open, fstat
+/// type check on the opened descriptor, size cap) followed by
+/// [`parse_config_bytes`]. Returns the parsed config AND the raw
+/// bytes, so a caller seeding a reload baseline holds exactly what
+/// was parsed. Display carries context only; the caller prints the
+/// full chain via `logging::error_chain` and exits.
+pub fn load_config_bytes<T: DeserializeOwned>(path: &str) -> Result<(T, Vec<u8>), ConfigError> {
+    let bytes = crate::fsutil::read_file_capped(path, crate::fsutil::MAX_CONFIG_BYTES)
         .map_err(|e| ConfigError::read(format!("cannot read config {path}")).caused_by(e))?;
-    load_config_str(&raw, path)
+    let config = parse_config_bytes(&bytes, path)?;
+    Ok((config, bytes))
+}
+
+/// Async variant of [`load_config_bytes`] for tokio contexts: the
+/// whole open + fstat + capped read runs inside fsutil's READ_TIMEOUT
+/// deadline, so a stalled filesystem returns an error instead of
+/// parking the starting process.
+pub async fn load_config_bytes_async<T: DeserializeOwned>(
+    path: &str,
+) -> Result<(T, Vec<u8>), ConfigError> {
+    let bytes = crate::fsutil::read_file_capped_async(path, crate::fsutil::MAX_CONFIG_BYTES)
+        .await
+        .map_err(|e| ConfigError::read(format!("cannot read config {path}")).caused_by(e))?;
+    let config = parse_config_bytes(&bytes, path)?;
+    Ok((config, bytes))
 }
 
 /// A TOML decode error sanitized for the cause chain: the crate's own
@@ -364,14 +399,15 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("jumar-startup-ok-{}.toml", std::process::id()));
         std::fs::write(&path, "name = \"x\"\n").unwrap();
-        let c: C = load_config(path.to_str().unwrap()).unwrap();
+        let (c, bytes): (C, Vec<u8>) = load_config_bytes(path.to_str().unwrap()).unwrap();
         assert_eq!(c.name, "x");
+        assert_eq!(bytes, b"name = \"x\"\n");
         std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn load_config_errors_carry_context() {
-        let err = load_config::<serde_json::Value>("/nonexistent/jumar.toml").unwrap_err();
+        let err = load_config_bytes::<serde_json::Value>("/nonexistent/jumar.toml").unwrap_err();
         assert!(matches!(err, ConfigError::Read { .. }));
         assert!(
             crate::logging::error_chain(&err)
@@ -382,7 +418,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("jumar-startup-bad-{}.toml", std::process::id()));
         std::fs::write(&path, "not = [valid").unwrap();
-        let err = load_config::<serde_json::Value>(path.to_str().unwrap()).unwrap_err();
+        let err = load_config_bytes::<serde_json::Value>(path.to_str().unwrap()).unwrap_err();
         assert!(matches!(err, ConfigError::Parse { .. }));
         assert!(
             crate::logging::error_chain(&err).starts_with("invalid config"),
@@ -403,7 +439,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("jumar-startup-secret-{}.toml", std::process::id()));
         std::fs::write(&path, "token \"sup3r-s3cret-value\"\n").unwrap();
-        let err = load_config::<C>(path.to_str().unwrap()).unwrap_err();
+        let err = load_config_bytes::<C>(path.to_str().unwrap()).unwrap_err();
         // the printed text is the whole chain (top-level print sites use
         // error_chain) — neither may echo the source line.
         let printed = crate::logging::error_chain(&err);

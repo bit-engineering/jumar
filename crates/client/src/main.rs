@@ -38,32 +38,17 @@ async fn main() {
     // read the config ONCE and parse the very bytes read — the same
     // bytes seed the reload watcher's baseline, so a write racing the
     // watcher startup is detected as a change instead of being latched
-    // as "already applied".
-    // async capped read — a huge/sparse file at the config
-    // path must not be read whole into memory at startup either.
-    let raw_config = match jumar_common::fsutil::read_file_capped_async(
-        &path,
-        jumar_common::fsutil::MAX_CONFIG_BYTES,
-    )
-    .await
-    {
-        Ok(bytes) => String::from_utf8(bytes).unwrap_or_else(|e| {
-            // pre-init — no logging subscriber yet, error! would be dropped.
-            eprintln!("config {path} is not valid UTF-8: {e}");
-            std::process::exit(1);
-        }),
-        Err(e) => {
-            // pre-init — no logging subscriber yet, error! would be dropped.
-            eprintln!("{}", jumar_common::logging::error_chain(&e));
-            std::process::exit(1);
-        }
-    };
-    let config: ClientConfig = jumar_common::startup::load_config_str(&raw_config, &path)
-        .unwrap_or_else(|e| {
-            // pre-init — no logging subscriber yet, error! would be dropped.
-            eprintln!("{}", jumar_common::logging::error_chain(&e));
-            std::process::exit(1);
-        });
+    // as "already applied". One shared loader (capped, FIFO-safe,
+    // deadline-bounded read + UTF-8 check + parse).
+    let (config, raw_config_bytes): (ClientConfig, Vec<u8>) =
+        match jumar_common::startup::load_config_bytes_async(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                // pre-init — no logging subscriber yet, error! would be dropped.
+                eprintln!("{}", jumar_common::logging::error_chain(&e));
+                std::process::exit(1);
+            }
+        };
     if let Err(e) = crate::config::validate_client_config(&config) {
         // pre-init, see above.
         eprintln!(
@@ -140,7 +125,7 @@ async fn main() {
         reload::spawn_config_watcher(
             std::path::PathBuf::from(&path),
             config.clone(),
-            raw_config.into_bytes(),
+            raw_config_bytes,
             initial_ca,
             reload_tx,
         ),

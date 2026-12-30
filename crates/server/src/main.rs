@@ -59,11 +59,14 @@ async fn main() {
         jumar_common::startup::Action::ExitFailure => std::process::exit(1),
         jumar_common::startup::Action::Config(p) => p,
     };
-    let config: ServerConfig = jumar_common::startup::load_config(&path).unwrap_or_else(|e| {
-        // pre-init — no logging subscriber yet, error! would be dropped.
-        eprintln!("{}", jumar_common::logging::error_chain(&e));
-        std::process::exit(1);
-    });
+    let (config, _config_bytes): (ServerConfig, Vec<u8>) =
+        jumar_common::startup::load_config_bytes_async(&path)
+            .await
+            .unwrap_or_else(|e| {
+                // pre-init — no logging subscriber yet, error! would be dropped.
+                eprintln!("{}", jumar_common::logging::error_chain(&e));
+                std::process::exit(1);
+            });
     // validation also converts the raw rules into the typed form
     // runtime uses (credential enum, certificate PEM pair — see
     // config::ValidatedConfig).

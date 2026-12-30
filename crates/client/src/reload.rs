@@ -121,15 +121,14 @@ async fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
     // here could see different bytes than the comparison saw (write race),
     // latching content as last_ok/last_failed that was never actually
     // parsed, so the settled file could stay unapplied indefinitely.
-    let loaded = String::from_utf8(content.clone())
-        .map_err(|e| ConfigError::read("config is not UTF-8".to_string()).caused_by(e))
-        .and_then(|raw| {
-            jumar_common::startup::load_config_str::<ClientConfig>(&raw, &path.to_string_lossy())
-        })
-        .and_then(|cfg| {
-            crate::config::validate_client_config(&cfg)?;
-            Ok(cfg)
-        });
+    let loaded = jumar_common::startup::parse_config_bytes::<ClientConfig>(
+        &content,
+        &path.to_string_lossy(),
+    )
+    .and_then(|cfg| {
+        crate::config::validate_client_config(&cfg)?;
+        Ok(cfg)
+    });
     match loaded {
         Ok(cfg) => {
             state.last_ok = Some(content);
@@ -311,7 +310,9 @@ backend = "127.0.0.1:3000"
         let ca = temp_file(&format!("{name}-ca"), "CA-V1");
         let cfg_path = temp_file(&format!("{name}-cfg"), &with_ca(VALID, &ca));
         let cfg: ClientConfig =
-            jumar_common::startup::load_config(cfg_path.to_str().unwrap()).unwrap();
+            jumar_common::startup::load_config_bytes(cfg_path.to_str().unwrap())
+                .unwrap()
+                .0;
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         Fixture {
             baseline: std::fs::read(&ca).ok(),
@@ -674,7 +675,9 @@ backend = "127.0.0.1:3000"
         let ca = temp_file("ca", "CA-CONTENT-V1");
         let cfg_path = temp_file("ca-cfg", VALID);
         let mut cfg: ClientConfig =
-            jumar_common::startup::load_config(cfg_path.to_str().unwrap()).unwrap();
+            jumar_common::startup::load_config_bytes(cfg_path.to_str().unwrap())
+                .unwrap()
+                .0;
         cfg.ca_cert = Some(ca.to_string_lossy().into_owned());
         let mut baseline = std::fs::read(&ca).ok();
         // Unchanged content → no change.
@@ -690,7 +693,9 @@ backend = "127.0.0.1:3000"
         assert!(check_ca_content(&cfg, &mut baseline).await);
         // No CA configured → never a change.
         let mut no_ca: ClientConfig =
-            jumar_common::startup::load_config(cfg_path.to_str().unwrap()).unwrap();
+            jumar_common::startup::load_config_bytes(cfg_path.to_str().unwrap())
+                .unwrap()
+                .0;
         no_ca.ca_cert = None;
         let mut empty: Option<Vec<u8>> = None;
         assert!(!check_ca_content(&no_ca, &mut empty).await);
