@@ -119,9 +119,7 @@ pub(crate) async fn drive_control_v4(
         principal,
         peer.clone(),
         conn_id,
-        ControlStream::Awaiting {
-            tx: Some(driver_tx),
-        },
+        ControlStream::Awaiting(driver_tx),
         ClientDest::new(&shared, out_tx),
     );
 
@@ -150,7 +148,7 @@ pub(crate) async fn drive_control_v4(
             _ = driver.shutdown.notified() => {
                 break 'drive ServerTeardown::PurgedByArbitration;
             }
-            _ = &mut control_deadline, if matches!(driver.stream, ControlStream::Awaiting { .. }) => {
+            _ = &mut control_deadline, if matches!(driver.stream, ControlStream::Awaiting(_)) => {
                 break 'drive ServerTeardown::ControlStreamTimeout;
             }
             // #110 race 2: channel messages are drained BEFORE the tick
@@ -225,14 +223,14 @@ pub(crate) async fn drive_control_v4(
                         // state into the reader task — no clone remains in
                         // the drive loop, so a reader panic drops the last
                         // sender and `recv()` returns None (reader death
-                        // becomes visible as DriverChannelClosed).
-                        let tx = match &mut driver.stream {
-                            ControlStream::Awaiting { tx } => tx
-                                .take()
-                                .expect("awaiting control stream holds the reader sender"),
-                            ControlStream::Open { .. } => {
-                                unreachable!("second client stream rejected above")
-                            }
+                        // becomes visible as DriverChannelClosed). The
+                        // Closed placeholder exists only for this move.
+                        let ControlStream::Awaiting(tx) =
+                            std::mem::replace(&mut driver.stream, ControlStream::Closed)
+                        else {
+                            // Open was rejected as a second stream above;
+                            // Closed is this move's own placeholder.
+                            unreachable!("control stream is Awaiting at open")
                         };
                         driver.stream = ControlStream::Open {
                             w: wr,

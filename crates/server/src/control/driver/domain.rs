@@ -111,20 +111,22 @@ impl Registration {
     }
 }
 
-/// Control-stream state: "stream open" was encoded three times —
-/// the `control_w` Option, the reader-handle Option and the select!
-/// guards — so invalid combinations were representable.
+/// Control-stream state. "Stream open" is one enum, so the write half,
+/// the reader handle and the select! guards cannot disagree.
 pub(super) enum ControlStream {
     /// The client has not opened its control stream yet. Holds the reader
     /// sender until the stream opens (the sender lives HERE, not in
     /// the drive loop — a retained clone would keep the channel open after
     /// a reader panic and mask the reader's death from `recv()`).
-    Awaiting { tx: Option<mpsc::Sender<ReaderMsg>> },
+    Awaiting(mpsc::Sender<ReaderMsg>),
     /// Stream open: write half + reader task.
     Open {
         w: tokio::io::WriteHalf<tokio_util::compat::Compat<yamux::Stream>>,
         reader: tokio::task::JoinHandle<()>,
     },
+    /// Transient placeholder for the sender move at stream open
+    /// (mem::replace) — never observed outside that move.
+    Closed,
 }
 
 /// The v4 control-connection driver: thin adapter around the sans-I/O
