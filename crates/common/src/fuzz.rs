@@ -18,7 +18,7 @@
 //! fail-closes on both paths) and not asserted.
 
 use crate::control::frame;
-use crate::control::proto::{Identity, Route, RouteSnapshot, SnapshotAck};
+use crate::control::proto::{Identity, Rejected, Route, RouteSnapshot, SnapshotAck};
 use crate::headers::read_headers;
 use prost::Message as _;
 use std::time::Duration;
@@ -248,12 +248,14 @@ fn snapshot_ack_cap_agrees_with_prost() {
     let master = master_seed();
     banner("snapshot_ack_cap", master);
     let mut rng = Rng::new(master ^ 0x5EED_0002);
+    let mut asserted = 0u64;
     for i in 0..ITERATIONS {
         let buf = gen_buffer(&mut rng, Kind::Ack);
         let w_accepted = frame::count_fields_capped(&buf, 1, SNAPSHOT_CAP);
         let w_rejected = frame::count_fields_capped(&buf, 2, SNAPSHOT_CAP);
         let decoded = SnapshotAck::decode(buf.as_slice());
         if let (Some(a), Some(r), Ok(ack)) = (w_accepted, w_rejected, decoded) {
+            asserted += 1;
             assert_eq!(
                 a,
                 ack.accepted.len(),
@@ -269,6 +271,85 @@ fn snapshot_ack_cap_agrees_with_prost() {
                 show(&buf)
             );
         }
+    }
+    assert!(
+        asserted > 100,
+        "generator went vacuous: only {asserted} agreement checks in {ITERATIONS} \
+         iterations (master_seed={master})"
+    );
+}
+
+/// A deterministic minimal Route for the boundary cases below.
+fn boundary_route(i: usize) -> Route {
+    Route {
+        identity: Some(Identity {
+            listen_match: format!("h{i}.example.com"),
+            listen_port: 1 + i as u32,
+        }),
+    }
+}
+
+/// The random generator never reaches the cap (0..3 routes per
+/// message), so the security-critical pre-decode bailout at
+/// SNAPSHOT_CAP is exercised here deterministically: cap-1, cap and
+/// cap+1 entries for the snapshot and both ACK collections. On each
+/// side of the boundary the walker and prost must agree — and over
+/// the cap the walker must bail out (None) while prost still decodes,
+/// which is exactly the path production relies on to reject oversized
+/// snapshots before decoding.
+#[test]
+fn snapshot_cap_boundary_cases() {
+    let master = master_seed();
+    banner("snapshot_cap_boundary", master);
+    for n in [SNAPSHOT_CAP - 1, SNAPSHOT_CAP, SNAPSHOT_CAP + 1] {
+        let expected = if n <= SNAPSHOT_CAP { Some(n) } else { None };
+
+        // snapshot routes (field 1)
+        let buf = RouteSnapshot {
+            routes: (0..n).map(boundary_route).collect(),
+        }
+        .encode_to_vec();
+        let walker = frame::count_fields_capped(&buf, 1, SNAPSHOT_CAP);
+        let decoded = RouteSnapshot::decode(buf.as_slice()).expect("prost decodes any count");
+        assert_eq!(decoded.routes.len(), n, "prost route count (n={n})");
+        assert_eq!(
+            walker, expected,
+            "snapshot walker count at the boundary (n={n}, master_seed={master})"
+        );
+
+        // ack accepted (field 1)
+        let buf = SnapshotAck {
+            accepted: (0..n).map(boundary_route).collect(),
+            rejected: Vec::new(),
+        }
+        .encode_to_vec();
+        let walker = frame::count_fields_capped(&buf, 1, SNAPSHOT_CAP);
+        let decoded = SnapshotAck::decode(buf.as_slice()).expect("prost decodes any count");
+        assert_eq!(decoded.accepted.len(), n, "prost accepted count (n={n})");
+        assert_eq!(
+            walker, expected,
+            "ack accepted walker count at the boundary (n={n}, master_seed={master})"
+        );
+
+        // ack rejected (field 2)
+        let buf = SnapshotAck {
+            accepted: Vec::new(),
+            rejected: (0..n)
+                .map(|i| Rejected {
+                    identity: Some(boundary_route(i)),
+                    code: 1,
+                    detail: format!("d{i}"),
+                })
+                .collect(),
+        }
+        .encode_to_vec();
+        let walker = frame::count_fields_capped(&buf, 2, SNAPSHOT_CAP);
+        let decoded = SnapshotAck::decode(buf.as_slice()).expect("prost decodes any count");
+        assert_eq!(decoded.rejected.len(), n, "prost rejected count (n={n})");
+        assert_eq!(
+            walker, expected,
+            "ack rejected walker count at the boundary (n={n}, master_seed={master})"
+        );
     }
 }
 
