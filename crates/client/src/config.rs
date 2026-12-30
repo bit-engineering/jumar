@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use jumar_common::config::{validate_semaphore_permits, ConfigError, MAX_CONFIG_DURATION_SECS};
 use jumar_common::logging::LogConfig;
 use jumar_common::{
-    format_edge, is_valid_client_label, is_valid_hostname, RouteKey, MAX_CLIENT_LABEL_LEN,
+    format_edge, is_valid_client_label, is_valid_hostname, parse_port_strict, RouteKey,
+    MAX_CLIENT_LABEL_LEN,
 };
 
 /// Client-side configuration (`jumar client`).
@@ -152,17 +153,12 @@ impl ClientConfig {
 /// Parse a numeric port string; must be 1-65535. `addr` is the full
 /// address, used for the error message.
 fn parse_port(addr: &str, port: &str) -> Result<u16, ConfigError> {
-    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(ConfigError::Parse(format!(
-            "invalid address {addr:?}: port must be numeric"
-        )));
-    }
-    match port.parse::<u16>() {
-        Ok(0) | Err(_) => Err(ConfigError::Parse(format!(
-            "invalid address {addr:?}: port must be 1-65535"
-        ))),
-        Ok(p) => Ok(p),
-    }
+    // #270: shared strict port rule from the common model; the fixed
+    // reasons map to this file's existing messages.
+    parse_port_strict(port).map_err(|reason| match reason {
+        "numeric" => ConfigError::Parse(format!("invalid address {addr:?}: port must be numeric")),
+        _ => ConfigError::Parse(format!("invalid address {addr:?}: port must be 1-65535")),
+    })
 }
 
 /// Split a `host[:port]` server address; the port defaults to 443.

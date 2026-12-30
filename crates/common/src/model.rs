@@ -63,6 +63,23 @@ impl RouteKey {
 /// server port when host-only routing existed.
 pub const DEFAULT_ROUTE_PORT: u16 = 443;
 
+/// Strict port rule shared by the route/server/backend parsers (#270):
+/// ASCII digits only, 1-65535 — `u16::from_str` also accepts a leading
+/// '+', which config validation must reject. The Err reason is a fixed
+/// string ("numeric" / "range") that callers map to their own messages.
+/// Host-splitting semantics intentionally stay per-context (route keys
+/// allow `:port` and default ports, server_addr rejects bare IPv6, the
+/// wire peer parser is defensive) — only the port rule is unified.
+pub fn parse_port_strict(port: &str) -> Result<u16, &'static str> {
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("numeric");
+    }
+    match port.parse::<u16>() {
+        Ok(0) | Err(_) => Err("range"),
+        Ok(p) => Ok(p),
+    }
+}
+
 /// Parse an `edge` config value / route identity (#66):
 /// - `host`       → host route, port 443 (default-port form)
 /// - `host:port`  → host route on an explicit port
@@ -87,14 +104,12 @@ pub fn parse_edge(value: &str) -> Result<RouteKey, ConfigError> {
                     "missing port after ':' in {value:?}"
                 )));
             }
-            let port: u16 = port
-                .parse()
-                .map_err(|_| ConfigError::Parse(format!("invalid port {port:?} in {value:?}")))?;
-            if port == 0 {
-                return Err(ConfigError::Parse(format!(
-                    "port must be 1-65535 in {value:?}"
-                )));
-            }
+            // #270: shared strict port rule (the client config parsers use
+            // the same) — u16::from_str also accepts a leading '+'.
+            let port = parse_port_strict(port).map_err(|reason| match reason {
+                "numeric" => ConfigError::Parse(format!("invalid port {port:?} in {value:?}")),
+                _ => ConfigError::Parse(format!("port must be 1-65535 in {value:?}")),
+            })?;
             let hostname = if host.is_empty() {
                 None
             } else {

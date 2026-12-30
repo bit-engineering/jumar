@@ -413,6 +413,9 @@ fn proxy_header_v2(addrs: &ProxyAddresses, ssl: bool) -> Vec<u8> {
 }
 
 /// Split "ip:port" (IPv6 bracketed) into (ip, port); missing port → 0.
+/// #270: intentionally NOT the shared config port rule — this parses the
+/// server-serialized peer string from the stream-open frame (wire data
+/// that always carries a port); the "0" fallback is defensive only.
 fn split_host_port(addr: &str) -> (String, String) {
     if let Some(rest) = addr.strip_prefix('[') {
         if let Some((ip, port)) = rest.split_once("]:") {
