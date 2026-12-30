@@ -314,6 +314,15 @@ fn validate_backend(backend: &str) -> Result<(), ConfigError> {
 }
 
 pub fn validate_client_config(config: &ClientConfig) -> Result<(), ConfigError> {
+    validate_identity(config)?;
+    validate_tls(config)?;
+    validate_routes(config)?;
+    validate_limits(config)?;
+    Ok(())
+}
+
+/// Address, client label and auth token.
+fn validate_identity(config: &ClientConfig) -> Result<(), ConfigError> {
     // Strict address parsing: a typo'd port fails here, not after
     // reconnecting forever.
     parse_server_addr(&config.server_addr)?;
@@ -339,6 +348,11 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), ConfigError> 
             config.token.len()
         )));
     }
+    Ok(())
+}
+
+/// CA certificate settings.
+fn validate_tls(config: &ClientConfig) -> Result<(), ConfigError> {
     // ca_cert_only without ca_cert would trust nothing at all —
     // every dial would fail. Fail fast at startup instead.
     if config.ca_cert_only && config.ca_cert.is_none() {
@@ -346,11 +360,43 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), ConfigError> 
             "ca_cert_only requires ca_cert".to_string(),
         ));
     }
+    Ok(())
+}
+
+/// Routes: at least one entry, valid hostnames, unique normalized keys,
+/// parseable backends. (Server-side listener and grant checks happen at
+/// registration.)
+fn validate_routes(config: &ClientConfig) -> Result<(), ConfigError> {
     if config.routes.is_empty() {
         return Err(ConfigError::Validation(
             "at least one [[routes]] entry is required".to_string(),
         ));
     }
+    let mut keys = std::collections::HashSet::new();
+    for r in &config.routes {
+        if let Some(host) = &r.edge.hostname {
+            if !is_valid_hostname(host) {
+                return Err(ConfigError::Validation(format!(
+                    "invalid route hostname {host:?}"
+                )));
+            }
+        }
+        // compare NORMALIZED keys — case/trailing-dot variants of the
+        // same host must not pass as distinct routes (lookups, conflicts and
+        // backend resolution all use the normalized canonical form).
+        if !keys.insert(r.edge.normalized()) {
+            return Err(ConfigError::Validation(format!(
+                "duplicate route edge {:?}",
+                format_edge(&r.edge)
+            )));
+        }
+        validate_backend(&r.backend)?;
+    }
+    Ok(())
+}
+
+/// Durations and derived caps.
+fn validate_limits(config: &ClientConfig) -> Result<(), ConfigError> {
     // the shared duration bound check (common::config::
     // check_secs). stream_idle_timeout_secs may be 0 (explicit
     // opt-out), so only the upper bound applies to it.
@@ -387,29 +433,6 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), ConfigError> 
             "expected_visitors_per_client must be <= {} (derived max_inbound_streams = 4×V must fit its u32 consumer)",
             u32::MAX as usize / 4
         )));
-    }
-    // unified routes — hostname (if present) must be valid, route
-    // keys must be unique, backends must parse. (Server-side listener and
-    // grant checks happen at registration.)
-    let mut keys = std::collections::HashSet::new();
-    for r in &config.routes {
-        if let Some(host) = &r.edge.hostname {
-            if !is_valid_hostname(host) {
-                return Err(ConfigError::Validation(format!(
-                    "invalid route hostname {host:?}"
-                )));
-            }
-        }
-        // compare NORMALIZED keys — case/trailing-dot variants of the
-        // same host must not pass as distinct routes (lookups, conflicts and
-        // backend resolution all use the normalized canonical form).
-        if !keys.insert(r.edge.normalized()) {
-            return Err(ConfigError::Validation(format!(
-                "duplicate route edge {:?}",
-                format_edge(&r.edge)
-            )));
-        }
-        validate_backend(&r.backend)?;
     }
     Ok(())
 }
