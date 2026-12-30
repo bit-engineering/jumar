@@ -13,22 +13,22 @@ other docs cite this document by section, not by issue.
 ## §1 Transport
 
 - The edge listens on the ports declared in the server config's
-  **`[[listeners]]` table** (#62) — one entry per port, each with a fixed
+  **`[[listeners]]` table** — one entry per port, each with a fixed
   mode: `sni` (TLS terminated at the edge, routing by the TLS SNI name
   only) or `passthrough` (raw TCP, port-based routing). By default the
   control channel shares its configured sni-mode listener via the
-  `control` address, dispatched by SNI (#83); a dedicated
-  `admission = "control_only"` listener is supported (#169).
+  `control` address, dispatched by SNI; a dedicated
+  `admission = "control_only"` listener is supported.
   TLS is terminated by the server on sni listeners (one or more wildcard
   certificates, selected by SNI — unmatched SNI names are refused at the
-  handshake, #73/#83); passthrough listeners pipe raw TCP end-to-end.
-- Since #83 the edge never parses visitor HTTP on data routes: sni-mode
+  handshake); passthrough listeners pipe raw TCP end-to-end.
+- Since the edge never parses visitor HTTP on data routes: sni-mode
   routing uses the SNI name exclusively, so there is no Host-header
-  confusion and no header-parsing attack surface (#67). HTTP appears in the control
+  confusion and no header-parsing attack surface. HTTP appears in the control
   handshake itself (an HTTP/1.1 Upgrade request) and in edge error
   responses (502/503) written to sni visitor paths.
 
-## §2 Route keys (#66)
+## §2 Route keys
 
 Every route — host-routed or port-only — is keyed by the pair
 **(edge port, optional hostname)** in the server's routing table and in
@@ -56,11 +56,11 @@ The reserved `control` address (e.g. `jumar.example.com:443` — hostname
 mandatory, port default 443, same grammar as above) is pre-seeded in the
 server's routing table under its **(port, hostname)** key with owner
 `None` (internal), on its configured sni-mode listener; a connection
-whose SNI name matches it is dispatched to the control handshake (#83).
+whose SNI name matches it is dispatched to the control handshake.
 External clients always own routes under `Some(owner)` — the
 (principal, label) pair, see below — so the control route can never
 match an external owner: an authorized registration of that exact key
-yields `conflict` (unauthorized principals get `not_authorized` first, #189). Per-port semantics (#80): the control hostname is reserved
+yields `conflict` (unauthorized principals get `not_authorized` first). Per-port semantics: the control hostname is reserved
 only on its exact **(port, hostname)** key.
 
 ### §3.1 Handshake (option A1)
@@ -83,8 +83,7 @@ server →  401 Unauthorized + WWW-Authenticate: Bearer   (bad/unknown token;
                                                        version — pre-v4 offers
                                                        included, flag day; the
                                                        response is FIXED and does
-                                                       not echo the offered value,
-                                                       #165)
+                                                       not echo the offered value.)
    or     429 Too Many Requests + Retry-After            (handshake rate limit or
                                                        auth-failure threshold
                                                        exceeded for this source IP)
@@ -94,7 +93,7 @@ server →  401 Unauthorized + WWW-Authenticate: Bearer   (bad/unknown token;
 
 All pre-upgrade hardening is unchanged: per-IP handshake rate limit,
 auth-failure throttling (401 → 429), header-read deadline (slowloris),
-and the global control-connection cap (#70) all apply before the 101.
+and the global control-connection cap all apply before the 101.
 There are **no** `X-Jumar-Client` / `X-Jumar-Route` /
 `X-Jumar-Accepted` / `X-Jumar-Rejected` headers anymore — identity and
 routes moved into the control stream.
@@ -133,7 +132,7 @@ entirely with v4.
 - `length`: always present so unknown types can be skipped. Max payload
   **1 MiB** (protocol constant); oversize → protocol-error close.
 
-### §3.4 Inbound frame rate limit (#148/#153)
+### §3.4 Inbound frame rate limit
 
 Each side enforces ONE token bucket over **all** incoming control-channel frames, flat cost 1 per
 frame (no per-type weighting): burst **64** frames, sustained refill
@@ -141,8 +140,8 @@ frame (no per-type weighting): burst **64** frames, sustained refill
 traffic stays far below the bucket (one Pong per ping interval,
 occasional Result frames, rare RouteSnapshots on connect/reload); the
 limit exists so a flooding peer can neither starve the receiver's
-liveness/deadline ticks and stream-open processing (#148) nor drive
-unthrottled snapshot validate/apply work and logging (#153). The limit
+liveness/deadline ticks and stream-open processing nor drive
+unthrottled snapshot validate/apply work and logging. The limit
 is enforced in each side's control-stream reader, before the frame
 reaches the state machine.
 
@@ -182,7 +181,7 @@ enum ErrorCode {
   OK = 0; GRANT_MISSING = 1; IDENTITY_UNSUPPORTED = 2; OWNER_CONFLICT = 3;
   SUPERSEDED = 4; SEQ_EXHAUSTED = 5;
   LABEL_INVALID = 6; OWNER_CAP_EXCEEDED = 7; ROUTE_LIMIT = 8;
-  PORT_NOT_ROUTABLE = 9;  // #174
+  PORT_NOT_ROUTABLE = 9;
 }
 ```
 
@@ -191,7 +190,7 @@ enum ErrorCode {
 `too_many_routes`, `port_not_routable`, …) — the granularity the v3
 header strings had.
 
-### §3.7 SnapshotAck correlation (#113)
+### §3.7 SnapshotAck correlation
 
 `SnapshotAck` carries no
 `in_reply_to` — the client correlates acks to snapshots **FIFO over the
@@ -200,8 +199,8 @@ purged connections are dropped inert as the connection is torn down).
 `Result.in_reply_to`, by contrast, is validated against the outstanding
 request where one exists (e.g. a Hello rejection must answer the Hello's
 seq; the unsolicited `SEQ_EXHAUSTED` farewell uses `in_reply_to = 0`).
-Client-side ack CONTENT validation is defensive rather than strict
-(#144): unparseable accepted routes are dropped, invalid rejected routes
+Client-side ack CONTENT validation is defensive rather than strict:
+unparseable accepted routes are dropped, invalid rejected routes
 default to port 0 / code Ok, and an established-state `Superseded`
 closes without correlation.
 
@@ -211,11 +210,11 @@ closes without correlation.
 
 - **Owner key** = `(principal, client_id)`: principal from the token's
   auth rule (server-side), `client_id` from `Hello`. Identical to the
-  old `(principal, label)` ownership (#58).
+  `(principal, label)` ownership model.
 - **Normal registration**: `Hello` → `HelloAck{wait:0}` →
   `RouteSnapshot` → `SnapshotAck`. The owner key is claimed at
-  Hello-accept; label validation (#70, 128 bytes) and the live-owner cap
-  (#70) are checked there, post-upgrade, answered with `Result`
+  Hello-accept; label validation (128 bytes) and the live-owner cap
+ are checked there, post-upgrade, answered with `Result`
   (`LABEL_INVALID` / `OWNER_CAP_EXCEEDED`) correlated to the Hello's
   seq, then the connection closes.
 - **Capabilities**: `Hello.capabilities` ∩ server capabilities is
@@ -232,7 +231,7 @@ puts the route down until the next push); an all-rejected snapshot
 leaves the owner serving **nothing**. Both sides log rejections
 loudly. There is no client-side rollback (KISS): the client treats
 its config as the truth and re-pushes on the next config change or
-reconnect. This deliberately supersedes #14's handshake-era "an empty
+reconnect. This deliberately supersedes handshake-era "an empty
 handshake never evicts" — v4 has no handshake-time registration; the
 snapshot is an explicit desired-state push on an authenticated
 connection. Snapshots are idempotent.
@@ -242,7 +241,7 @@ connection. Snapshots are idempotent.
 A second
 `Hello` for a key with a live connection gets a `HelloAck{wait_hint_secs}`
 (or an immediate `OWNER_CONFLICT` rejection during the per-key probe
-cooldown, #163) and holds its snapshot (deferred = unregistered). The server **probes the incumbent** with a `Ping`
+cooldown) and holds its snapshot (deferred = unregistered). The server **probes the incumbent** with a `Ping`
 (ping doubles as the probe — there is no dedicated probe message
 type), deadline = `liveness_timeout`:
 
@@ -260,10 +259,10 @@ type), deadline = `liveness_timeout`:
 - a third connection during arbitration **or the winner's pending claim**
   is rejected (`OWNER_CONFLICT`); a contender that dies mid-arbitration
   aborts it (incumbent keeps everything), and a winner that dies before
-  claiming releases the owner-key reservation (#186).
+  claiming releases the owner-key reservation.
 
 The probe's response window starts when its Ping write **completes**, not
-when the Hello or probe event is queued (#181). If the probe has not
+when the Hello or probe event is queued. If the probe has not
 started writing within one `liveness_timeout`, the deferred contender is
 resolved as `SUPERSEDED` and the incumbent keeps the owner key. This
 queue bound is enforced both by timer ticks and by the actual write-start
@@ -284,7 +283,7 @@ can neither revive the aborted arbitration nor arm a liveness deadline.
 
 One knob per side — server `limits.liveness_timeout_secs`,
 client `liveness_timeout_secs` (both default 15 s; the value is NOT
-negotiated — the operator aligns the two, #114).
+negotiated — the operator aligns the two).
 Ping interval = timeout/3, both directions; no `Pong` within the
 timeout → peer dead → the server purges, the client reconnects.
 Arbitration deadline = the same timeout, measured from successful probe
@@ -327,7 +326,7 @@ instantly.
   capability. Caveat: protobuf *groups* (wire types 3/4) are rejected by
   the raw wire walker — at the outer snapshot level that is a
   protocol-error close; nested inside a `Route` it is a per-route
-  `malformed_route` rejection (#146/#204).
+  `malformed_route` rejection.
 - **Evolution policy**: Tier 1 additive (new optional fields,
   new message types — skipped via `length`); Tier 2 new semantics
   (gated by the negotiated `capabilities` intersection); Tier 3
@@ -338,42 +337,42 @@ instantly.
 
 - Server config holds **auth rules only** — no per-client entries, so new
   stacks join with just a token (zero server reconfiguration):
-  `[[auth]] token = "..." (or `token_sha256 = "<64 hex>"`, #211)
+  `[[auth]] token = "..." (or `token_sha256 = "<64 hex>"`)
   allowed_hostnames = ["*.example.com", ...]`
 - Auth = the Bearer token in the HTTP Upgrade handshake. The server
   SHA-256-hashes the candidate and looks the digest up in the principal
   table (ordinary HashMap equality, not a constant-time comparison —
-  #71; safety rests on preimage resistance and randomized bucket
-  placement). Each token appears in exactly ONE `[[auth]]` rule (#80).
+; safety rests on preimage resistance and randomized bucket
+  placement). Each token appears in exactly ONE `[[auth]]` rule.
 - `allowed_hostnames` grants are exact hosts or single-level wildcards
   (`*.example.com` covers `toolb.example.com` but neither the apex nor
   deeper subdomains). They apply to host routes on any host-routed port.
 - Route validation happens **per RouteSnapshot** (was: per handshake),
-  in order (#66, #189): `invalid_hostname`, `not_authorized` (hostname
+  in order: `invalid_hostname`, `not_authorized` (hostname
   outside `allowed_hostnames`, or port-only route's port outside
   `allowed_tcp_ports`) — **grants are checked before any listener-table
   lookup**, so an unauthorized probe gets the same `not_authorized`
   regardless of whether the port exists, its mode, or its admission
   policy (listener configuration is only disclosed for granted routes,
-  #189) — then `no_listener` (port not in `[[listeners]]`),
+) — then `no_listener` (port not in `[[listeners]]`),
   `mode_<mode>` (fail fast on keys that could never match: a hostname
   route on a passthrough port, a port-only route on a host-routed port),
   `port_not_routable` (the port's admission is `control_only` — such
-  routes can never serve visitors, #174), `conflict` (key owned by a
+  routes can never serve visitors), `conflict` (key owned by a
   different owner — different principal or label), `too_many_routes`
-  (beyond the derived `4×R` snapshot cap, #70). Identity-level problems
+  (beyond the derived `4×R` snapshot cap). Identity-level problems
   (unknown content, invalid port, missing identity) are rejected with
   `IDENTITY_UNSUPPORTED` before policy checks. Rejections are per-route
   in the `SnapshotAck`; the accepted subset applies. Additionally, a
   raw snapshot beyond 4× the soft cap (minimum 256 routes, counted on
-  the raw bytes before decoding, #104) is abuse — the connection is
+  the raw bytes before decoding) is abuse — the connection is
   protocol-error-closed instead of per-route rejection.
 - Port-only routes are a strict allowlist: only configured passthrough
   listener ports granted to the principal via `allowed_tcp_ports`.
   Clients declare all routes — host and port-only — from one unified
   `[[routes]]` list (`edge` + `backend`); the backend mapping never
   leaves the client.
-- Authenticated growth bounds (#70): client labels capped
+- Authenticated growth bounds: client labels capped
   at 128 bytes (checked at Hello → `LABEL_INVALID`); routes per snapshot
   capped (derived `4×R` → `ROUTE_LIMIT`); live owners per principal
   capped (derived `8×C` → `OWNER_CAP_EXCEEDED` at Hello); live control
@@ -389,23 +388,23 @@ Each stream the server opens for an incoming connection starts with one
 data framing: one frame per stream, unambiguous by
 position, version fixed per control connection; payload capped at 4 KiB
 on the client read — far below the general 1 MiB `MAX_FRAME_PAYLOAD`,
-since even a maximal 253-octet hostname fits comfortably (#191, checked before
+since even a maximal 253-octet hostname fits comfortably (checked before
 allocation; the hostname is additionally validated against the 253-octet
 DNS limit) — followed by the raw
 visitor bytes (unexamined by the edge); the client pipes the stream to
 the matching local backend and the response flows back on the same
 stream. The local backend address never leaves the client.
 
-`StreamOpenV4` carries only **edge-side facts** (#61):
+`StreamOpenV4` carries only **edge-side facts**:
 
 | field | meaning |
 |---|---|
 | `port` | the edge port the visitor connected to; part of the route key and the PROXY destination port |
 | `hostname` | the SNI name the visitor used (sni-mode listeners); absent for port-only routes |
 | `peer` | the visitor's address as observed by the server (server-authoritative, the visitor cannot spoof it) |
-| `tls_terminated` | whether the edge terminated the visitor's TLS; informational — it sets the PROXY v2 SSL TLV (PP2_CLIENT_SSL) in `v2-ssl` mode only, and is NOT a gate for v1/v2 PROXY injection (#136) |
+| `tls_terminated` | whether the edge terminated the visitor's TLS; informational — it sets the PROXY v2 SSL TLV (PP2_CLIENT_SSL) in `v2-ssl` mode only, and is NOT a gate for v1/v2 PROXY injection |
 
-Client rule (#66): the frame's (port, hostname) pair is looked up
+Client rule: the frame's (port, hostname) pair is looked up
 **exactly** in the client's route list — the same key model as the
 server's table.
 
@@ -414,14 +413,14 @@ server answers `503 Service Unavailable` + `Retry-After` instead of
 opening a stream — on **sni** listeners, where visitors speak HTTP. On
 **passthrough** listeners the connection is simply closed: passthrough
 never interprets the visitor's protocol, so HTTP bytes must never be
-written into a raw-TCP stream (#157, reverting #137). The limit is
+written into a raw-TCP stream (reverting). The limit is
 enforced on both sides: the server's derived stream pool (`4×V`)
 caps streams it opens, and the client's derived inbound cap (`4×V` from
-its own `expected_visitors_per_client`, default 64 → 256, #107/#137)
+its own `expected_visitors_per_client`, default 64 → 256)
 caps streams it accepts — the effective end-to-end limit
 is **min** of the two. When the client-side cap is hit the client drops
 the excess stream silently (log-counter limited); the server cannot
-answer 503 for a stream it already opened. Since #201 the server
+answer 503 for a stream it already opened. Since the server
 additionally enforces a per-source stream budget within each client
 connection (derived `max(4, V/8)`; keyed like the other per-IP limits —
 canonical IP, IPv6 hierarchically by /64 → /56 → /48):
@@ -429,7 +428,7 @@ one source holds at most that many of the pool's slots, so a few
 addresses holding idle (passthrough) streams can no longer starve all
 of a client's routes (round-5 M1). The client
 additionally rate-limits inbound stream opens (derived `8×V` per second,
-default 512/s, burst = the derived inbound cap, #167/#196) —
+default 512/s, burst = the derived inbound cap) —
 protection against a compromised server churning tasks, backend dials
 and logs; the default is sized so honest visitor churn (the server's
 per-source connection rate is 20/s) cannot starve legitimate visitors.
@@ -440,7 +439,7 @@ Backends often need the visitor's real IP (logs, fail2ban, rate
 limiting). Since the server pipes raw bytes and must stay simple, the
 visitor address is delivered in the stream-open frame (`peer` field)
 and the **client** optionally prepends a PROXY protocol header to the
-backend connection (#52). Per route, `proxy_protocol` selects the mode:
+backend connection. Per route, `proxy_protocol` selects the mode:
 
 | Mode | Header | Notes |
 |---|---|---|
@@ -463,11 +462,11 @@ append to — any `X-Forwarded-For` the visitor sent.
 ## §7 Terms
 
 - **token** — the credential in the `Authorization` header (rotatable).
-- **principal** — the stable identity a token authenticates (#58): the
+- **principal** — the stable identity a token authenticates: the
   `[[auth]]` rule it matches, identified by its explicit `id` or, by
   default, its position in the array. Principals survive token rotation.
 - **client_id / label** — the client-chosen name sent in `Hello`; a
-  route group *within* a principal. Capped at 128 bytes (#70).
+  route group *within* a principal. Capped at 128 bytes.
 - **connection** — one ephemeral control channel (TCP + TLS + HTTP
   Upgrade + yamux + control stream).
 - **generation** — per-owner-key counter, incremented at each
@@ -476,10 +475,10 @@ append to — any `X-Forwarded-For` the visitor sent.
 
 ## §8 Conflict & reconnect rules (v4)
 
-- **Ownership** is the **(principal, client_id)** pair (#58). A
+- **Ownership** is the **(principal, client_id)** pair. A
   **different principal** using the same label is a different owner:
   its routes get `conflict` on the victim's keys (after the grant
-  check — unauthorized principals get `not_authorized` first, #189) —
+  check — unauthorized principals get `not_authorized` first) —
   cross-principal takeover is impossible by construction.
 - **Duplicate owner key → probe-first arbitration** (see §4.3):
   the live incumbent wins; a stolen token reconnecting can no longer
@@ -521,6 +520,6 @@ offer with a clear 400; the client refuses a server that does not echo
 code (v1/v2/v3 handshakes, JSON stream frames) is removed. The
 deprecation path is the release line itself: 0.3.x stays available, and
 `--self-update` refuses crossing the breaking line unless `--force` is
-given (#57).
+given.
 
 Open work is tracked in GitHub issues.

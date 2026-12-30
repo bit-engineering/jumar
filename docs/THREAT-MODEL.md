@@ -10,18 +10,18 @@ the code. Knob numbers: [LIMITS.md](LIMITS.md).
 ## Assets
 
 - **Bearer tokens** — server config holds `token` (plaintext) or `token_sha256`
-  (hash only, #211); a token grants route registration.
+  (hash only); a token grants route registration.
 - **The routing table** — (port, optional hostname) → destination, incl. the
-  internal control route (#66).
+  internal control route.
 - **Visitor traffic** — piped raw between visitors and client backends.
-- **Certificate private keys** on the server (PEM, file-watcher reload, #55).
+- **Certificate private keys** on the server (PEM, file-watcher reload).
 
 ## Actors
 
 - **Visitors** (anonymous) — reach the configured listener ports (commonly 443)
   and dedicated raw-TCP ports.
 - **Token holders** — operate client stacks; a token authenticates a principal
-  (its `[[auth]]` rule, #58); one principal may serve several stacks (labels).
+  (its `[[auth]]` rule); one principal may serve several stacks (labels).
 - **Network attackers** — TLS protects payload confidentiality (not metadata)
   on the server↔client leg and on sni visitor legs; passthrough pipes raw TCP.
 
@@ -30,59 +30,59 @@ the code. Knob numbers: [LIMITS.md](LIMITS.md).
 ### Authentication & tokens
 
 - **Token theft via config/log leak** → plaintext never logged (parse errors
-  sanitized #75, Debug redacts #77, validation errors never echo #115); the
-  server may store only the hash (`token_sha256`, #211) → SHA-256-keyed HashMap
-  lookup (ordinary equality, #71). Client configs still hold the plaintext
+  sanitized, Debug redacts, validation errors never echo); the
+  server may store only the hash (`token_sha256`) → SHA-256-keyed HashMap
+  lookup (ordinary equality). Client configs still hold the plaintext
   (Bearer credential).
 - **Brute-force / scanner probing** → auth-failure throttling 401→429 +
   minimum-length plaintext tokens (LIMITS.md). Residual: a *valid* token holder
   resets only their finest-level counter; coarse /56-/48 levels survive on
   IPv6 (#90 decision A).
-- **Credential confusion** → exactly one of `token`/`token_sha256` per rule (#211);
-  duplicates rejected on the lookup key (#80); whitespace-padded tokens rejected (#116).
+- **Credential confusion** → exactly one of `token`/`token_sha256` per rule;
+  duplicates rejected on the lookup key; whitespace-padded tokens rejected.
 
 ### Admission & flood protection
 
 - **Slowloris / handshake floods** → ONE total pre-auth deadline
-  (`handshake_timeout_secs`, #176) + hierarchical per-IP handshake cap
+  (`handshake_timeout_secs`) + hierarchical per-IP handshake cap
   (/64→/56→/48) + global backstop — **global across all listeners, so a
   dedicated control port does not isolate it**. Residual: a distributed
   slowloris can still fill the global backstop; mitigate with a firewall
   source-IP restriction (any port; HARDENING.md).
 - **Visitor floods blocking client reconnects** → the data permit is acquired
   only at visitor dispatch (post-SNI on sni; immediately on passthrough),
-  never by control (#130, #176 step 3) → **shared ports are fine**;
+  never by control → **shared ports are fine**;
   `control_only` is optional operational separation, not a needed mitigation.
 - **Connection/stream exhaustion** → per-IP connection cap, global visitor cap,
-  per-client stream cap + per-source budget within each client (#201),
+  per-client stream cap + per-source budget within each client,
   connection/control rate buckets (LIMITS.md).
-- **Authenticated memory growth** → label length cap (#70), owner stored once
-  via Arc, snapshot soft cap + pre-decode raw hard cap (#104/#164), owner and
-  control-connection caps (#129/#154). Fixed caps also exist (pending open
+- **Authenticated memory growth** → label length cap, owner stored once
+  via Arc, snapshot soft cap + pre-decode raw hard cap, owner and
+  control-connection caps. Fixed caps also exist (pending open
   requests, outstanding probes); `last_probe` is TTL-pruned — the overall bound
   relies on churn/rate assumptions.
 
 ### Route authorization & ownership
 
-- **Unauthorized registration** → grants checked **before** listener disclosure
-  (#189): `not_authorized` for uncovered hostnames/ports; `conflict` only after
+- **Unauthorized registration** → grants checked **before** listener disclosure:
+  `not_authorized` for uncovered hostnames/ports; `conflict` only after
   the grant check, on an already-owned route key.
 - **Control-route takeover** → the internal route has owner `None` under its
-  exact (port, hostname) key (#66); an external registration of that key is
+  exact (port, hostname) key; an external registration of that key is
   rejected as conflict — takeover/cleanup by an external owner is impossible.
-- **Cross-principal takeover** → owner = (principal, client_id) (#58); a
+- **Cross-principal takeover** → owner = (principal, client_id); a
   different principal is always a different owner.
 
 ### Arbitration & takeover
 
-- **Stolen-token reconnect hijack** → probe-first arbitration (#91): the
+- **Stolen-token reconnect hijack** → probe-first arbitration: the
   incumbent is probed and a timely Pong supersedes the contender; cooldown per
-  owner key (#163); claim window for third Hellos (#186). Supersession is
+  owner key; claim window for third Hellos. Supersession is
   logged on the server and contender sides.
 - **Malformed control input** → framing/sequence/state/outer-wire failures
   close the connection; unknown message types are skipped; nested route
-  malformations become per-route rejections (#204). The client validates
-  SnapshotAcks defensively (#144).
+  malformations become per-route rejections. The client validates
+  SnapshotAcks defensively.
 
 ### Data plane & visitor IPs
 
@@ -90,28 +90,28 @@ the code. Knob numbers: [LIMITS.md](LIMITS.md).
   never frame-supplied (`StreamOpenV4.peer`); carried to the stack only when
   PROXY protocol is enabled per route (v1 line / v2 binary header; default
   Off). Residual: a compromised server can forge peer/tls_terminated toward
-  PROXY-trusting backends (#136).
+  PROXY-trusting backends.
 - **Host-header confusion** → the edge never parses visitor HTTP on data
   routes; backends must validate `Host` themselves (limitation below).
 
 ### Certificates & TLS
 
 - **MITM on the control leg** → TLS everywhere; webpki roots + optional
-  `ca_cert`; `ca_cert_only` restricts trust to that CA (#212). Residual:
+  `ca_cert`; `ca_cert_only` restricts trust to that CA. Residual:
   public-CA misissuance / DNS hijack is still trusted (no key pinning —
-  renewal would break pins); mitigate with CT monitoring (HARDENING.md, #223).
+  renewal would break pins); mitigate with CT monitoring (HARDENING.md).
 - **Visitor-leg eavesdropping** → TLS in `sni` mode; `passthrough` relies on
-  application end-to-end TLS (#145).
-- **Bad leaf certificates** → key match verified before swap (#55); SAN and
-  expiry checks at load and reload (#199); expired refused at **reload**,
-  warned at **startup** (#203); structural errors retry (startup: 30 attempts
+  application end-to-end TLS.
+- **Bad leaf certificates** → key match verified before swap; SAN and
+  expiry checks at load and reload; expired refused at **reload**,
+  warned at **startup**; structural errors retry (startup: 30 attempts
   ~26 min then exit; reload: every 60 s indefinitely, old cert kept).
 
 ### Logging
 
 - **Log flooding / injection** → edge rejections aggregated (10 s windows,
-  exact counts, ≤256 sources/reason, capped hex details, #183); peer-supplied
-  fields escaped and length-capped (#115); per-connection budgets for Result
+  exact counts, ≤256 sources/reason, capped hex details); peer-supplied
+  fields escaped and length-capped; per-connection budgets for Result
   details; snapshot rejection logs capped at 512 B. Residual: peers can still
   send secret-looking strings — treat logs as peer-provided data.
 

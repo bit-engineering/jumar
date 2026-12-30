@@ -51,7 +51,7 @@ key_file = "/etc/letsencrypt/live/edge/privkey.pem"
 [[auth]]
 # generate a real one: openssl rand -hex 32
 token = "change-me-please-use-a-long-random-token"
-# or keep the plaintext out of the server config (#211) — print the hash with:
+# or keep the plaintext out of the server config — print the hash with:
 #   printf '%s' 'change-me-please-use-a-long-random-token' | openssl dgst -sha256
 # token_sha256 = "<the 64 hex chars printed above>"
 allowed_hostnames = ["*.example.com"]
@@ -65,7 +65,7 @@ sudo systemctl enable --now jumar-server
 sudo ufw allow 443/tcp
 ```
 
-The config points straight at certbot's certificate (no copying; jumar follows renewal symlinks). The unit sets `LimitNOFILE=65535` — size the fd budget for peak concurrent connections + streams (#87). Hardening details: [HARDENING.md](HARDENING.md).
+The config points straight at certbot's certificate (no copying; jumar follows renewal symlinks). The unit sets `LimitNOFILE=65535` — size the fd budget for peak concurrent connections + streams. Hardening details: [HARDENING.md](HARDENING.md).
 
 ## Server in Docker (Linux only)
 
@@ -89,7 +89,7 @@ docker run -d --name jumar-server --restart unless-stopped --network host \
 
 ## Migrating from native ACME (0.2.x)
 
-Remove the `[certificates.acme]` table and point `cert_file`/`key_file` at your external ACME client's PEM output (e.g. certbot's `/etc/letsencrypt/live/<name>/`). The `dns_command` hook contract is gone — use your ACME client's own DNS provider integration (#56).
+Remove the `[certificates.acme]` table and point `cert_file`/`key_file` at your external ACME client's PEM output (e.g. certbot's `/etc/letsencrypt/live/<name>/`). The `dns_command` hook contract is gone — use your ACME client's own DNS provider integration.
 
 ## No domain for a quick test
 
@@ -97,4 +97,4 @@ Map the names in `/etc/hosts`, use any self-signed PEM pair (the README quicksta
 
 ## Updating bare metal
 
-`sudo jumar-server --self-update && sudo systemctl restart jumar-server` (client likewise). An update crossing a breaking line (e.g. 0.3.x → 0.4.0) is refused with a pointer to the release notes unless you add `--force` (#57). Checksum-verification caveats: [HARDENING.md](HARDENING.md), "Operational".
+`sudo jumar-server --self-update && sudo systemctl restart jumar-server` (client likewise). An update crossing a breaking line (e.g. 0.3.x → 0.4.0) is refused with a pointer to the release notes unless you add `--force`. Checksum-verification caveats: [HARDENING.md](HARDENING.md), "Operational".

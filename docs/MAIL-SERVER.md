@@ -2,8 +2,8 @@
 
 > **Audience:** operators running a mail server behind jumar (example deployment).
 
-Supported since **0.3** (raw-TCP listeners and per-port route keys,
-#51/#61–#63/#66). The examples use **Stalwart** on the client site and
+Supported since **0.3** (raw-TCP listeners and per-port route keys).
+The examples use **Stalwart** on the client site and
 **OpenSMTPD** on the edge for outbound relay — any MTA works the same
 way; only the MTA-specific snippets differ.
 
@@ -31,8 +31,8 @@ internet                    edge (public IP)                     client site (NA
 ```
 
 One hostname, `mail.example.com`, serves everything below (MX target,
-SMTPS, IMAPS, relay HELO) and resolves to the **edge IP**. Since #66
-routes are keyed by (port, hostname), the same hostname on ports 465 and
+SMTPS, IMAPS, relay HELO) and resolves to the **edge IP**. Routes
+are keyed by (port, hostname), the same hostname on ports 465 and
 993 maps to two different MTA listeners — separate `smtp.`/`imap.`
 hostnames also work if you prefer them. The edge's own control hostname
 is `edge.example.com`.
@@ -95,7 +95,7 @@ client_id = "mail"
 token = "change-me-please-use-a-long-random-token"
 
 # One unified [[routes]] list; `edge` is the route key in `host:port` /
-# `:port` form (#66). Each route is registered on exactly the port it
+# `:port` form. Each route is registered on exactly the port it
 # should answer on — the same hostname on 465 and 993 below maps to two
 # different MTA listeners.
 

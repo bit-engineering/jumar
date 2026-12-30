@@ -24,4 +24,4 @@
 - Close an issue: POST a comment naming the commit hash (`-F body=@file`), then `gh api -X PATCH repos/bit-engineering/jumar/issues/<N> -f state=closed`, then verify state via GET. (The close *discipline* — when closing is allowed — is in CODING-STYLE.md, "Issues & workflow".)
 - Issue and PR numbers share one space (dependabot PRs included) — check the newest number before filing.
 - Milestone numbers: look up via `gh api repos/bit-engineering/jumar/milestones`.
-- Merging: strategy rules in [CODING-STYLE.md](CODING-STYLE.md), "Jumar additions" (merge commit default, FF when merging locally, no squash — #219). Command: `gh pr merge <N> --merge`.
+- Merging: strategy rules in [CODING-STYLE.md](CODING-STYLE.md), "Jumar additions" (merge commit default, FF when merging locally, no squash). Command: `gh pr merge <N> --merge`.
