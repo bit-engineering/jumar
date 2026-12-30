@@ -24,6 +24,7 @@
 //! permit, acquired only now, post-SNI; control dispatch keeps the
 //! handshake guards until the post-auth swap secures the control permit.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -33,7 +34,7 @@ use crate::config::AdmissionPolicy;
 
 use crate::edge_log::EdgeRejectReason;
 use crate::limits::{ConnGuard, IpStreamPermit};
-use crate::state::{ClientDest, PrincipalConnGuard, Shared};
+use crate::state::{ClientDest, Shared};
 
 /// A refused transition: the reason was already aggregate-logged
 /// at the point of refusal, so the marker carries no data. A wrong-phase
@@ -72,6 +73,66 @@ pub struct AcceptBudget {
 pub struct PreAuthBudget {
     conn: ConnGuard,
     handshake: HandshakeBudget,
+}
+
+/// Per-principal cap on live control connections (pre-registration
+/// connections count too, so one token cannot park the global control
+/// slots with pre-Hello connections). Owned by `Shared`; the cap is
+/// fixed at construction (derived `2×C`). std Mutex: the critical
+/// section never awaits and the RAII guard must decrement
+/// synchronously on drop.
+pub struct PrincipalConnLimiter {
+    /// principal id → live control connections. Private: the tests
+    /// child module inspects it directly.
+    counts: std::sync::Mutex<HashMap<String, usize>>,
+    cap: usize,
+}
+
+impl PrincipalConnLimiter {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            counts: std::sync::Mutex::new(HashMap::new()),
+            cap,
+        }
+    }
+
+    /// Count one more live control connection for this principal.
+    /// Returns None when the per-principal cap is reached.
+    pub fn try_acquire(self: &Arc<Self>, principal: &str) -> Option<PrincipalConnGuard> {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let c = counts.entry(principal.to_string()).or_insert(0);
+        if *c >= self.cap {
+            return None;
+        }
+        *c += 1;
+        Some(PrincipalConnGuard {
+            principal: principal.to_string(),
+            limiter: Arc::clone(self),
+        })
+    }
+}
+
+/// RAII guard for one live control connection of a principal.
+/// Decrements the count on drop (connection end, any reason).
+pub struct PrincipalConnGuard {
+    principal: String,
+    limiter: Arc<PrincipalConnLimiter>,
+}
+
+impl Drop for PrincipalConnGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .limiter
+            .counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = counts.get_mut(&self.principal) {
+            *c -= 1;
+            if *c == 0 {
+                counts.remove(&self.principal);
+            }
+        }
+    }
 }
 
 /// Authenticated control connection: conn guard + principal guard +
@@ -210,10 +271,7 @@ impl PreAuthBudget {
         // per-principal cap on live control connections —
         // pre-Hello connections count too, so one token cannot park the
         // global slots with connections that never send a Hello.
-        let Some(principal_guard) = shared.try_acquire_principal_conn(
-            principal_id,
-            shared.limits.max_control_connections_per_principal(),
-        ) else {
+        let Some(principal_guard) = shared.principal_limiter.try_acquire(principal_id) else {
             shared
                 .edge_log
                 .record(EdgeRejectReason::PrincipalConnectionLimit, ip);
@@ -407,7 +465,8 @@ mod tests {
         );
         assert_eq!(
             shared
-                .principal_conns
+                .principal_limiter
+                .counts
                 .lock()
                 .unwrap()
                 .get("principal-a")
@@ -416,7 +475,7 @@ mod tests {
         );
         drop(authed_phase);
         assert_eq!(shared.control_semaphore.available_permits(), 4);
-        assert!(shared.principal_conns.lock().unwrap().is_empty());
+        assert!(shared.principal_limiter.counts.lock().unwrap().is_empty());
 
         // control_only: same swap.
         let budget = accept(&shared, ip(2), AdmissionPolicy::ControlOnly).unwrap();

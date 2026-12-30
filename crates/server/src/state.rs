@@ -404,12 +404,11 @@ pub struct Shared {
     /// authenticated control slots (control_semaphore) or data slots
     /// (data_semaphore). Size derived: 256× expected_clients.
     pub handshake_semaphore: Arc<Semaphore>,
-    /// principal id → live control connections (pre-registration
-    /// connections count too), capped per principal so one token cannot
-    /// park the global control slots with pre-Hello connections. std
-    /// Mutex in an Arc: the critical section never awaits and the RAII
-    /// guard must decrement synchronously on drop.
-    pub principal_conns: std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    /// Per-principal cap on live control connections (pre-registration
+    /// connections count too, so one token cannot park the global
+    /// control slots with pre-Hello connections). The limiter lives in
+    /// admission.rs — ONE home for every permit/guard.
+    pub principal_limiter: Arc<crate::admission::PrincipalConnLimiter>,
     /// bounded, fixed-reason aggregation for high-volume edge rejects.
     pub edge_log: Arc<EdgeLog>,
     /// Edge hardening limits and their per-IP trackers.
@@ -451,7 +450,9 @@ impl Shared {
             control_semaphore: Arc::new(Semaphore::new(limits.max_control_connections())),
             data_semaphore: Arc::new(Semaphore::new(limits.max_data_connections())),
             handshake_semaphore: Arc::new(Semaphore::new(limits.max_control_handshakes())),
-            principal_conns: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            principal_limiter: Arc::new(crate::admission::PrincipalConnLimiter::new(
+                limits.max_control_connections_per_principal(),
+            )),
             edge_log: Arc::new(EdgeLog::default()),
             conn_limiter: Arc::new(ConnLimiter::new(limits.max_connections_per_ip())),
             handshake_limiter: Arc::new(ConnLimiter::new(limits.max_handshakes_per_ip())),
@@ -468,49 +469,5 @@ impl Shared {
     pub fn next_conn_id(&self) -> ConnId {
         self.next_conn_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// count one more live control connection for this principal
-    /// (pre-registration connections count too, so one token cannot park
-    /// the global slots with connections that never send a Hello).
-    /// Returns None when the per-principal cap is reached; the cap is
-    /// the derived limits.max_control_connections_per_principal() (2×C).
-    pub fn try_acquire_principal_conn(
-        self: &Arc<Self>,
-        principal: &str,
-        cap: usize,
-    ) -> Option<PrincipalConnGuard> {
-        let mut counts = self
-            .principal_conns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let c = counts.entry(principal.to_string()).or_insert(0);
-        if *c >= cap {
-            return None;
-        }
-        *c += 1;
-        Some(PrincipalConnGuard {
-            principal: principal.to_string(),
-            counts: Arc::clone(&self.principal_conns),
-        })
-    }
-}
-
-/// RAII guard for one live control connection of a principal.
-/// Decrements the count on drop (connection end, any reason).
-pub struct PrincipalConnGuard {
-    principal: String,
-    counts: std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
-}
-
-impl Drop for PrincipalConnGuard {
-    fn drop(&mut self) {
-        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = counts.get_mut(&self.principal) {
-            *c -= 1;
-            if *c == 0 {
-                counts.remove(&self.principal);
-            }
-        }
     }
 }
