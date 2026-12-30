@@ -535,7 +535,8 @@ mod tests {
     async fn undeliverable_probe_is_demonstrable_death() {
         // D5 invariant: no registry entry for the incumbent (driver
         // gone) → the Probe send fails → the actor resolves internally
-        // as Closed → the contender wins, all without any conns lock.
+        // as Closed → the contender wins, all without the actor taking
+        // the Registry lock.
         let arbiter = Arbiter::spawn(&machine::Config::default());
         let _contender_rx = register(&arbiter, 2).await;
 

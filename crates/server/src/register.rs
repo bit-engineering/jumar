@@ -5,10 +5,9 @@
 //! v4 semantics (PROTOCOL.md §4): registration happens at Hello-accept
 //! (owner key claimed), routes arrive as desired-state RouteSnapshots and
 //! are applied WYSIWYG — the owner's route set becomes EXACTLY the accepted
-//! routes. Locking contract: the caller holds BOTH `conns` and `routes`
-//! locks (in that order — lock order everywhere: conns → routes, then
-//! generations) for the duration of the call. The functions here never
-//! lock, never await, never do I/O.
+//! routes. Locking contract: the caller holds the Registry's single lock
+//! (over `RegistryState`) for the duration of the call. The functions here
+//! never lock, never await, never do I/O.
 
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -472,8 +472,8 @@ impl ControlDriver {
     }
 
     /// #110 race 3: the winner purges the arbitration loser and claims
-    /// the owner key atomically under ONE lock hold (conns → routes →
-    /// generations), so no third Hello can register the freed key
+    /// the owner key atomically under ONE lock hold (the Registry
+    /// lock), so no third Hello can register the freed key
     /// between purge and claim. Runs in the winner's own driver BEFORE
     /// the machine sends the final HelloAck (otherwise the first
     /// snapshots hit the "snapshot before registration" drop).

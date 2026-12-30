@@ -137,8 +137,8 @@ pub struct Principal {
 /// The mutable registry state under the Registry's single lock.
 /// The register.rs pure functions operate on this type; the
 /// Registry methods below are the only way production code touches
-/// the maps, so the lock-order contract (conns → routes →
-/// generations) is enforced by construction instead of by comments.
+/// the maps, so the single-lock contract is enforced by construction
+/// instead of by comments.
 #[derive(Default)]
 pub struct RegistryState {
     /// owner → live control connection (one per owner key; duplicates go
@@ -226,15 +226,15 @@ impl Registry {
     /// probe-first arbitration against the live incumbent; free key →
     /// registration (after the arbiter's registration_allowed check).
     ///
-    /// The lock is held across the arbiter round-trips exactly as the
-    /// old conns lock was: the arbiter is an actor task that never
-    /// takes this lock, its processing is synchronous, and the reply
-    /// does not depend on any other driver processing routed messages
-    /// — so the hold cannot deadlock. It serializes third-Hello
-    /// registration against arbitration insertion (dropping the
-    /// lock here let a third connection register before the
+    /// The lock is held across the arbiter round-trips: the arbiter is
+    /// an actor task that never takes this lock, its processing is
+    /// synchronous, and the reply does not depend on any other driver
+    /// processing routed messages — so the hold cannot deadlock. It
+    /// serializes third-Hello registration against arbitration insertion
+    /// (dropping the lock here let a third connection register before the
     /// arbitration existed, leaving the driver with a stale incumbent
-    /// id).
+    /// id). Visitor route lookups (`lookup`) wait behind these
+    /// round-trips; Hellos are rate-limited, which bounds that wait.
     pub async fn hello(&self, arbiter: &Arbiter, req: HelloRequest<'_>) -> HelloOutcome {
         let HelloRequest {
             owner,
@@ -295,7 +295,7 @@ impl Registry {
     }
 
     /// Snapshot: validate against the policy and apply under one lock
-    /// hold (one lock over conns, routes and generations).
+    /// hold.
     pub async fn apply_snapshot(&self, req: SnapshotRequest<'_>) -> SnapshotOutcome {
         let SnapshotRequest {
             policy,
@@ -348,9 +348,9 @@ impl Registry {
 }
 
 pub struct Shared {
-    /// The routing registry: one lock over conns, routes and
-    /// generations — the lock-order contract is enforced by
-    /// construction. Pre-seeded with the control route.
+    /// The routing registry: one lock over all mutable registry
+    /// state — the single-lock contract is enforced by construction.
+    /// Pre-seeded with the control route.
     pub registry: Registry,
     /// token_key → principal, built from config at startup. Raw
     /// tokens are not stored here — only their SHA-256 keys.

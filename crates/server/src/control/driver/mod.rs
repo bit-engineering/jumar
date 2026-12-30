@@ -817,7 +817,7 @@ mod tests {
         let o = register_hello(&mut fx, "stack-a").await;
 
         // Simulate the arbitration purge + re-registration by another
-        // connection (lock order conns → routes → generations).
+        // connection (under the Registry lock).
         let driver_conn_id = fx.driver.conn_id;
         let purged = fx
             .shared

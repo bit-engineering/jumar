@@ -165,7 +165,7 @@ where
     }
 }
 
-/// Look up a route destination under the routes lock (exact key
+/// Look up a route destination under the Registry lock (exact key
 /// match — no fallback, no any-port wildcard).
 async fn lookup(shared: &Shared, key: &RouteKey) -> Option<Dest> {
     shared.registry.lookup(key).await

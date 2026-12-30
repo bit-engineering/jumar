@@ -65,7 +65,7 @@ Project-specific rules — local additions per maintainer decision (jumar#253, D
 ### Key invariants (must survive every refactoring)
 
 - **Permit/semaphore lifecycles** (`data_semaphore`, `control_semaphore`, per-IP guards, stream semaphores) are traced on every exit path.
-- **Lock order:** `conns → routes → generations`.
+- **Registry lock:** one lock over all mutable registry state (`Registry`); besides the map updates it is held only across `Arbiter` asks — the arbiter task never takes it.
 - **Arbitration:** claim-before-final-HelloAck.
 - **Frames:** strict +1 sequence numbers; FIFO SnapshotAck correlation.
 - **Backend addresses never leave the client.**
