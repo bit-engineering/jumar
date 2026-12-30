@@ -157,30 +157,31 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
         &mut self.inbound
     }
 
-    /// Write Send actions to the control stream. Returns false on write
-    /// failure.
-    pub async fn write_actions(&mut self, actions: Vec<machine::ClientAction>) -> bool {
+    /// Write one Send action to the control stream. Returns false on
+    /// write failure. Callers match the action variant explicitly — a
+    /// non-Send action is a caller bug, never a silent no-op.
+    pub async fn write_send(
+        &mut self,
+        seq: u32,
+        msg: &jumar_common::control::proto::Message,
+    ) -> bool {
         let host = self.host.clone();
         let port = self.port;
-        for a in actions {
-            if let machine::ClientAction::Send { seq, msg } = a {
-                let payload = msg.encode();
-                // shared bounded write (cap + stall bound); the Display
-                // text is shared, the prefix and consequence are not.
-                if let Err(e) = channel::write_frame(
-                    &mut self.ctrl_w,
-                    msg.type_id(),
-                    seq,
-                    &payload,
-                    self.cfg.max_frame_payload,
-                    self.cfg.liveness_timeout,
-                )
-                .await
-                {
-                    warn!("control stream to {host}:{port}: {e} — reconnecting");
-                    return false;
-                }
-            }
+        let payload = msg.encode();
+        // shared bounded write (cap + stall bound); the Display
+        // text is shared, the prefix and consequence are not.
+        if let Err(e) = channel::write_frame(
+            &mut self.ctrl_w,
+            msg.type_id(),
+            seq,
+            &payload,
+            self.cfg.max_frame_payload,
+            self.cfg.liveness_timeout,
+        )
+        .await
+        {
+            warn!("control stream to {host}:{port}: {e} — reconnecting");
+            return false;
         }
         true
     }
@@ -194,8 +195,8 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
         let actions = self.machine.handle(event);
         for action in actions {
             match action {
-                send @ machine::ClientAction::Send { .. } => {
-                    if !self.write_actions(vec![send]).await {
+                machine::ClientAction::Send { seq, msg } => {
+                    if !self.write_send(seq, &msg).await {
                         return false;
                     }
                 }
@@ -516,11 +517,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_actions_emits_a_well_formed_hello_frame() {
+    async fn write_send_emits_a_well_formed_hello_frame() {
         // The initial actions of a fresh client machine are the Hello;
         // the shared bounded write must put exactly that frame on the wire.
         let (mut d, mut reader, initial) = driver();
-        assert!(d.write_actions(initial).await);
+        let machine::ClientAction::Send { seq, msg } = initial.into_iter().next().unwrap() else {
+            panic!("expected a Send initial action");
+        };
+        assert!(d.write_send(seq, &msg).await);
 
         let mut hdr = [0u8; frame::HEADER_LEN];
         reader.read_exact(&mut hdr).await.unwrap();

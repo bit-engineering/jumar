@@ -90,12 +90,25 @@ pub async fn run_connection(
         ctrl_w,
     );
     // Write the initial actions (the Hello) directly, then run the loop.
-    if !driver.write_actions(initial).await {
-        reader.abort();
-        return ConnectionEnd {
-            was_connected: true,
-            retry_after: None,
+    // A fresh machine's initial actions are exactly one Hello send; any
+    // other variant is a construction bug — handled loudly, not filtered
+    // silently.
+    for action in initial {
+        let machine::ClientAction::Send { seq, msg } = action else {
+            warn!("unexpected initial action on control stream to {host}:{port} — reconnecting");
+            reader.abort();
+            return ConnectionEnd {
+                was_connected: true,
+                retry_after: None,
+            };
         };
+        if !driver.write_send(seq, &msg).await {
+            reader.abort();
+            return ConnectionEnd {
+                was_connected: true,
+                retry_after: None,
+            };
+        }
     }
 
     let reason = driver.drive(&mut conn, cmd_rx, ctrl_rx).await;
