@@ -269,13 +269,9 @@ impl ServerMachine {
             Prelude::Handled | Prelude::Closed => return,
         };
 
-        // Ping/Pong/Result are handled in every state.
+        // Ping is answered in the shared prelude (#267); Pong/Result are
+        // handled in every state here.
         match &msg {
-            Message::Ping(l) => {
-                // Pong carries the same nonce; Pong is never answered.
-                self.core.answer_ping(l, actions);
-                return;
-            }
             Message::Pong(l) => {
                 let regular = self.core.match_ping(l.nonce);
                 let probe = !regular && self.match_probe(l.nonce);

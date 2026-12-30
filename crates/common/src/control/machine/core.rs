@@ -221,6 +221,13 @@ impl ChannelCore {
         }
 
         match proto::decode_message(msg_type, payload) {
+            // #267: Ping is answered in every state, both roles — the
+            // dispatch lives here once instead of duplicated in each role
+            // machine (Pong carries the same nonce; Pong is never answered).
+            Ok(Some(Message::Ping(l))) => {
+                self.answer_ping(&l, actions);
+                Prelude::Handled
+            }
             Ok(Some(m)) => Prelude::Decoded(m),
             Ok(None) => {
                 actions.push(

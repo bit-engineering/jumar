@@ -203,13 +203,9 @@ impl ClientMachine {
             Prelude::Handled | Prelude::Closed => return,
         };
 
-        // Ping/Pong/Result are handled in every state.
+        // Ping is answered in the shared prelude (#267); Pong/Result are
+        // handled in every state here.
         match &msg {
-            Message::Ping(l) => {
-                // Pong carries the same nonce; Pong is never answered.
-                self.core.answer_ping(l, actions);
-                return;
-            }
             Message::Pong(l) => {
                 // Unmatched/late Pong: ignored, never answered.
                 if !self.core.match_ping(l.nonce) {
