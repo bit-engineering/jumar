@@ -161,7 +161,7 @@ pub(crate) async fn drive_control_v4(
                 // messages that must not queue behind a reader flood.
                 match msg {
                     Some(m) => {
-                        if let Some(reason) = driver.on_arb_msg(m).await {
+                        if let Some(reason) = driver.deliver_arb([m]).await {
                             break 'drive reason;
                         }
                     }

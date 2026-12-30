@@ -254,11 +254,8 @@ impl ControlDriver {
                 .await;
             // A delayed write can fail the queue deadline here,
             // even when no Tick ran while the driver was stalled.
-            for m in msgs {
-                if let Some(reason) = self.on_arb_msg(m).await {
-                    warn!("control {}: {reason}", self.peer);
-                    return false;
-                }
+            if self.deliver_arb(msgs).await.is_some() {
+                return false;
             }
         }
         let ControlStream::Open { w, .. } = &mut self.stream else {
@@ -387,11 +384,8 @@ impl ControlDriver {
                                 self.conn_id,
                             )
                             .await;
-                        for m in msgs {
-                            if let Some(reason) = self.on_arb_msg(m).await {
-                                warn!("control {}: {reason}", self.peer);
-                                return false;
-                            }
+                        if self.deliver_arb(msgs).await.is_some() {
+                            return false;
                         }
                     }
                 }
@@ -477,15 +471,12 @@ impl ControlDriver {
             .await
         {
             crate::state::HelloOutcome::Arbitration { msgs } => {
-                for m in msgs {
-                    // on_hello cannot tear down (its caller continues);
-                    // the only teardown-requesting message
-                    // (ArbitrationWon) is never caller-targeted —
-                    // defensive log only.
-                    if let Some(reason) = self.on_arb_msg(m).await {
-                        warn!("control {}: {reason}", self.peer);
-                    }
-                }
+                // on_hello cannot tear down (its caller continues);
+                // the only teardown-requesting message
+                // (ArbitrationWon) is never caller-targeted —
+                // defensive log only (deliver_arb logs; the returned
+                // reason is ignored per this caller's contract).
+                let _ = self.deliver_arb(msgs).await;
             }
             crate::state::HelloOutcome::Rejected => {
                 self.pending.push_back(machine::ServerEvent::HelloDecision {
@@ -675,6 +666,24 @@ impl ControlDriver {
     /// registry routing (arb_rx) or a handle() reply (self-targeted
     /// parts). Returns Some(reason) when the
     /// connection must be torn down.
+    /// Deliver arbitration messages to the machine, logging and
+    /// returning the first teardown reason (if any). Callers decide
+    /// what a reason means for them: propagate (false), break the
+    /// drive loop, or — for on_hello, whose caller continues — log
+    /// only. One helper so the warn/return behavior lands once.
+    pub(super) async fn deliver_arb(
+        &mut self,
+        msgs: impl IntoIterator<Item = ArbMsg>,
+    ) -> Option<ServerTeardown> {
+        for m in msgs {
+            if let Some(reason) = self.on_arb_msg(m).await {
+                warn!("control {}: {reason}", self.peer);
+                return Some(reason);
+            }
+        }
+        None
+    }
+
     pub(super) async fn on_arb_msg(&mut self, msg: ArbMsg) -> Option<ServerTeardown> {
         match msg {
             ArbMsg::Event(ev) => {
