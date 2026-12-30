@@ -951,10 +951,10 @@ mod tests {
             }
             _ => panic!("expected a Frame event"),
         }
-        sink.on_eof().await;
+        sink.on_eof(None).await;
         assert!(matches!(
             rx.recv().await.expect("eof delivered"),
-            ReaderMsg::Eof
+            ReaderMsg::Eof(None)
         ));
         sink.on_protocol_error("bad frame".to_string()).await;
         match rx.recv().await.expect("error delivered") {

@@ -18,8 +18,11 @@ use super::frame;
 pub enum ReaderMsg<E> {
     /// A decoded frame turned into a machine event.
     Event(E),
-    /// The control stream reached EOF or a read error.
-    Eof,
+    /// The control stream reached EOF or a read error. `cause` carries
+    /// the io error text for abnormal ends (reset, truncated frame) and
+    /// is None for a clean close between frames; roles log it with
+    /// their connection context.
+    Eof(Option<String>),
     /// A frame-level protocol error detected by the reader (bad version,
     /// oversized frame, truncated header) — protocol-error close.
     ProtocolError(String),
@@ -75,8 +78,8 @@ impl<E: Send + 'static, H: ReadHook> FrameSink for ChannelSink<E, H> {
         self.hook.on_read(msg_type, payload, at).await;
     }
 
-    async fn on_eof(&mut self) {
-        let _ = self.tx.send(ReaderMsg::Eof).await;
+    async fn on_eof(&mut self, cause: Option<String>) {
+        let _ = self.tx.send(ReaderMsg::Eof(cause)).await;
     }
 
     async fn on_protocol_error(&mut self, err: String) {
@@ -120,8 +123,10 @@ pub trait FrameSink: Send + 'static {
         std::future::ready(())
     }
 
-    /// EOF or read error on the control stream.
-    fn on_eof(&mut self) -> impl Future<Output = ()> + Send;
+    /// EOF or read error on the control stream. `cause` is the io
+    /// error text for abnormal ends (reset, truncated frame) and None
+    /// for a clean close between frames.
+    fn on_eof(&mut self, cause: Option<String>) -> impl Future<Output = ()> + Send;
 
     /// Frame-level protocol error (bad header, oversized frame, rate
     /// limit exceeded).
@@ -149,8 +154,12 @@ where
         let mut rate = frame::FrameRateLimit::new();
         loop {
             let mut hdr = [0u8; frame::HEADER_LEN];
-            if rd.read_exact(&mut hdr).await.is_err() {
-                sink.on_eof().await;
+            if let Err(e) = rd.read_exact(&mut hdr).await {
+                // A clean close between frames reads as UnexpectedEof
+                // on the header — the normal teardown path. Anything
+                // else (reset, timeout) is abnormal and worth logging.
+                let cause = (e.kind() != std::io::ErrorKind::UnexpectedEof).then(|| e.to_string());
+                sink.on_eof(cause).await;
                 return;
             }
             let h = match frame::decode_header(&hdr, max_frame_payload) {
@@ -166,8 +175,10 @@ where
                 return;
             }
             let mut payload = vec![0u8; h.payload_len as usize];
-            if rd.read_exact(&mut payload).await.is_err() {
-                sink.on_eof().await;
+            if let Err(e) = rd.read_exact(&mut payload).await {
+                // A valid header followed by a failed payload read is
+                // a truncated frame — abnormal regardless of the kind.
+                sink.on_eof(Some(e.to_string())).await;
                 return;
             }
             // stamp the arrival at READ COMPLETION, before the hook
@@ -275,7 +286,7 @@ mod tests {
             false // stop the reader after one frame
         }
 
-        async fn on_eof(&mut self) {}
+        async fn on_eof(&mut self, _cause: Option<String>) {}
         async fn on_protocol_error(&mut self, _err: String) {}
     }
 

@@ -383,8 +383,11 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                 msg = ctrl_rx.recv() => {
                     match msg {
                         Some(channel::ReaderMsg::Event(ev)) => self.pending.push_back(ev),
-                        Some(channel::ReaderMsg::Eof) => {
-                            return Teardown::ControlStreamClosed.into()
+                        Some(channel::ReaderMsg::Eof(cause)) => {
+                            if let Some(c) = cause {
+                                warn!("control stream to {host}:{port}: read failed: {c}");
+                            }
+                            return Teardown::ControlStreamClosed.into();
                         }
                         Some(channel::ReaderMsg::ProtocolError(e)) => {
                             warn!("control stream to {host}:{port}: frame error: {e}");

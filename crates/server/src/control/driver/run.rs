@@ -163,7 +163,10 @@ pub(crate) async fn drive_control_v4(
             msg = driver_rx.recv() => {
                 match msg {
                     Some(ReaderMsg::Event(ev)) => driver.pending.push_back(ev),
-                    Some(ReaderMsg::Eof) => {
+                    Some(ReaderMsg::Eof(cause)) => {
+                        if let Some(c) = cause {
+                            warn!("control {peer}: control stream read failed: {c}");
+                        }
                         break 'drive Teardown::ControlStreamClosed.into();
                     }
                     Some(ReaderMsg::ProtocolError(e)) => {
