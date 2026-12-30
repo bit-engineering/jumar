@@ -31,55 +31,12 @@ const HEADERS_ITERATIONS: u64 = 2_000;
 const SNAPSHOT_CAP: usize = 256;
 
 // ---------------------------------------------------------------------------
-// Seed + PRNG (splitmix64 — tiny, no dependency, identical across crates)
+// Seed + PRNG + rendering helpers — shared with the client's fuzz module
+// via include! (the git_info.rs precedent), so the logic lives in exactly
+// one place.
 // ---------------------------------------------------------------------------
 
-fn master_seed() -> u64 {
-    match std::env::var("JUMAR_FUZZ_SEED") {
-        Ok(s) => s.parse().expect("JUMAR_FUZZ_SEED must be a u64"),
-        Err(_) => std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos() as u64,
-    }
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, n: u64) -> u64 {
-        self.next_u64() % n
-    }
-
-    fn byte(&mut self) -> u8 {
-        self.next_u64() as u8
-    }
-}
-
-/// Compact input rendering for failure messages (full hex would flood).
-fn show(buf: &[u8]) -> String {
-    let head: String = buf.iter().take(64).map(|b| format!("{b:02x}")).collect();
-    format!("len={} head={head}", buf.len())
-}
-
-fn banner(target: &str, master: u64) {
-    eprintln!(
-        "fuzz {target}: master_seed={master} \
-         (reproduce: JUMAR_FUZZ_SEED={master} cargo test fuzz -- --nocapture)"
-    );
-}
+include!("../../build-support/fuzz.rs");
 
 // ---------------------------------------------------------------------------
 // Input generation: structured protobuf-ish, pure random, mutated-valid
@@ -503,6 +460,35 @@ async fn read_headers_caps_hold() {
                 "terminator mismatch: iteration={i} master_seed={master} input={}",
                 show(&buf)
             );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Target: the walker/decoder never panics on arbitrary bytes
+// ---------------------------------------------------------------------------
+
+/// Fuzz entry point: arbitrary bytes must never panic the
+/// walker/decoder — only clean Err/Ok outcomes. (Moved here from
+/// frame.rs: the old fixed-seed xorshift overlapped the seeded targets
+/// above; it now draws from the same master seed.)
+#[test]
+fn fuzz_walker_never_panics() {
+    let master = master_seed();
+    banner("walker", master);
+    let mut rng = Rng::new(master ^ 0x5EED_0006);
+    for len in 0..64usize {
+        for _ in 0..200 {
+            let buf: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
+            let _ = frame::wire_clean(&buf);
+            let _ = frame::length_delimited_fields(&buf, 1);
+            let _ = frame::count_fields_capped(&buf, 1, 64);
+            if let Ok(id) = Identity::decode(&buf[..]) {
+                let _ = frame::reencode_len_differs(&id, &buf);
+            }
+            let _ = frame::decode_header(&buf, frame::MAX_FRAME_PAYLOAD);
+            let _ = frame::decode_data_frame(&buf, frame::MAX_FRAME_PAYLOAD);
+            let _ = crate::control::proto::decode_message(0x20, &buf);
         }
     }
 }

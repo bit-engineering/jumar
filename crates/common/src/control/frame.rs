@@ -627,34 +627,6 @@ mod tests {
         assert!(Identity::decode(&[0xFF][..]).is_err());
     }
 
-    /// Fuzz entry point: arbitrary bytes must never panic the
-    /// walker/decoder — only clean Err/Ok outcomes.
-    #[test]
-    fn fuzz_walker_never_panics() {
-        let mut state = 0x12345678u64;
-        let mut next = move || {
-            // xorshift64 — deterministic, no external rng dependency.
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        for len in 0..64usize {
-            for _ in 0..200 {
-                let buf: Vec<u8> = (0..len).map(|_| (next() & 0xFF) as u8).collect();
-                let _ = wire_clean(&buf);
-                let _ = length_delimited_fields(&buf, 1);
-                let _ = count_fields_capped(&buf, 1, 64);
-                if let Ok(id) = Identity::decode(&buf[..]) {
-                    let _ = reencode_len_differs(&id, &buf);
-                }
-                let _ = decode_header(&buf, MAX_FRAME_PAYLOAD);
-                let _ = decode_data_frame(&buf, MAX_FRAME_PAYLOAD);
-                let _ = crate::control::proto::decode_message(0x20, &buf);
-            }
-        }
-    }
-
     /// overflowing varints and lengths must be rejected cleanly —
     /// no silent wrap, no debug-build panic, no non-progress loop.
     #[test]

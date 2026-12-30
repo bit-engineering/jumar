@@ -871,50 +871,16 @@ mod tests {
     }
 }
 
-/// Seeded fuzz target for the stream-open frame — mirrors the
-/// helpers in jumar_common's fuzz module (test-only duplication,
-/// deliberate: test code is not shareable across crates without a
-/// feature flag, and the helper is 30 lines).
+/// Seeded fuzz target for the stream-open frame. The seed/PRNG
+/// helpers are shared with jumar_common's fuzz module via include!
+/// (the git_info.rs precedent) — the logic lives in one place.
 #[cfg(test)]
 mod fuzz {
     use super::*;
 
+    include!("../../build-support/fuzz.rs");
+
     const ITERATIONS: u64 = 20_000;
-
-    fn master_seed() -> u64 {
-        match std::env::var("JUMAR_FUZZ_SEED") {
-            Ok(s) => s.parse().expect("JUMAR_FUZZ_SEED must be a u64"),
-            Err(_) => std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_nanos() as u64,
-        }
-    }
-
-    struct Rng(u64);
-
-    impl Rng {
-        fn next_u64(&mut self) -> u64 {
-            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^ (z >> 31)
-        }
-
-        fn below(&mut self, n: u64) -> u64 {
-            self.next_u64() % n
-        }
-
-        fn byte(&mut self) -> u8 {
-            self.next_u64() as u8
-        }
-    }
-
-    fn show(buf: &[u8]) -> String {
-        let head: String = buf.iter().take(64).map(|b| format!("{b:02x}")).collect();
-        format!("len={} head={head}", buf.len())
-    }
 
     #[tokio::test]
     async fn stream_open_frame_caps_hold() {
