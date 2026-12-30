@@ -243,7 +243,7 @@ impl Registry {
 
     /// The Hello domain decision: duplicate owner key →
     /// probe-first arbitration against the live incumbent; free key →
-    /// registration (after the arbiter's registration_allowed check).
+    /// registration (after the arbiter's in_progress check).
     ///
     /// The lock is held across the arbiter round-trips: the arbiter is
     /// an actor task that never takes this lock, its processing is
@@ -290,7 +290,10 @@ impl Registry {
         // contender's claim is still pending. Check while holding the
         // lock so a new arbitration cannot be inserted between this
         // check and registration.
-        if !arbiter.registration_allowed(&owner.key()).await {
+        // registration is allowed exactly when no arbitration is in
+        // progress (one query, not two inverse APIs); actor-gone fails
+        // closed (in_progress = true → reject).
+        if arbiter.in_progress(&owner.key()).await {
             return HelloOutcome::Rejected;
         }
         let g = crate::register::register_conn(&mut state, owner, conn_id, handle);

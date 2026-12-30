@@ -232,16 +232,14 @@ impl Arbitrator {
 
     /// is an arbitration in progress for this owner key? Used by
     /// the server's generation-entry pruning to avoid pruning mid-
-    /// arbitration.
+    /// arbitration, and as the registration barrier: registration is
+    /// allowed exactly when no arbitration is in progress (false during
+    /// probing AND between ContenderWon and the winner's claim
+    /// finishing, closing the cleanup/registration window). ONE query —
+    /// the inverse is derived at the call sites, not maintained as a
+    /// second API.
     pub fn in_progress(&self, key: &OwnerKey) -> bool {
         self.in_progress.contains_key(key)
-    }
-
-    /// may a connection register this owner when `conns` has no
-    /// entry? False during probing AND between ContenderWon and the
-    /// winner's claim finishing, closing the cleanup/registration window.
-    pub fn registration_allowed(&self, key: &OwnerKey) -> bool {
-        !self.in_progress.contains_key(key)
     }
 
     /// Mark a won arbitration as awaiting its winner's atomic claim. The

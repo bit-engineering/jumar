@@ -3,8 +3,9 @@
 //! module of `arbitration`.
 //!
 //! Assertion policy: tests assert observable behavior — the actions
-//! emitted and the public API answers (`registration_allowed`,
-//! `in_progress`). Private-field reads are the documented exception,
+//! emitted and the public API answer (`in_progress` — registration
+//! allowed is its derived inverse). Private-field reads are the
+//! documented exception,
 //! used only where the field IS the behavior: memory hygiene. The
 //! `active_probes` index must not accumulate entries for resolved
 //! arbitrations; that bounding is not observable through
@@ -404,7 +405,7 @@ fn incumbent_death_reserves_the_key_until_the_winner_claims() {
         conn: 1,
     });
     assert_eq!(first.len(), 1);
-    assert!(!a.registration_allowed(&key()));
+    assert!(a.in_progress(&key()));
 }
 
 #[test]
@@ -425,7 +426,7 @@ fn winner_death_before_claiming_releases_the_key() {
         conn: 1,
     });
     assert_eq!(first.len(), 1);
-    assert!(!a.registration_allowed(&key()));
+    assert!(a.in_progress(&key()));
     // The contender then closes before claiming: its death releases the
     // reservation without another action, leaving the key free.
     assert!(a
@@ -434,7 +435,7 @@ fn winner_death_before_claiming_releases_the_key() {
             conn: 2,
         })
         .is_empty());
-    assert!(a.registration_allowed(&key()));
+    assert!(!a.in_progress(&key()));
 }
 
 #[test]
@@ -443,7 +444,7 @@ fn pending_winner_claim_blocks_registration_and_late_ticks() {
     // the winner's atomic claim the owner key stays reserved, and expiry
     // and late events are inert while the claim is pending.
     let (mut a, now) = awaiting_claim();
-    assert!(!a.registration_allowed(&key()));
+    assert!(a.in_progress(&key()));
     assert!(a.in_progress(&key()));
     assert!(a.active_probes.is_empty());
     assert!(a.handle_tick(now + Duration::from_secs(20)).is_empty());
@@ -475,12 +476,12 @@ fn only_the_winner_may_finish_its_own_claim() {
         key: key(),
         conn: 3,
     });
-    assert!(!a.registration_allowed(&key()));
+    assert!(a.in_progress(&key()));
     a.handle_tell(TellEvent::ClaimFinished {
         key: key(),
         conn: 2,
     });
-    assert!(a.registration_allowed(&key()));
+    assert!(!a.in_progress(&key()));
     assert!(!a.in_progress(&key()));
 }
 

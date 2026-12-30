@@ -65,10 +65,6 @@ enum ArbRequest {
     DeregisterConn {
         conn_id: ConnId,
     },
-    RegistrationAllowed {
-        key: OwnerKey,
-        reply: oneshot::Sender<bool>,
-    },
     InProgress {
         key: OwnerKey,
         reply: oneshot::Sender<bool>,
@@ -85,10 +81,10 @@ impl Arbiter {
     /// Spawn the actor task owning a fresh `Arbitrator` built from `cfg`.
     pub fn spawn(cfg: &machine::Config) -> Self {
         let (tx, rx) = mpsc::channel(MAILBOX_CAP);
-        // supervise — a dead arbiter currently answers every
-        // registration_allowed with false (misleading "arbitration or
-        // claim already in progress"); exit loudly so the operator's
-        // supervisor restarts the server.
+        // supervise — a dead arbiter would answer every in_progress
+        // query with the fail-closed default (misleading "arbitration
+        // or claim already in progress" for every Hello); exit loudly
+        // so the operator's supervisor restarts the server.
         jumar_common::startup::supervise(
             "arbiter",
             tokio::spawn(actor(Arbitrator::new(cfg), rx)),
@@ -166,27 +162,12 @@ impl Arbiter {
         let _ = self.tx.send(ArbRequest::DeregisterConn { conn_id }).await;
     }
 
-    /// Query: may this owner key register? Fails closed (false) when the
-    /// actor is gone: no new registration during shutdown.
-    pub async fn registration_allowed(&self, key: &OwnerKey) -> bool {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .tx
-            .send(ArbRequest::RegistrationAllowed {
-                key: key.clone(),
-                reply: reply_tx,
-            })
-            .await
-            .is_err()
-        {
-            return false;
-        }
-        reply_rx.await.unwrap_or(false)
-    }
-
     /// Query: is an arbitration/claim in progress for this key? Fails
     /// closed (true) when the actor is gone: generation pruning is
-    /// skipped rather than pruning a key an arbitration might reference.
+    /// skipped rather than pruning a key an arbitration might reference,
+    /// and registration is refused (registration is allowed exactly
+    /// when no arbitration is in progress — ONE query, not two inverse
+    /// APIs).
     pub async fn in_progress(&self, key: &OwnerKey) -> bool {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
@@ -258,9 +239,6 @@ async fn actor(mut arbitrator: Arbitrator, mut rx: mpsc::Receiver<ArbRequest>) {
                     }
                     ArbRequest::DeregisterConn { conn_id } => {
                         registry.remove(&conn_id);
-                    }
-                    ArbRequest::RegistrationAllowed { key, reply } => {
-                        let _ = reply.send(arbitrator.registration_allowed(&key));
                     }
                     ArbRequest::InProgress { key, reply } => {
                         let _ = reply.send(arbitrator.in_progress(&key));
@@ -480,7 +458,7 @@ mod tests {
             ArbMsg::Event(machine::ServerEvent::Probe { .. })
         ));
         assert!(arbiter.in_progress(&key("a")).await);
-        assert!(!arbiter.registration_allowed(&key("a")).await);
+        assert!(arbiter.in_progress(&key("a")).await);
     }
 
     #[tokio::test]
@@ -559,7 +537,7 @@ mod tests {
             .await;
         // tell is fire-and-forget; the following query queues behind it.
         assert!(!arbiter.in_progress(&key("a")).await);
-        assert!(arbiter.registration_allowed(&key("a")).await);
+        assert!(!arbiter.in_progress(&key("a")).await);
     }
 
     #[tokio::test]
@@ -597,14 +575,14 @@ mod tests {
             ArbMsg::Event(machine::ServerEvent::ProbeAborted { .. })
         ));
         assert!(!arbiter.in_progress(&key("a")).await);
-        assert!(arbiter.registration_allowed(&key("a")).await);
+        assert!(!arbiter.in_progress(&key("a")).await);
     }
 
     #[tokio::test]
     async fn unknown_key_queries_return_defaults() {
         let arbiter = Arbiter::spawn(&machine::Config::default());
         assert!(!arbiter.in_progress(&key("nope")).await);
-        assert!(arbiter.registration_allowed(&key("nope")).await);
+        assert!(!arbiter.in_progress(&key("nope")).await);
         let reply = arbiter
             .handle(
                 AskEvent::Closed {
