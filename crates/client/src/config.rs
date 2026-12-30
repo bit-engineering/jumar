@@ -155,14 +155,8 @@ fn parse_port(addr: &str, port: &str) -> Result<u16, ConfigError> {
     // shared strict port rule from the common model; the fixed
     // reasons map to this file's existing messages.
     parse_port_strict(port).map_err(|reason| match reason {
-        "numeric" => ConfigError::Parse {
-            message: format!("invalid address {addr:?}: port must be numeric"),
-            source: None,
-        },
-        _ => ConfigError::Parse {
-            message: format!("invalid address {addr:?}: port must be 1-65535"),
-            source: None,
-        },
+        "numeric" => ConfigError::parse(format!("invalid address {addr:?}: port must be numeric")),
+        _ => ConfigError::parse(format!("invalid address {addr:?}: port must be 1-65535")),
     })
 }
 
@@ -177,17 +171,15 @@ fn parse_port(addr: &str, port: &str) -> Result<u16, ConfigError> {
 pub fn parse_server_addr(addr: &str) -> Result<(String, u16), ConfigError> {
     if let Some(rest) = addr.strip_prefix('[') {
         let Some(end) = rest.find(']') else {
-            return Err(ConfigError::Parse {
-                message: format!("invalid server_addr {addr:?}: missing ']'"),
-                source: None,
-            });
+            return Err(ConfigError::parse(format!(
+                "invalid server_addr {addr:?}: missing ']'"
+            )));
         };
         let host = &rest[..end];
         if host.is_empty() {
-            return Err(ConfigError::Parse {
-                message: format!("invalid server_addr {addr:?}: empty host"),
-                source: None,
-            });
+            return Err(ConfigError::parse(format!(
+                "invalid server_addr {addr:?}: empty host"
+            )));
         }
         let after = &rest[end + 1..];
         let port = if after.is_empty() {
@@ -195,37 +187,31 @@ pub fn parse_server_addr(addr: &str) -> Result<(String, u16), ConfigError> {
         } else if let Some(p) = after.strip_prefix(':') {
             parse_port(addr, p)?
         } else {
-            return Err(ConfigError::Parse {
-                message: format!("invalid server_addr {addr:?}: expected ':port' after ']'"),
-                source: None,
-            });
+            return Err(ConfigError::parse(format!(
+                "invalid server_addr {addr:?}: expected ':port' after ']'"
+            )));
         };
         return Ok((host.to_string(), port));
     }
     if addr.matches(':').count() > 1 {
-        return Err(ConfigError::Parse {
-            message: format!(
-                "invalid server_addr {addr:?}: IPv6 addresses must be bracketed, e.g. [::1]:443"
-            ),
-            source: None,
-        });
+        return Err(ConfigError::parse(format!(
+            "invalid server_addr {addr:?}: IPv6 addresses must be bracketed, e.g. [::1]:443"
+        )));
     }
     match addr.rsplit_once(':') {
         Some((host, port)) => {
             if host.is_empty() {
-                return Err(ConfigError::Parse {
-                    message: format!("invalid server_addr {addr:?}: empty host"),
-                    source: None,
-                });
+                return Err(ConfigError::parse(format!(
+                    "invalid server_addr {addr:?}: empty host"
+                )));
             }
             Ok((host.to_string(), parse_port(addr, port)?))
         }
         None => {
             if addr.is_empty() {
-                return Err(ConfigError::Parse {
-                    message: "invalid server_addr: empty address".to_string(),
-                    source: None,
-                });
+                return Err(ConfigError::parse(
+                    "invalid server_addr: empty address".to_string(),
+                ));
             }
             Ok((addr.to_string(), 443))
         }

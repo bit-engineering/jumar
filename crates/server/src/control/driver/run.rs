@@ -235,10 +235,10 @@ pub(crate) async fn drive_control_v4(
                         info!("control {peer}: control stream open (conn {conn_id})");
                     }
                     Some(Err(e)) => {
-                        break 'drive Teardown::ConnectionError {
-                            message: e.to_string(),
-                            source: Some(Box::new(e)),
-                        }
+                        break 'drive Teardown::connection_error(
+                            "yamux connection failed".to_string(),
+                            e,
+                        )
                         .into()
                     }
                     None => break 'drive Teardown::ConnectionClosedByPeer.into(),
@@ -300,11 +300,16 @@ impl ControlDriver {
         if let Some((owner, _generation)) = registered {
             let removed = shared.registry.unregister_if_current(&owner, conn_id).await;
             warn!(
-                "control {peer}: principal {} label {:?} disconnected ({reason}), routes removed: {removed}",
-                owner.principal, owner.label
+                "control {peer}: principal {} label {:?} disconnected ({}), routes removed: {removed}",
+                owner.principal,
+                owner.label,
+                jumar_common::logging::error_chain(&reason)
             );
         } else {
-            warn!("control {peer}: connection ended before registration ({reason})");
+            warn!(
+                "control {peer}: connection ended before registration ({})",
+                jumar_common::logging::error_chain(&reason)
+            );
         }
         // report the death to the arbitrator whenever this connection
         // ever sent a Hello — a deferred contender's death must ABORT the

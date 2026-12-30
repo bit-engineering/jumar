@@ -96,6 +96,9 @@ pub async fn run_connection(
     // the teardown and leak across reconnects. (JoinSet's own Drop would
     // abort them too; explicit is clearer.)
     driver.inbound_mut().abort_all();
-    warn!("connection to {host}:{port} ended: {reason}");
+    warn!(
+        "connection to {host}:{port} ended: {}",
+        jumar_common::logging::error_chain(&reason)
+    );
     (true, None)
 }

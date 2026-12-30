@@ -61,12 +61,15 @@ async fn main() {
     };
     let config: ServerConfig = jumar_common::startup::load_config(&path).unwrap_or_else(|e| {
         // pre-init — no logging subscriber yet, error! would be dropped.
-        eprintln!("{e}");
+        eprintln!("{}", jumar_common::logging::error_chain(&e));
         std::process::exit(1);
     });
     if let Err(e) = validate_config(&config) {
         // pre-init, see above.
-        eprintln!("invalid config {path}: {e}");
+        eprintln!(
+            "invalid config {path}: {}",
+            jumar_common::logging::error_chain(&e)
+        );
         std::process::exit(1);
     }
 
@@ -107,7 +110,10 @@ async fn main() {
                 break;
             }
             Err(e) => {
-                warn!("cannot load certificates (attempt {attempt}/30): {e}");
+                warn!(
+                    "cannot load certificates (attempt {attempt}/30): {}",
+                    jumar_common::logging::error_chain(&e)
+                );
                 tokio::time::sleep(wait).await;
                 wait = std::cmp::min(wait * 2, Duration::from_secs(60));
             }

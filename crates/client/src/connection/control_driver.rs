@@ -32,6 +32,15 @@ pub enum ClientTeardown {
     IdentityChange,
 }
 
+impl std::error::Error for ClientTeardown {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ClientTeardown::Common(t) => t.source(),
+            _ => None,
+        }
+    }
+}
+
 impl From<Teardown> for ClientTeardown {
     fn from(t: Teardown) -> Self {
         ClientTeardown::Common(t)
@@ -396,10 +405,10 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                         // A visitor stream from the server.
                         Some(Ok(stream)) => self.inbound.accept(stream.compat()),
                         Some(Err(e)) => {
-                            return Teardown::ConnectionError {
-                                message: e.to_string(),
-                                source: Some(Box::new(e)),
-                            }
+                            return Teardown::connection_error(
+                                "yamux connection failed".to_string(),
+                                e,
+                            )
                             .into()
                         }
                         None => return Teardown::ConnectionClosedByPeer.into(),

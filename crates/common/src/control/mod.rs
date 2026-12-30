@@ -57,6 +57,21 @@ impl std::fmt::Display for Teardown {
     }
 }
 
+impl Teardown {
+    /// A connection failure with a context-only message; the typed
+    /// cause travels in `source` and the logs render the chain via
+    /// `logging::error_chain`.
+    pub fn connection_error(
+        context: String,
+        cause: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::ConnectionError {
+            message: context,
+            source: Some(Box::new(cause)),
+        }
+    }
+}
+
 impl std::error::Error for Teardown {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {

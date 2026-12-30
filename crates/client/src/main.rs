@@ -54,19 +54,22 @@ async fn main() {
         }),
         Err(e) => {
             // pre-init — no logging subscriber yet, error! would be dropped.
-            eprintln!("{e}");
+            eprintln!("{}", jumar_common::logging::error_chain(&e));
             std::process::exit(1);
         }
     };
     let config: ClientConfig = jumar_common::startup::load_config_str(&raw_config, &path)
         .unwrap_or_else(|e| {
             // pre-init — no logging subscriber yet, error! would be dropped.
-            eprintln!("{e}");
+            eprintln!("{}", jumar_common::logging::error_chain(&e));
             std::process::exit(1);
         });
     if let Err(e) = crate::config::validate_client_config(&config) {
         // pre-init, see above.
-        eprintln!("invalid config {path}: {e}");
+        eprintln!(
+            "invalid config {path}: {}",
+            jumar_common::logging::error_chain(&e)
+        );
         std::process::exit(1);
     }
 

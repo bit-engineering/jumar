@@ -72,6 +72,49 @@ pub enum TlsError {
     },
 }
 
+impl TlsError {
+    fn config(message: String) -> Self {
+        Self::Config {
+            message,
+            source: None,
+        }
+    }
+
+    fn certificate(message: String) -> Self {
+        Self::Certificate {
+            message,
+            source: None,
+        }
+    }
+
+    fn leaf(message: String) -> Self {
+        Self::Leaf {
+            message,
+            source: None,
+        }
+    }
+
+    fn builder(message: String) -> Self {
+        Self::Builder {
+            message,
+            source: None,
+        }
+    }
+
+    /// Attach the typed cause; Display stays context-only and the logs
+    /// render the chain via `logging::error_chain`.
+    fn caused_by(mut self, cause: impl std::error::Error + Send + Sync + 'static) -> Self {
+        match &mut self {
+            Self::Config { source, .. }
+            | Self::Certificate { source, .. }
+            | Self::Leaf { source, .. }
+            | Self::Builder { source, .. } => *source = Some(Box::new(cause)),
+            Self::Read(_) => {}
+        }
+        self
+    }
+}
+
 // ---------------------------------------------------------------------------
 // TLS: certificate selection by SNI
 // ---------------------------------------------------------------------------
@@ -204,34 +247,30 @@ fn load_certified_key(
     // must be the same bytes.
     let certs: Vec<CertificateDer> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<_, _>>()
-        .map_err(|e| TlsError::Certificate {
-            message: e.to_string(),
-            source: Some(Box::new(e)),
+        .map_err(|e| {
+            TlsError::certificate(format!("cannot parse certificates from {cert_file}"))
+                .caused_by(e)
         })?;
     if certs.is_empty() {
-        return Err(TlsError::Certificate {
-            message: format!("no certificates in {cert_file}"),
-            source: None,
-        });
+        return Err(TlsError::certificate(format!(
+            "no certificates in {cert_file}"
+        )));
     }
-    let key: PrivateKeyDer =
-        PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| TlsError::Certificate {
-            message: e.to_string(),
-            source: Some(Box::new(e)),
-        })?;
+    let key: PrivateKeyDer = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| {
+        TlsError::certificate(format!("cannot parse private key from {key_file}")).caused_by(e)
+    })?;
     let signing_key = rustls::crypto::ring::sign::any_supported_type(&key).map_err(|e| {
-        TlsError::Certificate {
-            message: format!("unsupported key: {e}"),
-            source: Some(Box::new(e)),
-        }
+        TlsError::certificate(format!("unsupported private key in {key_file}")).caused_by(e)
     })?;
     let ck = CertifiedKey::new(certs, signing_key);
     // never load a pair whose private key does not match the leaf
     // certificate. At startup this fails fast; at reload time the caller
     // keeps the previous certificate (see poll_pem_slot).
-    ck.keys_match().map_err(|e| TlsError::Certificate {
-        message: format!("private key {key_file} does not match certificate {cert_file}: {e}"),
-        source: Some(Box::new(e)),
+    ck.keys_match().map_err(|e| {
+        TlsError::certificate(format!(
+            "private key {key_file} does not match certificate {cert_file}"
+        ))
+        .caused_by(e)
     })?;
     Ok(Arc::new(ck))
 }
@@ -258,28 +297,22 @@ struct LeafWarnings {
 /// configured zone, so clients would reject the cert) and expiry
 /// within EXPIRY_WARN_DAYS.
 fn check_leaf_at(leaf: &CertificateDer, zone: &str, now_ts: i64) -> Result<LeafWarnings, TlsError> {
-    let (_, cert) =
-        x509_parser::parse_x509_certificate(leaf.as_ref()).map_err(|e| TlsError::Leaf {
-            message: format!("cannot parse leaf certificate: {e}"),
-            source: Some(Box::new(e)),
-        })?;
+    let (_, cert) = x509_parser::parse_x509_certificate(leaf.as_ref())
+        .map_err(|e| TlsError::leaf("cannot parse leaf certificate".to_string()).caused_by(e))?;
     let validity = cert.validity();
     let not_before = validity.not_before.timestamp();
     let not_after = validity.not_after.timestamp();
     if now_ts < not_before {
-        return Err(TlsError::Leaf {
-            message: format!(
-                "certificate is not yet valid (notBefore {})",
-                validity.not_before
-            ),
-            source: None,
-        });
+        return Err(TlsError::leaf(format!(
+            "certificate is not yet valid (notBefore {})",
+            validity.not_before
+        )));
     }
     if now_ts > not_after {
-        return Err(TlsError::Leaf {
-            message: format!("certificate is expired (notAfter {})", validity.not_after),
-            source: None,
-        });
+        return Err(TlsError::leaf(format!(
+            "certificate is expired (notAfter {})",
+            validity.not_after
+        )));
     }
     let sans: Vec<String> = cert
         .subject_alternative_name()
@@ -408,13 +441,10 @@ pub async fn build_tls_config(
                 slot
             }
             _ => {
-                return Err(TlsError::Config {
-                    message: format!(
-                        "certificate {}: set both cert_file and key_file (PEM pair)",
-                        c.zone
-                    ),
-                    source: None,
-                })
+                return Err(TlsError::config(format!(
+                    "certificate {}: set both cert_file and key_file (PEM pair)",
+                    c.zone
+                )))
             }
         };
         slots.push(CertSlot {
@@ -423,18 +453,14 @@ pub async fn build_tls_config(
         });
     }
     if slots.is_empty() {
-        return Err(TlsError::Config {
-            message: "no certificates configured".to_string(),
-            source: None,
-        });
+        return Err(TlsError::config("no certificates configured".to_string()));
     }
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = RustlsConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| TlsError::Builder {
-            message: e.to_string(),
-            source: Some(Box::new(e)),
+        .map_err(|e| {
+            TlsError::builder("rustls rejected the TLS stack setup".to_string()).caused_by(e)
         })?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(SniResolver::new(slots)));

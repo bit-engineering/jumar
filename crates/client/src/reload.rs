@@ -106,10 +106,10 @@ async fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
             return WatchOutcome::Unchanged;
         }
         state.read_error_latched = true;
-        return WatchOutcome::Invalid(ConfigError::Read {
-            message: format!("cannot read config {}", path.display()),
-            source: None,
-        });
+        return WatchOutcome::Invalid(ConfigError::read(format!(
+            "cannot read config {}",
+            path.display()
+        )));
     }
     state.read_error_latched = false;
     if content == state.last_ok || content == state.last_failed {
@@ -121,20 +121,17 @@ async fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
     // parsed, so the settled file could stay unapplied indefinitely.
     let loaded = match &content {
         Some(bytes) => String::from_utf8(bytes.clone())
-            .map_err(|e| ConfigError::Read {
-                message: format!("config is not UTF-8: {e}"),
-                source: Some(Box::new(e)),
-            })
+            .map_err(|e| ConfigError::read("config is not UTF-8".to_string()).caused_by(e))
             .and_then(|raw| {
                 jumar_common::startup::load_config_str::<ClientConfig>(
                     &raw,
                     &path.to_string_lossy(),
                 )
             }),
-        None => Err(ConfigError::Read {
-            message: format!("cannot read config {}", path.display()),
-            source: None,
-        }),
+        None => Err(ConfigError::read(format!(
+            "cannot read config {}",
+            path.display()
+        ))),
     }
     .and_then(|cfg| {
         crate::config::validate_client_config(&cfg)?;
@@ -215,7 +212,10 @@ async fn watcher_poll(
             }
         }
         WatchOutcome::Invalid(e) => {
-            warn!("config reload failed, keeping previous config: {e}")
+            warn!(
+                "config reload failed, keeping previous config: {}",
+                jumar_common::logging::error_chain(&e)
+            )
         }
     }
     // CA content check. After a config reload the baseline was

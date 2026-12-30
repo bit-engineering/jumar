@@ -69,3 +69,4 @@ Project-specific rules — local additions per maintainer decision (jumar#253, D
 - **Arbitration:** claim-before-final-HelloAck.
 - **Frames:** strict +1 sequence numbers; FIFO SnapshotAck correlation.
 - **Backend addresses never leave the client.**
+- **Error Display texts carry context only**; the cause travels in `source` (`Error::source`), and top-level print sites render the whole chain via `jumar_common::logging::error_chain`. Constructors (`ConfigError::parse/read`, `.caused_by(e)`, `TlsError`/`UpdateError` helpers, `Teardown::connection_error`) keep the message+source shape uniform. Exception: a cause whose own Display is unsafe to print (the TOML decoder echoes the source line) travels sanitized — see `SanitizedTomlError` in `common/src/startup.rs`.

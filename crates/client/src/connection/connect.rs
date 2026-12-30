@@ -95,24 +95,15 @@ pub async fn tls_connector(
         let pem =
             jumar_common::fsutil::read_file_capped_async(path, jumar_common::fsutil::MAX_PEM_BYTES)
                 .await
-                // FsError's Display is the exact message this
-                // function always returned; the dial path only logs it.
-                .map_err(|e| ConfigError::Read {
-                    message: e.to_string(),
-                    source: Some(Box::new(e)),
-                })?;
+                .map_err(|e| ConfigError::read(format!("cannot read {path}")).caused_by(e))?;
         // PemObject (rustls-pki-types) replaces the unmaintained rustls-pemfile.
         let certs: Vec<_> = CertificateDer::pem_slice_iter(&pem)
             .collect::<Result<_, _>>()
-            .map_err(|e| ConfigError::Parse {
-                message: format!("cannot parse {path}: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+            .map_err(|e| ConfigError::parse(format!("cannot parse {path}")).caused_by(e))?;
         for c in certs {
-            roots.add(c).map_err(|e| ConfigError::Parse {
-                message: format!("bad root cert in {path}: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+            roots
+                .add(c)
+                .map_err(|e| ConfigError::parse(format!("bad root cert in {path}")).caused_by(e))?;
         }
     }
     #[allow(deprecated)]

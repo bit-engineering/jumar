@@ -36,6 +36,15 @@ pub(super) enum ServerTeardown {
     SecondClientStream,
 }
 
+impl std::error::Error for ServerTeardown {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ServerTeardown::Common(t) => t.source(),
+            _ => None,
+        }
+    }
+}
+
 impl From<Teardown> for ServerTeardown {
     fn from(t: Teardown) -> Self {
         ServerTeardown::Common(t)

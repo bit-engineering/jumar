@@ -7,6 +7,21 @@ use serde::Deserialize;
 
 pub use tracing::{debug, error, info, trace, warn};
 
+/// Render an error with its whole cause chain as "context: cause: root".
+/// Display texts carry context only — the cause travels in `source`
+/// (docs/CODING-STYLE.md) — so top-level print sites use this helper to
+/// show the full chain instead of the bare Display text.
+pub fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        out.push_str(": ");
+        out.push_str(&s.to_string());
+        source = s.source();
+    }
+    out
+}
+
 /// Log output format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]

@@ -37,16 +37,16 @@ pub const MAX_CONFIG_BYTES: u64 = 1 << 20;
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Failure classes of the capped-read layer: callers can match on
-/// the variant instead of matching error strings. Display renders the
-/// EXACT message text the layer always produced, so log output and
-/// existing string assertions are unchanged.
+/// the variant instead of matching error strings. Display carries
+/// context only — the cause travels in `source` and top-level print
+/// sites render the chain via `logging::error_chain`.
 #[derive(Debug, thiserror::Error)]
 pub enum FsError {
     /// An I/O-class failure: open, fstat, or read. `op` names the
     /// failed operation and `source` keeps the OS error typed, so
     /// callers can match on `io::ErrorKind` instead of re-parsing
     /// the message.
-    #[error("cannot {op} {path}: {source}")]
+    #[error("cannot {op} {path}")]
     Io {
         op: &'static str,
         path: String,
@@ -196,8 +196,10 @@ mod tests {
             path: "/etc/jumar/server.toml".to_string(),
             source: std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"),
         };
+        // Display is context-only; the chain carries the OS reason.
+        assert_eq!(e.to_string(), "cannot open /etc/jumar/server.toml");
         assert_eq!(
-            e.to_string(),
+            crate::logging::error_chain(&e),
             "cannot open /etc/jumar/server.toml: no such file"
         );
         let src = std::error::Error::source(&e).expect("io source kept");

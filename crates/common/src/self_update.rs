@@ -49,9 +49,9 @@ pub enum UpdateOutcome {
 }
 
 /// Failure classes of the self-update layer: callers can match on
-/// the variant instead of matching error strings. Display renders the
-/// EXACT message text the layer always produced, so the caller's output
-/// (`self-update failed: {e}`) is unchanged.
+/// the variant instead of matching error strings. Display carries
+/// context only — the cause travels in `source` and the caller prints
+/// the chain via `logging::error_chain`.
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError {
     /// No release binaries are published for this platform.
@@ -84,6 +84,40 @@ pub enum UpdateError {
         #[source]
         source: Option<crate::BoxError>,
     },
+}
+
+impl UpdateError {
+    fn network(message: String) -> Self {
+        Self::Network {
+            message,
+            source: None,
+        }
+    }
+
+    fn checksum(message: String) -> Self {
+        Self::Checksum {
+            message,
+            source: None,
+        }
+    }
+
+    fn install(message: String) -> Self {
+        Self::Install {
+            message,
+            source: None,
+        }
+    }
+
+    /// Attach the typed cause; Display stays context-only.
+    fn caused_by(mut self, cause: impl std::error::Error + Send + Sync + 'static) -> Self {
+        match &mut self {
+            Self::Network { source, .. }
+            | Self::Checksum { source, .. }
+            | Self::Install { source, .. } => *source = Some(Box::new(cause)),
+            _ => {}
+        }
+        self
+    }
 }
 
 /// Fetch the latest release and replace the own executable if it is newer.
@@ -139,26 +173,18 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, UpdateErr
     let checksums_url = find_url(&format!("{asset_name}.sha256"))?;
 
     let bytes = download(&asset_url)?;
-    let checksums =
-        String::from_utf8(download(&checksums_url)?).map_err(|e| UpdateError::Checksum {
-            message: format!("{asset_name}.sha256 is not UTF-8: {e}"),
-            source: Some(Box::new(e)),
-        })?;
+    let checksums = String::from_utf8(download(&checksums_url)?).map_err(|e| {
+        UpdateError::checksum(format!("{asset_name}.sha256 is not UTF-8")).caused_by(e)
+    })?;
     let expected = checksums
         .split_whitespace()
         .next()
-        .ok_or_else(|| UpdateError::Checksum {
-            message: format!("{asset_name}.sha256 is empty"),
-            source: None,
-        })?;
+        .ok_or_else(|| UpdateError::checksum(format!("{asset_name}.sha256 is empty")))?;
     let actual = hex(&sha2::Sha256::digest(&bytes));
     if actual != expected {
-        return Err(UpdateError::Checksum {
-            message: format!(
-                "checksum mismatch for {asset_name}: expected {expected}, got {actual}"
-            ),
-            source: None,
-        });
+        return Err(UpdateError::checksum(format!(
+            "checksum mismatch for {asset_name}: expected {expected}, got {actual}"
+        )));
     }
 
     // Atomic replace: write next to the own executable (same filesystem),
@@ -177,9 +203,8 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, UpdateErr
     // mitigation (the checksum here comes from the same release as the
     // binary). The result is verified to be a regular file before the
     // rename.
-    let exe = std::env::current_exe().map_err(|e| UpdateError::Install {
-        message: format!("cannot locate own executable: {e}"),
-        source: Some(Box::new(e)),
+    let exe = std::env::current_exe().map_err(|e| {
+        UpdateError::install("cannot locate own executable".to_string()).caused_by(e)
     })?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -199,13 +224,11 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, UpdateErr
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts.open(&tmp).map_err(|e| UpdateError::Install {
-            message: format!("cannot create {}: {e}", tmp.display()),
-            source: Some(Box::new(e)),
+        let mut file = opts.open(&tmp).map_err(|e| {
+            UpdateError::install(format!("cannot create {}", tmp.display())).caused_by(e)
         })?;
-        file.write_all(&bytes).map_err(|e| UpdateError::Install {
-            message: format!("cannot write {}: {e}", tmp.display()),
-            source: Some(Box::new(e)),
+        file.write_all(&bytes).map_err(|e| {
+            UpdateError::install(format!("cannot write {}", tmp.display())).caused_by(e)
         })?;
         // final permissions through the OPEN descriptor, before it
         // is dropped — there is no window with umask-derived permissions.
@@ -213,21 +236,19 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, UpdateErr
         {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| UpdateError::Install {
-                    message: format!("cannot chmod {}: {e}", tmp.display()),
-                    source: Some(Box::new(e)),
+                .map_err(|e| {
+                    UpdateError::install(format!("cannot chmod {}", tmp.display())).caused_by(e)
                 })?;
         }
         drop(file);
-        let meta = std::fs::symlink_metadata(&tmp).map_err(|e| UpdateError::Install {
-            message: format!("cannot stat {}: {e}", tmp.display()),
-            source: Some(Box::new(e)),
+        let meta = std::fs::symlink_metadata(&tmp).map_err(|e| {
+            UpdateError::install(format!("cannot stat {}", tmp.display())).caused_by(e)
         })?;
         if !meta.file_type().is_file() {
-            return Err(UpdateError::Install {
-                message: format!("{} is not a regular file", tmp.display()),
-                source: None,
-            });
+            return Err(UpdateError::install(format!(
+                "{} is not a regular file",
+                tmp.display()
+            )));
         }
         Ok(())
     })();
@@ -235,9 +256,8 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, UpdateErr
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::rename(&tmp, &exe).map_err(|e| UpdateError::Install {
-        message: format!("cannot replace {}: {e}", exe.display()),
-        source: Some(Box::new(e)),
+    std::fs::rename(&tmp, &exe).map_err(|e| {
+        UpdateError::install(format!("cannot replace {}", exe.display())).caused_by(e)
     })?;
     Ok(UpdateOutcome::Updated {
         from: VERSION.to_string(),
@@ -314,10 +334,8 @@ pub fn breaking_refusal_message(app: &str, from: &str, to: &str, url: &str) -> S
 
 fn get_json(url: &str) -> Result<serde_json::Value, UpdateError> {
     let bytes = download(url)?;
-    serde_json::from_slice(&bytes).map_err(|e| UpdateError::Network {
-        message: format!("cannot parse {url}: {e}"),
-        source: Some(Box::new(e)),
-    })
+    serde_json::from_slice(&bytes)
+        .map_err(|e| UpdateError::network(format!("cannot parse {url}")).caused_by(e))
 }
 
 fn download(url: &str) -> Result<Vec<u8>, UpdateError> {
@@ -332,20 +350,14 @@ fn download(url: &str) -> Result<Vec<u8>, UpdateError> {
         .get(url)
         .header("User-Agent", concat!("jumar/", env!("CARGO_PKG_VERSION")))
         .call()
-        .map_err(|e| UpdateError::Network {
-            message: format!("GET {url}: {e}"),
-            source: Some(Box::new(e)),
-        })?;
+        .map_err(|e| UpdateError::network(format!("GET {url}")).caused_by(e))?;
     let mut bytes = Vec::new();
     response
         .body_mut()
         .as_reader()
         .take(MAX_DOWNLOAD)
         .read_to_end(&mut bytes)
-        .map_err(|e| UpdateError::Network {
-            message: format!("reading {url}: {e}"),
-            source: Some(Box::new(e)),
-        })?;
+        .map_err(|e| UpdateError::network(format!("reading {url}")).caused_by(e))?;
     Ok(bytes)
 }
 

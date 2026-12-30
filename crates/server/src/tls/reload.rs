@@ -128,10 +128,12 @@ pub(super) fn poll_pem_slot(state: &mut PemSlot) -> PollOutcome {
             // Keep the previous certificate; last_ok stays unchanged so the
             // next poll retries.
             warn!(
-                "tls: reload of {} from {} failed: {e}; keeping previous certificate",
-                state.zone, state.cert_file
+                "tls: reload of {} from {} failed: {}; keeping previous certificate",
+                state.zone,
+                state.cert_file,
+                jumar_common::logging::error_chain(&e)
             );
-            PollOutcome::Failed(e.to_string())
+            PollOutcome::Failed(jumar_common::logging::error_chain(&e))
         }
     }
 }

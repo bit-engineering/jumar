@@ -4,8 +4,8 @@
 
 /// Failure classes of the config/startup/parse layer: callers can
 /// match on the variant instead of matching error strings. Display
-/// renders the EXACT message text the layer always produced, so log
-/// output and existing string assertions are unchanged.
+/// carries context only — the cause travels in `source` and top-level
+/// print sites render the chain via `logging::error_chain`.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     /// Semantic validation failure (the `validate_*` functions). Pure
@@ -31,6 +31,37 @@ pub enum ConfigError {
         #[source]
         source: Option<crate::BoxError>,
     },
+}
+
+impl ConfigError {
+    /// A parse failure with a pure operator-facing message (no typed
+    /// cause exists at this layer).
+    pub fn parse(message: String) -> Self {
+        Self::Parse {
+            message,
+            source: None,
+        }
+    }
+
+    /// A read failure with a pure operator-facing message.
+    pub fn read(message: String) -> Self {
+        Self::Read {
+            message,
+            source: None,
+        }
+    }
+
+    /// Attach the typed cause. The Display text stays context-only;
+    /// top-level print sites render the chain via `error_chain`.
+    pub fn caused_by(mut self, cause: impl std::error::Error + Send + Sync + 'static) -> Self {
+        match &mut self {
+            Self::Parse { source, .. } | Self::Read { source, .. } => {
+                *source = Some(Box::new(cause))
+            }
+            Self::Validation(_) => {}
+        }
+        self
+    }
 }
 
 /// validate a value used as `tokio::sync::Semaphore::new` permits.

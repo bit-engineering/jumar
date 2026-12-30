@@ -64,7 +64,7 @@ pub fn parse_arg(
                     return Action::ExitFailure;
                 }
                 Err(e) => {
-                    eprintln!("self-update failed: {e}");
+                    eprintln!("self-update failed: {}", crate::logging::error_chain(&e));
                     return Action::ExitFailure;
                 }
             }
@@ -102,21 +102,33 @@ pub fn warn_if_config_exposed(path: &str) {
     let _ = path;
 }
 
-/// Read and parse a TOML config file. The error string carries the exact
-/// message the binaries printed before this was shared; the caller prints
-/// it and exits.
+/// Read and parse a TOML config file. Display carries context only; the
+/// caller prints the full chain via `logging::error_chain` and exits.
 ///
 /// parse errors never echo the source line — a typo on a
 /// `token = "..."` line would otherwise print the token to stderr
 /// (journald / docker logs). The message + line number are kept for
 /// diagnosability; the source text is not.
 pub fn load_config<T: DeserializeOwned>(path: &str) -> Result<T, ConfigError> {
-    let raw = std::fs::read_to_string(path).map_err(|e| ConfigError::Read {
-        message: format!("cannot read config {path}: {e}"),
-        source: Some(Box::new(e)),
-    })?;
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| ConfigError::read(format!("cannot read config {path}")).caused_by(e))?;
     load_config_str(&raw, path)
 }
+
+/// A TOML decode error sanitized for the cause chain: the crate's own
+/// Display renders the offending source line, which would echo secrets
+/// (a typo on a `token = "..."` line) to stderr and the logs. This
+/// wrapper carries only the message text.
+#[derive(Debug)]
+struct SanitizedTomlError(String);
+
+impl std::fmt::Display for SanitizedTomlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SanitizedTomlError {}
 
 /// Parse a config from a string already read by the caller (the
 /// reload watcher compares file CONTENT and must parse the very bytes it
@@ -129,16 +141,13 @@ pub fn load_config_str<T: DeserializeOwned>(raw: &str, source: &str) -> Result<T
             .span()
             .and_then(|s| raw.get(..s.start))
             .map(|prefix| prefix.matches('\n').count() + 1);
-        match line {
-            Some(l) => ConfigError::Parse {
-                message: format!("invalid config {source}: line {l}: {}", e.message()),
-                source: Some(Box::new(e)),
-            },
-            None => ConfigError::Parse {
-                message: format!("invalid config {source}: {}", e.message()),
-                source: Some(Box::new(e)),
-            },
-        }
+        let message = match line {
+            Some(l) => format!("invalid config {source}: line {l}"),
+            None => format!("invalid config {source}"),
+        };
+        // the cause travels sanitized (see SanitizedTomlError): the
+        // toml Display would echo the source line, leaking tokens.
+        ConfigError::parse(message).caused_by(SanitizedTomlError(e.message().to_string()))
     })
 }
 
@@ -365,7 +374,7 @@ mod tests {
         let err = load_config::<serde_json::Value>("/nonexistent/jumar.toml").unwrap_err();
         assert!(matches!(err, ConfigError::Read { .. }));
         assert!(
-            err.to_string()
+            crate::logging::error_chain(&err)
                 .starts_with("cannot read config /nonexistent/jumar.toml:"),
             "{err}"
         );
@@ -375,7 +384,10 @@ mod tests {
         std::fs::write(&path, "not = [valid").unwrap();
         let err = load_config::<serde_json::Value>(path.to_str().unwrap()).unwrap_err();
         assert!(matches!(err, ConfigError::Parse { .. }));
-        assert!(err.to_string().starts_with("invalid config"), "{err}");
+        assert!(
+            crate::logging::error_chain(&err).starts_with("invalid config"),
+            "{err}"
+        );
         std::fs::remove_file(&path).ok();
     }
 
@@ -392,12 +404,19 @@ mod tests {
             std::env::temp_dir().join(format!("jumar-startup-secret-{}.toml", std::process::id()));
         std::fs::write(&path, "token \"sup3r-s3cret-value\"\n").unwrap();
         let err = load_config::<C>(path.to_str().unwrap()).unwrap_err();
+        // the printed text is the whole chain (top-level print sites use
+        // error_chain) — neither may echo the source line.
+        let printed = crate::logging::error_chain(&err);
+        assert!(
+            !printed.contains("sup3r-s3cret-value"),
+            "error chain echoes the source line: {printed}"
+        );
         assert!(
             !err.to_string().contains("sup3r-s3cret-value"),
             "error echoes the source line: {err}"
         );
         // Diagnosability is kept: message + line number.
-        assert!(err.to_string().contains("line 1"), "{err}");
+        assert!(printed.contains("line 1"), "{printed}");
         std::fs::remove_file(&path).ok();
     }
 }
