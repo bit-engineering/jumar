@@ -52,7 +52,7 @@ pub async fn run_connection(
         machine::ClientMachine::new(cfg.clone(), Instant::now(), config.client_id.clone(), 0);
     // #105: bounded — a flooding server backs up against TCP instead of
     // growing this queue without bound.
-    let (ctrl_tx, ctrl_rx) = mpsc::channel::<control_driver::CtrlMsg>(32);
+    let (ctrl_tx, ctrl_rx) = mpsc::channel(32);
     let reader = control_driver::spawn_control_reader(ctrl_rd, ctrl_tx, cfg.max_frame_payload);
 
     let mut driver = control_driver::ClientDriver::new(

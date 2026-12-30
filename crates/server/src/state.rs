@@ -8,6 +8,7 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify, Semaphore};
 
 use crate::arbitration::{ConnId, OwnerKey};
 use crate::config::{LimitsConfig, ListenerMode};
+use jumar_common::control::channel;
 use jumar_common::control::machine::ServerEvent as MachineEvent;
 use jumar_common::RouteKey;
 
@@ -15,18 +16,11 @@ use crate::arbiter::Arbiter;
 use crate::edge_log::EdgeLog;
 use crate::limits::{ConnLimiter, FailureTracker, RateLimiter};
 
-/// Messages from the control-stream READER task to its driver (#243):
-/// one channel-specific type, so an arbitration message on the reader
-/// channel is unrepresentable instead of a defensive wildcard arm.
-pub enum ReaderMsg {
-    /// A decoded frame turned into a machine event.
-    Event(MachineEvent),
-    /// The control stream reached EOF or a read error.
-    ControlStreamEof,
-    /// A frame-level protocol error detected by the reader (bad version,
-    /// oversized frame, truncated header) — protocol-error close.
-    ProtocolError(String),
-}
+/// Messages from the control-stream READER task to its driver: the
+/// shared [`channel::ReaderMsg`] instantiated with the server's machine
+/// event, so an arbitration message on the reader channel is
+/// unrepresentable instead of a defensive wildcard arm.
+pub type ReaderMsg = channel::ReaderMsg<MachineEvent>;
 
 /// Messages on a driver's ARBITRATION channel (#243): from the arbiter
 /// actor (remote routing and caller-targeted replies). Channel-specific,

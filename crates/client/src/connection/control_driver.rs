@@ -70,52 +70,30 @@ pub enum ConnCommand {
     },
 }
 
-/// Messages from the control-stream reader task.
-pub enum CtrlMsg {
-    Event(machine::ClientEvent),
-    Eof,
-    ProtocolError(String),
-}
-
-/// Client reader sink (#246): maps the shared reader's outcomes to
-/// `CtrlMsg`. No read-time hook — the client has no arbitration record.
-struct ClientFrameSink {
-    tx: mpsc::Sender<CtrlMsg>,
-}
-
-impl channel::FrameSink for ClientFrameSink {
-    async fn on_frame(&mut self, frame: channel::InboundFrame) -> bool {
-        // #105: bounded channel — a flooding server backs up here (TCP
-        // backpressure) instead of growing the queue without bound.
-        self.tx
-            .send(CtrlMsg::Event(machine::ClientEvent::Frame {
-                now: frame.at,
-                msg_type: frame.msg_type,
-                seq: frame.seq,
-                payload: frame.payload,
-            }))
-            .await
-            .is_ok()
-    }
-
-    async fn on_eof(&mut self) {
-        let _ = self.tx.send(CtrlMsg::Eof).await;
-    }
-
-    async fn on_protocol_error(&mut self, err: String) {
-        let _ = self.tx.send(CtrlMsg::ProtocolError(err)).await;
+/// The client's frame→event constructor for the generic sink.
+fn client_event(frame: channel::InboundFrame) -> machine::ClientEvent {
+    machine::ClientEvent::Frame {
+        now: frame.at,
+        msg_type: frame.msg_type,
+        seq: frame.seq,
+        payload: frame.payload,
     }
 }
 
 pub fn spawn_control_reader<R>(
     rd: R,
-    tx: mpsc::Sender<CtrlMsg>,
+    tx: mpsc::Sender<channel::ReaderMsg<machine::ClientEvent>>,
     max_frame_payload: u32,
 ) -> tokio::task::JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
-    channel::spawn_reader(rd, max_frame_payload, ClientFrameSink { tx })
+    // No read-time hook — the client has no arbitration record.
+    channel::spawn_reader(
+        rd,
+        max_frame_payload,
+        channel::ChannelSink::new(tx, client_event, channel::NoHook),
+    )
 }
 
 /// One live connection's control-channel state.
@@ -382,7 +360,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
         &mut self,
         conn: &mut EdgeConn,
         mut cmd_rx: mpsc::Receiver<ConnCommand>,
-        mut ctrl_rx: mpsc::Receiver<CtrlMsg>,
+        mut ctrl_rx: mpsc::Receiver<channel::ReaderMsg<machine::ClientEvent>>,
     ) -> ClientTeardown {
         let host = self.host.clone();
         let port = self.port;
@@ -407,9 +385,11 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                 }
                 msg = ctrl_rx.recv() => {
                     match msg {
-                        Some(CtrlMsg::Event(ev)) => self.pending.push_back(ev),
-                        Some(CtrlMsg::Eof) => return Teardown::ControlStreamClosed.into(),
-                        Some(CtrlMsg::ProtocolError(e)) => {
+                        Some(channel::ReaderMsg::Event(ev)) => self.pending.push_back(ev),
+                        Some(channel::ReaderMsg::Eof) => {
+                            return Teardown::ControlStreamClosed.into()
+                        }
+                        Some(channel::ReaderMsg::ProtocolError(e)) => {
                             warn!("control stream to {host}:{port}: frame error: {e}");
                             return Teardown::FrameError(e).into();
                         }

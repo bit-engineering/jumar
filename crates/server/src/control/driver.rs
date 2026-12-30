@@ -705,43 +705,25 @@ impl ControlDriver {
     }
 }
 
-/// Read control-stream frames and turn them into machine events. Frame-
-/// level errors (bad version, oversized frame) become protocol-error
-/// closes; EOF/error ends the connection.
-/// Server reader sink (#246): maps the shared reader's outcomes to
-/// `ReaderMsg` and records Pong arrivals at READ time (#163).
-struct ServerFrameSink {
-    tx: mpsc::Sender<ReaderMsg>,
+/// Server read-time hook: records Pong arrivals at the arbitrator when
+/// the frame is read, before it queues in the driver channel, so a
+/// timely Pong cannot lose to a cross-driver tick while still queued
+/// in the incumbent's driver channel (#163). Fire-and-forget `tell` —
+/// no round-trip await on the read path; mailbox FIFO orders this
+/// record before the driver-processed Pong that depends on it
+/// (#177 step 2, #163/#180). The timestamp is the reader's
+/// read-completion stamp (passed in), not a fresh now() — a post-hook
+/// stamp could post-date a probe start and defeat the pre-transmission
+/// Pong guard (#256, #181).
+struct PongHook {
     shared: Arc<Shared>,
     conn_id: ConnId,
 }
 
-impl channel::FrameSink for ServerFrameSink {
-    async fn on_frame(&mut self, frame: channel::InboundFrame) -> bool {
-        // #105: bounded channel — a flooding peer backs up here (TCP
-        // backpressure) instead of growing the queue without bound.
-        self.tx
-            .send(ReaderMsg::Event(machine::ServerEvent::Frame {
-                now: frame.at,
-                msg_type: frame.msg_type,
-                seq: frame.seq,
-                payload: frame.payload,
-            }))
-            .await
-            .is_ok()
-    }
-
-    async fn on_read_hook(&mut self, msg_type: u8, payload: &[u8], at: Instant) {
-        // #163: record Pong arrivals at the arbitrator at READ time
-        // (before the frame queues in the driver channel). Decode
-        // failure → skip the record; the machine still validates the
-        // frame and protocol-errors on malformed payloads.
-        // #177 step 2: fire-and-forget `tell` — no round-trip await on
-        // the read path; mailbox FIFO orders this record before the
-        // driver-processed Pong that depends on it (#163/#180).
-        // #256: the timestamp is the reader's read-completion stamp
-        // (passed in), not a fresh now() — a post-hook stamp could
-        // post-date a probe start and defeat the #181 guard.
+impl channel::ReadHook for PongHook {
+    async fn on_read(&mut self, msg_type: u8, payload: &[u8], at: Instant) {
+        // Decode failure → skip the record; the machine still validates
+        // the frame and protocol-errors on malformed payloads.
         if msg_type == msg_type::PONG {
             if let Ok(l) = Liveness::decode(payload) {
                 self.shared
@@ -755,13 +737,15 @@ impl channel::FrameSink for ServerFrameSink {
             }
         }
     }
+}
 
-    async fn on_eof(&mut self) {
-        let _ = self.tx.send(ReaderMsg::ControlStreamEof).await;
-    }
-
-    async fn on_protocol_error(&mut self, err: String) {
-        let _ = self.tx.send(ReaderMsg::ProtocolError(err)).await;
+/// The server's frame→event constructor for the generic sink.
+fn server_event(frame: channel::InboundFrame) -> machine::ServerEvent {
+    machine::ServerEvent::Frame {
+        now: frame.at,
+        msg_type: frame.msg_type,
+        seq: frame.seq,
+        payload: frame.payload,
     }
 }
 
@@ -769,20 +753,13 @@ fn spawn_control_reader(
     rd: tokio::io::ReadHalf<tokio_util::compat::Compat<yamux::Stream>>,
     tx: mpsc::Sender<ReaderMsg>,
     max_frame_payload: u32,
-    // #163: the reader records Pong arrivals at the arbitrator at READ
-    // time, so a timely Pong cannot lose to a cross-driver tick while
-    // still queued in the incumbent's driver channel.
     shared: Arc<Shared>,
     conn_id: ConnId,
 ) -> tokio::task::JoinHandle<()> {
     channel::spawn_reader(
         rd,
         max_frame_payload,
-        ServerFrameSink {
-            tx,
-            shared,
-            conn_id,
-        },
+        channel::ChannelSink::new(tx, server_event, PongHook { shared, conn_id }),
     )
 }
 
@@ -913,7 +890,7 @@ pub(crate) async fn drive_control_v4(
             msg = driver_rx.recv() => {
                 match msg {
                     Some(ReaderMsg::Event(ev)) => driver.pending.push_back(ev),
-                    Some(ReaderMsg::ControlStreamEof) => {
+                    Some(ReaderMsg::Eof) => {
                         break 'drive Teardown::ControlStreamClosed.into();
                     }
                     Some(ReaderMsg::ProtocolError(e)) => {
@@ -2036,11 +2013,14 @@ mod tests {
         // gone receiver stops the reader (on_frame false, #105).
         let shared = test_shared();
         let (tx, mut rx) = mpsc::channel(8);
-        let mut sink = ServerFrameSink {
+        let mut sink = channel::ChannelSink::new(
             tx,
-            shared,
-            conn_id: 77,
-        };
+            server_event,
+            PongHook {
+                shared,
+                conn_id: 77,
+            },
+        );
         let at = Instant::now();
         assert!(
             sink.on_frame(channel::InboundFrame {
@@ -2068,7 +2048,7 @@ mod tests {
         sink.on_eof().await;
         assert!(matches!(
             rx.recv().await.expect("eof delivered"),
-            ReaderMsg::ControlStreamEof
+            ReaderMsg::Eof
         ));
         sink.on_protocol_error("bad frame".to_string()).await;
         match rx.recv().await.expect("error delivered") {
@@ -2149,11 +2129,7 @@ mod tests {
         // #256: the timestamp is the reader's read-completion stamp —
         // t0 here, a timely arrival within the probe deadline.
         let (tx, _rx) = mpsc::channel(8);
-        let mut sink = ServerFrameSink {
-            tx,
-            shared,
-            conn_id: 1,
-        };
+        let mut sink = channel::ChannelSink::new(tx, server_event, PongHook { shared, conn_id: 1 });
         sink.on_read_hook(msg_type::PONG, &Liveness { nonce }.encode_to_vec(), t0)
             .await;
 

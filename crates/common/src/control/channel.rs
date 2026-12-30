@@ -7,8 +7,82 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
 
 use super::frame;
+
+/// Messages from the control-stream reader task to its driver. Generic
+/// over the role's machine event, so each role's channel carries only
+/// its own event type and a lifecycle notice on the wrong channel is
+/// unrepresentable instead of a defensive wildcard arm.
+pub enum ReaderMsg<E> {
+    /// A decoded frame turned into a machine event.
+    Event(E),
+    /// The control stream reached EOF or a read error.
+    Eof,
+    /// A frame-level protocol error detected by the reader (bad version,
+    /// oversized frame, truncated header) — protocol-error close.
+    ProtocolError(String),
+}
+
+/// Read-time hook for [`ChannelSink`]: invoked with the raw frame header
+/// type, payload and read-completion timestamp before the frame is
+/// delivered. The server records Pong arrivals here; the client uses
+/// [`NoHook`].
+pub trait ReadHook: Send + 'static {
+    fn on_read(
+        &mut self,
+        msg_type: u8,
+        payload: &[u8],
+        at: Instant,
+    ) -> impl Future<Output = ()> + Send;
+}
+
+/// A read-time hook that does nothing.
+pub struct NoHook;
+
+impl ReadHook for NoHook {
+    async fn on_read(&mut self, _msg_type: u8, _payload: &[u8], _at: Instant) {}
+}
+
+/// The generic reader sink: maps the shared reader's outcomes to
+/// [`ReaderMsg<E>`]. Each role supplies its frame→event constructor and
+/// a read-time hook, so both adapters share one implementation instead
+/// of copying the mapping per crate.
+pub struct ChannelSink<E, H: ReadHook> {
+    tx: mpsc::Sender<ReaderMsg<E>>,
+    to_event: fn(InboundFrame) -> E,
+    hook: H,
+}
+
+impl<E, H: ReadHook> ChannelSink<E, H> {
+    pub fn new(tx: mpsc::Sender<ReaderMsg<E>>, to_event: fn(InboundFrame) -> E, hook: H) -> Self {
+        ChannelSink { tx, to_event, hook }
+    }
+}
+
+impl<E: Send + 'static, H: ReadHook> FrameSink for ChannelSink<E, H> {
+    async fn on_frame(&mut self, frame: InboundFrame) -> bool {
+        // Bounded channel — a flooding peer backs up here (TCP
+        // backpressure) instead of growing the queue without bound.
+        self.tx
+            .send(ReaderMsg::Event((self.to_event)(frame)))
+            .await
+            .is_ok()
+    }
+
+    async fn on_read_hook(&mut self, msg_type: u8, payload: &[u8], at: Instant) {
+        self.hook.on_read(msg_type, payload, at).await;
+    }
+
+    async fn on_eof(&mut self) {
+        let _ = self.tx.send(ReaderMsg::Eof).await;
+    }
+
+    async fn on_protocol_error(&mut self, err: String) {
+        let _ = self.tx.send(ReaderMsg::ProtocolError(err)).await;
+    }
+}
 
 /// One decoded inbound control frame.
 pub struct InboundFrame {
@@ -20,10 +94,10 @@ pub struct InboundFrame {
     pub at: Instant,
 }
 
-/// Role-supplied sink for the shared reader (#246). Each adapter maps
-/// frames and terminal outcomes to its own channel messages; the server
-/// additionally records Pong arrivals at READ time (#163) via
-/// `on_read_hook`.
+/// Sink for the shared reader. Both adapters use the generic
+/// [`ChannelSink`]; the trait remains the extension point for tests and
+/// special sinks. The server records Pong arrivals at READ time (#163)
+/// via `on_read_hook`.
 pub trait FrameSink: Send + 'static {
     /// One decoded frame, in read order. Returns false when the
     /// receiver is gone — the reader then stops (#105: the role's
