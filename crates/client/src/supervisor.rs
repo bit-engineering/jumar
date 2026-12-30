@@ -208,6 +208,27 @@ fn exit_watcher_gone() -> ! {
     std::process::exit(1);
 }
 
+/// Wait for the next reload notice, folding drained events into one.
+/// Exits loudly when the watcher is gone (all senders dropped) —
+/// otherwise a dead watcher would make recv() return None immediately
+/// forever and spin the select loop at 100% CPU. Safe to cancel: the
+/// only await is the recv (cancel-safe, no message loss), and
+/// fold_drained runs synchronously once a message arrived — so a
+/// select! arm that loses the race leaves no side effects. The arms
+/// then receive a FINISHED notice instead of a nested Option.
+async fn next_notice(
+    rx: &mut tokio::sync::mpsc::Receiver<reload::ReloadEvent>,
+) -> reload::ReloadNotice {
+    let event = match rx.recv().await {
+        Some(event) => event,
+        None => exit_watcher_gone(),
+    };
+    match fold_drained(event, rx) {
+        Ok(notice) => notice,
+        Err(WatcherGone) => exit_watcher_gone(),
+    }
+}
+
 /// Supervisor state machine: dial, backoff and connected are explicit
 /// variants (no implicit "no task" encoding).
 pub enum Supervisor {
@@ -285,35 +306,28 @@ async fn backoff(ctx: &mut SupervisorCtx, deadline: Instant) -> Supervisor {
     if remaining.is_zero() {
         return Supervisor::Dial;
     }
-    // Record which branch fired; handle after the select.
-    let mut reload_fired: Option<Option<reload::ReloadEvent>> = None;
+    // Record which branch fired; handle after the select. The reload
+    // arm receives a FINISHED notice (next_notice exits internally
+    // when the watcher is gone).
+    let mut notice: Option<reload::ReloadNotice> = None;
     tokio::select! {
         _ = tokio::time::sleep(remaining) => {}
-        res = ctx.reload_rx.recv() => { reload_fired = Some(res); }
+        n = next_notice(&mut ctx.reload_rx) => { notice = Some(n); }
     }
-    match reload_fired {
+    match notice {
         None => Supervisor::Dial,
-        // all senders dropped — exit loudly so the supervisor
-        // restarts the client (silently sleeping on would leave reload
-        // dead).
-        Some(None) => exit_watcher_gone(),
-        Some(Some(event)) => {
-            match fold_drained(event, &mut ctx.reload_rx) {
-                Err(WatcherGone) => exit_watcher_gone(),
-                Ok(notice) => {
-                    // same classification as the connected path — a
-                    // logging-only change must not be reported as an applied
-                    // routes reload.
-                    let impact = pickup_reload(&notice, &mut ctx.config);
-                    if impact.identity_changed {
-                        info!("identity config reloaded during backoff — reconnecting immediately");
-                        ctx.backoff = MIN_BACKOFF;
-                        Supervisor::Dial
-                    } else {
-                        info!("config reloaded during backoff — applied, backoff continues");
-                        Supervisor::Backoff { deadline }
-                    }
-                }
+        Some(notice) => {
+            // same classification as the connected path — a
+            // logging-only change must not be reported as an applied
+            // routes reload.
+            let impact = pickup_reload(&notice, &mut ctx.config);
+            if impact.identity_changed {
+                info!("identity config reloaded during backoff — reconnecting immediately");
+                ctx.backoff = MIN_BACKOFF;
+                Supervisor::Dial
+            } else {
+                info!("config reloaded during backoff — applied, backoff continues");
+                Supervisor::Backoff { deadline }
             }
         }
     }
@@ -329,10 +343,10 @@ async fn connected(
     // task/cmd_tx borrows are released before they move back into the
     // state.
     let mut task_done: Option<Result<ConnectionEnd, tokio::task::JoinError>> = None;
-    let mut reload_fired: Option<Option<reload::ReloadEvent>> = None;
+    let mut notice: Option<reload::ReloadNotice> = None;
     tokio::select! {
         res = &mut task => { task_done = Some(res); }
-        res = ctx.reload_rx.recv() => { reload_fired = Some(res); }
+        n = next_notice(&mut ctx.reload_rx) => { notice = Some(n); }
     }
     if let Some(res) = task_done {
         let ConnectionEnd {
@@ -372,67 +386,53 @@ async fn connected(
             deadline: Instant::now() + delay,
         };
     }
-    if let Some(res) = reload_fired {
-        match res {
-            // all senders dropped — a dead watcher would
-            // otherwise make recv() return None immediately forever and
-            // spin the select loop at 100% CPU.
-            None => exit_watcher_gone(),
-            Some(event) => match fold_drained(event, &mut ctx.reload_rx) {
-                Err(WatcherGone) => exit_watcher_gone(),
-                Ok(notice) => {
-                    // the connected path uses the same
-                    // pickup_reload helper as dial/backoff —
-                    // classification, logging warning and config
-                    // assignment in one place.
-                    let impact = pickup_reload(&notice, &mut ctx.config);
-                    // one explicit plan — a timing- or logging-only
-                    // reload must not push an identical route snapshot.
-                    match impact.plan() {
-                        ReloadPlan::Reconnect { identity_changed } => {
-                            // Tear down first, then redial (PROTOCOL.md
-                            // §8): a live old connection would win
-                            // arbitration against the new one, and a new
-                            // label is a new owner key — the old
-                            // connection's routes must not leak into it.
-                            if identity_changed {
-                                info!("config reloaded with new identity — tearing down and redialing");
-                            } else {
-                                info!(
-                                    "expected_visitors_per_client changed — tearing down and redialing"
-                                );
-                            }
-                            let _ = cmd_tx.send(ConnCommand::Shutdown).await;
-                            ctx.backoff = MIN_BACKOFF;
-                        }
-                        ReloadPlan::Apply {
+    if let Some(notice) = notice {
+        // the connected path uses the same pickup_reload helper as
+        // dial/backoff — classification, logging warning and config
+        // assignment in one place.
+        let impact = pickup_reload(&notice, &mut ctx.config);
+        // one explicit plan — a timing- or logging-only
+        // reload must not push an identical route snapshot.
+        match impact.plan() {
+            ReloadPlan::Reconnect { identity_changed } => {
+                // Tear down first, then redial (PROTOCOL.md
+                // §8): a live old connection would win
+                // arbitration against the new one, and a new
+                // label is a new owner key — the old
+                // connection's routes must not leak into it.
+                if identity_changed {
+                    info!("config reloaded with new identity — tearing down and redialing");
+                } else {
+                    info!("expected_visitors_per_client changed — tearing down and redialing");
+                }
+                let _ = cmd_tx.send(ConnCommand::Shutdown).await;
+                ctx.backoff = MIN_BACKOFF;
+            }
+            ReloadPlan::Apply {
+                update_timing,
+                push_routes,
+            } => {
+                if update_timing || push_routes {
+                    // one Apply carries the whole config; the
+                    // driver derives routes and timing from
+                    // it. Push a snapshot on the live control
+                    // stream — no reconnect, no routing gap.
+                    // (If no connection is live, the redial
+                    // picks the new config up.)
+                    let _ = cmd_tx
+                        .send(ConnCommand::Apply {
+                            config: Arc::new(ctx.config.clone()),
                             update_timing,
                             push_routes,
-                        } => {
-                            if update_timing || push_routes {
-                                // one Apply carries the whole config; the
-                                // driver derives routes and timing from
-                                // it. Push a snapshot on the live control
-                                // stream — no reconnect, no routing gap.
-                                // (If no connection is live, the redial
-                                // picks the new config up.)
-                                let _ = cmd_tx
-                                    .send(ConnCommand::Apply {
-                                        config: Arc::new(ctx.config.clone()),
-                                        update_timing,
-                                        push_routes,
-                                    })
-                                    .await;
-                            } else {
-                                // Logging-only (or no effective) change:
-                                // the classification already warned about
-                                // the logging part; nothing to do live.
-                                info!("config reloaded — no live-connection change needed");
-                            }
-                        }
-                    }
+                        })
+                        .await;
+                } else {
+                    // Logging-only (or no effective) change:
+                    // the classification already warned about
+                    // the logging part; nothing to do live.
+                    info!("config reloaded — no live-connection change needed");
                 }
-            },
+            }
         }
     }
     Supervisor::Connected { task, cmd_tx }
