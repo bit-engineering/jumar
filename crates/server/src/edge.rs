@@ -112,13 +112,16 @@ where
 /// Stream-open frame (v4, #91): one protobuf StreamOpenV4 message framed
 /// as u32 LE length + payload — the minimal data framing. Carries only
 /// edge-side facts; `hostname` is None for port-based (passthrough) routes.
-async fn send_open_frame(
-    stream: &mut Compat<yamux::Stream>,
+async fn send_open_frame<S>(
+    stream: &mut S,
     port: u16,
     hostname: Option<&str>,
     peer: &str,
     tls_terminated: bool,
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     let msg = StreamOpenV4 {
         port: port as u32,
         hostname: hostname.map(str::to_owned),
@@ -129,6 +132,33 @@ async fn send_open_frame(
     let mut buf = Vec::with_capacity(4 + payload.len());
     frame::encode_data_frame(&payload, &mut buf);
     stream.write_all(&buf).await
+}
+
+/// #255: bound the open-frame write with the same liveness budget as the
+/// stream open — a backpressured client (yamux window full, peer not
+/// reading) must not park the visitor task holding its permits indefinitely
+/// before the pipe (and its idle timeout) is ever reached.
+async fn send_open_frame_bounded<S>(
+    stream: &mut S,
+    port: u16,
+    hostname: Option<&str>,
+    peer: &str,
+    tls_terminated: bool,
+    timeout: Duration,
+) -> Result<(), DispatchReject>
+where
+    S: AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(
+        timeout,
+        send_open_frame(stream, port, hostname, peer, tls_terminated),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(DispatchReject::SendOpenFrameFailed),
+        Err(_) => Err(DispatchReject::StreamOpenTimeout),
+    }
 }
 
 /// Look up a route destination under the routes lock (#66: exact key
@@ -262,20 +292,25 @@ where
                 DispatchReject::StreamOpenTimeout
             }
         })?;
-    if send_open_frame(
+    // #255: the open-frame write itself can block on a backpressured client
+    // (yamux window full, peer not reading) — bounded with the same liveness
+    // budget as the open, so visitor tasks never park holding their permits.
+    if let Err(reject) = send_open_frame_bounded(
         &mut stream,
         port,
         host,
         &peer_string(peer_addr),
         transport.tls_terminated,
+        shared.limits.liveness_timeout(),
     )
     .await
-    .is_err()
     {
-        shared
-            .edge_log
-            .record_opt(EdgeRejectReason::SendOpenFrameFailed, ip, host);
-        return Err(DispatchReject::SendOpenFrameFailed);
+        let reason = match reject {
+            DispatchReject::StreamOpenTimeout => EdgeRejectReason::StreamOpenTimeout,
+            _ => EdgeRejectReason::SendOpenFrameFailed,
+        };
+        shared.edge_log.record_opt(reason, ip, host);
+        return Err(reject);
     }
     // #176/#242: the streaming budget holds visitor + ip-stream + stream
     // permits across the pipe.
@@ -541,5 +576,56 @@ mod tests {
         .expect("late subscriber must not start a pipe")
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[tokio::test]
+    async fn open_frame_write_deadline_releases_permits_on_backpressure() {
+        // #255: a backpressured client (peer never reads, buffer full) must
+        // not park the visitor task holding its permits — the open-frame
+        // write hits the liveness budget and the permits come back.
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let (mut writer, _reader) = tokio::io::duplex(64);
+        writer.write_all(&[0u8; 64]).await.unwrap(); // peer never reads
+
+        let task = tokio::spawn(async move {
+            let _permit = permit;
+            let err = send_open_frame_bounded(
+                &mut writer,
+                443,
+                Some("app.example.com"),
+                "203.0.113.7:1234",
+                true,
+                Duration::from_millis(50),
+            )
+            .await;
+            assert!(
+                matches!(err, Err(DispatchReject::StreamOpenTimeout)),
+                "expected StreamOpenTimeout, got {err:?}"
+            );
+        });
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("backpressured open-frame write must hit its deadline")
+            .expect("visitor task joined");
+        let _reacquired = semaphore
+            .try_acquire()
+            .expect("visitor task must release its permit");
+    }
+
+    #[tokio::test]
+    async fn open_frame_write_succeeds_within_budget() {
+        // Happy path through the bounded wrapper: a writable stream passes.
+        let (mut writer, _reader) = tokio::io::duplex(1024);
+        let res = send_open_frame_bounded(
+            &mut writer,
+            443,
+            Some("app.example.com"),
+            "203.0.113.7:1234",
+            true,
+            Duration::from_millis(500),
+        )
+        .await;
+        assert!(res.is_ok(), "expected Ok, got {res:?}");
     }
 }
