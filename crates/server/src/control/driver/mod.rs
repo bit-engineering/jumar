@@ -257,7 +257,7 @@ mod tests {
                 yamux::Config::default(),
                 yamux::Mode::Server,
             );
-            // The client opens the one control stream (#91 amendment §3).
+            // The client opens the one control stream (PROTOCOL.md §3.2).
             let client_stream = tokio::time::timeout(TIMEOUT, {
                 futures::future::poll_fn(|cx| client_conn.poll_new_outbound(cx))
             })
@@ -506,7 +506,7 @@ mod tests {
 
     #[tokio::test]
     async fn hello_with_invalid_label_gets_result_frame_then_close() {
-        // #91 amendment: label validation moved post-upgrade into Hello.
+        // Label validation is post-upgrade, answered in Hello (PROTOCOL.md §4.1).
         // The machine rejects with Result{LABEL_INVALID} correlated to the
         // Hello seq; drain writes the frame, then the Close action tears
         // down — and the domain path (on_hello) never runs.
@@ -569,7 +569,7 @@ mod tests {
     #[tokio::test]
     async fn duplicate_hello_defers_with_wait_hint_and_probes_incumbent() {
         // A Hello for an owner key a live connection holds goes to
-        // probe-first arbitration (#91 §5): the driver stays unregistered
+        // probe-first arbitration (PROTOCOL.md §4.3): the driver stays unregistered
         // (HelloReceived), the machine gets a Wait decision, the incumbent
         // receives the probe, and the wire HelloAck carries the hint.
         let mut fx = Fixture::new().await;
@@ -807,7 +807,7 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_from_purged_connection_is_inert() {
-        // #91 §5 stale-update guard through the driver: after the owner
+        // PROTOCOL.md §4.5 stale-update guard through the driver: after the owner
         // key was purged and re-claimed by another connection, this
         // driver's late snapshot is dropped (SnapshotDropped) — no routes
         // applied, no ack written (the next frame on the wire is the Pong

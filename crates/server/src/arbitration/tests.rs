@@ -1,4 +1,4 @@
-//! Tests for the duplicate-owner arbitrator (#91 baseline spec §5,
+//! Tests for the duplicate-owner arbitrator (PROTOCOL.md §4.3,
 //! #109/#110/#163/#180/#181/#182/#186/#243), moved out of the inline
 //! `#[cfg(test)] mod tests` in `arbitration.rs` into this module (#248).
 //! `use super::*` resolves exactly as before: this file is still the

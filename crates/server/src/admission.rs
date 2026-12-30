@@ -1,6 +1,5 @@
 //! ONE home for every permit and guard a connection holds
-//! (#176 step 1: centralize; step 3: post-SNI data permit;
-//! #242: typestate transitions).
+//! (#242: typestate transitions).
 //!
 //! Rule: everything that RETURNS a permit/guard is acquired here —
 //! semaphore permits, per-IP connection/handshake/stream guards, the
@@ -17,7 +16,7 @@
 //! secures the new budget FIRST, so a connection never holds neither
 //! old nor new.
 //!
-//! Budget lifecycle (#176 step 3): every accepted connection holds the
+//! Budget lifecycle: every accepted connection holds the
 //! per-IP conn guard plus HANDSHAKE-phase guards (per-IP handshake cap +
 //! global backstop) until dispatch — before TLS/SNI nothing distinguishes
 //! visitors from clients, so the data permit is never spent at accept
@@ -44,7 +43,7 @@ use crate::state::{ClientDest, PrincipalConnGuard, Shared};
 pub struct Reject;
 
 /// The pre-dispatch handshake guards every accepted connection holds
-/// (#176 step 3/4): the per-IP handshake guard (derived `2×C`, one
+/// the per-IP handshake guard (derived `2×C`, one
 /// shared limiter) plus the global handshake backstop permit (derived
 /// `256×C`). Released at the transition out of the pre-dispatch phase —
 /// the visitor swap (data permit secured first) or the post-auth swap
@@ -84,7 +83,7 @@ pub struct AuthedBudget {
 }
 
 /// Visitor connection routed to a client: conn guard + data permit
-/// (swapped in at dispatch, post-SNI — #176 step 3).
+/// (swapped in at dispatch, post-SNI).
 pub struct VisitorBudget {
     _conn: ConnGuard,
     _data: OwnedSemaphorePermit,
@@ -99,7 +98,7 @@ pub struct StreamBudget {
 }
 
 /// Accept phase: per-IP connection guard + handshake-phase guards
-/// (#13/#125/#169, #176 step 3). Records the matching edge-log reason on
+/// (#13/#125/#169). Records the matching edge-log reason on
 /// every rejection. Rate checks stay at the call site (stateless).
 pub fn accept(
     shared: &Arc<Shared>,
@@ -114,12 +113,12 @@ pub fn accept(
             .record(EdgeRejectReason::ConnectionLimit, ip);
         return Err(Reject);
     };
-    // #176 step 3: EVERY listener bounds its pre-dispatch phase by
+    // EVERY listener bounds its pre-dispatch phase by
     // handshake-phase guards — per-IP cap plus global backstop — never
     // by the data permit. Before TLS/SNI nothing distinguishes visitors
     // from clients, so spending the data permit here would let a visitor
-    // flood block reconnecting clients at accept (#130). #176 step 4:
-    // the per-IP cap is derived (2×C), one shared limiter for all
+    // flood block reconnecting clients at accept (#130). The per-IP cap
+    // is derived (2×C), one shared limiter for all
     // listeners.
     let Some(per_ip) = shared.handshake_limiter.try_acquire(ip) else {
         shared
@@ -160,7 +159,7 @@ impl AcceptBudget {
     /// `data_capped` listeners the handshake guards are swapped for the
     /// DATA permit — acquired only now, after SNI identified the route,
     /// so control connections never touch the data cap and a data-cap
-    /// flood cannot drop client reconnects (#176 step 3, #130). A visitor
+    /// flood cannot drop client reconnects (#130). A visitor
     /// route on a `control_only` listener is operator misconfiguration
     /// (config + snapshot validation already reject it, #174); refuse it
     /// loudly rather than letting visitors consume control slots. `host`
@@ -195,7 +194,7 @@ impl AcceptBudget {
 }
 
 impl PreAuthBudget {
-    /// Post-auth swap (#129/#154/#70/#169, #176 step 3): the per-principal
+    /// Post-auth swap (#129/#154/#70/#169): the per-principal
     /// cap, then the global control backstop — secured FIRST, then the
     /// handshake guards are released, so the connection never holds
     /// neither. The per-IP conn guard moves into the authed budget (held

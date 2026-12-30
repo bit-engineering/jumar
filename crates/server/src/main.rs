@@ -6,7 +6,7 @@
 //! under the (port, optional hostname) key (#66) — the edge never parses
 //! visitor HTTP (#83). The reserved `control` address dispatches to the
 //! v4 control channel (HTTP Upgrade with Bearer auth + version negotiation
-//! only; identity and routes move into the protobuf control stream, #91)
+//! only; identity and routes move into the protobuf control stream, PROTOCOL.md §3)
 //! on its configured port; passthrough listeners pipe raw TCP end-to-end.
 
 mod accept;
@@ -198,7 +198,7 @@ async fn main() {
         control_only_ports,
         arbiter: Arbiter::spawn(&control_cfg),
         next_conn_id: AtomicU64::new(1),
-        // #176 step 4: all caps derived from the three base knobs.
+        // all caps derived from the three base knobs.
         control_semaphore: Arc::new(Semaphore::new(limits.max_control_connections())),
         data_semaphore: Arc::new(Semaphore::new(limits.max_data_connections())),
         handshake_semaphore: Arc::new(Semaphore::new(limits.max_control_handshakes())),

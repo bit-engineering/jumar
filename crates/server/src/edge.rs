@@ -27,8 +27,8 @@ use crate::edge_log::EdgeRejectReason;
 use crate::http::{RESP_502, RESP_503};
 use crate::state::{ClientDest, Dest, Shared};
 
-// Permit/guard types and ALL acquisition live in the admission module
-// (#176 step 1); this file keeps routing, stream establishment and pipes.
+// Permit/guard types and ALL acquisition live in the admission module;
+// this file keeps routing, stream establishment and pipes.
 
 /// Why a client stream could not be opened (#13).
 #[derive(Debug)]
@@ -56,7 +56,7 @@ async fn open_stream(
     shared: &Arc<Shared>,
     timeout: Duration,
 ) -> Result<(OwnedSemaphorePermit, Compat<yamux::Stream>), OpenError> {
-    // #176 step 1: permit acquisition lives in the admission module.
+    // permit acquisition lives in the admission module.
     // #271: stream_permit records its own rejection like its siblings.
     let permit = admission::stream_permit(dest, ip, host, shared).map_err(|_| OpenError::Limit)?;
     let (resp_tx, resp_rx) = oneshot::channel();
@@ -113,7 +113,7 @@ where
     }
 }
 
-/// Stream-open frame (v4, #91): one protobuf StreamOpenV4 message framed
+/// Stream-open frame (v4, PROTOCOL.md §6): one protobuf StreamOpenV4 message framed
 /// as u32 LE length + payload — the minimal data framing. Carries only
 /// edge-side facts; `hostname` is None for port-based (passthrough) routes.
 async fn send_open_frame<S>(
@@ -321,12 +321,12 @@ pub async fn handle_sni(
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
     port: u16,
-    // #176 step 4: the ONE total pre-auth deadline (TLS + headers),
+    // the ONE total pre-auth deadline (TLS + headers),
     // started at accept; forwarded to handle_control on the control
     // dispatch. Visitor routes never read headers, so it is unused on
     // the visitor path.
     pre_auth_deadline: tokio::time::Instant,
-    // #176 step 1/#242: the connection's accept budget from the
+    // #242: the connection's accept budget from the
     // admission module.
     budget: AcceptBudget,
 ) {
@@ -358,7 +358,7 @@ pub async fn handle_sni(
         Some(Dest::Control) => {
             // Reachable only on the control route's configured port (#83:
             // dispatch by SNI, not by Host header).
-            // #176 step 3/#242: NO permit release at dispatch — the
+            // #242: NO permit release at dispatch — the
             // budget moves into handle_control (pre-auth), which releases
             // the handshake guards only after auth succeeded and the
             // control permit is secured, so pre-auth handshakes stay
@@ -373,7 +373,7 @@ pub async fn handle_sni(
             .await;
         }
         Some(Dest::Client(dest)) => {
-            // #176 step 1/3: visitor phase construction lives in
+            // visitor phase construction lives in
             // admission — the control_only misconfiguration check and
             // the post-SNI swap of the handshake guards for the data
             // permit (#130: a data-cap flood can no longer drop client
@@ -414,7 +414,7 @@ pub async fn handle_passthrough(
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
     port: u16,
-    // #176 step 1/#242: the visitor budget from the admission module
+    // #242: the visitor budget from the admission module
     // (constructed by the accept loop, which never dispatches
     // passthrough to the control route).
     budget: VisitorBudget,

@@ -23,7 +23,7 @@ fn accept_retry_delay(consecutive_failures: u32) -> Duration {
 /// Accept loop for one configured listener (#62). Applies the per-IP
 /// connection limits before any protocol work, then dispatches by mode.
 /// The pre-dispatch budget (per-IP conn guard + handshake-phase guards)
-/// is acquired once at accept in the admission module (#176 step 3); the
+/// is acquired once at accept in the admission module; the
 /// data permit is taken only at visitor dispatch, post-SNI.
 pub(crate) async fn accept_loop(
     listener: TcpListener,
@@ -48,12 +48,12 @@ pub(crate) async fn accept_loop(
                 // #3: connection-rate limit per source IP — before TLS, the
                 // most expensive part. Excess connections are dropped.
                 // (Stateless check; ALL permit/guard acquisition lives in
-                // the admission module, #176 step 1.)
+                // the admission module.)
                 if !shared.conn_rate.allow(ip) {
                     shared.edge_log.record(EdgeRejectReason::ConnectionRate, ip);
                     continue;
                 }
-                // #125/#169/#176 step 3/4: the pre-dispatch budget — per-IP
+                // #125/#169: the pre-dispatch budget — per-IP
                 // conn guard plus handshake-phase guards (derived caps) —
                 // acquired in ONE place; the data permit follows only at
                 // visitor dispatch (post-SNI), the control permit only
@@ -69,7 +69,7 @@ pub(crate) async fn accept_loop(
                 let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
                 let tls_config = tls_config.clone();
                 let shared = shared.clone();
-                // #176 step 4: ONE total deadline for the whole pre-auth
+                // ONE total deadline for the whole pre-auth
                 // handshake phase (TLS + headers) — started NOW, at
                 // accept, so the phases cannot each get the full budget.
                 let pre_auth_deadline =
@@ -102,7 +102,7 @@ pub(crate) async fn accept_loop(
                     let mut conn_config = (*tls_config).clone();
                     conn_config.cert_resolver = Arc::new(recorder);
                     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(conn_config));
-                    // #13/#176 step 4: the TLS handshake gets the pre-auth
+                    // #13: the TLS handshake gets the pre-auth
                     // deadline (shared with the header read below).
                     let tls =
                         match tokio::time::timeout_at(pre_auth_deadline, acceptor.accept(stream))
@@ -128,7 +128,7 @@ pub(crate) async fn accept_loop(
                         };
                     // #83: single TLS-terminating mode — SNI routing, no
                     // visitor HTTP parsing on data routes.
-                    // #176 step 3/4/#242: the accept budget moves into
+                    // #242: the accept budget moves into
                     // handle_sni together with the pre-auth deadline,
                     // which passes both to handle_control on the control
                     // dispatch (pre-auth; the handshake guards are

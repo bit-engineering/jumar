@@ -140,7 +140,7 @@ pub(super) struct ControlDriver {
     pub(super) registration: Registration,
     pub(super) dest: ClientDest,
     pub(super) shutdown: Arc<Notify>,
-    /// #91 amendment §12: unknown message types are logged first, then
+    /// PROTOCOL.md §3.3: unknown message types are logged first, then
     /// every 64th with the running total.
     pub(super) unknown_logs: LogBudget,
     /// #115: per-connection cap on logged peer-controlled Result details
@@ -379,7 +379,7 @@ impl ControlDriver {
                     }
                 }
                 machine::ServerAction::UnknownTypeSkipped { msg_type, seq, len } => {
-                    // Rate-limited warn log (#91 amendment §12: metrics
+                    // Rate-limited warn log (PROTOCOL.md §3.3: metrics
                     // remain a non-goal).
                     if let LogDecision::Log { count } = self.unknown_logs.check() {
                         warn!(
@@ -399,7 +399,7 @@ impl ControlDriver {
     }
 
     /// Domain decision for a received Hello: claim the owner key, or start
-    /// probe-first arbitration against the live incumbent (#91 §5).
+    /// probe-first arbitration against the live incumbent (PROTOCOL.md §4.3).
     pub(super) async fn on_hello(&mut self, seq: u32, client_id: String) {
         let owner = Arc::new(Owner {
             principal: self.principal.id.clone(),
@@ -545,8 +545,8 @@ impl ControlDriver {
     }
 
     /// Validate + apply a received snapshot (WYSIWYG desired-state
-    /// replace, #91 amendment §5), guarded against stale updates from
-    /// purged connections (#91 §5).
+    /// replace, PROTOCOL.md §4.2), guarded against stale updates from
+    /// purged connections (PROTOCOL.md §4.5).
     pub(super) async fn on_snapshot(
         &mut self,
         seq: u32,
@@ -591,7 +591,7 @@ impl ControlDriver {
             applied,
         } = outcome;
         if !applied {
-            // Stale update from a purged connection — inert (#91 §5). The
+            // Stale update from a purged connection — inert (PROTOCOL.md §4.5). The
             // purge path tears this connection down; drop the update and
             // its correlation entry (#231).
             warn!(

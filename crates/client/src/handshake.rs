@@ -1,4 +1,4 @@
-//! The control handshake (v4, #91 amendment §2, option A1): HTTP/1.1
+//! The control handshake (v4, PROTOCOL.md §3.1, option A1): HTTP/1.1
 //! Upgrade with Bearer auth and version negotiation ONLY. Identity
 //! (client_id) moves into the Hello message on the control stream; routes
 //! into RouteSnapshot messages. Both are pure functions (no I/O) so they
@@ -11,7 +11,7 @@ use jumar_common::CONTROL_PROTOCOL_V4;
 
 /// Build the control handshake request: HTTP/1.1 Upgrade with Bearer auth
 /// and the v4 version offer. No X-Jumar-Client / X-Jumar-Route headers
-/// anymore (#91 amendment §2).
+/// anymore (PROTOCOL.md §3.1).
 pub fn build_handshake_request(host: &str, token: &str) -> String {
     format!(
         "GET / HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nConnection: Upgrade\r\nUpgrade: {CONTROL_PROTOCOL_V4}\r\n\r\n"
@@ -122,7 +122,7 @@ mod tests {
         assert!(req.starts_with("GET / HTTP/1.1\r\nHost: edge.example.com\r\n"));
         assert!(req.contains("Authorization: Bearer secret-token\r\n"));
         assert!(req.contains("Upgrade: jumar-control-v4\r\n"));
-        // v4: no identity or route headers anymore (#91 amendment §2).
+        // v4: no identity or route headers anymore (PROTOCOL.md §3.1).
         assert!(!req.contains("X-Jumar-Client"));
         assert!(!req.contains("X-Jumar-Route"));
         assert!(req.ends_with("\r\n\r\n"));

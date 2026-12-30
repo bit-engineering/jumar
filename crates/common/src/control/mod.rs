@@ -1,4 +1,4 @@
-//! Wire protocol v4 control channel (#91/#100).
+//! Wire protocol v4 control channel (PROTOCOL.md §3).
 //!
 //! - [`proto`]: protobuf messages (hand-written prost structs; the
 //!   `.proto` reference lives in `crates/common/proto/`).

@@ -1,10 +1,10 @@
-//! Server-side duplicate-owner arbitration (#91 baseline spec §5):
+//! Server-side duplicate-owner arbitration (PROTOCOL.md §4.3):
 //! probe-first takeover, serialized per owner key.
 //!
 //! On a duplicate Hello for an owner key that already has a live
 //! connection, the server probes the INCUMBENT (a Ping with a dedicated
 //! nonce — ping doubles as the probe; there is no separate probe message
-//! type, #91 amendment §8):
+//! type, PROTOCOL.md §4.3):
 //!
 //! - Pong within the deadline → the incumbent keeps everything; the
 //!   contender gets Result{SUPERSEDED} (a live legitimate client survives
@@ -31,7 +31,7 @@ use jumar_common::control::proto::ErrorCode;
 /// conn id, so a purged connection's late messages are inert.
 pub type ConnId = u64;
 
-/// Owner key = (principal, client_id) (#58/#91 §5).
+/// Owner key = (principal, client_id) (#58; PROTOCOL.md §4.1).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OwnerKey {
     pub principal: String,

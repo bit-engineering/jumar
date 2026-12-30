@@ -2,7 +2,7 @@
 //! extracted from the control-channel driver so they can be unit-tested
 //! without any I/O.
 //!
-//! v4 semantics (#91 + amendment): registration happens at Hello-accept
+//! v4 semantics (PROTOCOL.md §4): registration happens at Hello-accept
 //! (owner key claimed), routes arrive as desired-state RouteSnapshots and
 //! are applied WYSIWYG — the owner's route set becomes EXACTLY the accepted
 //! routes. Locking contract: the caller holds BOTH `conns` and `routes`
@@ -151,7 +151,7 @@ pub fn validate_snapshot(
     (accepted, rejected)
 }
 
-/// Claim an owner key for a connection at Hello-accept time (#91 §5).
+/// Claim an owner key for a connection at Hello-accept time (PROTOCOL.md §4.1).
 /// Returns the new per-owner-key generation. A reconnect of an EXISTING
 /// owner is always allowed (it goes through arbitration instead — this
 /// path is only reached when no live connection holds the key).
@@ -212,14 +212,14 @@ pub fn claim_after_arbitration(
 }
 
 /// Apply a validated snapshot atomically — WYSIWYG desired-state replace
-/// (#91 amendment §5): the owner's route set becomes EXACTLY the accepted
+/// (PROTOCOL.md §4.2): the owner's route set becomes EXACTLY the accepted
 /// routes. Rejected routes are dropped even if previously live (a
 /// transient rejection puts the route down until the next push), and an
 /// all-rejected snapshot leaves the owner serving nothing. Both sides log
 /// rejections loudly; the client treats its config as the truth.
 ///
 /// Guarded by conn_id + generation: a purged connection's late snapshot
-/// is inert (#91 §5 stale-update-in-pipeline). Returns false when stale —
+/// is inert (PROTOCOL.md §4.5). Returns false when stale —
 /// the caller logs and drops the update.
 ///
 /// Locking: caller holds the Registry lock (#264).

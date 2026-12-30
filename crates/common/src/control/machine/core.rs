@@ -62,7 +62,7 @@ impl ChannelCore {
 
     /// Enqueue a message send, assigning the next seq. When the next seq
     /// would exceed the threshold, send the SEQ_EXHAUSTED farewell instead
-    /// (with that next seq) and close gracefully (#91 §5).
+    /// (with that next seq) and close gracefully (PROTOCOL.md §4.5).
     pub(crate) fn send<A: From<CoreAction>>(&mut self, msg: Message, actions: &mut Vec<A>) {
         if self.closed {
             return;
@@ -149,7 +149,7 @@ impl ChannelCore {
         self.seq_recv = self.seq_recv.wrapping_add(1);
 
         // #112: receiver-side seq-exhaustion enforcement, symmetric with
-        // the sender (#91 §5): beyond the close threshold the only
+        // the sender (PROTOCOL.md §4.5): beyond the close threshold the only
         // acceptable frame is the SEQ_EXHAUSTED farewell (unsolicited
         // Result, in_reply_to == 0). Anything else — including a wrapped
         // seq — is a protocol error. With this check seq_recv can never

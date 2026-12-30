@@ -18,6 +18,6 @@ pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// TCP keepalive parameters (issue #8): detect silently dead peers (NAT
 /// idle timeouts, router reconnects) on accepted edge sockets and the
 /// client's control connection alike. Best effort — the v4 ping/pong
-/// liveness is the primary mechanism (#91).
+/// liveness is the primary mechanism (PROTOCOL.md §4.4).
 pub const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(60);
 pub const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);

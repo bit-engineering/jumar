@@ -57,7 +57,7 @@ pub struct ClientConfig {
     #[serde(default = "default_stream_idle_timeout_secs")]
     pub stream_idle_timeout_secs: u64,
     /// Base knob V (client side): the number of concurrent visitors
-    /// this client expects across its routes (#176 step 4). Derives
+    /// this client expects across its routes. Derives
     /// the inbound data-plane caps (see the derived getters below) —
     /// the same knob name as the server's limits, each side derives
     /// from its own value. Default 64 (derives 256 streams / 512 per
@@ -110,7 +110,7 @@ fn default_stream_idle_timeout_secs() -> u64 {
     300
 }
 
-/// Default base knob V (client side) (#176 step 4) — 64, deriving
+/// Default base knob V (client side) — 64, deriving
 /// 256 inbound streams / 512 per second (≈ the pre-0.5 defaults).
 fn default_expected_visitors_per_client() -> usize {
     64
@@ -130,7 +130,7 @@ impl ClientConfig {
     }
 
     /// Derived cap on concurrently live inbound (visitor) streams per
-    /// control connection: 4×V (#107/#137, #176 step 4). Bounds what a
+    /// control connection: 4×V (#107/#137). Bounds what a
     /// malicious server can pin (buffers, tasks, backend sockets); the
     /// effective end-to-end limit is min(server-derived pool, this).
     pub fn max_inbound_streams(&self) -> usize {
@@ -138,7 +138,7 @@ impl ClientConfig {
     }
 
     /// Derived sustained rate limit for inbound (data-plane) stream
-    /// opens: 8×V per second (#167/#196, #176 step 4); the burst
+    /// opens: 8×V per second (#167/#196); the burst
     /// allowance equals max_inbound_streams(). Bounds what a MALICIOUS
     /// SERVER can churn (tasks, backend dials, logs) — the concurrency
     /// cap alone does not bound the RATE. Sized so honest visitor
@@ -367,7 +367,7 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), ConfigError> 
         config.stream_idle_timeout_secs,
         true,
     )?;
-    // #137/#176 step 4: the base knob must be positive (0 would derive
+    // #137: the base knob must be positive (0 would derive
     // a zero inbound cap and drop every visitor stream silently), and
     // the DERIVED cap must fit Tokio's semaphore permit bound.
     if config.expected_visitors_per_client == 0 {

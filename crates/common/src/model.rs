@@ -33,9 +33,9 @@ pub fn is_valid_client_label(label: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Control protocol version negotiated via the HTTP Upgrade header.
-/// v4 (#91/#100): protobuf control channel on a dedicated client-opened
+/// v4 (PROTOCOL.md §3): protobuf control channel on a dedicated client-opened
 /// yamux stream; protobuf StreamOpenV4 data frames (see `control` module).
-/// Pre-v4 versions were removed in 0.4.0 (flag day, #91 amendment).
+/// Pre-v4 versions were removed in 0.4.0 (flag day, PROTOCOL.md §9).
 pub const CONTROL_PROTOCOL_V4: &str = "jumar-control-v4";
 
 /// Routing key (#66): the edge port plus the optional hostname. Every

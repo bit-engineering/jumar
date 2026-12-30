@@ -396,8 +396,8 @@ async fn connected(
                     // reload must not push an identical route snapshot.
                     match impact.plan() {
                         ReloadPlan::Reconnect { identity_changed } => {
-                            // Tear down first, then redial (#91
-                            // amendment): a live old connection would win
+                            // Tear down first, then redial (PROTOCOL.md
+                            // §8): a live old connection would win
                             // arbitration against the new one, and a new
                             // label is a new owner key whose old routes
                             // would leak (#88 class).
@@ -433,7 +433,7 @@ async fn connected(
                                 // stream — no reconnect, no routing gap.
                                 // (If no connection is live, the redial
                                 // picks the new routes up.)
-                                info!("config reloaded — pushing new route snapshot (#91)");
+                                info!("config reloaded — pushing new route snapshot");
                                 let _ = cmd_tx
                                     .send(ConnCommand::PushRoutes(ctx.routes.clone()))
                                     .await;
@@ -739,7 +739,7 @@ mod tests {
 
     #[test]
     fn reload_impact_expected_visitors_reconnects() {
-        // #151/#167/#176 step 4: the derived inbound limits back
+        // #151/#167: the derived inbound limits back
         // once-created state (the semaphore / the rate bucket) — a
         // change of the base knob reconnects (without being an
         // identity change).
@@ -754,7 +754,7 @@ mod tests {
 
     #[test]
     fn expected_visitors_per_client_defaults_and_derives() {
-        // #176 step 4: absent → 64, deriving 256 streams / 512 per
+        // absent → 64, deriving 256 streams / 512 per
         // second (≈ the pre-0.5 defaults of 256 / 500).
         let minimal = "server_addr = \"jumar.example.com\"\nclient_id = \"c\"\ntoken = \"0123456789abcdef0123456789abcdef\"\nroutes = []";
         let cfg: ClientConfig = jumar_common::startup::load_config_str(minimal, "test").unwrap();

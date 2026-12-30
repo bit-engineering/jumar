@@ -52,10 +52,10 @@ impl std::fmt::Display for ClientTeardown {
 /// Commands from the main loop to a live connection.
 pub enum ConnCommand {
     /// Config reload changed only the routes → push a new desired-state
-    /// snapshot on the existing control stream (#91).
+    /// snapshot on the existing control stream (PROTOCOL.md §4.2).
     PushRoutes(Arc<Vec<RouteConfig>>),
     /// Config reload changed the identity (token/label/server/CA) → tear
-    /// down first; the main loop redials (#91 amendment: a live old
+    /// down first; the main loop redials (PROTOCOL.md §8: a live old
     /// connection would win arbitration or leak its routes).
     Shutdown,
     /// #121/#151: non-route timing config changed on reload → apply to the
@@ -250,8 +250,8 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                     }
                     if !rejected.is_empty() {
                         // Loud and precise: the client keeps its config as the
-                        // truth and re-pushes on the next change (#91
-                        // amendment §5 — no rollback, KISS). #115: sanitized —
+                        // truth and re-pushes on the next change (PROTOCOL.md
+                        // §4.2 — no rollback, KISS). #115: sanitized —
                         // keys and details arrive from the server.
                         let joined = rejected
                             .iter()

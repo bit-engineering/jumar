@@ -1,4 +1,4 @@
-//! The control-channel HTTP Upgrade handshake (#91 amendment §2):
+//! The control-channel HTTP Upgrade handshake (PROTOCOL.md §3.1):
 //! Bearer-token auth, version negotiation, 101 — then the v4 driver.
 
 //! jumar server — edge component.
@@ -9,7 +9,7 @@
 //! under the (port, optional hostname) key (#66) — the edge never parses
 //! visitor HTTP (#83). The reserved `control` address dispatches to the
 //! v4 control channel (HTTP Upgrade with Bearer auth + version negotiation
-//! only; identity and routes move into the protobuf control stream, #91)
+//! only; identity and routes move into the protobuf control stream, PROTOCOL.md §3)
 //! on its configured port; passthrough listeners pipe raw TCP end-to-end.
 
 use jumar_common::logging::info;
@@ -27,15 +27,15 @@ use jumar_common::CONTROL_PROTOCOL_V4;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
 // ---------------------------------------------------------------------------
-// Control channel (v4, #91/#100)
+// Control channel (v4, PROTOCOL.md §3)
 //
 // The HTTP Upgrade handshake carries ONLY transport auth (Bearer token)
-// and version negotiation (option A1, #91 amendment §2) — all pre-upgrade
+// and version negotiation (option A1, PROTOCOL.md §3.1) — all pre-upgrade
 // hardening (rate limits, 401/429, auth-failure throttling, header
 // deadlines, the global connection cap) is unchanged. Identity moves into
 // the Hello message on the control stream; routes arrive as desired-state
 // RouteSnapshots. Registration happens at Hello-accept; duplicate owner
-// keys go through probe-first arbitration (#91 §5), replacing v3's
+// keys go through probe-first arbitration (PROTOCOL.md §4.3), replacing v3's
 // last-one-wins eviction and soft-drain.
 // ---------------------------------------------------------------------------
 
@@ -47,12 +47,12 @@ pub(crate) async fn handle_control(
     mut tls: tokio_rustls::server::TlsStream<TcpStream>,
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
-    // #176 step 4: ONE total deadline for the whole pre-auth handshake
+    // ONE total deadline for the whole pre-auth handshake
     // phase (TLS + headers), started at accept — the header read below
     // gets only the REMAINING budget, so a slowloris drip cannot get
     // 2× the time by splitting across phases.
     pre_auth_deadline: tokio::time::Instant,
-    // #176 step 1/#242: the connection's pre-auth budget, acquired at
+    // #242: the connection's pre-auth budget, acquired at
     // accept in the admission module; the post-auth swap below moves it
     // to the authed budget — every permit/guard transition lives there.
     budget: PreAuthBudget,
@@ -66,7 +66,7 @@ pub(crate) async fn handle_control(
     let write_timeout = shared.limits.handshake_timeout();
 
     // #83: read the handshake header block here. Same caps as before: one
-    // total deadline (the REMAINING pre-auth budget, #176 step 4),
+    // total deadline (the REMAINING pre-auth budget),
     // 64 KiB, 64 headers.
     let remaining = pre_auth_deadline.saturating_duration_since(tokio::time::Instant::now());
     let (buf, header_end) = match read_headers(&mut tls, remaining, 64 * 1024).await {
@@ -120,8 +120,8 @@ pub(crate) async fn handle_control(
         return;
     }
 
-    // Protocol version negotiation: v4 only since 0.4.0 (flag day, #91
-    // amendment §7) — pre-v4 clients get a clear 400 naming the version
+    // Protocol version negotiation: v4 only since 0.4.0 (flag day,
+    // PROTOCOL.md §9) — pre-v4 clients get a clear 400 naming the version
     // the server speaks, not a cryptic handshake failure.
     match header(headers, "upgrade") {
         Some(CONTROL_PROTOCOL_V4) => {}
@@ -172,7 +172,7 @@ pub(crate) async fn handle_control(
     // Auth succeeded: reset the failure counter for this source IP.
     shared.auth_failures.reset(ip);
 
-    // #176 step 1: the per-principal cap, the global control backstop and
+    // the per-principal cap, the global control backstop and
     // the POST-AUTH SWAP all live in the admission module — the control
     // permit is secured FIRST, then the pre-auth permit is released, so
     // the connection never holds neither. Both rejections answer the same
@@ -193,7 +193,7 @@ pub(crate) async fn handle_control(
 
     // 101: echo the negotiated version so the client can verify it. No
     // route results here anymore — registration moved into the control
-    // stream (#91 amendment §2).
+    // stream (PROTOCOL.md §3.1).
     let resp = crate::http::switching_protocols_response(CONTROL_PROTOCOL_V4);
     if !crate::http::write_deadline(&mut tls, resp.as_bytes(), write_timeout).await {
         return;

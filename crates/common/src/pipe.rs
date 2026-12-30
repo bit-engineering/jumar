@@ -45,7 +45,7 @@ where
         tokio::select! {
             r = &mut copy => return r,
             _ = tokio::time::sleep(check) => {
-                // #82/C9: `last` holds the milliseconds since `base` of the
+                // `last` holds the milliseconds since `base` of the
                 // most recent byte in EITHER direction (both ActivityStream
                 // wrappers share it). So `base.elapsed() - last` is the
                 // current silence duration: time since the last activity.

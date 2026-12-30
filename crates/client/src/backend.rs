@@ -2,7 +2,7 @@
 //! piped to the local backend — with the opt-in PROXY protocol header
 //! carrying the visitor address (#52/#63).
 //!
-//! Protocol v4 (#91): every stream opens with a protobuf StreamOpenV4
+//! Protocol v4 (PROTOCOL.md §6): every stream opens with a protobuf StreamOpenV4
 //! frame (u32 LE length + payload) carrying edge-side facts. The route
 //! identity is the (port, optional hostname) key (#66) — the client maps
 //! it to its configured backend locally; the backend address never leaves
@@ -33,7 +33,7 @@ const MAX_OPEN_FRAME_PAYLOAD: u32 = 4096;
 const MAX_HOSTNAME_LEN: usize = 253;
 
 /// Read the StreamOpenV4 data frame: u32 LE length + protobuf payload
-/// (#91 amendment §6, minimal data framing).
+/// (PROTOCOL.md §6, minimal data framing).
 async fn read_open_frame<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
 ) -> std::io::Result<StreamOpenV4> {

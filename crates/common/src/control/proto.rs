@@ -1,6 +1,5 @@
-//! Protobuf messages of the wire v4 control channel (#91 baseline spec §3/§4,
-//! amended by the #91 design-review comment: A1 handshake split, added
-//! ErrorCode values, StreamOpenV4 data frame).
+//! Protobuf messages of the wire v4 control channel (PROTOCOL.md §3.5/§3.6;
+//! the StreamOpenV4 data frame is specified in §6).
 //!
 //! Hand-written prost structs — `crates/common/proto/jumar.control.v4.proto`
 //! is the reference; there is no protoc at build time. Field numbers are
@@ -12,7 +11,7 @@ use prost::Message as _;
 
 use crate::RouteKey;
 
-/// Message type IDs (#91 baseline spec §3). Gaps are deliberate, for future
+/// Message type IDs (PROTOCOL.md §3.5). Gaps are deliberate, for future
 /// insertions. Unknown IDs are skipped via the frame's length prefix.
 pub mod msg_type {
     pub const HELLO: u8 = 0x01;
@@ -64,7 +63,7 @@ pub struct Identity {
     pub listen_port: u32,
 }
 
-/// Full desired state, idempotent (#91 §5: desired-state snapshots).
+/// Full desired state, idempotent (PROTOCOL.md §4.2: desired-state snapshots).
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct RouteSnapshot {
     #[prost(message, repeated, tag = "1")]
@@ -100,7 +99,7 @@ pub enum ErrorCode {
     OwnerConflict = 3,
     Superseded = 4,
     SeqExhausted = 5,
-    /// Added with the A1 handshake split (#91 amendment): the label moved
+    /// Added with the A1 handshake split (PROTOCOL.md §3.1): the label moved
     /// into Hello, so its validation moved post-upgrade.
     LabelInvalid = 6,
     /// Added with the A1 handshake split: the #70 owner cap is now checked

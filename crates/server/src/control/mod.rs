@@ -1,4 +1,4 @@
-//! The v4 control channel (#91/#100): the HTTP Upgrade handshake
+//! The v4 control channel (PROTOCOL.md §3): the HTTP Upgrade handshake
 //! ([`handshake`]) and the per-connection driver ([`driver`]).
 
 pub mod driver;

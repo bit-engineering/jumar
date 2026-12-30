@@ -1,4 +1,4 @@
-//! Tests for the server-role sans-I/O machine (#100 required tests:
+//! Tests for the server-role sans-I/O machine (required tests:
 //! unknown types/fields, malformed frames, arbitration-adjacent flows,
 //! stale seq, snapshot identity rule, seq exhaustion), rewritten from the
 //! pre-split shared suite against the ServerMachine/ServerEvent/

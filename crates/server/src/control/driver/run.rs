@@ -236,7 +236,7 @@ pub(crate) async fn drive_control_v4(
                     Some(Ok(stream)) => {
                         if matches!(driver.stream, ControlStream::Open { .. }) {
                             // v4 invariant: exactly ONE client-opened
-                            // stream (the control stream), #91 amendment §3.
+                            // stream (the control stream), PROTOCOL.md §3.2.
                             warn!("control {peer}: client opened a second stream — protocol error");
                             break 'drive ServerTeardown::SecondClientStream;
                         }

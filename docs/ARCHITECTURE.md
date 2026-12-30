@@ -20,7 +20,7 @@
 
 ## Request flow
 
-1. Client connects to the server's sni-mode listener with TLS (SNI = the control hostname) and performs the control handshake (Upgrade + Bearer + version offer only, #91 amendment §2)
+1. Client connects to the server's sni-mode listener with TLS (SNI = the control hostname) and performs the control handshake (Upgrade + Bearer + version offer only, PROTOCOL.md §3.1)
 2. Client opens the control stream (its one client-opened yamux stream), sends `Hello` (client_id), then pushes its desired route set as a `RouteSnapshot` (e.g. `toolb.example.com:443`); the mapping to its local backend (`127.0.0.1:3000`) stays on the client
 3. Incoming connection to an sni listener → server terminates TLS and routes by the SNI name only (passthrough listeners route by port); the edge reads no visitor HTTP (#83)
 4. Server looks up the (port, hostname) key in the routing table and forwards the connection over the client's yamux connection

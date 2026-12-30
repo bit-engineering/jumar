@@ -1,4 +1,4 @@
-//! The sans-I/O wire v4 control-channel state machines (#91/#100/#244).
+//! The sans-I/O wire v4 control-channel state machines (PROTOCOL.md §3/§4, #244).
 //!
 //! `handle(Event) -> Vec<Action>` — pure and deterministic: the machines
 //! never read a clock (all times arrive with events) and never do I/O.
@@ -71,7 +71,7 @@ pub struct Config {
     /// stream opens (armed by the adapter via arm_hello_deadline) →
     /// protocol-error close. Pre-Hello connections answer pings and
     /// would otherwise hold their permits indefinitely. Injected by the
-    /// server adapter (limits.handshake_timeout, #176 step 4).
+    /// server adapter (limits.handshake_timeout).
     pub hello_timeout: Duration,
     /// Capability bits this side honors (Hello/HelloAck intersection).
     /// No bits are defined yet (SERVER_EVENTS is #98).

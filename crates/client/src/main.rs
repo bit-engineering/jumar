@@ -4,7 +4,7 @@
 //! handshake (HTTP Upgrade + Bearer token + version negotiation only, see
 //! docs/PROTOCOL.md), then serves tunneled request streams by piping them
 //! to the local backends. Route changes are pushed as RouteSnapshots on
-//! the live control stream (#91); identity changes tear the connection
+//! the live control stream (PROTOCOL.md §4.2); identity changes tear the connection
 //! down first and redial. Reconnects with backoff when the connection
 //! drops.
 
@@ -103,15 +103,15 @@ async fn main() {
         );
     }
 
-    // #6/#91/#245: live config reload. The watcher pushes validated new
+    // #6/#245: live config reload. The watcher pushes validated new
     // configs as events on a BOUNDED mpsc queue; main drains each batch
     // and folds it into one notice (last config wins, CA flag OR-ed) — a
     // save storm coalesces instead of causing redundant reconnects.
     // Routes-only changes are pushed as a RouteSnapshot on the LIVE
-    // control stream (no reconnect, #91); identity changes
+    // control stream (no reconnect, PROTOCOL.md §4.2); identity changes
     // (token/label/server/CA) tear the connection down first and redial —
     // a live old connection would win probe-first arbitration or leak its
-    // routes under a new label (#91 amendment).
+    // routes under a new label (PROTOCOL.md §8).
     let (reload_tx, reload_rx) = tokio::sync::mpsc::channel::<reload::ReloadEvent>(8);
     // #152: the CA bytes this startup loaded seed the watcher's CA
     // baseline — a change racing the watcher startup is detected as an

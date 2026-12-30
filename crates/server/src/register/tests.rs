@@ -1,6 +1,6 @@
 //! Tests for the v4 registration decisions: snapshot validation, WYSIWYG
 //! apply (incl. idempotency and the all-rejected purge), the stale-update
-//! guard (#91 §5), owner caps and generations.
+//! guard (PROTOCOL.md §4.5), owner caps and generations.
 
 use super::*;
 use crate::state::{ConnHandle, Dest};
@@ -428,7 +428,7 @@ fn apply_same_snapshot_preserves_route_set() {
     // #236: compare as a set — HashMap iteration order is not a
     // contractual idempotency property.
     let first: HashSet<_> = state.routes.keys().cloned().collect();
-    // The same snapshot again changes nothing (#91 §5: idempotent).
+    // The same snapshot again changes nothing (PROTOCOL.md §4.2: idempotent).
     assert!(apply_snapshot(&mut state, &o, 1, 1, &desired, dest()));
     let second: HashSet<_> = state.routes.keys().cloned().collect();
     assert_eq!(first, second);

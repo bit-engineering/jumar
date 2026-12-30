@@ -74,7 +74,7 @@ pub const RESP_502: &[u8] =
     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 pub const RESP_503: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
-// #82/C4: control-handshake response builders — pure functions extracted
+// control-handshake response builders — pure functions extracted
 // from handle_control so the response shapes are unit-testable without
 // any I/O. Byte-identical to the inline formats they replace.
 
@@ -89,7 +89,7 @@ pub fn unsupported_version_response() -> &'static str {
 
 /// 101 Switching Protocols: echoes the negotiated version so the client
 /// can verify it. v4 carries no route results here — registration moved
-/// into the control stream (Hello/RouteSnapshot, #91 amendment §2).
+/// into the control stream (Hello/RouteSnapshot, PROTOCOL.md §3.1).
 pub fn switching_protocols_response(protocol: &str) -> String {
     format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: {protocol}\r\nConnection: Upgrade\r\n\r\n"

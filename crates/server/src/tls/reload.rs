@@ -1,6 +1,6 @@
 //! The PEM certificate watcher (#55): picks up externally renewed
 //! certificate/key pairs without a restart. Content-compared polling
-//! (#118/#139) on the blocking threadpool (#82/C8).
+//! (#118/#139) on the blocking threadpool.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -140,7 +140,7 @@ pub(super) fn poll_pem_slot(state: &mut PemSlot) -> PollOutcome {
 /// Background task: pick up externally renewed PEM certificates without a
 /// restart (#55). Spawned once, after the TLS config builds successfully.
 ///
-/// #82/C8: the watcher is pure blocking I/O (stat + read + parse once a
+/// the watcher is pure blocking I/O (stat + read + parse once a
 /// minute) — it runs on the blocking threadpool via spawn_blocking, so
 /// the async executor never waits on file I/O. The returned handle is
 /// supervised by the caller: a panic would otherwise stop certificate

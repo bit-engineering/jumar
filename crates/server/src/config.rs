@@ -57,7 +57,7 @@ pub struct ListenerConfig {
     /// testing.
     #[serde(default = "default_listener_address")]
     pub address: String,
-    /// Admission policy (#147/#149/#176 step 3): whether this listener
+    /// Admission policy (#147/#149): whether this listener
     /// may dispatch visitor routes. Defaults to `data_capped`.
     #[serde(default)]
     pub admission: AdmissionPolicy,
@@ -98,7 +98,7 @@ impl ListenerMode {
     }
 }
 
-/// Edge admission policy (#147/#149, #176 step 3): whether a listener
+/// Edge admission policy (#147/#149): whether a listener
 /// may dispatch visitor routes. The pre-dispatch budget is the same on
 /// both policies (per-IP conn guard + handshake-phase guards, #176
 /// step 3) — the policy decides what dispatch may do with it.
@@ -107,7 +107,7 @@ impl ListenerMode {
 pub enum AdmissionPolicy {
     /// Shared listener (default): visitor routes are dispatched — the
     /// data permit is acquired at dispatch, post-SNI, and held for the
-    /// visitor connection's lifetime (#176 step 3). Control connections
+    /// visitor connection's lifetime. Control connections
     /// never touch the data cap, so a visitor flood holding every data
     /// slot cannot block client reconnects (#130). Pre-auth control
     /// handshakes hold handshake-phase slots until the post-auth swap.
@@ -133,7 +133,7 @@ impl AdmissionPolicy {
     }
 }
 
-/// Edge hardening limits (#176 step 4: KNOB DERIVATION). Three base
+/// Edge hardening limits. Three base
 /// knobs — expected_clients (C), expected_visitors_per_client (V),
 /// expected_routes_per_client (R) — derive every concurrency cap;
 /// only protocol-semantic times, abuse rates and the auth throttle
@@ -154,7 +154,7 @@ pub const AUTH_FAIL_WINDOW_SECS: u64 = 60;
 pub struct LimitsConfig {
     /// ONE total deadline for the whole pre-auth handshake phase —
     /// TLS handshake PLUS upgrade-header read — merged from the former
-    /// header_timeout_secs + tls_handshake_timeout_secs (#176 step 4).
+    /// header_timeout_secs + tls_handshake_timeout_secs.
     /// One total deadline, not per-phase, so a slowloris drip cannot
     /// get 2× the time by splitting across phases. Also used for the
     /// post-upgrade Hello/control-stream wait and as the per-write
@@ -185,7 +185,7 @@ pub struct LimitsConfig {
     /// out. The default bounds how long a silent connection can hold a
     /// per-client stream permit (#72). Protocol-semantic, stays explicit.
     pub stream_idle_timeout_secs: u64,
-    /// Liveness timeout of the v4 control channel (#91/#181): the ping
+    /// Liveness timeout of the v4 control channel (PROTOCOL.md §4.4, #181): the ping
     /// interval is timeout/3; no Pong within the timeout declares the peer
     /// dead. The arbitration response deadline starts at actual probe
     /// transmission and the HelloAck wait hint is 4× this timeout. Worst-case
@@ -209,7 +209,7 @@ impl Default for LimitsConfig {
     }
 }
 
-/// Derived caps (#176 step 4). All saturating — config validation
+/// Derived caps. All saturating — config validation
 /// bounds the base knobs so the derived values fit their consumers
 /// (semaphore permits, u32 machine config); saturation is defense in
 /// depth, never the expected path.
@@ -251,7 +251,7 @@ impl LimitsConfig {
     }
     /// Global cap on concurrently live VISITOR connections: 16×C×V
     /// (16× the expected concurrent visitor load). Acquired at visitor
-    /// dispatch (post-SNI), never by control connections (#176 step 3).
+    /// dispatch (post-SNI), never by control connections.
     pub fn max_data_connections(&self) -> usize {
         self.expected_clients
             .saturating_mul(self.expected_visitors_per_client)
@@ -677,7 +677,7 @@ fn validate_limits(config: &ServerConfig) -> Result<(), ConfigError> {
         l.stream_idle_timeout_secs,
         true,
     )?;
-    // #176 step 4: the three base knobs must be positive (0 would derive
+    // the three base knobs must be positive (0 would derive
     // zero caps and lock the edge down completely).
     for (name, v) in [
         ("expected_clients", l.expected_clients),
@@ -983,7 +983,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn rejects_zero_limits() {
-        // #176 step 4: the three base knobs are validated (0 would
+        // the three base knobs are validated (0 would
         // derive zero caps and lock the edge down completely).
         for knob in [
             "expected_clients",
@@ -997,7 +997,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn snapshot_route_cap_validates_u32_boundary() {
-        // #184/#176 step 4: derived max_routes_per_snapshot = 4×R must
+        // #184: derived max_routes_per_snapshot = 4×R must
         // fit the machine's u32 cap.
         let mut cfg: ServerConfig = toml::from_str(VALID).unwrap();
         cfg.limits.expected_routes_per_client = 0;
@@ -1021,7 +1021,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn semaphore_caps_validate_tokio_upper_bound() {
-        // #185/#176 step 4: the DERIVED semaphore caps must fit Tokio's
+        // #185: the DERIVED semaphore caps must fit Tokio's
         // permit bound. The derived caps interact (all scale with the
         // base knobs), so the test pins the OTHER knob small and walks
         // the binding cap to its exact boundary: data = 16×C×V binds
@@ -1054,7 +1054,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn derived_caps_default_and_scale_with_base_knobs() {
-        // #176 step 4: defaults C=32, V=64, R=16 and the derivation
+        // defaults C=32, V=64, R=16 and the derivation
         // formulas.
         let cfg: ServerConfig = toml::from_str(VALID).unwrap();
         assert_eq!(cfg.limits.expected_clients, 32);
@@ -1187,7 +1187,7 @@ allowed_hostnames = ["*.example.com"]
 
     #[test]
     fn handshake_caps_are_derived() {
-        // #169/#176 step 4: the handshake-phase caps are derived from
+        // #169: the handshake-phase caps are derived from
         // expected_clients (per-IP 2×C, global backstop 256×C) — no
         // per-listener knob anymore.
         let cfg: ServerConfig = toml::from_str(VALID).unwrap();

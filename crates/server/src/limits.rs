@@ -1,7 +1,7 @@
 //! Edge limiters (issues #13, #3, #5): per-source-IP connection limits,
 //! token-bucket rate limits, and auth-failure tracking.
 //!
-//! #176 step 2: all per-IP budgets are HIERARCHICAL for IPv6 — a source
+//! all per-IP budgets are HIERARCHICAL for IPv6 — a source
 //! is keyed at three levels (/64, /56, /48) and must have budget at
 //! EVERY level, so one allocation can no longer multiply its budget by
 //! the number of addresses it controls (the #197 residual: a /56 holds
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 /// are evicted (#74) — never a wholesale clear, which would reset every
 /// client's rate bucket and auth-failure counter at once. With /64 keying
 /// (#20) reaching this needs 10k distinct /64 networks, not 10k addresses;
-/// hierarchical keying (#176 step 2) adds up to two shared coarser entries
+/// hierarchical keying adds up to two shared coarser entries
 /// per IPv6 source, which are shared across many /64s and grow far slower.
 const MAX_TRACKED_IPS: usize = 10_000;
 
@@ -63,7 +63,7 @@ pub(crate) fn limit_key(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Hierarchy level key (#176 step 2): the masked network address TOGETHER
+/// Hierarchy level key: the masked network address TOGETHER
 /// with its prefix length. The prefix is part of the key because different
 /// levels can mask to the same address — 2001:db8::1 yields 2001:db8:: at
 /// /64, /56 and /48 — and without it the levels would share one map entry
@@ -74,12 +74,12 @@ pub(crate) struct LevelKey {
     prefix: u8,
 }
 
-/// #176 step 2/4: IPv6 hierarchy levels, finest to coarsest, and the cap
+/// IPv6 hierarchy levels, finest to coarsest, and the cap
 /// multiplier per level. A limiter's configured (or derived, step 4)
 /// value applies at the finest level; coarser levels get value ×
 /// LEVEL_MULT[level]. Fixed constants (no knobs).
 ///
-/// Multipliers [1, 4, 16] (#176 step 4 re-tune from [1, 8, 64]): the
+/// Multipliers [1, 4, 16]: the
 /// coarse caps must stay meaningful next to the DERIVED base values —
 /// with handshakes/ip = 2×C, a ×64 /48 multiplier would let one /48
 /// hold 128×C slots and fill any sane global backstop alone. [1,4,16]
@@ -103,7 +103,7 @@ fn mask_v6(octets: &mut [u8; 16], prefix: u8) {
     }
 }
 
-/// Hierarchical limiter keys (#176 step 2): IPv4 yields its single
+/// Hierarchical limiter keys: IPv4 yields its single
 /// canonical key (unchanged behavior); IPv6 yields three keys — the
 /// /64, /56 and /48 networks containing the address, finest first.
 /// Every budget limiter checks ALL returned levels.
@@ -134,7 +134,7 @@ fn level_cap(base: usize, level: usize) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// Hierarchical per-source counter (#176 step 2)
+// Hierarchical per-source counter
 // ---------------------------------------------------------------------------
 
 /// Shared hierarchical per-source counter. One acquire checks every level
@@ -266,7 +266,7 @@ impl IpStreamBudget {
 /// Per-source-IP concurrent connection limit. The guard decrements on drop,
 /// so a connection slot is held for exactly the connection's lifetime.
 ///
-/// #82/C7: unlike the rate/failure maps, the count map deliberately has NO
+/// unlike the rate/failure maps, the count map deliberately has NO
 /// MAX_TRACKED_IPS bound — an entry exists only while a connection is
 /// open (guards self-remove on drop), so the map is bounded by actual
 /// open connections (each already holding a socket and a task), not by
@@ -328,7 +328,7 @@ impl RateLimiter {
         }
     }
 
-    /// Hierarchical token bucket (#176 step 2): every level has its own
+    /// Hierarchical token bucket: every level has its own
     /// bucket with rate and burst scaled by the level multiplier. All
     /// levels are refilled and checked first; tokens are consumed only
     /// when EVERY level passes, so a rejected request consumes nothing.
@@ -396,7 +396,7 @@ impl FailureTracker {
     }
 
     /// Record a failure at every hierarchy level; returns true when ANY
-    /// level is over its (multiplied) threshold (#176 step 2).
+    /// level is over its (multiplied) threshold.
     pub fn record(&self, ip: IpAddr) -> bool {
         self.record_at(ip, Instant::now())
     }
@@ -793,7 +793,7 @@ mod tests {
         let other64: IpAddr = "2001:db9::1".parse().unwrap();
         let o = budget.acquire(other64).unwrap();
         // Four sources, but IPv6 sources occupy three level entries each
-        // (/64 + /56 + /48): 1 + 1 + 3 + 3 = 8 entries (#176 step 2).
+        // (/64 + /56 + /48): 1 + 1 + 3 + 3 = 8 entries.
         assert_eq!(budget.tracked(), 8, "four sources tracked hierarchically");
         // Release on drop: slots free up again.
         drop(p1);
@@ -833,7 +833,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // #176 step 2: hierarchical /64 → /56 → /48 keying
+    // hierarchical /64 → /56 → /48 keying
     // ------------------------------------------------------------------
 
     /// IPv6 test address with variable bytes: b4 varies the /48, b6 the

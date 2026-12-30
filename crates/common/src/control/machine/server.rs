@@ -370,7 +370,7 @@ impl ServerMachine {
     /// Parse a RouteSnapshot payload into route keys + identity-level
     /// rejections. Unknown content inside an Identity is detected on the RAW
     /// bytes (prost discards unknown fields) and rejects just that route
-    /// with IDENTITY_UNSUPPORTED (#91 §6 identity rule). None = malformed
+    /// with IDENTITY_UNSUPPORTED (PROTOCOL.md §4.6 identity rule). None = malformed
     /// wire format → protocol-error close (the caller constructs the single
     /// fixed message).
     fn parse_snapshot(&self, payload: &[u8]) -> Option<(Vec<RouteKey>, Vec<RejectedRoute>)> {
@@ -428,12 +428,12 @@ impl ServerMachine {
             // #108: reject duplicate Identity occurrences outright —
             // prost merges them, so checking only the first occurrence
             // could miss content hidden in a later one (defeats the
-            // identity evolution boundary, #91 §6).
+            // identity evolution boundary, PROTOCOL.md §4.6).
             if identity_raw.len() > 1 {
                 reject("duplicate_identity", &mut malformed);
                 continue;
             }
-            // Unknown-content check (#91 §6) on the raw identity bytes.
+            // Unknown-content check (PROTOCOL.md §4.6) on the raw identity bytes.
             // #241: decode-once — the Identity was already decoded with the
             // Route above (exactly one occurrence, checked before), so the
             // check re-encodes THAT value instead of decoding the raw bytes

@@ -20,12 +20,12 @@ pub struct InboundGate {
     host: String,
     port: u16,
     data_plane: DataPlaneConfig,
-    /// #167/#176 step 4: stream-open RATE limit (token bucket). The
+    /// #167: stream-open RATE limit (token bucket). The
     /// semaphore below bounds concurrency only — without the bucket a
     /// malicious server could churn tasks/backend dials/logs at an
     /// unbounded rate.
     rate: frame::FrameRateLimit,
-    /// #107/#137/#176 step 4: bound concurrent inbound streams (derived
+    /// #107/#137: bound concurrent inbound streams (derived
     /// from expected_visitors_per_client) — without it a malicious server
     /// pins ~1 MiB per stalled open frame plus task overhead.
     streams: Arc<Semaphore>,
@@ -176,7 +176,7 @@ impl InboundGate {
         self.tasks.abort_all();
     }
 
-    /// Config reload changed only the routes (#91): new streams get the
+    /// Config reload changed only the routes (PROTOCOL.md §4.2): new streams get the
     /// new route set.
     pub fn set_routes(&mut self, routes: Arc<Vec<RouteConfig>>) {
         self.data_plane.routes = routes;

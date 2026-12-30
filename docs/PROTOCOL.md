@@ -2,12 +2,15 @@
 
 > **Audience:** developers implementing the wire protocol and operators debugging it.
 
-Status: implemented (wire **v4**, 0.4.0, #91/#100); e2e-covered in
-`tests/e2e/run.sh`. Wire v4 replaced v1–v3 in 0.4.0 (flag day, #91
-amendment §7) — pre-v4 wire code is removed; a v4 server answers
-pre-v4 `Upgrade` offers with a clear 400.
+Status: implemented (wire **v4**, since 0.4.0); e2e-covered in
+`tests/e2e/run.sh`. Wire v4 replaced v1–v3 in 0.4.0 (flag day, see §9) —
+pre-v4 wire code is removed; a v4 server answers pre-v4 `Upgrade` offers
+with a clear 400.
 
-## Transport
+Section numbers (§1–§9) are stable citation targets: code comments and
+other docs cite this document by section, not by issue.
+
+## §1 Transport
 
 - The edge listens on the ports declared in the server config's
   **`[[listeners]]` table** (#62) — one entry per port, each with a fixed
@@ -25,7 +28,7 @@ pre-v4 `Upgrade` offers with a clear 400.
   handshake itself (an HTTP/1.1 Upgrade request) and in edge error
   responses (502/503) written to sni visitor paths.
 
-## Route keys (#66)
+## §2 Route keys (#66)
 
 Every route — host-routed or port-only — is keyed by the pair
 **(edge port, optional hostname)** in the server's routing table and in
@@ -47,7 +50,7 @@ Malformed values (`host:`, `:`, `:abc`, port 0) are rejected with a clear
 error. On the wire, a route key is an `Identity` protobuf message
 (`listen_match` = hostname, empty for port-only; `listen_port`).
 
-## Control channel (wire v4, #91/#100)
+## §3 Control channel (wire v4)
 
 The reserved `control` address (e.g. `jumar.example.com:443` — hostname
 mandatory, port default 443, same grammar as above) is pre-seeded in the
@@ -60,8 +63,9 @@ match an external owner: an authorized registration of that exact key
 yields `conflict` (unauthorized principals get `not_authorized` first, #189). Per-port semantics (#80): the control hostname is reserved
 only on its exact **(port, hostname)** key.
 
-**Handshake (option A1, #91 amendment §2).** The HTTP/1.1 Upgrade
-carries **only transport auth and version negotiation**:
+### §3.1 Handshake (option A1)
+
+The HTTP/1.1 Upgrade carries **only transport auth and version negotiation**:
 
 ```
 client →  GET / HTTP/1.1
@@ -95,9 +99,11 @@ There are **no** `X-Jumar-Client` / `X-Jumar-Route` /
 `X-Jumar-Accepted` / `X-Jumar-Rejected` headers anymore — identity and
 routes moved into the control stream.
 
-**Control stream.** After the 101, the TLS connection becomes a yamux
+### §3.2 Control stream
+
+After the 101, the TLS connection becomes a yamux
 multiplexed connection. The **client opens exactly one stream — the
-control stream** (#91 amendment §3); the server relaxes the old
+control stream**; the server relaxes the old
 "clients never open streams" invariant to exactly that: a second
 client-opened stream is a protocol error and closes the connection.
 The server opens one stream per incoming visitor connection. A client
@@ -107,7 +113,7 @@ structs in `crates/common/src/control/proto.rs`; the `.proto` reference
 is `crates/common/proto/jumar.control.v4.proto`) — JSON left the wire
 entirely with v4.
 
-**Framing (10-byte fixed header, #91 §2):**
+### §3.3 Framing (10-byte fixed header)
 
 ```
 +--------------+------+---------+---------+-------------+
@@ -127,8 +133,9 @@ entirely with v4.
 - `length`: always present so unknown types can be skipped. Max payload
   **1 MiB** (protocol constant); oversize → protocol-error close.
 
-**Inbound frame rate limit (#148/#153).** Each side enforces ONE token
-bucket over **all** incoming control-channel frames, flat cost 1 per
+### §3.4 Inbound frame rate limit (#148/#153)
+
+Each side enforces ONE token bucket over **all** incoming control-channel frames, flat cost 1 per
 frame (no per-type weighting): burst **64** frames, sustained refill
 **10 frames/s**. An empty bucket → protocol-error close. Legitimate
 traffic stays far below the bucket (one Pong per ping interval,
@@ -139,7 +146,7 @@ unthrottled snapshot validate/apply work and logging (#153). The limit
 is enforced in each side's control-stream reader, before the frame
 reaches the state machine.
 
-**Message types (#91 §3):**
+### §3.5 Message types
 
 | ID | Message | Direction | Receiver behavior |
 |---|---|---|---|
@@ -154,10 +161,12 @@ reaches the state machine.
 ID gaps are deliberate, for future insertions. Server events
 (`Revocation`, `RotationNotice`) are out of v4 → future `SERVER_EVENTS`
 capability (#98, with #59). ALPN is its own feature (#99, deferred):
-`Route.alpn` field 2, Tier 1 additive.
+`Route.alpn` field 2, Tier 1 additive (see §4.6).
 
-**Messages** (see the `.proto` reference for the authoritative field
-numbers; field numbers are never reused):
+### §3.6 Messages
+
+See the `.proto` reference for the authoritative field
+numbers; field numbers are never reused:
 
 ```protobuf
 message Hello { uint64 capabilities = 1; string client_id = 2; }
@@ -182,7 +191,9 @@ enum ErrorCode {
 `too_many_routes`, `port_not_routable`, …) — the granularity the v3
 header strings had.
 
-**SnapshotAck correlation (#113)**: `SnapshotAck` carries no
+### §3.7 SnapshotAck correlation (#113)
+
+`SnapshotAck` carries no
 `in_reply_to` — the client correlates acks to snapshots **FIFO over the
 ordered control stream** (exactly one ack per snapshot, in send order — stale updates from
 purged connections are dropped inert as the connection is torn down).
@@ -194,7 +205,9 @@ Client-side ack CONTENT validation is defensive rather than strict
 default to port 0 / code Ok, and an established-state `Superseded`
 closes without correlation.
 
-## Semantics (#91 §5 + amendment)
+## §4 Semantics
+
+### §4.1 Registration & owner key
 
 - **Owner key** = `(principal, client_id)`: principal from the token's
   auth rule (server-side), `client_id` from `Hello`. Identical to the
@@ -208,73 +221,86 @@ closes without correlation.
 - **Capabilities**: `Hello.capabilities` ∩ server capabilities is
   echoed in `HelloAck`. No bits are defined yet (`SERVER_EVENTS` is
   #98).
-- **Desired-state snapshots, WYSIWYG (#91 amendment §5).** The client
-  pushes its full desired route set; after each `RouteSnapshot` the
-  owner's server-side set is **exactly the accepted routes**. Rejected
-  routes are dropped even if previously live (a transient rejection
-  puts the route down until the next push); an all-rejected snapshot
-  leaves the owner serving **nothing**. Both sides log rejections
-  loudly. There is no client-side rollback (KISS): the client treats
-  its config as the truth and re-pushes on the next config change or
-  reconnect. This deliberately supersedes #14's handshake-era "an empty
-  handshake never evicts" — v4 has no handshake-time registration; the
-  snapshot is an explicit desired-state push on an authenticated
-  connection. Snapshots are idempotent.
-- **Arbitration (duplicate owner key, serialized per key).** A second
-  `Hello` for a key with a live connection gets a `HelloAck{wait_hint_secs}`
-  (or an immediate `OWNER_CONFLICT` rejection during the per-key probe
-  cooldown, #163) and holds its snapshot (deferred = unregistered). The server **probes the incumbent** with a `Ping`
-  (ping doubles as the probe — there is no dedicated probe message
-  type, #91 amendment §8), deadline = `liveness_timeout`:
-  - incumbent answers in time → incumbent keeps everything; contender
-    gets `Result{SUPERSEDED}` (correlated to its Hello's seq) and
-    closes. A live legitimate client survives takeover attempts —
-    strictly better than v3's same-key eviction, where a stolen token
-    reconnecting instantly hijacked the routes. Takeovers are logged
-    loudly on both sides.
-  - incumbent silent past the deadline (or demonstrably closed) →
-    incumbent purged (routes + registration), contender gets the final
-    `HelloAck{wait:0}` and snapshots. The routing gap between purge and
-    re-registration is accepted (the purged connection's routes were
-    non-functional anyway).
-  - a third connection during arbitration **or the winner's pending claim**
-    is rejected (`OWNER_CONFLICT`); a contender that dies mid-arbitration
-    aborts it (incumbent keeps everything), and a winner that dies before
-    claiming releases the owner-key reservation (#186).
 
-  The probe's response window starts when its Ping write **completes**, not
-  when the Hello or probe event is queued (#181). If the probe has not
-  started writing within one `liveness_timeout`, the deferred contender is
-  resolved as `SUPERSEDED` and the incumbent keeps the owner key. This
-  queue bound is enforced both by timer ticks and by the actual write-start
-  event, so a stalled driver cannot bypass it. A stalled write is bounded
-  by the write/close path; after a successful write, the fresh response
-  deadline determines the outcome. Only the earliest valid post-transmission
-  Pong arrival is retained, so duplicate Pongs cannot overwrite timely
-  proof with a later timestamp. Probe Pong matching is separate from
-  ordinary ping liveness: only the arbitrator can expire a probe, never
-  the machine's generic `PeerDead` check, so stale adapter event orderings
-  cannot purge an incumbent.
-  Aborting an arbitration retracts the probe's arbitration **and liveness**
-  effect, both before and after send feedback. An already-sequenced Ping
-  may still be written (avoiding a sequence gap), but late send feedback
-  can neither revive the aborted arbitration nor arm a liveness deadline.
-- **Liveness**: one knob per side — server `limits.liveness_timeout_secs`,
-  client `liveness_timeout_secs` (both default 15 s; the value is NOT
-  negotiated — the operator aligns the two, #114).
-  Ping interval = timeout/3, both directions; no `Pong` within the
-  timeout → peer dead → the server purges, the client reconnects.
-  Arbitration deadline = the same timeout, measured from successful probe
-  transmission. `wait_hint_secs` = **4× the timeout**: queue (1×) +
-  bounded write (1×) + response (1×) + scheduling margin (1×). The client
-  caps its wait at `min(hint, absolute_cap, 4× local_timeout)` — an
-  effective 60 s by default, scaling automatically with non-default
-  timeouts and live timing reloads — and reconnects on expiry. The local
-  cap still leaves the 1× margin after the server's latest resolution;
-  the server and client liveness values themselves must be aligned. **Worst-case visitor outage on a silently-dead
-  path (blackhole) is ≈ 4× the timeout** (client detection at ~1× plus
-  queue/write/response arbitration at up to 3×); a clean TCP death purges
-  instantly.
+### §4.2 Desired-state snapshots (WYSIWYG)
+
+The client
+pushes its full desired route set; after each `RouteSnapshot` the
+owner's server-side set is **exactly the accepted routes**. Rejected
+routes are dropped even if previously live (a transient rejection
+puts the route down until the next push); an all-rejected snapshot
+leaves the owner serving **nothing**. Both sides log rejections
+loudly. There is no client-side rollback (KISS): the client treats
+its config as the truth and re-pushes on the next config change or
+reconnect. This deliberately supersedes #14's handshake-era "an empty
+handshake never evicts" — v4 has no handshake-time registration; the
+snapshot is an explicit desired-state push on an authenticated
+connection. Snapshots are idempotent.
+
+### §4.3 Arbitration (duplicate owner key, serialized per key)
+
+A second
+`Hello` for a key with a live connection gets a `HelloAck{wait_hint_secs}`
+(or an immediate `OWNER_CONFLICT` rejection during the per-key probe
+cooldown, #163) and holds its snapshot (deferred = unregistered). The server **probes the incumbent** with a `Ping`
+(ping doubles as the probe — there is no dedicated probe message
+type), deadline = `liveness_timeout`:
+
+- incumbent answers in time → incumbent keeps everything; contender
+  gets `Result{SUPERSEDED}` (correlated to its Hello's seq) and
+  closes. A live legitimate client survives takeover attempts —
+  strictly better than v3's same-key eviction, where a stolen token
+  reconnecting instantly hijacked the routes. Takeovers are logged
+  loudly on both sides.
+- incumbent silent past the deadline (or demonstrably closed) →
+  incumbent purged (routes + registration), contender gets the final
+  `HelloAck{wait:0}` and snapshots. The routing gap between purge and
+  re-registration is accepted (the purged connection's routes were
+  non-functional anyway).
+- a third connection during arbitration **or the winner's pending claim**
+  is rejected (`OWNER_CONFLICT`); a contender that dies mid-arbitration
+  aborts it (incumbent keeps everything), and a winner that dies before
+  claiming releases the owner-key reservation (#186).
+
+The probe's response window starts when its Ping write **completes**, not
+when the Hello or probe event is queued (#181). If the probe has not
+started writing within one `liveness_timeout`, the deferred contender is
+resolved as `SUPERSEDED` and the incumbent keeps the owner key. This
+queue bound is enforced both by timer ticks and by the actual write-start
+event, so a stalled driver cannot bypass it. A stalled write is bounded
+by the write/close path; after a successful write, the fresh response
+deadline determines the outcome. Only the earliest valid post-transmission
+Pong arrival is retained, so duplicate Pongs cannot overwrite timely
+proof with a later timestamp. Probe Pong matching is separate from
+ordinary ping liveness: only the arbitrator can expire a probe, never
+the machine's generic `PeerDead` check, so stale adapter event orderings
+cannot purge an incumbent.
+Aborting an arbitration retracts the probe's arbitration **and liveness**
+effect, both before and after send feedback. An already-sequenced Ping
+may still be written (avoiding a sequence gap), but late send feedback
+can neither revive the aborted arbitration nor arm a liveness deadline.
+
+### §4.4 Liveness
+
+One knob per side — server `limits.liveness_timeout_secs`,
+client `liveness_timeout_secs` (both default 15 s; the value is NOT
+negotiated — the operator aligns the two, #114).
+Ping interval = timeout/3, both directions; no `Pong` within the
+timeout → peer dead → the server purges, the client reconnects.
+Arbitration deadline = the same timeout, measured from successful probe
+transmission. `wait_hint_secs` = **4× the timeout**: queue (1×) +
+bounded write (1×) + response (1×) + scheduling margin (1×). The client
+caps its wait at `min(hint, absolute_cap, 4× local_timeout)` — an
+effective 60 s by default, scaling automatically with non-default
+timeouts and live timing reloads — and reconnects on expiry. The local
+cap still leaves the 1× margin after the server's latest resolution;
+the server and client liveness values themselves must be aligned. **Worst-case visitor outage on a silently-dead
+path (blackhole) is ≈ 4× the timeout** (client detection at ~1× plus
+queue/write/response arbitration at up to 3×); a clean TCP death purges
+instantly.
+
+### §4.5 Errors, seq exhaustion, stale updates
+
 - **Errors**: `Result` is the exception channel — every message has
   exactly one normal reply, *or* a `Result` with non-OK code, never
   both. `Pong`, `Result`, `HelloAck` and `SnapshotAck` are never answered. `Result.in_reply_to`
@@ -286,9 +312,12 @@ closes without correlation.
   reconnects). Wrap without prior
   notice → protocol-error close (caught by the strict +1 check).
 - **Stale updates**: applies are guarded by a globally unique
-  connection id plus a per-owner-key generation counter (#91 §5) — a
+  connection id plus a per-owner-key generation counter — a
   purged connection's late messages are inert.
-- **Identity rule (#91 §6)**: everything inside `Identity` is route
+
+### §4.6 Identity rule & evolution policy
+
+- **Identity rule**: everything inside `Identity` is route
   identity; equality is semantic over known fields. Unknown *content*
   inside `Identity` (detected on the raw bytes via decode → re-encode →
   length-compare, since prost discards unknown fields) → reject that
@@ -299,13 +328,13 @@ closes without correlation.
   the raw wire walker — at the outer snapshot level that is a
   protocol-error close; nested inside a `Route` it is a per-route
   `malformed_route` rejection (#146/#204).
-- **Evolution policy (#91 §6)**: Tier 1 additive (new optional fields,
+- **Evolution policy**: Tier 1 additive (new optional fields,
   new message types — skipped via `length`); Tier 2 new semantics
   (gated by the negotiated `capabilities` intersection); Tier 3
   breaking (changed meaning of known fields, framing changes →
   wire-version bump).
 
-## Authentication & authorization
+## §5 Authentication & authorization
 
 - Server config holds **auth rules only** — no per-client entries, so new
   stacks join with just a token (zero server reconfiguration):
@@ -332,7 +361,7 @@ closes without correlation.
   `port_not_routable` (the port's admission is `control_only` — such
   routes can never serve visitors, #174), `conflict` (key owned by a
   different owner — different principal or label), `too_many_routes`
-  (beyond the derived `4×R` snapshot cap, #70/#176 step 4). Identity-level problems
+  (beyond the derived `4×R` snapshot cap, #70). Identity-level problems
   (unknown content, invalid port, missing identity) are rejected with
   `IDENTITY_UNSUPPORTED` before policy checks. Rejections are per-route
   in the `SnapshotAck`; the accepted subset applies. Additionally, a
@@ -344,20 +373,20 @@ closes without correlation.
   Clients declare all routes — host and port-only — from one unified
   `[[routes]]` list (`edge` + `backend`); the backend mapping never
   leaves the client.
-- Authenticated growth bounds (#70, #176 step 4): client labels capped
+- Authenticated growth bounds (#70): client labels capped
   at 128 bytes (checked at Hello → `LABEL_INVALID`); routes per snapshot
   capped (derived `4×R` → `ROUTE_LIMIT`); live owners per principal
   capped (derived `8×C` → `OWNER_CAP_EXCEEDED` at Hello); live control
   connections globally capped (derived `8×C` → 429 at the handshake).
   All concurrency caps derive from the base knobs `expected_clients`
   (C), `expected_visitors_per_client` (V), `expected_routes_per_client`
-  (R).
+  (R) — see LIMITS.md for the derivation table.
 
-## Tunneling
+## §6 Tunneling
 
 Each stream the server opens for an incoming connection starts with one
 **`StreamOpenV4` protobuf frame** — `u32 LE length + payload` (minimal
-data framing, #91 amendment §6: one frame per stream, unambiguous by
+data framing: one frame per stream, unambiguous by
 position, version fixed per control connection; payload capped at 4 KiB
 on the client read — far below the general 1 MiB `MAX_FRAME_PAYLOAD`,
 since even a maximal 253-octet hostname fits comfortably (#191, checked before
@@ -388,24 +417,24 @@ never interprets the visitor's protocol, so HTTP bytes must never be
 written into a raw-TCP stream (#157, reverting #137). The limit is
 enforced on both sides: the server's derived stream pool (`4×V`)
 caps streams it opens, and the client's derived inbound cap (`4×V` from
-its own `expected_visitors_per_client`, default 64 → 256, #107/#137/
-#176 step 4) caps streams it accepts — the effective end-to-end limit
+its own `expected_visitors_per_client`, default 64 → 256, #107/#137)
+caps streams it accepts — the effective end-to-end limit
 is **min** of the two. When the client-side cap is hit the client drops
 the excess stream silently (log-counter limited); the server cannot
 answer 503 for a stream it already opened. Since #201 the server
 additionally enforces a per-source stream budget within each client
 connection (derived `max(4, V/8)`; keyed like the other per-IP limits —
-canonical IP, IPv6 hierarchically by /64 → /56 → /48 since #176 step 2):
+canonical IP, IPv6 hierarchically by /64 → /56 → /48):
 one source holds at most that many of the pool's slots, so a few
 addresses holding idle (passthrough) streams can no longer starve all
 of a client's routes (round-5 M1). The client
 additionally rate-limits inbound stream opens (derived `8×V` per second,
-default 512/s, burst = the derived inbound cap, #167/#196/#176 step 4) —
+default 512/s, burst = the derived inbound cap, #167/#196) —
 protection against a compromised server churning tasks, backend dials
 and logs; the default is sized so honest visitor churn (the server's
 per-source connection rate is 20/s) cannot starve legitimate visitors.
 
-### Visitor metadata (PROXY protocol, client-side opt-in)
+### §6.1 Visitor metadata (PROXY protocol, client-side opt-in)
 
 Backends often need the visitor's real IP (logs, fail2ban, rate
 limiting). Since the server pipes raw bytes and must stay simple, the
@@ -431,7 +460,7 @@ Put a reverse proxy that speaks PROXY protocol in front of the backend
 the jumar client (its docker network), and it must overwrite — not
 append to — any `X-Forwarded-For` the visitor sent.
 
-## Terms
+## §7 Terms
 
 - **token** — the credential in the `Authorization` header (rotatable).
 - **principal** — the stable identity a token authenticates (#58): the
@@ -443,22 +472,22 @@ append to — any `X-Forwarded-For` the visitor sent.
   Upgrade + yamux + control stream).
 - **generation** — per-owner-key counter, incremented at each
   Hello-accept; with the globally unique connection id it makes stale
-  updates from purged connections inert (#91 §5).
+  updates from purged connections inert (see §4.5).
 
-## Conflict & reconnect rules (v4)
+## §8 Conflict & reconnect rules (v4)
 
 - **Ownership** is the **(principal, client_id)** pair (#58). A
   **different principal** using the same label is a different owner:
   its routes get `conflict` on the victim's keys (after the grant
   check — unauthorized principals get `not_authorized` first, #189) —
   cross-principal takeover is impossible by construction.
-- **Duplicate owner key → probe-first arbitration** (see Semantics):
+- **Duplicate owner key → probe-first arbitration** (see §4.3):
   the live incumbent wins; a stolen token reconnecting can no longer
   instantly hijack the routes (v3's last-one-wins is gone). Within one
   principal, tokens shared across stacks can still *attempt* takeovers
   of each other's labels — they now lose while the legitimate client is
   alive (accepted; use distinct labels or distinct rules).
-- **Legitimate reconnects tear down first** (#91 amendment): on an
+- **Legitimate reconnects tear down first**: on an
   identity change (token, label, server, CA) the client closes the old
   connection before dialing — a clean TCP close purges instantly, so
   no arbitration wait. Routes-only changes never reconnect: they push a
@@ -470,9 +499,9 @@ append to — any `X-Forwarded-For` the visitor sent.
 - **Liveness**: silently-dead paths (NAT timeout, blackhole) are
   detected by ping/pong within `liveness_timeout`; worst-case visitor
   outage ≈ 4× the timeout including delayed-probe arbitration (see
-  Semantics).
+  §4.4).
 
-## Versioning & compatibility
+## §9 Versioning & compatibility
 
 **Pre-1.0 versions are `0.a.b`: `a` is the breaking line, `b` is the
 release counter within that line.** Breaking changes increment `a` and
@@ -485,7 +514,7 @@ documented behavior. Everything else — features, bug fixes, additive
 optional configuration knobs (backward compatible, defaults unchanged),
 internal changes — is not breaking and increments `b`.
 
-**v4 is a flag-day break** (#91 amendment §7): the server negotiates
+**v4 is a flag-day break**: the server negotiates
 only `jumar-control-v4` via the `Upgrade` header and answers any other
 offer with a clear 400; the client refuses a server that does not echo
 `jumar-control-v4` in the 101 ("upgrade the server first"). Pre-v4 wire

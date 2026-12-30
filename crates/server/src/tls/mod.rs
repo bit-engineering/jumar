@@ -395,7 +395,7 @@ pub async fn build_tls_config(
     // wrong. (Empirically, rustls 0.23 completes handshakes on ALPN
     // mismatch without negotiating — verified by e2e against the old
     // code — so this is hygiene, not a handshake-abort fix.) Per-route
-    // ALPN registration is future work on the control stream (#91).
+    // ALPN registration is future work on the control stream (PROTOCOL.md §3.5).
     Ok((tls, reloads))
 }
 

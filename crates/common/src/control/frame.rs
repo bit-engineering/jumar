@@ -1,4 +1,4 @@
-//! Wire framing for v4 (#91 baseline spec §2, amended §6: minimal data
+//! Wire framing for v4 (PROTOCOL.md §3.3; data frames: §6 — minimal data
 //! framing). Pure functions — the adapters do the I/O.
 //!
 //! Control stream frame (10-byte fixed header):
@@ -24,7 +24,7 @@ use prost::Message;
 pub const WIRE_VERSION: u8 = 4;
 pub const HEADER_LEN: usize = 10;
 /// Max frame payload (1 MiB) — protocol constant; oversize → protocol-error
-/// close + loud log (#91 §5).
+/// close + loud log (PROTOCOL.md §3.3).
 pub const MAX_FRAME_PAYLOAD: u32 = 1 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +36,7 @@ pub struct FrameHeader {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameError {
-    /// wire_version != 4 — checked before parsing (#91 §2).
+    /// wire_version != 4 — checked before parsing (PROTOCOL.md §3.3).
     VersionMismatch(u8),
     /// Payload length beyond the injected cap.
     TooLarge(u32),
@@ -198,7 +198,7 @@ pub fn decode_data_frame(buf: &[u8], max_payload: u32) -> Result<(usize, &[u8]),
 // ---------------------------------------------------------------------------
 //
 // prost discards unknown fields on decode, so unknown-content detection must
-// happen on the RAW bytes before decoding (#91 §6/§7: decode → re-encode →
+// happen on the RAW bytes before decoding (PROTOCOL.md §4.6: decode → re-encode →
 // length-compare). These helpers walk the wire format directly.
 
 /// Read a varint at `pos`; returns (value, new_pos). None on truncation
@@ -206,7 +206,7 @@ pub fn decode_data_frame(buf: &[u8], max_payload: u32) -> Result<(usize, &[u8]),
 /// prost rejects larger payloads; we must too, rather than silently
 /// wrapping). NOTE: overlong (non-minimal) encodings are NOT rejected
 /// here — non-canonical Identity encodings are caught separately by
-/// `reencode_len_differs` via the re-encode length compare (#91 §6).
+/// `reencode_len_differs` via the re-encode length compare (PROTOCOL.md §4.6).
 fn read_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
     let mut value: u64 = 0;
     let mut shift: u32 = 0;
@@ -362,7 +362,7 @@ pub fn count_fields_capped(buf: &[u8], field_number: u32, cap: usize) -> Option<
 /// True when `decoded` re-encodes to a different LENGTH than the `raw`
 /// bytes it was decoded from — i.e. the peer sent content this binary does
 /// not know (prost discards unknown fields on decode) or used a
-/// non-canonical encoding. This is the identity-rule check (#91 §6):
+/// non-canonical encoding. This is the identity-rule check (PROTOCOL.md §4.6):
 /// unknown content inside `Identity` → reject that route with
 /// IDENTITY_UNSUPPORTED. Spec-literal length-compare.
 ///

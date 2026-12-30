@@ -1,4 +1,4 @@
-//! One control connection (v4, #91/#100): establish the dial/TLS/handshake
+//! One control connection (v4, PROTOCOL.md §3): establish the dial/TLS/handshake
 //! ([`connect`]), then drive the control channel and the inbound data plane
 //! ([`control_driver`], [`inbound`]) until a teardown reason. Route changes
 //! are pushed as RouteSnapshots on the live stream; identity changes tear

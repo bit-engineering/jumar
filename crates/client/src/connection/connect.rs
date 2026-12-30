@@ -148,7 +148,7 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, ConnectFail
     };
     // TCP keepalive (issue #8): detect silently dead peers (NAT idle
     // timeouts, router reconnects). Best effort — the v4 ping/pong
-    // liveness is the primary mechanism (#91).
+    // liveness is the primary mechanism (PROTOCOL.md §4.4).
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(jumar_common::timing::TCP_KEEPALIVE_TIME)
         .with_interval(jumar_common::timing::TCP_KEEPALIVE_INTERVAL);
@@ -184,7 +184,7 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, ConnectFail
         };
 
     // Control handshake (v4): HTTP/1.1 Upgrade with Bearer auth and the
-    // version offer only (#91 amendment §2).
+    // version offer only (PROTOCOL.md §3.1).
     let request = build_handshake_request(&host, &config.token);
     // #95: a failed write was previously silent — log it.
     if let Err(e) = tls.write_all(request.as_bytes()).await {
@@ -238,8 +238,8 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, ConnectFail
 
     // Data plane: yamux over the TLS stream (with any leftover handshake
     // bytes prepended). The client opens exactly one stream — the control
-    // stream; the server opens one stream per incoming visitor (#91
-    // amendment §3).
+    // stream; the server opens one stream per incoming visitor (PROTOCOL.md
+    // §3.2).
     let io = PrefixedStream {
         prefix: std::io::Cursor::new(leftover),
         inner: tls,
@@ -248,7 +248,7 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, ConnectFail
     let mut conn =
         yamux::Connection::new(io.compat(), yamux::Config::default(), yamux::Mode::Client);
 
-    // Open the control stream (the one client-opened stream, #91 §3).
+    // Open the control stream (the one client-opened stream, PROTOCOL.md §3.2).
     let control = match tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         futures::future::poll_fn(|cx| conn.poll_new_outbound(cx)),

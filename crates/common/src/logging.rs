@@ -169,7 +169,7 @@ pub enum LogDecision {
 ///   strings (Result frames, #115/#134).
 /// - `every_k(k)`: log the first event, then every k-th, with the
 ///   running total available as `count` — for unknown message types
-///   (#91 amendment §12).
+///   (PROTOCOL.md §3.3).
 pub enum LogBudget {
     FirstThenSuppress { first: u64, count: u64 },
     EveryK { every: u64, count: u64 },

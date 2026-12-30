@@ -45,7 +45,7 @@ pub async fn read_headers<S: AsyncRead + Unpin>(
         None => return Err(HeaderReadError::InvalidTimeout),
     };
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
-    // #82/C2: everything before `scanned` was already searched and cannot
+    // everything before `scanned` was already searched and cannot
     // start a terminator — rescanning the whole buffer after every read
     // would be O(n²) on drip-fed headers.
     let mut scanned = 0usize;
@@ -108,7 +108,7 @@ mod tests {
 
     #[tokio::test]
     async fn drip_fed_byte_by_byte_still_finds_the_terminator() {
-        // #82/C2: the scan-offset optimization must find a terminator
+        // the scan-offset optimization must find a terminator
         // straddling ANY read boundary. A capacity-1 duplex forces exactly
         // one byte per read, so the \r\n\r\n straddles three boundaries.
         let (mut a, mut b) = tokio::io::duplex(1);

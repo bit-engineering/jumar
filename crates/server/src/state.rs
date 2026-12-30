@@ -105,7 +105,7 @@ pub struct ClientDest {
 pub type OpenRequest = oneshot::Sender<Option<yamux::Stream>>;
 
 /// A live control connection's handle: the shutdown signal used to tear
-/// the connection down remotely (arbitration purge, #91 §5).
+/// the connection down remotely (arbitration purge, PROTOCOL.md §4.3).
 pub struct ConnHandle {
     pub shutdown: Arc<Notify>,
 }
@@ -116,10 +116,10 @@ pub struct ConnEntry {
     pub handle: ConnHandle,
     /// Globally unique, never reused — the stale-message guard: applies
     /// check the current entry's conn id, so a purged connection's late
-    /// messages are inert (#91 §5 generation counter).
+    /// messages are inert (PROTOCOL.md §4.5 generation counter).
     pub conn_id: ConnId,
     /// Per-owner-key generation, incremented on each registration
-    /// (#91 §5); kept for log correlation ("applied seq 42 on gen 7").
+    /// (PROTOCOL.md §4.5); kept for log correlation ("applied seq 42 on gen 7").
     pub generation: u64,
 }
 
@@ -142,13 +142,13 @@ pub struct Principal {
 #[derive(Default)]
 pub struct RegistryState {
     /// owner → live control connection (one per owner key; duplicates go
-    /// through probe-first arbitration, #91 §5).
+    /// through probe-first arbitration, PROTOCOL.md §4.3).
     pub conns: HashMap<Arc<Owner>, ConnEntry>,
     /// (port, optional hostname) → destination (#66). Ownership,
     /// conflict, eviction and cleanup semantics are identical for host
     /// routes and port-only passthrough routes.
     pub routes: HashMap<RouteKey, RouteEntry>,
-    /// Per-owner-key generation counter (#91 §5). Retained across
+    /// Per-owner-key generation counter (PROTOCOL.md §4.5). Retained across
     /// unregisters so generations never repeat while a connection or
     /// arbitration can still reference the key; pruned once the owner
     /// key is fully idle (#109 — repeats after a prune are safe because
@@ -358,7 +358,7 @@ pub struct Shared {
     /// port → configured listener mode, from [[listeners]] (#62). Used at
     /// registration time to enforce the strict TCP-port allowlist.
     pub listener_modes: HashMap<u16, ListenerMode>,
-    /// Duplicate-owner arbitration coordinator (#91 §5), shared across
+    /// Duplicate-owner arbitration coordinator (PROTOCOL.md §4.3), shared across
     /// all control connections. #177 step 1: a handle to the arbiter
     /// ACTOR task that solely owns the `Arbitrator` — no more shared
     /// `Mutex<Arbitrator>` (design decisions in issue #177, D1–D4).
@@ -373,13 +373,13 @@ pub struct Shared {
     /// in-flight control handshake/connection, across all principals.
     /// Size derived: 8× expected_clients.
     pub control_semaphore: Arc<Semaphore>,
-    /// Global backstop on live VISITOR connections (#125, #176 step 3):
+    /// Global backstop on live VISITOR connections (#125):
     /// one permit per dispatched visitor connection, held for the
     /// connection task's lifetime — bounds task/socket accumulation
     /// across many source IPs. Acquired at visitor dispatch (post-SNI),
     /// never by control connections. Size derived: 16×C×V.
     pub data_semaphore: Arc<Semaphore>,
-    /// #169/#176 step 3/4: global backstop on PRE-DISPATCH handshakes
+    /// #169: global backstop on PRE-DISPATCH handshakes
     /// across all listeners — acquired at accept, released at the
     /// dispatch swap (visitor) or the post-auth swap (control).
     /// Unauthenticated peers hold only handshake-phase slots, never
@@ -397,7 +397,7 @@ pub struct Shared {
     /// Edge hardening limits and their per-IP trackers.
     pub limits: LimitsConfig,
     pub conn_limiter: Arc<ConnLimiter>,
-    /// #176 step 4: per-IP cap on the pre-dispatch handshake phase,
+    /// per-IP cap on the pre-dispatch handshake phase,
     /// derived (2× expected_clients) — ONE shared limiter for all
     /// listeners (the former per-listener knob is gone). Covers
     /// same-IP boot bursts (the docker-host case).
