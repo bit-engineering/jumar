@@ -280,7 +280,8 @@ fn snapshot_cap_agrees_with_prost() {
     }
     assert!(
         asserted > 100,
-        "generator went vacuous: only {asserted} agreement checks in {ITERATIONS}          iterations (master_seed={master})"
+        "generator went vacuous: only {asserted} agreement checks in {ITERATIONS} \
+         iterations (master_seed={master})"
     );
 }
 
@@ -356,7 +357,8 @@ fn identity_walk_agrees_with_prost() {
     }
     assert!(
         asserted > 100,
-        "generator went vacuous: only {asserted} agreement checks in {ITERATIONS}          iterations (master_seed={master})"
+        "generator went vacuous: only {asserted} agreement checks in {ITERATIONS} \
+         iterations (master_seed={master})"
     );
 }
 
