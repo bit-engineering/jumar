@@ -396,9 +396,8 @@ pub async fn build_tls_config(
     let mut slots = Vec::new();
     let mut reloads: Vec<PendingReload> = Vec::new();
     for c in &config.certificates {
-        validate_pattern(&c.zone).map_err(|e| TlsError::Config {
-            message: format!("zone: {e}"),
-            source: Some(Box::new(e)),
+        validate_pattern(&c.zone).map_err(|e| {
+            TlsError::config(format!("invalid zone pattern {:?}", c.zone)).caused_by(e)
         })?;
         let key: Arc<RwLock<Arc<CertifiedKey>>> = match (&c.cert_file, &c.key_file) {
             (Some(cf), Some(kf)) => {
