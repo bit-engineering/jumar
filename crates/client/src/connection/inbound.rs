@@ -4,7 +4,7 @@
 //! be throttled here — never able to kill the tunnel, spawn unbounded
 //! tasks or flood the log.
 
-use jumar_common::logging::warn;
+use jumar_common::logging::{warn, LogBudget, LogDecision};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,12 +31,11 @@ pub struct InboundGate {
     streams: Arc<Semaphore>,
     max_inbound: usize,
     max_inbound_per_sec: u64,
-    /// #167: separate counter for rate-limit rejections (distinct from
-    /// the concurrency-limit counter below).
-    rate_rejections: u64,
-    /// #143: u64 + saturating — a malicious server cannot overflow the
-    /// counter into a debug panic or a release wrap that restarts logging.
-    stream_rejections: u64,
+    /// #265: shared LogBudget (first 8 events, one suppression notice,
+    /// then silence) instead of hand-rolled counters — the saturating
+    /// count inside LogBudget covers #143's overflow concern.
+    rate_logs: LogBudget,
+    stream_logs: LogBudget,
     /// #128/#247: a JoinSet reaps finished tasks itself (try_join_next on
     /// the tick) and aborts all remaining tasks on teardown/drop.
     tasks: tokio::task::JoinSet<()>,
@@ -98,8 +97,8 @@ impl InboundGate {
             streams: Arc::new(Semaphore::new(max_inbound)),
             max_inbound,
             max_inbound_per_sec: rate_refill_per_sec as u64,
-            rate_rejections: 0,
-            stream_rejections: 0,
+            rate_logs: LogBudget::first_then_suppress(8),
+            stream_logs: LogBudget::first_then_suppress(8),
             tasks: tokio::task::JoinSet::new(),
         }
     }
@@ -116,16 +115,16 @@ impl InboundGate {
         // #167: charge the data-plane rate bucket first — exceeding drops
         // the stream with a rate-limited warn (NOT a connection kill).
         if !self.rate.charge() {
-            self.rate_rejections = self.rate_rejections.saturating_add(1);
-            if self.rate_rejections <= 8 {
-                warn!(
+            // #265: shared LogBudget policy instead of a hand-rolled counter.
+            match self.rate_logs.check() {
+                LogDecision::Log { .. } => warn!(
                     "connection to {host}:{port}: inbound stream rate limit ({} /s) exceeded — dropping stream (#167)",
                     self.max_inbound_per_sec
-                );
-            } else if self.rate_rejections == 9 {
-                warn!(
+                ),
+                LogDecision::Suppress => warn!(
                     "connection to {host}:{port}: further inbound stream rate rejections not logged (#167)"
-                );
+                ),
+                LogDecision::Silent => {}
             }
             return;
         }
@@ -143,25 +142,29 @@ impl InboundGate {
                     .spawn(handle_request(stream, permit, self.data_plane.clone()));
             }
             Err(_) => {
-                self.stream_rejections = self.stream_rejections.saturating_add(1);
-                if self.stream_rejections <= 8 {
-                    warn!(
+                match self.stream_logs.check() {
+                    LogDecision::Log { .. } => warn!(
                         "connection to {host}:{port}: inbound stream limit ({}) reached — dropping stream (#107)",
                         self.max_inbound
-                    );
-                } else if self.stream_rejections == 9 {
-                    warn!(
+                    ),
+                    LogDecision::Suppress => warn!(
                         "connection to {host}:{port}: further inbound stream rejections not logged (#107)"
-                    );
+                    ),
+                    LogDecision::Silent => {}
                 }
             }
         }
     }
 
     /// Reap finished request tasks so the set does not grow for the whole
-    /// connection lifetime (#128).
+    /// connection lifetime (#128). #259: consume the JoinResult — a
+    /// panicked request task must not disappear silently at the next tick.
     pub fn reap(&mut self) {
-        while self.tasks.try_join_next().is_some() {}
+        while let Some(result) = self.tasks.try_join_next() {
+            if let Err(e) = result {
+                warn!("inbound request task failed: {e}");
+            }
+        }
     }
 
     /// Abort all request tasks at teardown — yamux's Drop for Connection
@@ -244,8 +247,6 @@ mod tests {
         g.accept(a);
         g.accept(b);
         assert_eq!(g.tasks.len(), 1);
-        assert_eq!(g.rate_rejections, 1);
-        assert_eq!(g.stream_rejections, 0);
     }
 
     #[tokio::test]
@@ -259,8 +260,6 @@ mod tests {
         g.accept(a);
         g.accept(b);
         assert_eq!(g.tasks.len(), 1);
-        assert_eq!(g.stream_rejections, 1);
-        assert_eq!(g.rate_rejections, 0);
     }
 
     #[tokio::test]
