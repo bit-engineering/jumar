@@ -60,6 +60,7 @@ Project-specific rules — local additions per maintainer decision (jumar#253, D
 - **Full security audit cycle: use the `audit-and-fix` skill** (`.vibe/skills/audit-and-fix`); maintainability rounds use `maintain-and-fix`.
 - **Attack surface and accepted residuals are defined in [THREAT-MODEL.md](THREAT-MODEL.md)** — binding for security work; do not re-report accepted residuals as findings.
 - **Doc-size boy-scout handling:** the ~150-line rule binds new files and any file you substantially edit; oversized existing files are split when next touched.
+- **Fuzz tests are seeded** (#217): wire-format fuzz targets are ordinary `#[test]`s with a time-based master seed printed at test start (and in CI logs via `--nocapture`). Reproduce a run with `JUMAR_FUZZ_SEED=<seed> cargo test fuzz -- --nocapture`; a found input becomes a permanent regression test.
 
 ### Key invariants (must survive every refactoring)
 

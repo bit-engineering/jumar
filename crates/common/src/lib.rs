@@ -10,6 +10,8 @@ pub mod build_info;
 pub mod config;
 pub mod control;
 pub mod fsutil;
+#[cfg(test)]
+mod fuzz;
 pub mod headers;
 pub mod logging;
 mod model;

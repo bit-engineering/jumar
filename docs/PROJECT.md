@@ -9,6 +9,7 @@
 ## Build & test
 
 - Commands and gates: [TESTING.md](TESTING.md) — binding, read it before running anything.
+- Fuzz tests (#217) are time-seeded; the seed prints at test start and in CI logs. Reproduce a run: `JUMAR_FUZZ_SEED=<seed> cargo test fuzz -- --nocapture`.
 - Formatting: [lang/rust.md](lang/rust.md).
 
 ## CI (GitHub Actions)

@@ -871,3 +871,100 @@ mod tests {
         flooded(&budget);
     }
 }
+
+/// Seeded fuzz target for the stream-open frame (#217) — mirrors the
+/// helpers in jumar_common's fuzz module (test-only duplication,
+/// deliberate: test code is not shareable across crates without a
+/// feature flag, and the helper is 30 lines).
+#[cfg(test)]
+mod fuzz {
+    use super::*;
+
+    const ITERATIONS: u64 = 20_000;
+
+    fn master_seed() -> u64 {
+        match std::env::var("JUMAR_FUZZ_SEED") {
+            Ok(s) => s.parse().expect("JUMAR_FUZZ_SEED must be a u64"),
+            Err(_) => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos() as u64,
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next_u64() % n
+        }
+
+        fn byte(&mut self) -> u8 {
+            self.next_u64() as u8
+        }
+    }
+
+    fn show(buf: &[u8]) -> String {
+        let head: String = buf.iter().take(64).map(|b| format!("{b:02x}")).collect();
+        format!("len={} head={head}", buf.len())
+    }
+
+    #[tokio::test]
+    async fn stream_open_frame_caps_hold() {
+        let master = master_seed();
+        eprintln!(
+            "fuzz stream_open: master_seed={master} \
+             (reproduce: JUMAR_FUZZ_SEED={master} cargo test -p jumar-client fuzz -- --nocapture)"
+        );
+        let mut rng = Rng(master ^ 0x5EED_C11E);
+        for i in 0..ITERATIONS {
+            // u32 LE length + payload; edge lengths around the cap
+            let len: u32 = match rng.below(8) {
+                0 => 0,
+                1 => MAX_OPEN_FRAME_PAYLOAD,
+                2 => MAX_OPEN_FRAME_PAYLOAD + 1,
+                3 => u32::MAX,
+                _ => rng.next_u64() as u32,
+            };
+            let mut buf = len.to_le_bytes().to_vec();
+            let payload_len = match rng.below(4) {
+                0 => (len as usize).min(256),                         // exact (bounded)
+                1 => (len as usize).saturating_sub(1).min(256),       // truncated (bounded)
+                2 => (len as usize).min(256) + rng.below(8) as usize, // trailing
+                _ => rng.below(64) as usize,                          // unrelated
+            };
+            buf.extend((0..payload_len).map(|_| rng.byte()));
+
+            let mut cur = &buf[..];
+            let res = read_open_frame(&mut cur).await;
+            if len > MAX_OPEN_FRAME_PAYLOAD {
+                assert!(
+                    res.is_err(),
+                    "cap not enforced: len={len} iteration={i} master_seed={master} input={}",
+                    show(&buf)
+                );
+            }
+            if res.is_ok() {
+                assert!(
+                    len <= MAX_OPEN_FRAME_PAYLOAD,
+                    "iteration={i} master_seed={master}"
+                );
+                // read_u32_le + read_exact consumed exactly 4 + len bytes
+                assert_eq!(
+                    cur.len(),
+                    buf.len() - 4 - len as usize,
+                    "consumed mismatch: iteration={i} master_seed={master} input={}",
+                    show(&buf)
+                );
+            }
+        }
+    }
+}

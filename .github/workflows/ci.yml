@@ -31,6 +31,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace -- -D warnings
       - run: cargo test --workspace
+      # Fuzz tests are time-seeded (#217): this re-run prints the seeds
+      # (--nocapture); reproduce via JUMAR_FUZZ_SEED=<seed>.
+      - run: cargo test -p jumar-common fuzz -- --nocapture
+      - run: cargo test -p jumar-client fuzz -- --nocapture
       - run: cargo build --workspace --release
 
   audit:
