@@ -624,23 +624,21 @@ impl ControlDriver {
                 dest: self.dest.clone(),
             })
             .await;
-        let crate::state::SnapshotOutcome {
-            accepted,
-            rejected,
-            applied,
-        } = outcome;
-        if !applied {
-            // Stale update from a purged connection — inert (PROTOCOL.md §4.5). The
-            // purge path tears this connection down; drop the update and
-            // its correlation entry.
-            warn!(
-                "control {}: stale snapshot seq {seq} from conn {} — inert",
-                self.peer, self.conn_id
-            );
-            self.pending
-                .push_back(machine::ServerEvent::SnapshotDropped { seq });
-            return;
-        }
+        let (accepted, rejected) = match outcome {
+            crate::state::SnapshotOutcome::Stale => {
+                // Stale update from a purged connection — inert (PROTOCOL.md §4.5).
+                // The purge path tears this connection down; drop the update and
+                // its correlation entry.
+                warn!(
+                    "control {}: stale snapshot seq {seq} from conn {} — inert",
+                    self.peer, self.conn_id
+                );
+                self.pending
+                    .push_back(machine::ServerEvent::SnapshotDropped { seq });
+                return;
+            }
+            crate::state::SnapshotOutcome::Applied { accepted, rejected } => (accepted, rejected),
+        };
         // cap + sanitize the echoed rejected list — the keys and
         // details are peer-controlled and were logged unbounded (up to
         // ~1 MiB per snapshot line, no rate limit). Mirrors the client's

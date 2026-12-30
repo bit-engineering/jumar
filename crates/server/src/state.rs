@@ -223,10 +223,16 @@ pub enum HelloOutcome {
 }
 
 /// The snapshot validate+apply outcome ([`Registry::apply_snapshot`]).
-pub struct SnapshotOutcome {
-    pub accepted: Vec<RouteKey>,
-    pub rejected: Vec<RejectedRoute>,
-    pub applied: bool,
+/// An enum, so "stale" and "applied with results" cannot disagree —
+/// the old `applied: bool` next to the vectors allowed a stale outcome
+/// carrying nonempty (discarded) lists.
+pub enum SnapshotOutcome {
+    /// Stale update from a purged connection — inert (PROTOCOL.md §4.5).
+    Stale,
+    Applied {
+        accepted: Vec<RouteKey>,
+        rejected: Vec<RejectedRoute>,
+    },
 }
 
 impl Registry {
@@ -329,17 +335,16 @@ impl Registry {
             dest,
         } = req;
         let mut state = self.state.lock().await;
+        // Staleness FIRST: a purged connection's late snapshot is inert,
+        // so validation (whose result would be discarded) is skipped.
+        if !crate::register::is_current(&state, owner, conn_id, generation) {
+            return SnapshotOutcome::Stale;
+        }
         let (accepted, mut rejected) =
             crate::register::validate_snapshot(policy, owner, requested, &state.routes);
         rejected.extend(malformed);
-        let applied = crate::register::apply_snapshot(
-            &mut state, owner, conn_id, generation, &accepted, dest,
-        );
-        SnapshotOutcome {
-            accepted,
-            rejected,
-            applied,
-        }
+        crate::register::apply_snapshot(&mut state, owner, conn_id, generation, &accepted, dest);
+        SnapshotOutcome::Applied { accepted, rejected }
     }
 
     /// Teardown: remove the connection's routes when it still holds

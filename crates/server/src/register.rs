@@ -216,6 +216,23 @@ pub fn claim_after_arbitration(
 /// all-rejected snapshot leaves the owner serving nothing. Both sides log
 /// rejections loudly; the client treats its config as the truth.
 ///
+/// Is this connection still the registered one for its owner key
+/// (conn_id + generation guard)? A purged connection's late snapshot
+/// is inert (PROTOCOL.md §4.5).
+///
+/// Locking: caller holds the Registry lock.
+pub fn is_current(
+    state: &RegistryState,
+    owner: &Arc<Owner>,
+    conn_id: ConnId,
+    generation: u64,
+) -> bool {
+    state
+        .conns
+        .get(owner)
+        .is_some_and(|e| e.conn_id == conn_id && e.generation == generation)
+}
+
 /// Guarded by conn_id + generation: a purged connection's late snapshot
 /// is inert (PROTOCOL.md §4.5). Returns false when stale —
 /// the caller logs and drops the update.
@@ -229,11 +246,7 @@ pub fn apply_snapshot(
     accepted: &[RouteKey],
     dest: ClientDest,
 ) -> bool {
-    let current = state
-        .conns
-        .get(owner)
-        .is_some_and(|e| e.conn_id == conn_id && e.generation == generation);
-    if !current {
+    if !is_current(state, owner, conn_id, generation) {
         return false;
     }
     state.routes.retain(|_, e| e.owned_by() != Some(owner));
