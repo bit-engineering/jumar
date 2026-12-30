@@ -20,14 +20,20 @@ use tokio::sync::mpsc;
 
 use connect::Established;
 
-/// One connection attempt. Returns (was_connected, server_retry_after):
-/// the second element is the server-directed reconnect delay from a
+/// How one connection task ended: whether a connection existed (drives
+/// the backoff cadence) and the server-directed reconnect delay from a
 /// Retry-After header on 429/503, if any.
+pub struct ConnectionEnd {
+    pub was_connected: bool,
+    pub retry_after: Option<Duration>,
+}
+
+/// One connection attempt. Returns how it ended (see [`ConnectionEnd`]).
 pub async fn run_connection(
     config: ClientConfig,
     routes: Arc<Vec<RouteConfig>>,
     cmd_rx: mpsc::Receiver<ConnCommand>,
-) -> (bool, Option<Duration>) {
+) -> ConnectionEnd {
     let Established {
         host,
         port,
@@ -36,7 +42,19 @@ pub async fn run_connection(
         control,
     } = match connect::establish(&config).await {
         Ok(e) => e,
-        Err(f) => return (f.was_connected, f.retry_after),
+        Err(e) => {
+            // one boundary log for the whole dial: the stage plus the
+            // cause chain (Display carries context only).
+            warn!(
+                "dial to {} failed: {}",
+                config.server_addr,
+                jumar_common::logging::error_chain(&e)
+            );
+            return ConnectionEnd {
+                was_connected: e.was_connected(),
+                retry_after: e.retry_after(),
+            };
+        }
     };
     let (ctrl_rd, ctrl_w) = tokio::io::split(control);
 
@@ -68,7 +86,10 @@ pub async fn run_connection(
     // Write the initial actions (the Hello) directly, then run the loop.
     if !driver.write_actions(initial).await {
         reader.abort();
-        return (true, None);
+        return ConnectionEnd {
+            was_connected: true,
+            retry_after: None,
+        };
     }
 
     let reason = driver.drive(&mut conn, cmd_rx, ctrl_rx).await;
@@ -100,5 +121,8 @@ pub async fn run_connection(
         "connection to {host}:{port} ended: {}",
         jumar_common::logging::error_chain(&reason)
     );
-    (true, None)
+    ConnectionEnd {
+        was_connected: true,
+        retry_after: None,
+    }
 }

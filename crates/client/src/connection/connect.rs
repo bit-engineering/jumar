@@ -2,7 +2,7 @@
 //! established yamux data plane with the client-opened control stream,
 //! before any control-stream traffic flows.
 
-use jumar_common::logging::{info, sanitize_log_field, warn};
+use jumar_common::logging::{info, sanitize_log_field};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,27 +44,73 @@ pub struct Established {
     pub control: ControlIo,
 }
 
-/// A failed attempt: whether a connection existed (drives the backoff
-/// cadence) and the server-directed reconnect delay from a Retry-After
-/// header on 429/503, if any.
-pub struct ConnectFailed {
-    pub was_connected: bool,
-    pub retry_after: Option<Duration>,
+/// Why a dial attempt failed: the stage plus the typed cause. Display
+/// carries context only — the boundary log in `run_connection` adds
+/// the address and renders the chain via `logging::error_chain`.
+#[derive(Debug, thiserror::Error)]
+pub enum DialError {
+    /// The configured server address did not parse (unreachable after
+    /// startup validation; kept honest anyway).
+    #[error("cannot parse server address")]
+    Address(#[source] ConfigError),
+    /// The TCP connect failed.
+    #[error("tcp connect failed")]
+    Connect(#[source] std::io::Error),
+    #[error("tcp connect timed out after {0:?}")]
+    ConnectTimeout(Duration),
+    /// The TLS connector setup failed (CA load/parse).
+    #[error("tls setup failed")]
+    TlsSetup(#[source] ConfigError),
+    /// The host is not a valid TLS server name.
+    #[error("invalid server name")]
+    ServerName(#[source] jumar_common::BoxError),
+    /// The TLS handshake failed.
+    #[error("tls handshake failed")]
+    TlsHandshake(#[source] std::io::Error),
+    #[error("tls handshake timed out after {0:?}")]
+    TlsHandshakeTimeout(Duration),
+    /// The handshake request write failed.
+    #[error("handshake request write failed")]
+    HandshakeWrite(#[source] std::io::Error),
+    /// The handshake response headers exceeded the cap.
+    #[error("handshake response headers too large")]
+    HeadersTooLarge,
+    /// The handshake response could not be read.
+    #[error("no handshake response")]
+    HandshakeRead(#[source] HeaderReadError),
+    /// The server throttled the handshake (429/503); carries the
+    /// server-directed reconnect delay.
+    #[error("server throttled the handshake (status {status:?}), retry-after: {retry_after:?}")]
+    Throttled {
+        status: Option<u16>,
+        retry_after: Option<Duration>,
+    },
+    /// The server rejected the handshake; the message is pre-sanitized
+    /// (it can embed the server-controlled X-Jumar-Error header).
+    #[error("handshake rejected: {0}")]
+    Rejected(String),
+    /// The control stream could not be opened — the data plane was up.
+    #[error("control stream open failed")]
+    ControlStream(#[source] yamux::ConnectionError),
+    #[error("control stream open timed out")]
+    ControlStreamTimeout,
 }
 
-impl ConnectFailed {
-    /// The dial/TLS/handshake never completed.
-    fn dial() -> Self {
-        Self {
-            was_connected: false,
-            retry_after: None,
-        }
+impl DialError {
+    /// Whether the data plane was up when the attempt failed (drives
+    /// the backoff reset in the supervisor).
+    pub fn was_connected(&self) -> bool {
+        matches!(
+            self,
+            DialError::ControlStream(_) | DialError::ControlStreamTimeout
+        )
     }
-    /// The data plane was up but the control stream could not be opened.
-    fn established() -> Self {
-        Self {
-            was_connected: true,
-            retry_after: None,
+
+    /// The server-directed reconnect delay, when the server sent one.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            DialError::Throttled { retry_after, .. } => *retry_after,
+            _ => None,
         }
     }
 }
@@ -119,15 +165,8 @@ pub async fn tls_connector(
 /// One connection attempt: TCP + keepalive + TLS + the slim control
 /// handshake (auth + version only), then the yamux data plane with the
 /// client-opened control stream.
-pub async fn establish(config: &ClientConfig) -> Result<Established, ConnectFailed> {
-    let (host, port) = match parse_server_addr(&config.server_addr) {
-        Ok(hp) => hp,
-        Err(e) => {
-            // Unreachable after startup validation; fail the attempt honestly.
-            warn!("cannot parse server address {:?}: {e}", config.server_addr);
-            return Err(ConnectFailed::dial());
-        }
-    };
+pub async fn establish(config: &ClientConfig) -> Result<Established, DialError> {
+    let (host, port) = parse_server_addr(&config.server_addr).map_err(DialError::Address)?;
     let stream = match tokio::time::timeout(
         CONNECT_TIMEOUT,
         TcpStream::connect((host.as_str(), port)),
@@ -135,14 +174,8 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, ConnectFail
     .await
     {
         Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            warn!("cannot connect to {host}:{port}: {e}");
-            return Err(ConnectFailed::dial());
-        }
-        Err(_) => {
-            warn!("connect to {host}:{port} timed out after {CONNECT_TIMEOUT:?}");
-            return Err(ConnectFailed::dial());
-        }
+        Ok(Err(e)) => return Err(DialError::Connect(e)),
+        Err(_) => return Err(DialError::ConnectTimeout(CONNECT_TIMEOUT)),
     };
     // TCP keepalive: detect silently dead peers (NAT idle
     // timeouts, router reconnects). Best effort — the v4 ping/pong
@@ -151,44 +184,25 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, ConnectFail
         .with_time(jumar_common::timing::TCP_KEEPALIVE_TIME)
         .with_interval(jumar_common::timing::TCP_KEEPALIVE_INTERVAL);
     let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
-    let connector = match tls_connector(&config.ca_cert, config.ca_cert_only).await {
-        Ok(c) => c,
-        Err(e) => {
-            warn!("tls setup for {host}:{port} failed: {e}");
-            return Err(ConnectFailed::dial()); // retry with backoff (ca_cert may appear later)
-        }
-    };
-    let server_name = match ServerName::try_from(host.clone()) {
-        Ok(n) => n,
-        Err(e) => {
-            warn!("invalid server name {host:?}: {e}");
-            return Err(ConnectFailed::dial());
-        }
-    };
+    let connector = tls_connector(&config.ca_cert, config.ca_cert_only)
+        .await
+        .map_err(DialError::TlsSetup)?;
+    let server_name =
+        ServerName::try_from(host.clone()).map_err(|e| DialError::ServerName(Box::new(e)))?;
     let mut tls =
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, stream)).await
         {
             Ok(Ok(t)) => t,
-            // log the actual error — cert validation, reset and
-            // timeout must be distinguishable in the logs.
-            Ok(Err(e)) => {
-                warn!("tls handshake with {host}:{port} failed: {e}");
-                return Err(ConnectFailed::dial());
-            }
-            Err(_) => {
-                warn!("tls handshake with {host}:{port} timed out after {HANDSHAKE_TIMEOUT:?}");
-                return Err(ConnectFailed::dial());
-            }
+            Ok(Err(e)) => return Err(DialError::TlsHandshake(e)),
+            Err(_) => return Err(DialError::TlsHandshakeTimeout(HANDSHAKE_TIMEOUT)),
         };
 
     // Control handshake (v4): HTTP/1.1 Upgrade with Bearer auth and the
     // version offer only (PROTOCOL.md §3.1).
     let request = build_handshake_request(&host, &config.token);
-    // a failed write is logged, not silent.
-    if let Err(e) = tls.write_all(request.as_bytes()).await {
-        warn!("cannot send handshake request to {host}:{port}: {e}");
-        return Err(ConnectFailed::dial());
-    }
+    tls.write_all(request.as_bytes())
+        .await
+        .map_err(DialError::HandshakeWrite)?;
 
     // Read the response headers; keep any bytes past the header terminator
     // — they may already be the server's first yamux frame.
@@ -196,16 +210,8 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, ConnectFail
     // malicious/buggy server must not grow this buffer without bound.
     let (buf, header_end) = match read_headers(&mut tls, HANDSHAKE_TIMEOUT, 64 * 1024).await {
         Ok(r) => r,
-        Err(HeaderReadError::TooLarge) => {
-            warn!("handshake response headers too large from {host}:{port}");
-            return Err(ConnectFailed::dial());
-        }
-        Err(e) => {
-            // keep the reason — Closed vs Deadline look identical
-            // without it (HeaderReadError is Debug-only).
-            warn!("no handshake response from {host}:{port}: {e:?}");
-            return Err(ConnectFailed::dial());
-        }
+        Err(HeaderReadError::TooLarge) => return Err(DialError::HeadersTooLarge),
+        Err(e) => return Err(DialError::HandshakeRead(e)),
     };
     let leftover = buf[header_end..].to_vec();
     match parse_handshake_response(&buf) {
@@ -216,21 +222,18 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, ConnectFail
             status,
             retry_after,
         }) => {
-            warn!("server throttled the handshake ({status:?}), retry-after: {retry_after:?}");
-            return Err(ConnectFailed {
-                was_connected: false,
+            return Err(DialError::Throttled {
+                status,
                 retry_after,
             });
         }
         Err(msg) => {
             // msg can embed the server-controlled X-Jumar-Error
-            // header — sanitize before logging. HandshakeError's
-            // Display is the exact message the parse always produced.
-            warn!(
-                "handshake with {host}:{port} failed: {}",
-                sanitize_log_field(&msg.to_string(), 256)
-            );
-            return Err(ConnectFailed::dial());
+            // header — sanitize before it reaches any log.
+            return Err(DialError::Rejected(sanitize_log_field(
+                &msg.to_string(),
+                256,
+            )));
         }
     }
 
@@ -254,14 +257,8 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, ConnectFail
     .await
     {
         Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            warn!("cannot open control stream to {host}:{port}: {e}");
-            return Err(ConnectFailed::established());
-        }
-        Err(_) => {
-            warn!("opening control stream to {host}:{port} timed out");
-            return Err(ConnectFailed::established());
-        }
+        Ok(Err(e)) => return Err(DialError::ControlStream(e)),
+        Err(_) => return Err(DialError::ControlStreamTimeout),
     };
 
     Ok(Established {

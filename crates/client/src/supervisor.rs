@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config::{ClientConfig, RouteConfig};
-use crate::connection::{run_connection, ConnCommand};
+use crate::connection::{run_connection, ConnCommand, ConnectionEnd};
 use crate::reload;
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
@@ -222,7 +222,7 @@ pub enum Supervisor {
     Backoff { deadline: std::time::Instant },
     /// Connection task live.
     Connected {
-        task: tokio::task::JoinHandle<(bool, Option<Duration>)>,
+        task: tokio::task::JoinHandle<ConnectionEnd>,
         cmd_tx: tokio::sync::mpsc::Sender<ConnCommand>,
     },
 }
@@ -330,26 +330,32 @@ async fn backoff(ctx: &mut SupervisorCtx, deadline: Instant) -> Supervisor {
 /// Connection task live: wait for it to end or for a reload notice.
 async fn connected(
     ctx: &mut SupervisorCtx,
-    mut task: tokio::task::JoinHandle<(bool, Option<Duration>)>,
+    mut task: tokio::task::JoinHandle<ConnectionEnd>,
     cmd_tx: tokio::sync::mpsc::Sender<ConnCommand>,
 ) -> Supervisor {
     // Record which branch fired; handle after the select so the
     // task/cmd_tx borrows are released before they move back into the
     // state.
-    let mut task_done: Option<Result<(bool, Option<Duration>), tokio::task::JoinError>> = None;
+    let mut task_done: Option<Result<ConnectionEnd, tokio::task::JoinError>> = None;
     let mut reload_fired: Option<Option<reload::ReloadEvent>> = None;
     tokio::select! {
         res = &mut task => { task_done = Some(res); }
         res = ctx.reload_rx.recv() => { reload_fired = Some(res); }
     }
     if let Some(res) = task_done {
-        let (was_connected, retry_after) = match res {
+        let ConnectionEnd {
+            was_connected,
+            retry_after,
+        } = match res {
             Ok(v) => v,
             Err(e) => {
                 // a panicked connection task was silently treated
                 // as an ordinary failed dial.
                 error!("connection task failed: {e}");
-                (false, None)
+                ConnectionEnd {
+                    was_connected: false,
+                    retry_after: None,
+                }
             }
         };
         if was_connected {

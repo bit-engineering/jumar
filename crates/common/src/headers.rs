@@ -24,6 +24,21 @@ pub enum HeaderReadError {
     InvalidTimeout,
 }
 
+impl std::fmt::Display for HeaderReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HeaderReadError::Closed => write!(f, "peer closed the connection or the read errored"),
+            HeaderReadError::Deadline => write!(f, "the read deadline expired"),
+            HeaderReadError::TooLarge => write!(f, "header block exceeded the cap"),
+            HeaderReadError::InvalidTimeout => {
+                write!(f, "the timeout overflows the representable Instant range")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HeaderReadError {}
+
 /// Read until the `\r\n\r\n` header terminator, within one total
 /// `timeout` and at most `cap` bytes. Returns the buffer and the offset
 /// just past the terminator (bytes after it belong to the next protocol
