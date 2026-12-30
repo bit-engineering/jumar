@@ -1,16 +1,6 @@
 //! The control-channel HTTP Upgrade handshake (PROTOCOL.md §3.1):
 //! Bearer-token auth, version negotiation, 101 — then the v4 driver.
-
-//! jumar server — edge component.
-//!
-//! Terminates TLS on the configured sni-mode listeners (one or more
-//! wildcard certificates, selected by SNI; unmatched SNI names are refused
-//! at the handshake, /). Listeners route exclusively by the SNI name
-//! under the (port, optional hostname) key — the edge never parses
-//! visitor HTTP. The reserved `control` address dispatches to the
-//! v4 control channel (HTTP Upgrade with Bearer auth + version negotiation
-//! only; identity and routes move into the protobuf control stream, PROTOCOL.md §3)
-//! on its configured port; passthrough listeners pipe raw TCP end-to-end.
+//! (The server overview lives in main.rs — one copy, not two.)
 
 use jumar_common::logging::info;
 use std::net::SocketAddr;
