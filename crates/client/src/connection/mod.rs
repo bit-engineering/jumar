@@ -14,7 +14,7 @@ use jumar_common::logging::warn;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::config::{ClientConfig, RouteConfig};
+use crate::config::ClientConfig;
 use jumar_common::control::machine;
 use tokio::sync::mpsc;
 
@@ -31,9 +31,11 @@ pub struct ConnectionEnd {
 /// One connection attempt. Returns how it ended (see [`ConnectionEnd`]).
 pub async fn run_connection(
     config: ClientConfig,
-    routes: Arc<Vec<RouteConfig>>,
     cmd_rx: mpsc::Receiver<ConnCommand>,
 ) -> ConnectionEnd {
+    // one Arc is the connection's single config source; routes derive
+    // from it (see ConnCommand::Apply).
+    let config = Arc::new(config);
     let Established {
         host,
         port,
@@ -74,8 +76,7 @@ pub async fn run_connection(
     let reader = control_driver::spawn_control_reader(ctrl_rd, ctrl_tx, cfg.max_frame_payload);
 
     let mut driver = control_driver::ClientDriver::new(
-        config,
-        routes,
+        config.clone(),
         host.clone(),
         port,
         edge_ip,

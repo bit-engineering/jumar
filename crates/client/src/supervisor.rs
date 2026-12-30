@@ -7,7 +7,7 @@ use jumar_common::logging::{error, info, warn};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::config::{ClientConfig, RouteConfig};
+use crate::config::ClientConfig;
 use crate::connection::{run_connection, ConnCommand, ConnectionEnd};
 use crate::reload;
 
@@ -126,14 +126,9 @@ fn classify_reload(notice: &reload::ReloadNotice, config: &ClientConfig) -> Relo
 /// no-task pickup and the backoff interruption) — the next dial uses
 /// the new config directly, so only classification and the logging
 /// warning matter. Returns the impact for the caller's log message.
-fn pickup_reload(
-    notice: &reload::ReloadNotice,
-    config: &mut ClientConfig,
-    routes: &mut Arc<Vec<RouteConfig>>,
-) -> ReloadImpact {
+fn pickup_reload(notice: &reload::ReloadNotice, config: &mut ClientConfig) -> ReloadImpact {
     let impact = classify_reload(notice, config);
     *config = notice.config.clone();
-    *routes = Arc::new(config.routes.clone());
     impact
 }
 
@@ -230,7 +225,6 @@ pub enum Supervisor {
 /// The mutable context the supervisor states operate on.
 pub struct SupervisorCtx {
     config: ClientConfig,
-    routes: Arc<Vec<RouteConfig>>,
     backoff: Duration,
     reload_rx: tokio::sync::mpsc::Receiver<reload::ReloadEvent>,
 }
@@ -240,10 +234,8 @@ impl SupervisorCtx {
         config: ClientConfig,
         reload_rx: tokio::sync::mpsc::Receiver<reload::ReloadEvent>,
     ) -> Self {
-        let routes = Arc::new(config.routes.clone());
         SupervisorCtx {
             config,
-            routes,
             backoff: MIN_BACKOFF,
             reload_rx,
         }
@@ -275,12 +267,12 @@ async fn dial(ctx: &mut SupervisorCtx) -> Supervisor {
             // classify + warn consistently with the connected
             // path — a logging-only change must not pass silently here
             // either.
-            let _ = pickup_reload(&notice, &mut ctx.config, &mut ctx.routes);
+            let _ = pickup_reload(&notice, &mut ctx.config);
             ctx.backoff = MIN_BACKOFF;
         }
     }
     let (tx, rx) = tokio::sync::mpsc::channel(8);
-    let task = tokio::spawn(run_connection(ctx.config.clone(), ctx.routes.clone(), rx));
+    let task = tokio::spawn(run_connection(ctx.config.clone(), rx));
     Supervisor::Connected { task, cmd_tx: tx }
 }
 
@@ -312,7 +304,7 @@ async fn backoff(ctx: &mut SupervisorCtx, deadline: Instant) -> Supervisor {
                     // same classification as the connected path — a
                     // logging-only change must not be reported as an applied
                     // routes reload.
-                    let impact = pickup_reload(&notice, &mut ctx.config, &mut ctx.routes);
+                    let impact = pickup_reload(&notice, &mut ctx.config);
                     if impact.identity_changed {
                         info!("identity config reloaded during backoff — reconnecting immediately");
                         ctx.backoff = MIN_BACKOFF;
@@ -393,7 +385,7 @@ async fn connected(
                     // pickup_reload helper as dial/backoff —
                     // classification, logging warning and config
                     // assignment in one place.
-                    let impact = pickup_reload(&notice, &mut ctx.config, &mut ctx.routes);
+                    let impact = pickup_reload(&notice, &mut ctx.config);
                     // one explicit plan — a timing- or logging-only
                     // reload must not push an identical route snapshot.
                     match impact.plan() {
@@ -417,29 +409,21 @@ async fn connected(
                             update_timing,
                             push_routes,
                         } => {
-                            if update_timing {
-                                let _ = cmd_tx
-                                    .send(ConnCommand::UpdateTiming {
-                                        backend_connect_timeout_secs: ctx
-                                            .config
-                                            .backend_connect_timeout_secs,
-                                        liveness_timeout_secs: ctx.config.liveness_timeout_secs,
-                                        stream_idle_timeout_secs: ctx
-                                            .config
-                                            .stream_idle_timeout_secs,
-                                    })
-                                    .await;
-                            }
-                            if push_routes {
-                                // Push a snapshot on the live control
+                            if update_timing || push_routes {
+                                // one Apply carries the whole config; the
+                                // driver derives routes and timing from
+                                // it. Push a snapshot on the live control
                                 // stream — no reconnect, no routing gap.
                                 // (If no connection is live, the redial
-                                // picks the new routes up.)
-                                info!("config reloaded — pushing new route snapshot");
+                                // picks the new config up.)
                                 let _ = cmd_tx
-                                    .send(ConnCommand::PushRoutes(ctx.routes.clone()))
+                                    .send(ConnCommand::Apply {
+                                        config: Arc::new(ctx.config.clone()),
+                                        update_timing,
+                                        push_routes,
+                                    })
                                     .await;
-                            } else if !update_timing {
+                            } else {
                                 // Logging-only (or no effective) change:
                                 // the classification already warned about
                                 // the logging part; nothing to do live.
@@ -457,6 +441,7 @@ async fn connected(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::RouteConfig;
 
     fn base_config() -> ClientConfig {
         ClientConfig {
@@ -603,10 +588,9 @@ mod tests {
         // change exactly like the connected path (warn: restart
         // required) instead of silently applying it.
         let mut cfg = base_config();
-        let mut routes = Arc::new(cfg.routes.clone());
         let mut new = base_config();
         new.log.level = jumar_common::logging::LogLevel::Debug;
-        let impact = pickup_reload(&notice(new), &mut cfg, &mut routes);
+        let impact = pickup_reload(&notice(new), &mut cfg);
         assert!(impact.logging_changed, "logging change must be classified");
         assert!(!impact.reconnect());
         assert_eq!(cfg.log.level, jumar_common::logging::LogLevel::Debug);
@@ -617,13 +601,11 @@ mod tests {
         // a routes-only change through the no-task/backoff pickup
         // must NOT raise the logging warning and must update the routes.
         let mut cfg = base_config();
-        let mut routes = Arc::new(cfg.routes.clone());
         let mut new = base_config();
         new.routes = vec![route("app.example.com", "127.0.0.1:3000")];
-        let impact = pickup_reload(&notice(new), &mut cfg, &mut routes);
+        let impact = pickup_reload(&notice(new), &mut cfg);
         assert!(!impact.logging_changed);
         assert!(!impact.reconnect());
-        assert_eq!(routes.len(), 1);
         assert_eq!(cfg.routes.len(), 1);
     }
 

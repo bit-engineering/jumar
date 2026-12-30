@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::config::{ClientConfig, RouteConfig};
+use crate::config::ClientConfig;
 use jumar_common::control::{channel, machine, Teardown};
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
@@ -60,23 +60,20 @@ impl std::fmt::Display for ClientTeardown {
 
 /// Commands from the main loop to a live connection.
 pub enum ConnCommand {
-    /// Config reload changed only the routes → push a new desired-state
-    /// snapshot on the existing control stream (PROTOCOL.md §4.2).
-    PushRoutes(Arc<Vec<RouteConfig>>),
+    /// Config reload → apply the new config to the live connection.
+    /// One config Arc is the single source of truth; `update_timing` /
+    /// `push_routes` say which parts the reload classification says
+    /// changed (a timing- or logging-only reload must not push an
+    /// identical route snapshot).
+    Apply {
+        config: Arc<ClientConfig>,
+        update_timing: bool,
+        push_routes: bool,
+    },
     /// Config reload changed the identity (token/label/server/CA) → tear
     /// down first; the main loop redials (PROTOCOL.md §8: a live old
     /// connection would win arbitration or leak its routes).
     Shutdown,
-    /// non-route timing config changed on reload → apply to the
-    /// live task without dropping visitor streams (new streams get the new
-    /// backend connect timeout and stream idle timeout immediately; the
-    /// machine's liveness timeout updates in place). Existing streams keep
-    /// their spawn-time idle timeout.
-    UpdateTiming {
-        backend_connect_timeout_secs: u64,
-        liveness_timeout_secs: u64,
-        stream_idle_timeout_secs: u64,
-    },
 }
 
 /// The client's frame→event constructor for the generic sink.
@@ -107,14 +104,15 @@ where
 
 /// One live connection's control-channel state.
 pub struct ClientDriver<W> {
-    config: ClientConfig,
+    /// The current config — one Arc, replaced wholesale on Apply; routes
+    /// and timing derive from it instead of living in separate copies.
+    config: Arc<ClientConfig>,
     host: String,
     port: u16,
     machine: machine::ClientMachine,
     cfg: machine::Config,
     ctrl_w: W,
     pending: VecDeque<machine::ClientEvent>,
-    routes: Arc<Vec<RouteConfig>>,
     inbound: InboundGate,
     unknown_logs: LogBudget,
     /// per-connection cap on logged server-controlled Result
@@ -125,10 +123,8 @@ pub struct ClientDriver<W> {
 }
 
 impl<W: AsyncWrite + Unpin> ClientDriver<W> {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        config: ClientConfig,
-        routes: Arc<Vec<RouteConfig>>,
+        config: Arc<ClientConfig>,
         host: String,
         port: u16,
         edge_ip: Option<IpAddr>,
@@ -136,7 +132,13 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
         cfg: machine::Config,
         ctrl_w: W,
     ) -> Self {
-        let inbound = InboundGate::new(&config, routes.clone(), edge_ip, &host, port);
+        let inbound = InboundGate::new(
+            &config,
+            Arc::new(config.routes.clone()),
+            edge_ip,
+            &host,
+            port,
+        );
         Self {
             config,
             host,
@@ -145,7 +147,6 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
             cfg,
             ctrl_w,
             pending: VecDeque::new(),
-            routes,
             inbound,
             unknown_logs: LogBudget::every_k(64),
             result_logs: LogBudget::first_then_suppress(8),
@@ -230,7 +231,12 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                 }
                 machine::ClientAction::ReadyForSnapshot => {
                     self.pending.push_back(machine::ClientEvent::PushSnapshot {
-                        routes: self.routes.iter().map(|r| r.edge.normalized()).collect(),
+                        routes: self
+                            .config
+                            .routes
+                            .iter()
+                            .map(|r| r.edge.normalized())
+                            .collect(),
                     });
                 }
                 machine::ClientAction::SnapshotApplied { accepted, rejected } => {
@@ -305,45 +311,54 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
     /// Apply one main-loop command; `Err(reason)` means tear down.
     fn handle_command(&mut self, cmd: ConnCommand) -> Result<(), ClientTeardown> {
         match cmd {
-            ConnCommand::PushRoutes(new_routes) => {
-                info!(
-                    "config reloaded — pushing route snapshot ({} routes)",
-                    new_routes.len()
-                );
-                self.routes = new_routes;
-                self.inbound.set_routes(self.routes.clone());
-                self.pending.push_back(machine::ClientEvent::PushSnapshot {
-                    routes: self.routes.iter().map(|r| r.edge.normalized()).collect(),
-                });
+            ConnCommand::Apply {
+                config,
+                update_timing,
+                push_routes,
+            } => {
+                // one config Arc replaces the old one wholesale —
+                // identity changes never arrive here (they go through
+                // Shutdown), so every other field is identical.
+                self.config = config;
+                if update_timing {
+                    // new inbound streams get the new backend connect
+                    // timeout and stream idle timeout immediately; the
+                    // machine's liveness timeout updates in place
+                    // (outstanding pings keep their send timestamps). No
+                    // visitor stream is dropped; existing streams keep
+                    // their spawn-time idle timeout. the open-frame
+                    // deadline is NOT live-mutable — it is the fixed
+                    // OPEN_FRAME_TIMEOUT, decoupled from liveness.
+                    self.inbound.update_timing(&self.config);
+                    self.cfg.liveness_timeout = self.config.liveness_timeout();
+                    self.machine
+                        .set_liveness_timeout(self.cfg.liveness_timeout, Instant::now());
+                    info!(
+                        "timing config applied on the live connection: backend_connect_timeout_secs={}, liveness_timeout_secs={}, stream_idle_timeout_secs={}",
+                        self.config.backend_connect_timeout_secs,
+                        self.config.liveness_timeout_secs,
+                        self.config.stream_idle_timeout_secs
+                    );
+                }
+                if push_routes {
+                    info!(
+                        "config reloaded — pushing route snapshot ({} routes)",
+                        self.config.routes.len()
+                    );
+                    self.inbound
+                        .set_routes(Arc::new(self.config.routes.clone()));
+                    self.pending.push_back(machine::ClientEvent::PushSnapshot {
+                        routes: self
+                            .config
+                            .routes
+                            .iter()
+                            .map(|r| r.edge.normalized())
+                            .collect(),
+                    });
+                }
             }
             ConnCommand::Shutdown => {
                 return Err(ClientTeardown::IdentityChange);
-            }
-            ConnCommand::UpdateTiming {
-                backend_connect_timeout_secs,
-                liveness_timeout_secs,
-                stream_idle_timeout_secs,
-            } => {
-                // apply non-route timing changes to the live
-                // task — new inbound streams get the new backend
-                // connect timeout and stream idle timeout immediately
-                // (read per spawn from this config); the machine's
-                // liveness timeout updates in place (outstanding
-                // pings keep their send timestamps). No visitor
-                // stream is dropped; existing streams keep their
-                // spawn-time idle timeout. the open-frame
-                // deadline is NOT live-mutable — it is the fixed
-                // OPEN_FRAME_TIMEOUT, decoupled from liveness.
-                self.config.backend_connect_timeout_secs = backend_connect_timeout_secs;
-                self.config.liveness_timeout_secs = liveness_timeout_secs;
-                self.config.stream_idle_timeout_secs = stream_idle_timeout_secs;
-                self.inbound.update_timing(&self.config);
-                self.cfg.liveness_timeout = self.config.liveness_timeout();
-                self.machine
-                    .set_liveness_timeout(self.cfg.liveness_timeout, Instant::now());
-                info!(
-                    "timing config applied on the live connection: backend_connect_timeout_secs={backend_connect_timeout_secs}, liveness_timeout_secs={liveness_timeout_secs}, stream_idle_timeout_secs={stream_idle_timeout_secs}"
-                );
             }
         }
         Ok(())
@@ -425,6 +440,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::RouteConfig;
     use jumar_common::control::{frame, proto};
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
@@ -481,8 +497,7 @@ mod tests {
         let (w, reader) = tokio::io::duplex(4096);
         (
             ClientDriver::new(
-                config,
-                Arc::new(vec![]),
+                Arc::new(config),
                 "edge.example.com".to_string(),
                 443,
                 None,
@@ -516,14 +531,23 @@ mod tests {
     }
 
     #[test]
-    fn push_routes_replaces_routes_and_queues_a_snapshot() {
+    fn apply_push_routes_replaces_routes_and_queues_a_snapshot() {
         let (mut d, _reader, _initial) = driver();
-        let new_routes: Arc<Vec<RouteConfig>> = Arc::new(vec![]);
+        let mut new_config = base_config();
+        new_config.routes = vec![RouteConfig {
+            edge: jumar_common::parse_edge("new.example.com:443").expect("valid route"),
+            backend: "127.0.0.1:8080".to_string(),
+            proxy_protocol: Default::default(),
+        }];
         assert!(d
-            .handle_command(ConnCommand::PushRoutes(new_routes.clone()))
+            .handle_command(ConnCommand::Apply {
+                config: Arc::new(new_config),
+                update_timing: false,
+                push_routes: true,
+            })
             .is_ok());
-        assert!(Arc::ptr_eq(&d.routes, &new_routes));
-        assert!(Arc::ptr_eq(d.inbound.data_plane_routes(), &new_routes));
+        assert_eq!(d.config.routes.len(), 1);
+        assert_eq!(d.inbound.data_plane_routes().len(), 1);
         assert!(matches!(
             d.pending.pop_front(),
             Some(machine::ClientEvent::PushSnapshot { .. })
@@ -540,13 +564,17 @@ mod tests {
     }
 
     #[test]
-    fn update_timing_applies_to_config_machine_and_inbound() {
+    fn apply_update_timing_applies_to_config_machine_and_inbound() {
         let (mut d, _reader, _initial) = driver();
+        let mut new_config = base_config();
+        new_config.backend_connect_timeout_secs = 7;
+        new_config.liveness_timeout_secs = 45;
+        new_config.stream_idle_timeout_secs = 42;
         assert!(d
-            .handle_command(ConnCommand::UpdateTiming {
-                backend_connect_timeout_secs: 7,
-                liveness_timeout_secs: 45,
-                stream_idle_timeout_secs: 42,
+            .handle_command(ConnCommand::Apply {
+                config: Arc::new(new_config),
+                update_timing: true,
+                push_routes: false,
             })
             .is_ok());
         assert_eq!(d.config.backend_connect_timeout_secs, 7);
