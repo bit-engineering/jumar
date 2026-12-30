@@ -198,14 +198,14 @@ pub struct LimitsConfig {
 impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
-            handshake_timeout_secs: 10,
+            handshake_timeout_secs: jumar_common::timing::DEFAULT_HANDSHAKE_TIMEOUT.as_secs(),
             expected_clients: 32,
             expected_visitors_per_client: 64,
             expected_routes_per_client: 16,
             control_rate_per_min: 30,
             conn_rate_per_sec: 20,
-            stream_idle_timeout_secs: 300,
-            liveness_timeout_secs: 15,
+            stream_idle_timeout_secs: jumar_common::timing::DEFAULT_STREAM_IDLE_TIMEOUT.as_secs(),
+            liveness_timeout_secs: jumar_common::timing::DEFAULT_LIVENESS_TIMEOUT.as_secs(),
         }
     }
 }

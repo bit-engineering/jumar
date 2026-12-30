@@ -99,14 +99,15 @@ fn default_backend_connect_timeout_secs() -> u64 {
 }
 
 fn default_liveness_timeout_secs() -> u64 {
-    // Matches machine::Config::default() and the server's
-    // limits.liveness_timeout_secs default.
-    15
+    // The shared default also used by machine::Config::default() and
+    // the server's limits.liveness_timeout_secs default.
+    jumar_common::timing::DEFAULT_LIVENESS_TIMEOUT.as_secs()
 }
 
 fn default_stream_idle_timeout_secs() -> u64 {
-    // Matches the server's limits.stream_idle_timeout_secs default.
-    300
+    // The shared default also used by the server's
+    // limits.stream_idle_timeout_secs default.
+    jumar_common::timing::DEFAULT_STREAM_IDLE_TIMEOUT.as_secs()
 }
 
 /// Default base knob V (client side) — 64, deriving

@@ -68,7 +68,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            liveness_timeout: Duration::from_secs(15),
+            liveness_timeout: crate::timing::DEFAULT_LIVENESS_TIMEOUT,
             max_frame_payload: frame::MAX_FRAME_PAYLOAD,
             max_snapshot_routes: 64,
             seq_close_threshold: u32::MAX - 7, // 2^32 − 8
