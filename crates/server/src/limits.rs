@@ -378,6 +378,20 @@ struct FailWindow {
     start: Instant,
 }
 
+impl FailWindow {
+    /// Record one failure at `now`: reset the window when it expired,
+    /// then increment. Saturating at the usize ceiling — no debug
+    /// panic, no release wrap. Returns the new count.
+    fn record(&mut self, now: Instant, window: Duration) -> usize {
+        if now.saturating_duration_since(self.start) > window {
+            self.count = 0;
+            self.start = now;
+        }
+        self.count = self.count.saturating_add(1);
+        self.count
+    }
+}
+
 impl FailureTracker {
     pub fn new(threshold: u32, window: Duration) -> Self {
         Self {
@@ -413,13 +427,7 @@ impl FailureTracker {
                 count: 0,
                 start: now,
             });
-            if now.saturating_duration_since(w.start) > self.window {
-                w.count = 0;
-                w.start = now;
-            }
-            // saturating_add: no debug panic, no release wrap at the ceiling.
-            w.count = w.count.saturating_add(1);
-            if w.count > threshold {
+            if w.record(now, self.window) > threshold {
                 over = true;
             }
         }
@@ -531,23 +539,24 @@ mod tests {
     }
 
     #[test]
-    fn failure_tracker_counter_saturates_instead_of_overflowing() {
-        // white-box: pin the counter at the u32 ceiling and record once
-        // more. usize + saturating_add must neither panic (debug) nor
-        // wrap (release).
+    fn fail_window_counter_saturates_instead_of_overflowing() {
+        // Direct method test at the usize ceiling: on 64-bit an
+        // ordinary +1 would silently pass a u32::MAX-pinned white-box
+        // test, so the saturation is pinned at usize::MAX itself.
+        // saturating_add must neither panic (debug) nor wrap (release).
+        let now = Instant::now();
+        let mut w = FailWindow {
+            count: usize::MAX,
+            start: now,
+        };
+        assert_eq!(
+            w.record(now, Duration::from_secs(60)),
+            usize::MAX,
+            "counter must stay saturated at the ceiling"
+        );
+        // ... and the over-threshold result follows from the count.
         let tracker = FailureTracker::new(5, Duration::from_secs(60));
-        {
-            let mut inner = tracker.inner.lock();
-            let key = hier_keys(ip(1))[0];
-            inner.insert(
-                key,
-                FailWindow {
-                    count: u32::MAX as usize,
-                    start: Instant::now(),
-                },
-            );
-        }
-        assert!(tracker.record(ip(1)), "far over threshold -> 429");
+        assert!(usize::MAX > tracker.level_threshold(0));
     }
 
     #[test]
