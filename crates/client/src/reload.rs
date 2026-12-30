@@ -83,68 +83,61 @@ enum WatchOutcome {
 /// neither block the open nor pass the check (see
 /// `jumar_common::fsutil`). Over-cap reads fail like any other read
 /// failure (fail-closed).
-async fn read_config_bytes(path: &Path) -> Option<Vec<u8>> {
+async fn read_config_bytes(path: &Path) -> Result<Vec<u8>, jumar_common::fsutil::FsError> {
     jumar_common::fsutil::read_file_capped_async(
         &path.to_string_lossy(),
         jumar_common::fsutil::MAX_CONFIG_BYTES,
     )
     .await
-    .ok()
 }
 
 async fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
     // bounded, capped async read — a stalled filesystem
     // must not park the watcher task, non-regular files are rejected via
     // fstat on the opened descriptor, and over-cap files fail closed.
-    let content = read_config_bytes(path).await;
-    if content.is_none() {
-        // a read failure is NOT "unchanged" — report the first one
-        // (latched; a persistent failure is not logged every poll) and
-        // keep last_ok untouched so a reappearing file is still compared
-        // against the last good content.
-        if state.read_error_latched {
-            return WatchOutcome::Unchanged;
+    let content = match read_config_bytes(path).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            // a read failure is NOT "unchanged" — report the first one
+            // (latched; a persistent failure is not logged every poll) and
+            // keep last_ok untouched so a reappearing file is still compared
+            // against the last good content. The typed FsError travels as
+            // the cause, so permission, timeout, non-regular-file and
+            // over-cap causes stay distinguishable in the log.
+            if state.read_error_latched {
+                return WatchOutcome::Unchanged;
+            }
+            state.read_error_latched = true;
+            return WatchOutcome::Invalid(
+                ConfigError::read(format!("cannot read config {}", path.display())).caused_by(e),
+            );
         }
-        state.read_error_latched = true;
-        return WatchOutcome::Invalid(ConfigError::read(format!(
-            "cannot read config {}",
-            path.display()
-        )));
-    }
+    };
     state.read_error_latched = false;
-    if content == state.last_ok || content == state.last_failed {
+    if Some(&content) == state.last_ok.as_ref() || Some(&content) == state.last_failed.as_ref() {
         return WatchOutcome::Unchanged;
     }
     // parse the very bytes that were compared — re-reading the path
     // here could see different bytes than the comparison saw (write race),
     // latching content as last_ok/last_failed that was never actually
     // parsed, so the settled file could stay unapplied indefinitely.
-    let loaded = match &content {
-        Some(bytes) => String::from_utf8(bytes.clone())
-            .map_err(|e| ConfigError::read("config is not UTF-8".to_string()).caused_by(e))
-            .and_then(|raw| {
-                jumar_common::startup::load_config_str::<ClientConfig>(
-                    &raw,
-                    &path.to_string_lossy(),
-                )
-            }),
-        None => Err(ConfigError::read(format!(
-            "cannot read config {}",
-            path.display()
-        ))),
-    }
-    .and_then(|cfg| {
-        crate::config::validate_client_config(&cfg)?;
-        Ok(cfg)
-    });
+    let loaded = String::from_utf8(content.clone())
+        .map_err(|e| ConfigError::read("config is not UTF-8".to_string()).caused_by(e))
+        .and_then(|raw| {
+            jumar_common::startup::load_config_str::<ClientConfig>(&raw, &path.to_string_lossy())
+        })
+        .and_then(|cfg| {
+            crate::config::validate_client_config(&cfg)?;
+            Ok(cfg)
+        });
     match loaded {
         Ok(cfg) => {
-            state.last_ok = content;
+            state.last_ok = Some(content);
             state.last_failed = None;
             WatchOutcome::Reload(cfg)
         }
         Err(e) => {
-            state.last_failed = content;
+            state.last_failed = Some(content);
             WatchOutcome::Invalid(e)
         }
     }
