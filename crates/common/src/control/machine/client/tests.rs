@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::super::testutil::*;
 use super::super::{CloseReason, Config};
-use super::{ClientAction, ClientEvent, ClientMachine};
+use super::{ClientAction, ClientEvent, ClientMachine, NO_WAIT_CAP};
 use crate::control::proto::{
     msg_type, ErrorCode, Liveness, Message, Rejected, ResultMsg, Route, RouteSnapshot, SnapshotAck,
 };
@@ -52,7 +52,7 @@ fn closes(actions: &[ClientAction]) -> Vec<CloseReason> {
 #[test]
 fn client_handshake_flow() {
     let now = t0();
-    let (mut m, actions) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, actions) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     // Construction emits Hello with seq 1.
     assert_eq!(
         sends(&actions),
@@ -95,7 +95,7 @@ fn push_snapshot_contract_drop_until_established_then_latest_wins() {
     // re-sends the current routes on ReadyForSnapshot at establishment,
     // so the latest desired state wins.
     let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
 
     // Before any HelloAck: dropped.
     let actions = m.handle(ClientEvent::PushSnapshot {
@@ -123,7 +123,7 @@ fn snapshot_ack_unknown_reject_code_is_preserved_not_mapped_to_ok() {
     // a rejection code this binary does not know must stay unknown
     // (code: None) with the raw value preserved — never misreported as Ok.
     let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     m.handle(frame(now, 1, &hello_ack(0)));
     m.handle(ClientEvent::PushSnapshot {
         routes: vec![key("a.example.com", 443)],
@@ -153,14 +153,17 @@ fn snapshot_ack_unknown_reject_code_is_preserved_not_mapped_to_ok() {
 fn arbitration_wait_cap_scales_with_liveness_and_keeps_absolute_cap() {
     // default 15 s → 60 s; non-default 30 s → 120 s. The separate
     // absolute cap still wins when lower, and huge server hints cannot
-    // extend either bound. (Config-only test — the wait cap is enforced
-    // by the client machine, so it lives on the client side since .)
-    let mut cfg = cfg();
-    assert_eq!(cfg.arbitration_wait_cap(120), 60);
-    cfg.liveness_timeout = Duration::from_secs(30);
-    assert_eq!(cfg.arbitration_wait_cap(u32::MAX), 120);
-    cfg.max_wait_secs = 30;
-    assert_eq!(cfg.arbitration_wait_cap(u32::MAX), 30);
+    // extend either bound. The cap is client-only policy, so it is
+    // asserted on the client machine (a constructor knob).
+    let now = t0();
+    let (m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
+    assert_eq!(m.arbitration_wait_cap(120), 60);
+    let mut slow = cfg();
+    slow.liveness_timeout = Duration::from_secs(30);
+    let (m, _) = ClientMachine::new(slow, now, "stack-a".into(), 0, NO_WAIT_CAP);
+    assert_eq!(m.arbitration_wait_cap(u32::MAX), 120);
+    let (m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, 30);
+    assert_eq!(m.arbitration_wait_cap(u32::MAX), 30);
 }
 
 #[test]
@@ -174,7 +177,7 @@ fn live_timing_reload_rescales_an_existing_arbitration_wait() {
     let now = t0();
 
     // Initial wait: default 15 s timeout → cap 60 s from the HelloAck.
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     m.handle(frame(now, 1, &hello_ack(120)));
     let actions = m.handle(ClientEvent::Tick {
         now: now + Duration::from_secs(59),
@@ -187,7 +190,7 @@ fn live_timing_reload_rescales_an_existing_arbitration_wait() {
 
     // Raising the timeout to 30 s at +10 s recomputes the deadline from
     // the ORIGINAL start: cap 120 s → deadline at +120 (not +10+120).
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     m.handle(frame(now, 1, &hello_ack(120)));
     m.set_liveness_timeout(Duration::from_secs(30), now + Duration::from_secs(10));
     let actions = m.handle(ClientEvent::Tick {
@@ -201,7 +204,7 @@ fn live_timing_reload_rescales_an_existing_arbitration_wait() {
 
     // Lowering the timeout to 5 s at +20 s (after the raise) recomputes
     // again from the original start: cap 20 s → deadline at +20.
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     m.handle(frame(now, 1, &hello_ack(120)));
     m.set_liveness_timeout(Duration::from_secs(30), now + Duration::from_secs(10));
     m.set_liveness_timeout(Duration::from_secs(5), now + Duration::from_secs(20));
@@ -218,7 +221,7 @@ fn live_timing_reload_rescales_an_existing_arbitration_wait() {
 #[test]
 fn client_deferred_flow_and_wait_cap() {
     let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
 
     // HelloAck{wait:15} → deferred; snapshot pushes are held.
     let actions = m.handle(frame(now, 1, &hello_ack(15)));
@@ -242,7 +245,7 @@ fn client_deferred_flow_and_wait_cap() {
     assert!(closes(&actions).contains(&CloseReason::WaitExpired));
 
     // Hint above the effective 4× local-timeout cap is clamped to 60 s.
-    let (mut m2, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m2, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     m2.handle(frame(now, 1, &hello_ack(120)));
     let actions = m2.handle(ClientEvent::Tick {
         now: now + Duration::from_secs(59),
@@ -257,13 +260,13 @@ fn client_deferred_flow_and_wait_cap() {
 #[test]
 fn client_deferred_then_final_accept() {
     let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     m.handle(frame(now, 1, &hello_ack(15)));
     // Final HelloAck{wait:0} (server's seq 2) → registered.
     let actions = m.handle(frame(now, 2, &hello_ack(0)));
     assert!(actions.contains(&ClientAction::ReadyForSnapshot));
     // A repeated wait-HelloAck is a protocol error.
-    let (mut m2, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m2, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     m2.handle(frame(now, 1, &hello_ack(15)));
     let actions = m2.handle(frame(now, 2, &hello_ack(15)));
     assert!(matches!(
@@ -275,7 +278,7 @@ fn client_deferred_then_final_accept() {
 #[test]
 fn client_result_rejects_the_hello() {
     let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     let result = Message::Result(ResultMsg {
         in_reply_to: 1,
         code: ErrorCode::OwnerCapExceeded as i32,
@@ -305,7 +308,7 @@ fn client_result_rejects_the_hello() {
 fn seq_mismatch_replay_gap_and_wrap_are_protocol_errors() {
     let now = t0();
     // Gap: first frame with seq 2.
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     let actions = m.handle(frame(now, 2, &hello_ack(0)));
     assert!(matches!(
         closes(&actions).as_slice(),
@@ -313,7 +316,7 @@ fn seq_mismatch_replay_gap_and_wrap_are_protocol_errors() {
     ));
 
     // Replay: seq 1 twice.
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     m.handle(frame(now, 1, &hello_ack(0)));
     let actions = m.handle(frame(now, 1, &hello_ack(0)));
     assert!(matches!(
@@ -323,7 +326,7 @@ fn seq_mismatch_replay_gap_and_wrap_are_protocol_errors() {
 
     // Wrap without prior SEQ_EXHAUSTED notice: after seq 2, a frame with
     // seq 1 again (a wrapped sender) → mismatch → close.
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     m.handle(frame(now, 1, &hello_ack(0)));
     m.handle(ClientEvent::PushSnapshot {
         routes: vec![key("a.example.com", 443)],
@@ -338,7 +341,7 @@ fn seq_mismatch_replay_gap_and_wrap_are_protocol_errors() {
 #[test]
 fn unknown_type_is_skipped_and_consumes_seq() {
     let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     // Unknown type 0x99 with seq 1: skipped, counted, seq consumed.
     let actions = m.handle(ClientEvent::Frame {
         now,
@@ -362,7 +365,7 @@ fn unknown_type_is_skipped_and_consumes_seq() {
 #[test]
 fn malformed_known_type_is_a_protocol_error() {
     let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     let actions = m.handle(ClientEvent::Frame {
         now,
         msg_type: msg_type::HELLO_ACK,
@@ -380,7 +383,7 @@ fn unexpected_message_in_state_is_a_protocol_error() {
     // Client-role test: the client receives a RouteSnapshot
     // (a client→server message).
     let now = t0();
-    let (mut c, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut c, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     let snap = Message::RouteSnapshot(RouteSnapshot { routes: vec![] });
     let actions = c.handle(frame(now, 1, &snap));
     assert!(matches!(
@@ -396,7 +399,7 @@ fn unexpected_message_in_state_is_a_protocol_error() {
 #[test]
 fn ping_schedule_and_pong_matching() {
     let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     // Ping interval = 15/3 = 5 s.
     let actions = m.handle(ClientEvent::Tick {
         now: now + Duration::from_secs(4),
@@ -450,7 +453,7 @@ fn ping_schedule_and_pong_matching() {
 #[test]
 fn liveness_deadline_declares_the_peer_dead() {
     let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     // Pings at +5, +10, +15 … none answered. The oldest unanswered ping
     // (sent at +5) exceeds the 15 s timeout at +21.
     for secs in [5, 10, 15, 20] {
@@ -468,7 +471,7 @@ fn liveness_deadline_declares_the_peer_dead() {
 #[test]
 fn pongs_keep_the_connection_alive() {
     let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     // Ping at +5 (nonce 1); answer it at +6.
     let actions = m.handle(ClientEvent::Tick {
         now: now + Duration::from_secs(5),
@@ -513,7 +516,7 @@ fn seq_exhaustion_sends_farewell_and_closes() {
         seq_close_threshold: 3,
         ..cfg()
     };
-    let (mut m, actions) = ClientMachine::new(cfg, now, "stack-a".into(), 0);
+    let (mut m, actions) = ClientMachine::new(cfg, now, "stack-a".into(), 0, NO_WAIT_CAP);
     assert_eq!(sends(&actions)[0].0, 1, "Hello seq 1");
     m.handle(frame(now, 1, &hello_ack(0)));
     // Snapshots take seqs 2 and 3 (threshold inclusive).
@@ -544,7 +547,7 @@ fn seq_exhaustion_sends_farewell_and_closes() {
 #[test]
 fn seq_exhausted_farewell_from_the_peer_closes_us() {
     let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     let farewell = Message::Result(ResultMsg {
         in_reply_to: 0,
         code: ErrorCode::SeqExhausted as i32,
@@ -565,7 +568,7 @@ fn seq_exhausted_farewell_from_the_peer_closes_us() {
 #[test]
 fn snapshot_ack_without_outstanding_is_a_protocol_error() {
     let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     m.handle(frame(now, 1, &hello_ack(0)));
     // No snapshot was sent, but an ack arrives.
     let ack = Message::SnapshotAck(SnapshotAck {
@@ -583,7 +586,7 @@ fn snapshot_ack_without_outstanding_is_a_protocol_error() {
 fn push_snapshot_is_dropped_until_established() {
     // dropped, not "held" — the adapter re-sends on ReadyForSnapshot.
     let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     // Before the HelloAck: dropped.
     let actions = m.handle(ClientEvent::PushSnapshot {
         routes: vec![key("a.example.com", 443)],
@@ -601,7 +604,7 @@ fn push_snapshot_is_dropped_until_established() {
 fn snapshot_ack_group_prefix_cannot_bypass_hard_cap() {
     // same bypass on the client's valid-direction SnapshotAck path.
     let now = t0();
-    let (mut c, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut c, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     c.handle(frame(now, 1, &hello_ack(0))); // → Established
     let mut payload = vec![0x7b, 0x7c]; // field 15, empty group
     payload.extend([0x12, 0x00].repeat(300)); // rejected routes, tag 2
@@ -624,7 +627,7 @@ fn wrong_direction_types_are_rejected_by_header_before_decode() {
     // header alone — same external behavior as the role/state match,
     // no allocation.
     let now = t0();
-    let (mut c, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut c, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     let actions = c.handle(frame(now, 1, &hello("evil")));
     assert!(matches!(
         closes(&actions).as_slice(),
@@ -636,7 +639,7 @@ fn wrong_direction_types_are_rejected_by_header_before_decode() {
 fn client_route_snapshot_over_cap_is_rejected() {
     // RouteSnapshot decode is capped on both roles (client and server).
     let now = t0();
-    let (mut c, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut c, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     let payload = snapshot_payload(vec![ld_field(1, &[]); 300]);
     let actions = c.handle(ClientEvent::Frame {
         now,
@@ -666,7 +669,7 @@ fn legit_large_snapshot_ack_within_self_tuned_cap_is_applied() {
         rejected: vec![],
     });
 
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     m.handle(frame(now, 1, &hello_ack(0))); // → Established
     m.handle(ClientEvent::PushSnapshot {
         routes: routes.clone(),
@@ -685,7 +688,7 @@ fn legit_large_snapshot_ack_within_self_tuned_cap_is_applied() {
     }
 
     // Control: without the self-tune (default cap) the same ack closes.
-    let (mut c, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut c, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     c.handle(frame(now, 1, &hello_ack(0)));
     c.handle(ClientEvent::PushSnapshot {
         routes: vec![key("a.example.com", 443)],
@@ -711,7 +714,7 @@ fn liveness_timeout_update_reschedules_the_ping_schedule() {
     };
     // The old schedule fires at now+1200 (interval 3600/3 = 1200 s): a
     // tick just before sends nothing, the tick at it sends the first ping.
-    let (mut old, _) = ClientMachine::new(cfg.clone(), now, "stack-a".into(), 0);
+    let (mut old, _) = ClientMachine::new(cfg.clone(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     let actions = old.handle(ClientEvent::Tick {
         now: now + Duration::from_secs(1199),
     });
@@ -727,7 +730,7 @@ fn liveness_timeout_update_reschedules_the_ping_schedule() {
         .any(|(_, msg)| matches!(msg, Message::Ping(_))));
     // Operator lowers the timeout to 3 s (interval 1 s) at now+10 on a
     // machine with no outstanding ping.
-    let (mut m, _) = ClientMachine::new(cfg, now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg, now, "stack-a".into(), 0, NO_WAIT_CAP);
     let later = now + Duration::from_secs(10);
     m.set_liveness_timeout(Duration::from_secs(3), later);
     // No ping outstanding → a probe is armed immediately: the tick at the
@@ -750,7 +753,7 @@ fn liveness_timeout_update_with_outstanding_ping_enforces_new_deadline() {
         liveness_timeout: Duration::from_secs(3600),
         ..cfg()
     };
-    let (mut m, _) = ClientMachine::new(cfg, now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg, now, "stack-a".into(), 0, NO_WAIT_CAP);
     // An outstanding ping at the old schedule time — observed via the
     // Send action, not the internal outstanding list.
     let ping_time = now + Duration::from_secs(1200);
@@ -793,7 +796,7 @@ fn receiver_rejects_beyond_threshold_without_farewell() {
         seq_close_threshold: 3,
         ..cfg()
     };
-    let (mut m, _) = ClientMachine::new(cfg, now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg, now, "stack-a".into(), 0, NO_WAIT_CAP);
     m.handle(frame(now, 1, &hello_ack(0)));
     // Advance seq_recv to 4 with in-threshold frames.
     m.handle(frame(now, 2, &Message::Ping(Liveness { nonce: 1 })));
@@ -814,7 +817,7 @@ fn receiver_accepts_the_farewell_beyond_threshold() {
         seq_close_threshold: 3,
         ..cfg()
     };
-    let (mut m, _) = ClientMachine::new(cfg, now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg, now, "stack-a".into(), 0, NO_WAIT_CAP);
     m.handle(frame(now, 1, &hello_ack(0)));
     m.handle(frame(now, 2, &Message::Ping(Liveness { nonce: 1 })));
     m.handle(frame(now, 3, &Message::Ping(Liveness { nonce: 2 })));
@@ -838,7 +841,7 @@ fn receiver_rejects_farewell_shaped_impostor_beyond_threshold() {
         seq_close_threshold: 3,
         ..cfg()
     };
-    let (mut m, _) = ClientMachine::new(cfg, now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg, now, "stack-a".into(), 0, NO_WAIT_CAP);
     m.handle(frame(now, 1, &hello_ack(0)));
     m.handle(frame(now, 2, &Message::Ping(Liveness { nonce: 1 })));
     m.handle(frame(now, 3, &Message::Ping(Liveness { nonce: 2 })));
@@ -861,7 +864,7 @@ fn receiver_rejects_farewell_shaped_impostor_beyond_threshold() {
 #[test]
 fn uncorrelated_result_does_not_terminate_hello_negotiation() {
     let now = t0();
-    let (mut m, actions) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, actions) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     let hello_seq = sends(&actions)[0].0;
     // A Result answering some OTHER seq must not close the negotiation.
     let stray = Message::Result(ResultMsg {
@@ -897,7 +900,7 @@ fn liveness_timeout_retunes_on_a_live_machine() {
     // without reconnecting. Outstanding pings keep their send
     // timestamps; the new timeout applies to deadline checks.
     let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     m.handle(frame(now, 1, &hello_ack(0)));
     // Ping sent at +5 (interval = 15/3), left unanswered.
     m.handle(ClientEvent::Tick {

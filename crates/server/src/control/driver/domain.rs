@@ -171,7 +171,9 @@ impl ControlDriver {
     ) -> Self {
         let cfg = shared.limits.machine_config();
         Self {
-            machine: machine::ServerMachine::new(cfg.clone(), Instant::now()),
+            // no capability bits are defined yet (SERVER_EVENTS is
+            // reserved) — server-only policy, a constructor knob
+            machine: machine::ServerMachine::new(cfg.clone(), Instant::now(), 0),
             cfg,
             shared,
             principal,

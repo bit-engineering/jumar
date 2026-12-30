@@ -68,8 +68,13 @@ pub async fn run_connection(
         liveness_timeout: config.liveness_timeout(),
         ..machine::Config::default()
     };
-    let (machine, initial) =
-        machine::ClientMachine::new(cfg.clone(), Instant::now(), config.client_id.clone(), 0);
+    let (machine, initial) = machine::ClientMachine::new(
+        cfg.clone(),
+        Instant::now(),
+        config.client_id.clone(),
+        0,
+        machine::NO_WAIT_CAP,
+    );
     // bounded — a flooding server backs up against TCP instead of
     // growing this queue without bound.
     let (ctrl_tx, ctrl_rx) = mpsc::channel(32);

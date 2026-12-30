@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use prost::Message as _;
 
 use super::super::testutil::*;
-use super::super::{CloseReason, Config};
+use super::super::CloseReason;
 use super::{ArbitrationOutcome, HelloDecision, ServerAction, ServerEvent, ServerMachine};
 use crate::control::proto::{
     self, msg_type, ErrorCode, Hello, HelloAck, Liveness, Message, ResultMsg, Route, RouteSnapshot,
@@ -76,7 +76,7 @@ fn answer_pings(
 
 fn server_ready() -> (ServerMachine, Instant) {
     let now = t0();
-    let mut m = ServerMachine::new(cfg(), now);
+    let mut m = ServerMachine::new(cfg(), now, 0);
     m.handle(frame(now, 1, &hello("stack-a")));
     m.handle(ServerEvent::HelloDecision {
         seq: 1,
@@ -92,7 +92,7 @@ fn server_ready() -> (ServerMachine, Instant) {
 #[test]
 fn server_handshake_flow() {
     let now = t0();
-    let mut m = ServerMachine::new(cfg(), now);
+    let mut m = ServerMachine::new(cfg(), now, 0);
 
     // Client Hello (seq 1) → HelloReceived; state awaits the decision.
     let actions = m.handle(frame(now, 1, &hello("stack-a")));
@@ -103,7 +103,7 @@ fn server_handshake_flow() {
     }));
 
     // A repeated Hello before the decision is a protocol error.
-    let mut m_dup = ServerMachine::new(cfg(), now);
+    let mut m_dup = ServerMachine::new(cfg(), now, 0);
     m_dup.handle(frame(now, 1, &hello("stack-a")));
     let actions = m_dup.handle(frame(now, 2, &hello("stack-a")));
     assert!(matches!(
@@ -157,7 +157,7 @@ fn server_handshake_flow() {
 #[test]
 fn server_rejects_invalid_label() {
     let now = t0();
-    let mut m = ServerMachine::new(cfg(), now);
+    let mut m = ServerMachine::new(cfg(), now, 0);
     let actions = m.handle(frame(now, 1, &hello("")));
     let sent = sends(&actions);
     assert!(matches!(
@@ -177,7 +177,7 @@ fn server_rejects_invalid_label() {
 #[test]
 fn server_hello_decision_reject() {
     let now = t0();
-    let mut m = ServerMachine::new(cfg(), now);
+    let mut m = ServerMachine::new(cfg(), now, 0);
     m.handle(frame(now, 1, &hello("stack-a")));
     let actions = m.handle(ServerEvent::HelloDecision {
         seq: 1,
@@ -206,7 +206,7 @@ fn server_hello_decision_reject() {
 #[test]
 fn server_deferred_flow() {
     let now = t0();
-    let mut m = ServerMachine::new(cfg(), now);
+    let mut m = ServerMachine::new(cfg(), now, 0);
     m.handle(frame(now, 1, &hello("stack-a")));
     let actions = m.handle(ServerEvent::HelloDecision {
         seq: 1,
@@ -224,7 +224,7 @@ fn server_deferred_flow() {
     );
 
     // A snapshot while deferred violates the hold → protocol error.
-    let mut m2 = ServerMachine::new(cfg(), now);
+    let mut m2 = ServerMachine::new(cfg(), now, 0);
     m2.handle(frame(now, 1, &hello("stack-a")));
     m2.handle(ServerEvent::HelloDecision {
         seq: 1,
@@ -246,7 +246,7 @@ fn server_deferred_flow() {
     assert_eq!(sends(&actions), vec![(2, hello_ack(0))]);
 
     // Incumbent won → Result{SUPERSEDED} correlated to the Hello's seq.
-    let mut m3 = ServerMachine::new(cfg(), now);
+    let mut m3 = ServerMachine::new(cfg(), now, 0);
     m3.handle(frame(now, 1, &hello("stack-a")));
     m3.handle(ServerEvent::HelloDecision {
         seq: 1,
@@ -269,11 +269,9 @@ fn server_deferred_flow() {
 #[test]
 fn capabilities_intersection() {
     let now = t0();
-    let cfg = Config {
-        local_capabilities: 0b101,
-        ..cfg()
-    };
-    let mut m = ServerMachine::new(cfg, now);
+    // local capability bits are a server-constructor knob (server-only
+    // policy), not part of the shared machine Config.
+    let mut m = ServerMachine::new(cfg(), now, 0b101);
     let actions = m.handle(frame(
         now,
         1,
@@ -311,7 +309,7 @@ fn unexpected_message_in_state_is_a_protocol_error() {
     // Server-role test: the server receives HelloAck
     // (a server→client message).
     let now = t0();
-    let mut m = ServerMachine::new(cfg(), now);
+    let mut m = ServerMachine::new(cfg(), now, 0);
     let actions = m.handle(frame(now, 1, &hello_ack(0)));
     assert!(matches!(
         closes(&actions).as_slice(),
@@ -326,7 +324,7 @@ fn unexpected_message_in_state_is_a_protocol_error() {
 #[test]
 fn probe_event_sends_ping_with_the_given_nonce() {
     let now = t0();
-    let mut m = ServerMachine::new(cfg(), now);
+    let mut m = ServerMachine::new(cfg(), now, 0);
     let probe_nonce = (1u64 << 63) | 7;
     let actions = m.handle(ServerEvent::Probe { nonce: probe_nonce });
     assert_eq!(
@@ -357,7 +355,7 @@ fn probe_sent_enables_matching_without_generic_peer_dead() {
     // Asserted observably — Send/PongMatched actions and closes, never the
     // internal probe/ping lists.
     let now = t0();
-    let mut m = ServerMachine::new(cfg(), now);
+    let mut m = ServerMachine::new(cfg(), now, 0);
     let nonce = (1u64 << 63) | 7;
     let mut seq = 1u32; // client frame seq
 
@@ -400,7 +398,7 @@ fn abort_before_send_feedback_retracts_the_queued_probe() {
     // observably: the retracted nonce no longer matches and never ages
     // into PeerDead.
     let now = t0();
-    let mut m = ServerMachine::new(cfg(), now);
+    let mut m = ServerMachine::new(cfg(), now, 0);
     let nonce = (1u64 << 63) | 7;
     let mut seq = 1u32; // client frame seq
 
@@ -438,7 +436,7 @@ fn abort_after_send_feedback_removes_the_outstanding_probe() {
     // nonce: while outstanding it matches (PongMatched); after the abort
     // the same Pong is ignored.
     let now = t0();
-    let mut m = ServerMachine::new(cfg(), now);
+    let mut m = ServerMachine::new(cfg(), now, 0);
     let nonce = (1u64 << 63) | 7;
     let mut seq = 1u32; // client frame seq
 
@@ -479,7 +477,7 @@ fn abort_then_stale_probe_and_sent_is_inert() {
     // check returns before the insert), no matching state exists (a Pong
     // for the nonce is ignored), and nothing ages into PeerDead.
     let now = t0();
-    let mut m = ServerMachine::new(cfg(), now);
+    let mut m = ServerMachine::new(cfg(), now, 0);
     let nonce = (1u64 << 63) | 7;
     let mut seq = 1u32; // client frame seq
 
@@ -516,7 +514,7 @@ fn outstanding_probes_cap_holds_without_evicting_ordinary_pings() {
     // ServerMachine. The scenario (one ordinary outstanding
     // ping + a 70-probe flood) and every assertion are unchanged.
     let now = t0();
-    let mut m = ServerMachine::new(cfg(), now);
+    let mut m = ServerMachine::new(cfg(), now, 0);
     let mut seq = 1u32; // client frame seq
 
     // One ordinary outstanding ping, created by a tick at the first
@@ -677,7 +675,7 @@ fn unknown_fields_in_hello_are_ignored() {
     // Tier-1 additive: a newer client's Hello with an extra field still
     // works against this binary.
     let now = t0();
-    let mut m = ServerMachine::new(cfg(), now);
+    let mut m = ServerMachine::new(cfg(), now, 0);
     let mut payload = Hello {
         capabilities: 0,
         client_id: "stack-a".into(),
@@ -1030,7 +1028,7 @@ fn hello_deadline_closes_pre_hello_connection() {
     // received a Hello must be closed at the deadline — even though it
     // answers every ping (pre-Hello connections must not hold permits
     // indefinitely).
-    let mut m = ServerMachine::new(cfg(), t0());
+    let mut m = ServerMachine::new(cfg(), t0(), 0);
     let start = t0();
     // the adapter arms the ABSOLUTE accept-time deadline; the machine
     // no longer owns the duration (one total pre-auth budget).
@@ -1065,7 +1063,7 @@ fn hello_deadline_closes_pre_hello_connection() {
 fn hello_deadline_disarms_once_hello_arrives() {
     // once the Hello is received the deadline no longer applies —
     // the connection moves to AwaitHelloDecision/AwaitSnapshot.
-    let mut m = ServerMachine::new(cfg(), t0());
+    let mut m = ServerMachine::new(cfg(), t0(), 0);
     let start = t0();
     m.arm_hello_deadline(start + Duration::from_secs(10));
     let actions = m.handle(frame(start, 1, &hello("stack-a")));

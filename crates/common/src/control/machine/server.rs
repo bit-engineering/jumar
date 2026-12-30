@@ -172,6 +172,10 @@ enum ServerState {
 pub struct ServerMachine {
     core: ChannelCore,
     state: ServerState,
+    /// Capability bits this side honors (Hello/HelloAck intersection) —
+    /// server-only policy, a constructor knob rather than part of the
+    /// shared Config. No bits are defined yet (SERVER_EVENTS is reserved).
+    local_capabilities: u64,
     /// arbitration probes are matched here but NEVER participate in
     /// the generic PeerDead check. Only the arbitrator can resolve their
     /// response deadline, so stale Probe/Sent/Abort orderings cannot purge
@@ -188,10 +192,11 @@ pub struct ServerMachine {
 
 impl ServerMachine {
     /// Construction waits for the client's Hello.
-    pub fn new(cfg: Config, now: Instant) -> Self {
+    pub fn new(cfg: Config, now: Instant, local_capabilities: u64) -> Self {
         Self {
             core: ChannelCore::new(cfg, now),
             state: ServerState::AwaitHello,
+            local_capabilities,
             outstanding_probes: VecDeque::new(),
             probes_awaiting_send: HashSet::new(),
             probe_nonce_floor: 0,
@@ -495,7 +500,7 @@ impl ServerMachine {
     ) {
         self.core.send(
             Message::HelloAck(HelloAck {
-                capabilities: peer_capabilities & self.core.cfg.local_capabilities,
+                capabilities: peer_capabilities & self.local_capabilities,
                 wait_hint_secs,
             }),
             actions,

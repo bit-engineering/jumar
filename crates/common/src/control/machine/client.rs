@@ -117,11 +117,19 @@ enum ClientState {
     },
 }
 
+/// Client-only policy: no additional absolute cap on the arbitration
+/// wait — the effective cap is then min(hint, 4× liveness timeout).
+/// Production passes this; tests lower it.
+pub const NO_WAIT_CAP: u32 = u32::MAX;
+
 /// The client-role machine. Owns the shared [`ChannelCore`] plus the
 /// client-only state; `Closed` is the core's flag, not a state.
 pub struct ClientMachine {
     core: ChannelCore,
     state: ClientState,
+    /// Additional absolute cap on the arbitration wait (client-only
+    /// policy — the shared Config carries only what both roles read).
+    max_wait_secs: u32,
 }
 
 impl ClientMachine {
@@ -131,6 +139,9 @@ impl ClientMachine {
         now: Instant,
         client_id: String,
         capabilities: u64,
+        // client-only policy: the additional absolute cap on the
+        // arbitration wait (NO_WAIT_CAP disables it).
+        max_wait_secs: u32,
     ) -> (Self, Vec<ClientAction>) {
         let mut core = ChannelCore::new(cfg, now);
         let mut actions = Vec::new();
@@ -147,8 +158,25 @@ impl ClientMachine {
         let m = Self {
             core,
             state: ClientState::AwaitHelloAck { hello_seq },
+            max_wait_secs,
         };
         (m, actions)
+    }
+
+    /// Bound a server wait hint by both the additional absolute cap
+    /// and 4× the LOCAL liveness timeout. The latter covers queue +
+    /// bounded write + response + margin and automatically follows live
+    /// timing reloads; a malicious server cannot extend the wait beyond
+    /// it. (Client-only policy — moved off the shared Config.)
+    fn arbitration_wait_cap(&self, hint_secs: u32) -> u32 {
+        let local_cap = self
+            .core
+            .cfg
+            .liveness_timeout
+            .as_secs()
+            .saturating_mul(4)
+            .clamp(1, u32::MAX as u64) as u32;
+        hint_secs.min(self.max_wait_secs).min(local_cap)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -161,8 +189,14 @@ impl ClientMachine {
     /// deadline frozen at HelloAck time.
     pub fn set_liveness_timeout(&mut self, timeout: Duration, now: Instant) {
         self.core.set_liveness_timeout(timeout, now);
+        // copy the hint out first: the &self cap computation below
+        // would conflict with a live &mut state borrow
+        let hint = match &self.state {
+            ClientState::AwaitFinalAck { wait, .. } => wait.hint_secs,
+            _ => return,
+        };
+        let cap = self.arbitration_wait_cap(hint);
         if let ClientState::AwaitFinalAck { wait, .. } = &mut self.state {
-            let cap = self.core.cfg.arbitration_wait_cap(wait.hint_secs);
             wait.deadline = wait.started_at + Duration::from_secs(u64::from(cap));
         }
     }
@@ -235,7 +269,7 @@ impl ClientMachine {
                         };
                         actions.push(ClientAction::ReadyForSnapshot);
                     } else {
-                        let cap_secs = self.core.cfg.arbitration_wait_cap(ack.wait_hint_secs);
+                        let cap_secs = self.arbitration_wait_cap(ack.wait_hint_secs);
                         self.state = ClientState::AwaitFinalAck {
                             wait: ClientWait {
                                 started_at: now,

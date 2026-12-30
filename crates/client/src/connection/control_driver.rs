@@ -492,8 +492,13 @@ mod tests {
             liveness_timeout: config.liveness_timeout(),
             ..machine::Config::default()
         };
-        let (machine, initial) =
-            machine::ClientMachine::new(cfg.clone(), Instant::now(), config.client_id.clone(), 0);
+        let (machine, initial) = machine::ClientMachine::new(
+            cfg.clone(),
+            Instant::now(),
+            config.client_id.clone(),
+            0,
+            machine::NO_WAIT_CAP,
+        );
         let (w, reader) = tokio::io::duplex(4096);
         (
             ClientDriver::new(

@@ -31,7 +31,7 @@ pub mod server;
 #[cfg(test)]
 pub(crate) mod testutil;
 
-pub use client::{ClientAction, ClientEvent, ClientMachine};
+pub use client::{ClientAction, ClientEvent, ClientMachine, NO_WAIT_CAP};
 pub use server::{ArbitrationOutcome, HelloDecision, ServerAction, ServerEvent, ServerMachine};
 
 use std::time::Duration;
@@ -63,13 +63,6 @@ pub struct Config {
     /// Result{SEQ_EXHAUSTED} (using that next seq) and closes gracefully.
     /// Default 2^32 − 8; tests lower it to ~100.
     pub seq_close_threshold: u32,
-    /// Additional absolute cap on the client arbitration wait. The
-    /// effective cap is min(hint, max_wait_secs, 4× liveness_timeout),
-    /// so it scales with timing config and live reloads.
-    pub max_wait_secs: u32,
-    /// Capability bits this side honors (Hello/HelloAck intersection).
-    /// No bits are defined yet (SERVER_EVENTS is reserved).
-    pub local_capabilities: u64,
 }
 
 impl Default for Config {
@@ -79,10 +72,6 @@ impl Default for Config {
             max_frame_payload: frame::MAX_FRAME_PAYLOAD,
             max_snapshot_routes: 64,
             seq_close_threshold: u32::MAX - 7, // 2^32 − 8
-            // no separate absolute cap by default; the effective
-            // cap below is 4× liveness_timeout (60 s at the default 15 s).
-            max_wait_secs: u32::MAX,
-            local_capabilities: 0,
         }
     }
 }
@@ -90,19 +79,6 @@ impl Default for Config {
 impl Config {
     pub fn ping_interval(&self) -> Duration {
         self.liveness_timeout / 3
-    }
-
-    /// bound a server wait hint by both the additional absolute cap
-    /// and 4× the LOCAL liveness timeout. The latter covers queue + bounded
-    /// write + response + margin and automatically follows live timing
-    /// reloads; a malicious server cannot extend the wait beyond it.
-    pub fn arbitration_wait_cap(&self, hint_secs: u32) -> u32 {
-        let local_cap = self
-            .liveness_timeout
-            .as_secs()
-            .saturating_mul(4)
-            .clamp(1, u32::MAX as u64) as u32;
-        hint_secs.min(self.max_wait_secs).min(local_cap)
     }
 }
 
