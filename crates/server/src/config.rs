@@ -706,7 +706,7 @@ fn validate_limits(config: &ServerConfig) -> Result<(), ConfigError> {
     }
     // the control machine stores this cap as u32. Reject values that
     // would truncate in the adapter instead of silently changing the hard
-    // cap (2^32 used to become zero and fall back to the minimum 256).
+    // cap (2^32 would truncate to zero and fall back to the minimum 256).
     if l.max_routes_per_snapshot() > u32::MAX as usize {
         return Err(ConfigError::Validation(format!(
             "limits.expected_routes_per_client (derived max_routes_per_snapshot = 4×) must be <= {}",

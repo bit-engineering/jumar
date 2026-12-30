@@ -134,10 +134,10 @@ pub struct Principal {
     pub allowed_tcp_ports: Vec<u16>,
 }
 
-/// The mutable registry state under the Registry's single lock
-///. The register.rs pure functions operate on this type; the
+/// The mutable registry state under the Registry's single lock.
+/// The register.rs pure functions operate on this type; the
 /// Registry methods below are the only way production code touches
-/// the maps, so the old lock-order contract (conns → routes →
+/// the maps, so the lock-order contract (conns → routes →
 /// generations) is enforced by construction instead of by comments.
 #[derive(Default)]
 pub struct RegistryState {
@@ -295,7 +295,7 @@ impl Registry {
     }
 
     /// Snapshot: validate against the policy and apply under one lock
-    /// hold (the old conns → routes order).
+    /// hold (one lock over conns, routes and generations).
     pub async fn apply_snapshot(&self, req: SnapshotRequest<'_>) -> SnapshotOutcome {
         let SnapshotRequest {
             policy,

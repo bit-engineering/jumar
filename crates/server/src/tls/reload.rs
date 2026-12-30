@@ -61,9 +61,8 @@ pub(super) struct PemSlot {
 /// on parse failure). Larger files are treated as unreadable — a failed
 /// reload that keeps the previous certificate serving.
 /// Read the current content of a cert/key pair (None when unreadable or
-/// over the size cap). uses the shared capped reader, which
-/// additionally rejects non-regular files — strictly stronger
-/// than the old local plain-open reader.
+/// over the size cap). Uses the shared capped reader, which
+/// additionally rejects non-regular files.
 pub(super) fn read_pair(cert_file: &str, key_file: &str) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     (
         fsutil::read_file_capped(cert_file, MAX_PEM_BYTES).ok(),

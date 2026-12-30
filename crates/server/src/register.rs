@@ -293,7 +293,7 @@ pub fn purge_conn(
 /// prune the generations entry for an owner key that has no live
 /// connection and no in-progress arbitration — bounds the map against
 /// label-cycling growth (connect with a fresh valid label, disconnect,
-/// repeat), which previously grew it without bound until process exit.
+/// repeat) would grow it without bound until process exit.
 ///
 /// Safe because every staleness guard is conn_id-based and conn ids are
 /// globally unique, never reused: a repeated generation number cannot

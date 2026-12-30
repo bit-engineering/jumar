@@ -505,8 +505,8 @@ mod tests {
     async fn open_stream_timeout_covers_the_channel_send() {
         // with the driver not draining out_rx, the channel send
         // itself blocks once the bounded channel is full. The timeout
-        // must cover the send too — previously only the recv was
-        // bounded, so visitors parked holding permits indefinitely.
+        // must cover the send too — an unbounded send would let visitors
+        // park holding permits indefinitely.
         let (tx, _rx) = mpsc::channel::<crate::state::OpenRequest>(1);
         let (dummy_tx, _dummy_rx) = oneshot::channel();
         tx.send(dummy_tx).await.expect("fill the channel");

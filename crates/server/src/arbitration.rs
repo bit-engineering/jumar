@@ -41,8 +41,8 @@ pub struct OwnerKey {
 /// One arbitration event: nested by delivery mode — `Tell`
 /// events are fire-and-forget (their arms never emit actions), `Ask`
 /// events go round-trip (their arms can emit actions and need the
-/// reply channel). The nesting replaces the old flat enum plus two
-/// field-by-field identity mappings.
+/// reply channel). Tell and Ask are distinct types, so misuse does not
+/// compile (no field-by-field identity mappings).
 #[derive(Clone, Debug)]
 pub enum ArbEvent {
     Tell(TellEvent),
@@ -54,9 +54,8 @@ pub enum ArbEvent {
 }
 
 /// Events sent fire-and-forget via `Arbiter::tell`: their arms
-/// never emit actions, so the type enforces what the old doc comment
-/// only requested ("events whose arm can emit actions must NOT use
-/// tell").
+/// never emit actions, so the type enforces the tell/ask contract
+/// (events whose arm can emit actions must NOT use tell).
 #[derive(Clone, Debug)]
 pub enum TellEvent {
     /// a Pong frame ARRIVED on a connection — recorded by the

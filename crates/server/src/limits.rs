@@ -389,8 +389,8 @@ impl FailureTracker {
     }
 
     /// Threshold for one hierarchy level: usize throughout via the
-    /// saturating level_cap helper — the old `(threshold × mult) as u32`
-    /// cast truncated large configured thresholds.
+    /// saturating level_cap helper, so large configured thresholds
+    /// cannot truncate.
     fn level_threshold(&self, level: usize) -> usize {
         level_cap(self.threshold as usize, level)
     }
@@ -418,8 +418,7 @@ impl FailureTracker {
                 w.count = 0;
                 w.start = now;
             }
-            // saturating — the old u32 `count += 1` panicked in
-            // debug and wrapped in release at the ceiling.
+            // saturating_add: no debug panic, no release wrap at the ceiling.
             w.count = w.count.saturating_add(1);
             if w.count > threshold {
                 over = true;
@@ -523,9 +522,9 @@ mod tests {
 
     #[test]
     fn failure_tracker_threshold_does_not_truncate() {
-        // the level threshold is computed in usize via level_cap —
-        // the old `(threshold × mult) as u32` cast truncated large
-        // configured thresholds (u32::MAX × 16 wrapped mod 2^32).
+        // the level threshold is computed in usize via level_cap, so large
+        // configured thresholds cannot truncate (u32::MAX × 16 would
+        // wrap mod 2^32 in a u32 cast).
         let tracker = FailureTracker::new(u32::MAX, Duration::from_secs(60));
         assert_eq!(tracker.level_threshold(0), u32::MAX as usize);
         assert_eq!(tracker.level_threshold(1), 4 * u32::MAX as usize);
@@ -534,9 +533,9 @@ mod tests {
 
     #[test]
     fn failure_tracker_counter_saturates_instead_of_overflowing() {
-        // regression: white-box — pin the counter at the old u32
-        // ceiling and record once more. The old u32 `count += 1` panicked
-        // in debug and wrapped in release; usize + saturating_add must not.
+        // white-box: pin the counter at the u32 ceiling and record once
+        // more. usize + saturating_add must neither panic (debug) nor
+        // wrap (release).
         let tracker = FailureTracker::new(5, Duration::from_secs(60));
         {
             let mut inner = tracker.inner.lock();

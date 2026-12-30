@@ -413,7 +413,7 @@ impl ControlDriver {
         };
         // The Hello domain decision lives in the Registry: one
         // lock over conns/routes/generations, held across the arbiter
-        // round-trips exactly as the old conns lock was (see
+        // round-trips under the same single lock (see
         // Registry::hello for the safety argument).
         let handle = ConnHandle {
             shutdown: self.shutdown.clone(),
@@ -533,7 +533,7 @@ impl ControlDriver {
         // step 3: the ClaimFinished arm never emits actions —
         // fire-and-forget. A concurrent Hello whose registration query
         // overtakes this tell still sees the reservation and is rejected
-        // with OwnerConflict (retry path) — same race as the old mutex.
+        // with OwnerConflict (retry path) — the reservation closes the race.
         self.shared
             .arbiter
             .tell(TellEvent::ClaimFinished {
