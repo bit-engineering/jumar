@@ -46,6 +46,19 @@ status() {
     curl -s --max-time 5 -o /dev/null -w '%{http_code}' --cacert "$CA" --resolve "$1:$PORT:127.0.0.1" "https://$1:$PORT/"
 }
 
+# control_probe <port> <servername> <token> <version>
+# Raw control-handshake probe: prints the response status line plus any
+# Upgrade/X-Jumar-* headers (CR stripped), one per line. Empty output =
+# the connection was refused or closed without a response. Bounded at 5s
+# (openssl -quiet implies -ign_eof, so a held-open upgrade lingers until
+# the timeout — acceptable here, no rate-bucket timing depends on it).
+control_probe() {
+    printf 'GET / HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nConnection: Upgrade\r\nUpgrade: %s\r\n\r\n' \
+        "$2" "$3" "$4" \
+        | timeout 5 openssl s_client -connect "127.0.0.1:$1" -servername "$2" -CAfile "$CA" -quiet 2>/dev/null \
+        | grep -a -E '^HTTP|^Upgrade|^X-Jumar' | tr -d '\r'
+}
+
 sh gen-certs.sh
 
 echo "== building and starting topology =="
@@ -269,24 +282,20 @@ sleep 7 # let the client pick up the restored config before later phases
 TK_A=e2e-secret-a-0123456789abcdef0123456789
 
 # Bad token must get 401 (no upgrade).
-hs_bad=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer wrong\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v4\r\n\r\n' \
-    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | head -1)
+hs_bad=$(control_probe $PORT edge.jumar.test wrong jumar-control-v4 | head -1)
 case "$hs_bad" in *"401"*) ok "control handshake rejects bad token (401)";; *) bad "bad token handshake: $hs_bad";; esac
 
 # Good token + v4 offer -> 101 echoing jumar-control-v4, and NO route
 # results in the response anymore (#91 amendment §2).
-hs_ok=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v4\r\n\r\n' "$TK_A" \
-    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^Upgrade|^X-Jumar' | tr -d '\r' | paste -sd' ')
+hs_ok=$(control_probe $PORT edge.jumar.test "$TK_A" jumar-control-v4 | paste -sd' ')
 case "$hs_ok" in *"101"*"jumar-control-v4"*) ok "control handshake upgrades (101) and echoes jumar-control-v4";; *) bad "good token handshake: $hs_ok";; esac
 case "$hs_ok" in *X-Jumar*) bad "handshake still carries X-Jumar route headers: $hs_ok";; *) ok "handshake carries no route-result headers anymore (#91)";; esac
 
 # Flag day (#91 amendment §7): pre-v4 offers get a clear 400, not a
 # cryptic handshake failure.
-hs_v3=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v3\r\n\r\n' "$TK_A" \
-    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP|^X-Jumar-Error' | tr -d '\r' | paste -sd' ')
+hs_v3=$(control_probe $PORT edge.jumar.test "$TK_A" jumar-control-v3 | paste -sd' ')
 case "$hs_v3" in *"400"*unsupported*) ok "pre-v4 offer (jumar-control-v3) gets a clear 400 (flag day)";; *) bad "v3 offer: $hs_v3";; esac
-hs_v99=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v99\r\n\r\n' "$TK_A" \
-    | timeout 5 openssl s_client -connect 127.0.0.1:$PORT -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -E '^HTTP' | head -1 | tr -d '\r')
+hs_v99=$(control_probe $PORT edge.jumar.test "$TK_A" jumar-control-v99 | head -1)
 case "$hs_v99" in *"400"*) ok "unknown protocol version gets 400";; *) bad "unknown version: $hs_v99";; esac
 
 # Probe-first arbitration (#91 §5): a second client with the SAME label
@@ -505,8 +514,7 @@ sni_unknown=$(printf 'GET / HTTP/1.0\r\n\r\n' \
 
 # #83: the control channel is served only on its configured port — on any
 # other port the SNI lookup for the control hostname simply misses.
-sni_control=$(printf 'GET / HTTP/1.1\r\nHost: edge.jumar.test\r\nAuthorization: Bearer %s\r\nConnection: Upgrade\r\nUpgrade: jumar-control-v4\r\n\r\n' "$TK_A" \
-    | timeout 5 openssl s_client -connect 127.0.0.1:14465 -servername edge.jumar.test -CAfile "$CA" -quiet 2>/dev/null | grep -a -c '101' || true)
+sni_control=$(control_probe 14465 edge.jumar.test "$TK_A" jumar-control-v4 | grep -a -c '101' || true)
 [ "$sni_control" = "0" ] \
     && ok "control channel not served on other ports (#83)" \
     || bad "sni control: $sni_control"

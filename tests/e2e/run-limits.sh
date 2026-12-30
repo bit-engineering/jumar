@@ -195,42 +195,22 @@ done
     && ok "control handshake rate limit: $f101 allowed (101), $f429 throttled (429)" \
     || bad "control rate limit: 101=$f101 429=$f429 other=$fother"
 
-# G. Connection rate limit (2/s, burst 20): 60 rapid sequential requests.
-# #83: unknown hosts no longer get a 404 body (SNI routing, strict refusal)
-# — count drops via the server's log lines instead of response bodies.
-# #183: drops are aggregate summaries flushed every 10 s, not per-connection
-# lines. Sum every window and poll until the next flush arrives.
-rate_drops() {
-    $COMPOSE logs server-ratelimit 2>/dev/null | awk '
-        /reason=connection_rate_limit[ ]/ {
-            for (i = 1; i <= NF; i++) {
-                if ($i ~ /^count=/) {
-                    sub(/^count=/, "", $i)
-                    sum += $i
-                }
-            }
-        }
-        END { print sum + 0 }
-    '
-}
-gdrop_before=$(rate_drops)
+# G. Connection rate limit (2/s, burst 20): 60 rapid control handshakes
+# with a wrong token. An ACCEPTED connection answers with an HTTP status
+# line (401 for the bad token, or 429 when a bucket is empty) — any
+# response proves the connection passed the accept-time rate check; an
+# EMPTY result is a drop at accept (the server closes the TCP connection
+# before TLS). Observable outcomes only, no log parsing.
+gserved=0; gdrop=0
 i=0
 while [ $i -lt 60 ]; do
-    curl -s --max-time 4 --cacert "$CA" --resolve "nope.jumar.test:$RAT:127.0.0.1" "https://nope.jumar.test:$RAT/" >/dev/null 2>&1
+    g=$(handshake $RAT edge-ratelimit.jumar.test wrong-token)
+    if [ -n "$g" ]; then gserved=$((gserved+1)); else gdrop=$((gdrop+1)); fi
     i=$((i+1))
 done
-gdrop_after=$(rate_drops)
-i=0
-while [ $i -lt 15 ] && [ $((gdrop_after - gdrop_before)) -lt 1 ]; do
-    sleep 1
-    gdrop_after=$(rate_drops)
-    i=$((i+1))
-done
-gdrop=$((gdrop_after - gdrop_before))
-gserved=$((60 - gdrop))
 [ "$gdrop" -ge 1 ] && [ "$gserved" -ge 1 ] \
-    && ok "connection rate limit: $gserved served, $gdrop dropped at accept (aggregate log)" \
-    || bad "connection rate limit: served=$gserved dropped=$gdrop"
+    && ok "connection rate limit: $gserved accepted, $gdrop dropped at accept" \
+    || bad "connection rate limit: accepted=$gserved dropped=$gdrop"
 
 # H. v4 invariant (#91): a bare upgrade WITHOUT a Hello on the control
 # stream registers nothing — no eviction, no arbitration. An in-flight
