@@ -1,0 +1,14 @@
+; Allowlist for scripts/comment-ratchet.sh — deliberate issue pointers.
+; One fixed string per line; any crates/ line containing it is exempt
+; from the occurrence count. Lines starting with ; are comments.
+; Add entries only for pointers that name a stable invariant (reviewed
+; in PRs); history narration is never allowlisted — rewrite it as the
+; current invariant instead.
+;
+; #110: the duplicate-Hello race invariants (race 1/2/3) — named
+;       conditions referenced consistently across the machine, arbiter
+;       and driver code.
+#110
+; #197: the accepted /56 residual of the hierarchical IP limiter
+;       (documented in THREAT-MODEL.md).
+#197
