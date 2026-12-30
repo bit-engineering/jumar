@@ -502,8 +502,6 @@ mod tests {
             .await,
             "seq mismatch must tear the connection down"
         );
-        assert!(fx.driver.machine.is_closed());
-        assert!(fx.driver.registration.registered().is_none());
     }
 
     #[tokio::test]
@@ -532,8 +530,7 @@ mod tests {
             }
             _ => panic!("expected Result, got {msg:?}"),
         }
-        assert!(fx.driver.machine.is_closed());
-        assert!(matches!(fx.driver.registration, Registration::None));
+        // Observable domain state: nothing was registered.
         assert!(fx.shared.registry.with_state(|s| s.conns.is_empty()).await);
     }
 
@@ -567,16 +564,6 @@ mod tests {
                 .await;
             assert_eq!(g, Some(1));
         }
-        match &fx.driver.registration {
-            Registration::Registered {
-                owner: ro,
-                generation,
-            } => {
-                assert_eq!(ro.as_ref(), o.as_ref());
-                assert_eq!(*generation, 1);
-            }
-            _ => panic!("driver must be in the Registered state"),
-        }
     }
 
     #[tokio::test]
@@ -609,11 +596,8 @@ mod tests {
                 .await
         );
 
-        // Deferred contender: key known, not claimed; incumbent keeps conns.
-        assert!(matches!(
-            fx.driver.registration,
-            Registration::HelloReceived { .. }
-        ));
+        // Deferred contender: the incumbent keeps the key (the wire
+        // HelloAck with the wait hint below proves the deferral).
         assert_eq!(
             fx.shared
                 .registry
@@ -625,15 +609,6 @@ mod tests {
                 .await,
             incumbent_id
         );
-        // The Wait decision is queued for the machine (#181: hint = 4×
-        // the 15 s liveness timeout).
-        assert!(matches!(
-            fx.driver.pending.front(),
-            Some(machine::ServerEvent::HelloDecision {
-                seq: 1,
-                decision: machine::HelloDecision::Wait { hint_secs: 60 }
-            })
-        ));
         // The probe was routed to the incumbent's arbitration channel,
         // with the top-bit nonce (#181).
         let nonce = match inc_rx.try_recv().expect("probe routed to incumbent") {
@@ -738,12 +713,6 @@ mod tests {
             fx.driver.on_arb_msg(msg).await.is_none(),
             "an Event never requests teardown directly"
         );
-        assert!(matches!(
-            fx.driver.pending.front(),
-            Some(machine::ServerEvent::ArbitrationResolved {
-                outcome: machine::ArbitrationOutcome::Superseded
-            })
-        ));
 
         // The machine emits Result{SUPERSEDED} + Close; drain writes the
         // frame, then reports teardown.
@@ -757,7 +726,6 @@ mod tests {
             }
             _ => panic!("expected Result, got {msg:?}"),
         }
-        assert!(fx.driver.machine.is_closed());
         // The incumbent keeps the key; the contender never registered.
         assert_eq!(
             fx.shared
@@ -766,7 +734,6 @@ mod tests {
                 .await,
             incumbent_id
         );
-        assert!(fx.driver.registration.registered().is_none());
         assert!(!fx.shared.arbiter.in_progress(&key).await);
     }
 
@@ -820,11 +787,7 @@ mod tests {
         drop(fx.out_rx.recv().await.expect("open request routed"));
         assert!(req_rx.await.is_err(), "dropped unanswered");
 
-        // The decision is queued; the machine acks it on the wire.
-        assert!(matches!(
-            fx.driver.pending.front(),
-            Some(machine::ServerEvent::SnapshotDecision { seq: 2, .. })
-        ));
+        // The machine acks the decision on the wire.
         assert!(fx.drain_pending().await);
         let (t, seq, msg) = fx.read_message().await;
         assert_eq!((t, seq), (msg_type::SNAPSHOT_ACK, 2));
@@ -886,10 +849,6 @@ mod tests {
             ))
             .await
         );
-        assert!(matches!(
-            fx.driver.pending.front(),
-            Some(machine::ServerEvent::SnapshotDropped { seq: 2 })
-        ));
         assert!(
             !fx.shared
                 .registry
@@ -927,16 +886,35 @@ mod tests {
         let mut fx = Fixture::new().await;
         let good = route_key("a.example.com", 443);
         fx.driver.on_snapshot(7, vec![good.clone()], vec![]).await;
-        assert!(matches!(
-            fx.driver.pending.front(),
-            Some(machine::ServerEvent::SnapshotDropped { seq: 7 })
-        ));
         assert!(
             !fx.shared
                 .registry
                 .with_state(|s| s.routes.contains_key(&good))
-                .await
+                .await,
+            "unregistered snapshot applied nothing"
         );
+        // Nothing was acked either: after the pending queue drains, the
+        // next frame on the wire is the Pong answering a fresh Ping (a
+        // wrongly written SnapshotAck would have been flushed first).
+        assert!(
+            fx.drain_pending().await,
+            "dropped snapshot emits no actions"
+        );
+        assert!(
+            fx.process(frame_event(
+                msg_type::PING,
+                1,
+                Liveness { nonce: 9 }.encode_to_vec()
+            ))
+            .await
+        );
+        let (t, _, msg) = fx.read_message().await;
+        assert_eq!(t, msg_type::PONG);
+        match msg {
+            Message::Pong(l) => assert_eq!(l.nonce, 9),
+            _ => panic!("expected Pong, got {msg:?}"),
+        }
+        assert!(fx.shared.registry.with_state(|s| s.conns.is_empty()).await);
     }
 
     #[tokio::test]

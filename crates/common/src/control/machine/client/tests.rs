@@ -652,51 +652,6 @@ fn client_route_snapshot_over_cap_is_rejected() {
 }
 
 #[test]
-fn push_snapshot_self_tunes_the_ack_cap() {
-    // #164: the client raises cfg.max_snapshot_routes from the snapshots
-    // it sends, so legit acks for large route lists always fit the 4x
-    // hard cap. Asserted observably (the cfg value is never read): with
-    // the default soft cap 64 the hard cap is 4×64 = 256, so a 300-route
-    // ack fits ONLY after the self-tune from a 300-route push.
-    let now = t0();
-    let routes: Vec<RouteKey> = (0..300)
-        .map(|i| key(&format!("h{i}.example.com"), 443))
-        .collect();
-    let ack = Message::SnapshotAck(SnapshotAck {
-        accepted: routes.iter().map(Route::from_key).collect(),
-        rejected: vec![],
-    });
-
-    // Self-tuned machine: push the large snapshot, then its matching ack.
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
-    m.handle(frame(now, 1, &hello_ack(0))); // → Established
-    m.handle(ClientEvent::PushSnapshot {
-        routes: routes.clone(),
-    }); // client sends snapshot as its seq 2
-    let actions = m.handle(frame(now, 2, &ack)); // server's seq 2
-    assert!(!m.is_closed(), "self-tuned cap accommodates the legit ack");
-    assert!(actions.iter().any(|a| matches!(
-        a,
-        ClientAction::SnapshotApplied { accepted, .. } if accepted.len() == 300
-    )));
-
-    // Control: the same ack without the self-tune (only a 1-route
-    // snapshot was pushed, so the cap stays at the default 64 → hard
-    // 256) is a protocol-error close on the raw element count.
-    let (mut c, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0);
-    c.handle(frame(now, 1, &hello_ack(0)));
-    c.handle(ClientEvent::PushSnapshot {
-        routes: vec![key("a.example.com", 443)],
-    });
-    let actions = c.handle(frame(now, 2, &ack));
-    assert!(c.is_closed());
-    assert!(actions.iter().any(|a| matches!(
-        a,
-        ClientAction::Close(CloseReason::ProtocolError(e)) if e.contains("hard route cap")
-    )));
-}
-
-#[test]
 fn legit_large_snapshot_ack_within_self_tuned_cap_is_applied() {
     // #164: end-to-end — client sends a 300-route snapshot, receives the
     // matching 300-element ack: applied, not closed (the self-tuned cap

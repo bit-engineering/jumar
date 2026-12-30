@@ -3,6 +3,14 @@
 //! `#[cfg(test)] mod tests` in `arbitration.rs` into this module (#248).
 //! `use super::*` resolves exactly as before: this file is still the
 //! `tests` child module of `arbitration`.
+//!
+//! Assertion policy: tests assert observable behavior — the actions
+//! emitted and the public API answers (`registration_allowed`,
+//! `in_progress`). Private-field reads are the documented exception,
+//! used only where the field IS the behavior: memory hygiene. The
+//! `active_probes` index must not accumulate entries for resolved
+//! arbitrations (#182); that bounding is not observable through
+//! actions, so those `is_empty()` reads stay.
 
 use super::*;
 
@@ -87,7 +95,6 @@ fn pong_in_time_supersedes_the_contender() {
         ArbAction::Probe { nonce, .. } => nonce,
         _ => panic!(),
     };
-    assert_eq!(a.active_probes.len(), 1);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
     // Pong from the incumbent with the probe nonce, within the deadline.
     let actions = a.handle(ArbEvent::Ask(AskEvent::Pong {
@@ -562,77 +569,6 @@ fn a_rejected_third_leaves_the_original_arbitration_running() {
 }
 
 #[test]
-fn flapping_contender_within_the_cooldown_is_rejected() {
-    // #163: semantics changed — instant restart on churn was the
-    // probe-flood vector (frame-bucket drain killing the incumbent). A
-    // flapping contender is now throttled by the per-key cooldown.
-    let mut a = Arbitrator::new(&cfg());
-    let now = t0();
-    a.handle(ArbEvent::Ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    }));
-    a.handle(ArbEvent::Ask(AskEvent::Closed {
-        key: key(),
-        conn: 2,
-    }));
-    // Immediate reconnect (new conn id) within the cooldown window:
-    // rejected, no new probe.
-    let actions = a.handle(ArbEvent::Ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 3,
-        hello_seq: 1,
-        now: now + Duration::from_secs(2),
-    }));
-    assert_eq!(actions.len(), 1, "cooldown rejects the flap");
-    assert!(matches!(
-        actions[0],
-        ArbAction::RejectThird { contender: 3, .. }
-    ));
-}
-
-#[test]
-fn flapping_contender_after_the_cooldown_restarts_arbitration() {
-    // #163: the restart happens once the cooldown window has passed.
-    let mut a = Arbitrator::new(&cfg());
-    let now = t0();
-    a.handle(ArbEvent::Ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    }));
-    a.handle(ArbEvent::Ask(AskEvent::Closed {
-        key: key(),
-        conn: 2,
-    }));
-    // After the cooldown window the reconnect starts a fresh
-    // arbitration (the incumbent may genuinely have died).
-    let actions = a.handle(ArbEvent::Ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 4,
-        hello_seq: 1,
-        now: now + Duration::from_secs(16),
-    }));
-    assert_eq!(actions.len(), 2);
-    assert!(matches!(actions[0], ArbAction::Probe { incumbent: 1, .. }));
-    assert_eq!(
-        actions[1],
-        ArbAction::WaitHint {
-            contender: 4,
-            hint_secs: 60,
-            seq: 1
-        }
-    );
-}
-
-#[test]
 fn independent_keys_arbitrate_independently() {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
@@ -660,15 +596,38 @@ fn independent_keys_arbitrate_independently() {
         "a different key is not a third connection"
     );
     mark_probe_sent(&mut a, key(), 1, probe_nonce(&initial), now);
-    mark_probe_sent(&mut a, other.clone(), 5, probe_nonce(&actions), now);
-    // Deadline expiry hits only the expired key.
+    // Stagger the transmissions so the two deadlines differ: key()'s
+    // window ends at now+15, other's at now+25.
+    mark_probe_sent(
+        &mut a,
+        other.clone(),
+        5,
+        probe_nonce(&actions),
+        now + Duration::from_secs(10),
+    );
+    // The first deadline expires only key()'s arbitration.
     let actions = a.handle(ArbEvent::Tick {
         now: now + Duration::from_secs(16),
     });
     assert_eq!(
-        actions.len(),
-        2,
-        "both arbitrations expire (one ContenderWon each)"
+        actions,
+        vec![ArbAction::ContenderWon {
+            key: key(),
+            incumbent: 1,
+            contender: 2
+        }]
+    );
+    // The other key is untouched until its own deadline.
+    let actions = a.handle(ArbEvent::Tick {
+        now: now + Duration::from_secs(26),
+    });
+    assert_eq!(
+        actions,
+        vec![ArbAction::ContenderWon {
+            key: other,
+            incumbent: 5,
+            contender: 6
+        }]
     );
 }
 
@@ -676,17 +635,6 @@ fn probe_nonce(actions: &[ArbAction]) -> u64 {
     match actions[0] {
         ArbAction::Probe { nonce, .. } => nonce,
         ref other => panic!("expected Probe, got {other:?}"),
-    }
-}
-
-/// The recorded Pong arrival of the active arbitration for `key`,
-/// read from the phase that carries it (#274: the record lives in the
-/// Sending/AwaitingPong variants, not on the Arbitration struct).
-fn pong_arrival(a: &Arbitrator, key: &OwnerKey) -> Option<Instant> {
-    match a.in_progress.get(key).map(|arb| arb.phase) {
-        Some(Phase::Sending { pong_arrival, .. })
-        | Some(Phase::AwaitingPong { pong_arrival, .. }) => pong_arrival,
-        _ => None,
     }
 }
 
@@ -816,7 +764,15 @@ fn probe_cooldown_expires_after_one_liveness_timeout() {
         now: now + Duration::from_secs(16),
     }));
     assert_eq!(actions.len(), 2, "cooldown expired — probe allowed");
-    assert!(matches!(actions[0], ArbAction::Probe { .. }));
+    assert!(matches!(actions[0], ArbAction::Probe { incumbent: 1, .. }));
+    assert_eq!(
+        actions[1],
+        ArbAction::WaitHint {
+            contender: 3,
+            hint_secs: 60,
+            seq: 1
+        }
+    );
 }
 
 #[test]
@@ -905,15 +861,25 @@ fn pre_transmission_pong_is_not_liveness_proof() {
     }));
     probe_sending(&mut a, key(), 1, nonce, now + Duration::from_secs(10));
     probe_sent(&mut a, key(), 1, nonce, now + Duration::from_secs(10));
-    assert_eq!(pong_arrival(&a, &key()), None);
 
-    let actions = a.handle(ArbEvent::Tick {
+    // Observable: a Pong processed after the deadline loses — the
+    // pre-transmission arrival must not have been recorded (a poisoned
+    // record would predate the transmission start and make this Pong
+    // inert, so the assertion would see no action at all).
+    let actions = a.handle(ArbEvent::Ask(AskEvent::Pong {
+        key: key(),
+        conn: 1,
+        nonce,
         now: now + Duration::from_secs(26),
-    });
-    assert!(matches!(
-        actions.as_slice(),
-        [ArbAction::ContenderWon { contender: 2, .. }]
-    ));
+    }));
+    assert_eq!(
+        actions,
+        vec![ArbAction::ContenderWon {
+            key: key(),
+            incumbent: 1,
+            contender: 2
+        }]
+    );
 }
 
 #[test]
@@ -943,8 +909,11 @@ fn duplicate_pong_cannot_overwrite_the_earliest_valid_arrival() {
         nonce,
         at: now + Duration::from_secs(16),
     }));
-    assert_eq!(pong_arrival(&a, &key()), Some(timely));
 
+    // Observable: the Pong processed at +17 still wins — the record
+    // kept the EARLIEST arrival (+14, inside the window). Overwriting
+    // it with the +16 duplicate would make this Pong late and hand the
+    // key to the contender.
     let actions = a.handle(ArbEvent::Ask(AskEvent::Pong {
         key: key(),
         conn: 1,
@@ -1060,16 +1029,22 @@ fn pre_probe_pong_arrival_is_ignored() {
         now,
     }));
     assert_eq!(probe_nonce(&actions), nonce);
-    assert_eq!(pong_arrival(&a, &key()), None);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
 
+    // Observable: the deadline expires and the contender wins — the
+    // pre-arbitration arrival was not recorded (a recorded +5 arrival
+    // would be inside the window and supersede the contender here).
     let actions = a.handle(ArbEvent::Tick {
         now: now + Duration::from_secs(20),
     });
-    assert!(matches!(
-        actions.as_slice(),
-        [ArbAction::ContenderWon { contender: 2, .. }]
-    ));
+    assert_eq!(
+        actions,
+        vec![ArbAction::ContenderWon {
+            key: key(),
+            incumbent: 1,
+            contender: 2
+        }]
+    );
 }
 
 #[test]
@@ -1086,7 +1061,7 @@ fn unmatched_pong_arrivals_are_not_recorded() {
         now,
     }));
     let nonce = probe_nonce(&actions);
-    probe_sending(&mut a, key(), 1, nonce, now);
+    mark_probe_sent(&mut a, key(), 1, nonce, now);
 
     a.handle(ArbEvent::Tell(TellEvent::PongArrived {
         conn: 2, // wrong connection
@@ -1098,7 +1073,24 @@ fn unmatched_pong_arrivals_are_not_recorded() {
         nonce: nonce + 1, // wrong nonce
         at: now + Duration::from_secs(5),
     }));
-    assert_eq!(pong_arrival(&a, &key()), None);
+
+    // Observable: a Pong processed after the deadline loses — nothing
+    // was recorded (a recorded +5 arrival would be timely and
+    // supersede the contender).
+    let actions = a.handle(ArbEvent::Ask(AskEvent::Pong {
+        key: key(),
+        conn: 1,
+        nonce,
+        now: now + Duration::from_secs(20),
+    }));
+    assert_eq!(
+        actions,
+        vec![ArbAction::ContenderWon {
+            key: key(),
+            incumbent: 1,
+            contender: 2
+        }]
+    );
 }
 
 #[test]
@@ -1113,7 +1105,7 @@ fn a_valid_pong_arrival_is_recorded() {
         now,
     }));
     let nonce = probe_nonce(&actions);
-    probe_sending(&mut a, key(), 1, nonce, now);
+    mark_probe_sent(&mut a, key(), 1, nonce, now);
 
     let at = now + Duration::from_secs(6);
     a.handle(ArbEvent::Tell(TellEvent::PongArrived {
@@ -1121,7 +1113,21 @@ fn a_valid_pong_arrival_is_recorded() {
         nonce,
         at,
     }));
-    assert_eq!(pong_arrival(&a, &key()), Some(at));
+
+    // Observable: a Pong processed after the deadline still proves
+    // liveness — the arrival was recorded at +6, inside the window
+    // (without the record the late Pong would hand the key to the
+    // contender).
+    let actions = a.handle(ArbEvent::Ask(AskEvent::Pong {
+        key: key(),
+        conn: 1,
+        nonce,
+        now: now + Duration::from_secs(20),
+    }));
+    assert_eq!(
+        actions,
+        vec![ArbAction::SupersedeContender { contender: 2 }]
+    );
 }
 
 #[test]
