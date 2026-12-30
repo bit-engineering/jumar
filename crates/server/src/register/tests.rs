@@ -3,7 +3,7 @@
 //! guard (PROTOCOL.md §4.5), owner caps and generations.
 
 use super::*;
-use crate::state::{ConnHandle, Dest};
+use crate::state::ConnHandle;
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Notify, Semaphore};
@@ -89,9 +89,9 @@ fn entry(conn_id: ConnId, generation: u64) -> ConnEntry {
 }
 
 fn route_entry(owner: &Arc<Owner>) -> RouteEntry {
-    RouteEntry {
-        owner: Some(owner.clone()),
-        dest: Dest::Client(dest()),
+    RouteEntry::Client {
+        owner: owner.clone(),
+        dest: dest(),
     }
 }
 
@@ -277,13 +277,7 @@ fn validate_conflict_only_against_other_owners() {
 
     // The internal control route (owner None) always conflicts.
     let mut routes2 = HashMap::new();
-    routes2.insert(
-        key("jumar.example.com", 443),
-        RouteEntry {
-            owner: None,
-            dest: Dest::Control,
-        },
-    );
+    routes2.insert(key("jumar.example.com", 443), RouteEntry::Control);
     let (_accepted, rejected) = validate_snapshot(
         &policy().as_policy(),
         &o,

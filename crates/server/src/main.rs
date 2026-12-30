@@ -34,7 +34,7 @@ use crate::config::{AdmissionPolicy, ListenerMode, ServerConfig};
 use config::validate_config;
 use edge_log::FLUSH_INTERVAL;
 use jumar_common::{format_edge, normalize_hostname, RouteKey};
-use state::{Dest, Principal, RouteEntry, Shared};
+use state::{Principal, RouteEntry, Shared};
 use tls::{build_tls_config, spawn_pem_watcher, PendingReload};
 
 // ---------------------------------------------------------------------------
@@ -151,10 +151,8 @@ async fn main() {
     let mut routes = HashMap::new();
     routes.insert(
         control_key.clone(),
-        RouteEntry {
-            owner: None, // internal control route — unclaimable by clients
-            dest: Dest::Control,
-        },
+        // internal control route — unclaimable by clients
+        RouteEntry::Control,
     );
     let limits = config.limits.clone();
     // token → principal lookup table, keyed by SHA-256(token) so raw

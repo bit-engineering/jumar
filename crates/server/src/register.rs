@@ -18,7 +18,7 @@ use jumar_common::control::machine::RejectedRoute;
 use jumar_common::control::proto::ErrorCode;
 use jumar_common::{is_authorized, is_valid_hostname, RouteKey};
 
-use crate::state::{ClientDest, ConnEntry, ConnHandle, Dest, Owner, RegistryState, RouteEntry};
+use crate::state::{ClientDest, ConnEntry, ConnHandle, Owner, RegistryState, RouteEntry};
 
 /// Operator policy for snapshot validation: the principal's
 /// grants, the server's listener table and the limits. Borrowed
@@ -133,7 +133,7 @@ pub fn validate_snapshot(
         }
         if routes
             .get(&key)
-            .is_some_and(|e| e.owner.as_ref() != Some(owner))
+            .is_some_and(|e| e.owned_by() != Some(owner))
         {
             // The internal control route has owner None, which never
             // equals an external Some(owner) → always a conflict.
@@ -236,13 +236,13 @@ pub fn apply_snapshot(
     if !current {
         return false;
     }
-    state.routes.retain(|_, e| e.owner.as_ref() != Some(owner));
+    state.routes.retain(|_, e| e.owned_by() != Some(owner));
     for key in accepted {
         state.routes.insert(
             key.clone(),
-            RouteEntry {
-                owner: Some(owner.clone()),
-                dest: Dest::Client(dest.clone()),
+            RouteEntry::Client {
+                owner: owner.clone(),
+                dest: dest.clone(),
             },
         );
     }
@@ -263,7 +263,7 @@ pub fn unregister_if_current(
     let still_current = state.conns.get(owner).is_some_and(|e| e.conn_id == conn_id);
     if still_current {
         state.conns.remove(owner);
-        state.routes.retain(|_, e| e.owner.as_ref() != Some(owner));
+        state.routes.retain(|_, e| e.owned_by() != Some(owner));
     }
     still_current
 }
@@ -284,7 +284,7 @@ pub fn purge_conn(
     if !still_current {
         return None;
     }
-    state.routes.retain(|_, e| e.owner.as_ref() != Some(owner));
+    state.routes.retain(|_, e| e.owned_by() != Some(owner));
     state.conns.remove(owner)
 }
 

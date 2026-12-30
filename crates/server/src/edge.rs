@@ -25,7 +25,7 @@ use prost::Message as _;
 use crate::admission::{self, AcceptBudget, VisitorBudget};
 use crate::edge_log::EdgeRejectReason;
 use crate::http::{RESP_502, RESP_503};
-use crate::state::{ClientDest, Dest, Shared};
+use crate::state::{ClientDest, RouteEntry, Shared};
 
 // Permit/guard types and ALL acquisition live in the admission module;
 // this file keeps routing, stream establishment and pipes.
@@ -167,7 +167,7 @@ where
 
 /// Look up a route destination under the Registry lock (exact key
 /// match — no fallback, no any-port wildcard).
-async fn lookup(shared: &Shared, key: &RouteKey) -> Option<Dest> {
+async fn lookup(shared: &Shared, key: &RouteKey) -> Option<RouteEntry> {
     shared.registry.lookup(key).await
 }
 
@@ -354,7 +354,7 @@ pub async fn handle_sni(
                 .edge_log
                 .record_with_detail(EdgeRejectReason::NoRoute, peer_addr.ip(), &host);
         }
-        Some(Dest::Control) => {
+        Some(RouteEntry::Control) => {
             // Reachable only on the control route's configured port (
             // dispatch by SNI, not by Host header).
             // NO permit release at dispatch — the
@@ -371,7 +371,7 @@ pub async fn handle_sni(
             )
             .await;
         }
-        Some(Dest::Client(dest)) => {
+        Some(RouteEntry::Client { dest, .. }) => {
             // visitor phase construction lives in
             // admission — the control_only misconfiguration check and
             // the post-SNI swap of the handshake guards for the data
@@ -423,7 +423,7 @@ pub async fn handle_passthrough(
         hostname: None,
     };
 
-    let Some(Dest::Client(dest)) = lookup(&shared, &key).await else {
+    let Some(RouteEntry::Client { dest, .. }) = lookup(&shared, &key).await else {
         shared
             .edge_log
             .record(EdgeRejectReason::NoRoute, peer_addr.ip());

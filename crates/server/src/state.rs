@@ -63,22 +63,30 @@ impl Owner {
     }
 }
 
-/// One registered route. `owner: None` marks the internal control route —
-/// external clients always own routes under `Some(Arc<Owner>)`, so the
-/// control route can never match an external owner — conflict-matched,
-/// or cleaned up by a client.
-pub struct RouteEntry {
-    pub owner: Option<Arc<Owner>>,
-    pub dest: Dest,
+/// One registered route: either the internal control route or a
+/// client-owned route. The owner lives inside the `Client` variant —
+/// owner-less client routes and client-owned control routes are
+/// unrepresentable, so consumers never re-derive the invariant.
+#[derive(Clone)]
+pub enum RouteEntry {
+    /// The built-in control channel (the reserved control hostname) —
+    /// never owned by an external client, so it can never match an
+    /// external owner in conflict checks or cleanup.
+    Control,
+    /// A client's route: the owner key plus the yamux destination
+    /// (open a stream per incoming request).
+    Client { owner: Arc<Owner>, dest: ClientDest },
 }
 
-/// Where a registered route's traffic goes.
-#[derive(Clone)]
-pub enum Dest {
-    /// The built-in control channel (the reserved control hostname).
-    Control,
-    /// A client's yamux connection: open a stream per incoming request.
-    Client(ClientDest),
+impl RouteEntry {
+    /// The owning client, when the route is client-owned (None for the
+    /// internal control route).
+    pub fn owned_by(&self) -> Option<&Arc<Owner>> {
+        match self {
+            RouteEntry::Control => None,
+            RouteEntry::Client { owner, .. } => Some(owner),
+        }
+    }
 }
 
 /// A client connection as a routing destination. `streams` bounds the
@@ -228,14 +236,9 @@ impl Registry {
         }
     }
 
-    /// The edge hot path: look up a route's destination.
-    pub async fn lookup(&self, key: &RouteKey) -> Option<Dest> {
-        self.state
-            .lock()
-            .await
-            .routes
-            .get(key)
-            .map(|e| e.dest.clone())
+    /// The edge hot path: look up a route entry.
+    pub async fn lookup(&self, key: &RouteKey) -> Option<RouteEntry> {
+        self.state.lock().await.routes.get(key).cloned()
     }
 
     /// The Hello domain decision: duplicate owner key →

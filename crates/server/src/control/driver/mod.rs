@@ -54,7 +54,7 @@ mod tests {
     use crate::arbitration::OwnerKey;
     use crate::config::{LimitsConfig, ListenerMode};
 
-    use crate::state::{Dest, RouteEntry};
+    use crate::state::RouteEntry;
     use jumar_common::control::channel::FrameSink;
     use jumar_common::control::frame;
     use jumar_common::control::proto;
@@ -159,13 +159,7 @@ mod tests {
             HashMap::from([(443, ListenerMode::Sni), (25, ListenerMode::Passthrough)]);
         // the control route is preseeded exactly like main.rs.
         let mut routes = HashMap::new();
-        routes.insert(
-            route_key("control.example.com", 443),
-            RouteEntry {
-                owner: None,
-                dest: Dest::Control,
-            },
-        );
+        routes.insert(route_key("control.example.com", 443), RouteEntry::Control);
         Arc::new(Shared::new(
             LimitsConfig::default(),
             routes,
@@ -712,15 +706,15 @@ mod tests {
             .with_state(|s| {
                 let routes = &s.routes;
                 let entry = routes.get(&good).expect("accepted route applied");
-                assert_eq!(entry.owner.as_deref(), Some(o.as_ref()));
-                let Dest::Client(d) = &entry.dest else {
+                assert_eq!(entry.owned_by().map(|ow| ow.as_ref()), Some(o.as_ref()));
+                let RouteEntry::Client { dest: d, .. } = entry else {
                     panic!("expected a client destination")
                 };
                 assert!(!routes.contains_key(&bad), "rejected route not applied");
                 let control = routes
                     .get(&route_key("control.example.com", 443))
                     .expect("control route still preseeded");
-                assert!(control.owner.is_none());
+                assert!(matches!(control, RouteEntry::Control));
                 d.open.clone()
             })
             .await;
