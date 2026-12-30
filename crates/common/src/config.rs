@@ -32,6 +32,23 @@ pub fn validate_semaphore_permits(name: &str, value: usize) -> Result<(), Config
     Ok(())
 }
 
+/// #208/#262: shared bound check for every config-derived duration.
+/// `Instant` arithmetic panics on overflow, so every duration must fit
+/// MAX_CONFIG_DURATION_SECS; it must also be > 0 unless `allow_zero`
+/// (an explicit opt-out like stream_idle_timeout_secs = 0). Both
+/// crates' validators use this so the bounds cannot drift apart.
+pub fn check_secs(name: &str, v: u64, allow_zero: bool) -> Result<(), ConfigError> {
+    if v == 0 && !allow_zero {
+        return Err(ConfigError::Validation(format!("{name} must be > 0")));
+    }
+    if v > MAX_CONFIG_DURATION_SECS {
+        return Err(ConfigError::Validation(format!(
+            "{name} must be <= {MAX_CONFIG_DURATION_SECS} (31 days)"
+        )));
+    }
+    Ok(())
+}
+
 /// #208: upper bound for every config-derived duration (seconds).
 ///
 /// `Instant::now() + duration` (and tokio's timers, which add the
@@ -48,6 +65,21 @@ pub const MAX_CONFIG_DURATION_SECS: u64 = 31 * 24 * 60 * 60;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_secs_bounds_are_enforced() {
+        // #262: the shared duration bound both validators rely on.
+        assert!(check_secs("t", 1, false).is_ok());
+        assert!(check_secs("t", MAX_CONFIG_DURATION_SECS, false).is_ok());
+        assert!(check_secs("t", 0, true).is_ok(), "allow_zero opts out");
+        let e = check_secs("t", 0, false).unwrap_err();
+        assert_eq!(e.to_string(), "t must be > 0");
+        let e = check_secs("t", MAX_CONFIG_DURATION_SECS + 1, true).unwrap_err();
+        assert!(
+            e.to_string().contains("must be <=") && e.to_string().contains("31 days"),
+            "{e}"
+        );
+    }
 
     #[test]
     fn semaphore_permit_boundary_is_enforced() {

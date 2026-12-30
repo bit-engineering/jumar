@@ -382,6 +382,17 @@ pub fn principal_id(rule: &AuthRule, index: usize) -> String {
 // ---------------------------------------------------------------------------
 
 pub fn validate_config(config: &ServerConfig) -> Result<(), ConfigError> {
+    let listener_modes = validate_listeners(config)?;
+    validate_certificates(config)?;
+    validate_control(config, &listener_modes)?;
+    validate_auth(config, &listener_modes)?;
+    validate_limits(config)
+}
+
+/// Listeners: one entry per port, at least one sni-mode listener (the
+/// control channel lives on it). Returns the port → mode map the
+/// control and auth sections check against.
+fn validate_listeners(config: &ServerConfig) -> Result<HashMap<u16, ListenerMode>, ConfigError> {
     // #62/#83: listener table — one entry per port, at least one sni-mode
     // listener (the control channel lives on it).
     if config.listeners.is_empty() {
@@ -426,6 +437,12 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), ConfigError> {
             "at least one sni-mode listener is required (the control channel lives on it)".into(),
         ));
     }
+    Ok(listener_modes)
+}
+
+/// Certificates: at least one zone, no duplicates, no overlaps (SNI
+/// picks the first match, so a shadowed certificate is unreachable).
+fn validate_certificates(config: &ServerConfig) -> Result<(), ConfigError> {
     if config.certificates.is_empty() {
         return Err(ConfigError::Validation(
             "at least one [[certificates]] entry is required".into(),
@@ -464,6 +481,15 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), ConfigError> {
             }
         }
     }
+    Ok(())
+}
+
+/// Control channel: hostname mandatory, its port must be an sni-mode
+/// listener, and some certificate zone must cover the hostname.
+fn validate_control(
+    config: &ServerConfig,
+    listener_modes: &HashMap<u16, ListenerMode>,
+) -> Result<(), ConfigError> {
     // #66/#83: the control channel address is a route key — hostname
     // mandatory, port default 443 — and its port must be an sni-mode
     // listener (the only TLS-terminating mode).
@@ -503,6 +529,15 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), ConfigError> {
             "control hostname {control:?} is not covered by any certificate zone"
         )));
     }
+    Ok(())
+}
+
+/// Auth rules: unique principal ids, exactly one of token/token_sha256,
+/// no duplicate tokens, grants valid against the listener table.
+fn validate_auth(
+    config: &ServerConfig,
+    listener_modes: &HashMap<u16, ListenerMode>,
+) -> Result<(), ConfigError> {
     // #58: principal ids must be unique across rules — the explicit `id`
     // or, when absent, the rule's array position. Two rules sharing a
     // principal would silently share route ownership.
@@ -613,36 +648,35 @@ pub fn validate_config(config: &ServerConfig) -> Result<(), ConfigError> {
             ));
         }
     }
+    Ok(())
+}
+
+/// Limits: positive base knobs, bounded durations (shared
+/// common::config::check_secs), derived values within their consumer
+/// bounds.
+fn validate_limits(config: &ServerConfig) -> Result<(), ConfigError> {
     // Limits of zero would lock the edge down completely — reject them as
     // config errors instead of silently bricking the server.
     let l = &config.limits;
-    for (name, v) in [
-        ("handshake_timeout_secs", l.handshake_timeout_secs),
-        ("liveness_timeout_secs", l.liveness_timeout_secs),
-    ] {
-        if v == 0 {
-            return Err(ConfigError::Validation(format!(
-                "limits.{name} must be > 0"
-            )));
-        }
-        // #208: upper bound — an overflowing duration would panic
-        // Instant arithmetic in connection tasks (see
-        // jumar_common::config::MAX_CONFIG_DURATION_SECS).
-        if v > jumar_common::config::MAX_CONFIG_DURATION_SECS {
-            return Err(ConfigError::Validation(format!(
-                "limits.{name} must be <= {} (31 days)",
-                jumar_common::config::MAX_CONFIG_DURATION_SECS
-            )));
-        }
-    }
-    // #208: stream_idle_timeout_secs may be 0 (explicit opt-out for
-    // long-lived streams), so only the upper bound applies.
-    if l.stream_idle_timeout_secs > jumar_common::config::MAX_CONFIG_DURATION_SECS {
-        return Err(ConfigError::Validation(format!(
-            "limits.stream_idle_timeout_secs must be <= {} (31 days)",
-            jumar_common::config::MAX_CONFIG_DURATION_SECS
-        )));
-    }
+    // #208/#262: the shared duration bound check (common::config::
+    // check_secs) — > 0 and <= MAX_CONFIG_DURATION_SECS, except
+    // stream_idle_timeout_secs which may be 0 (explicit opt-out for
+    // long-lived streams).
+    jumar_common::config::check_secs(
+        "limits.handshake_timeout_secs",
+        l.handshake_timeout_secs,
+        false,
+    )?;
+    jumar_common::config::check_secs(
+        "limits.liveness_timeout_secs",
+        l.liveness_timeout_secs,
+        false,
+    )?;
+    jumar_common::config::check_secs(
+        "limits.stream_idle_timeout_secs",
+        l.stream_idle_timeout_secs,
+        true,
+    )?;
     // #176 step 4: the three base knobs must be positive (0 would derive
     // zero caps and lock the edge down completely).
     for (name, v) in [

@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use jumar_common::config::{validate_semaphore_permits, ConfigError, MAX_CONFIG_DURATION_SECS};
+use jumar_common::config::{validate_semaphore_permits, ConfigError};
 use jumar_common::logging::LogConfig;
 use jumar_common::{
     format_edge, is_valid_client_label, is_valid_hostname, parse_port_strict, RouteKey,
@@ -352,35 +352,21 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), ConfigError> 
             "at least one [[routes]] entry is required".to_string(),
         ));
     }
-    if config.backend_connect_timeout_secs == 0 {
-        return Err(ConfigError::Validation(
-            "backend_connect_timeout_secs must be > 0".to_string(),
-        ));
-    }
+    // #208/#262: the shared duration bound check (common::config::
+    // check_secs). stream_idle_timeout_secs may be 0 (explicit
+    // opt-out), so only the upper bound applies to it.
+    jumar_common::config::check_secs(
+        "backend_connect_timeout_secs",
+        config.backend_connect_timeout_secs,
+        false,
+    )?;
     // #114: the client's liveness timeout is configurable now.
-    if config.liveness_timeout_secs == 0 {
-        return Err(ConfigError::Validation(
-            "liveness_timeout_secs must be > 0".to_string(),
-        ));
-    }
-    // #208: upper bounds on every config-derived duration — an
-    // overflowing value would panic Instant arithmetic in connection
-    // tasks (see MAX_CONFIG_DURATION_SECS). stream_idle_timeout_secs
-    // may be 0 (explicit opt-out), so only the upper bound applies.
-    for (name, v) in [
-        (
-            "backend_connect_timeout_secs",
-            config.backend_connect_timeout_secs,
-        ),
-        ("liveness_timeout_secs", config.liveness_timeout_secs),
-        ("stream_idle_timeout_secs", config.stream_idle_timeout_secs),
-    ] {
-        if v > MAX_CONFIG_DURATION_SECS {
-            return Err(ConfigError::Validation(format!(
-                "{name} must be <= {MAX_CONFIG_DURATION_SECS} (31 days)"
-            )));
-        }
-    }
+    jumar_common::config::check_secs("liveness_timeout_secs", config.liveness_timeout_secs, false)?;
+    jumar_common::config::check_secs(
+        "stream_idle_timeout_secs",
+        config.stream_idle_timeout_secs,
+        true,
+    )?;
     // #137/#176 step 4: the base knob must be positive (0 would derive
     // a zero inbound cap and drop every visitor stream silently), and
     // the DERIVED cap must fit Tokio's semaphore permit bound.
@@ -433,6 +419,7 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), ConfigError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jumar_common::config::MAX_CONFIG_DURATION_SECS;
 
     fn valid() -> ClientConfig {
         ClientConfig {
