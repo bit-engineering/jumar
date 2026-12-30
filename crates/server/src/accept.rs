@@ -1,17 +1,6 @@
 //! The per-listener accept loop: connection limits before any protocol
 //! work, then dispatch by listener mode (#62/#176).
 
-//! jumar server — edge component.
-//!
-//! Terminates TLS on the configured sni-mode listeners (one or more
-//! wildcard certificates, selected by SNI; unmatched SNI names are refused
-//! at the handshake, #73/#83). Listeners route exclusively by the SNI name
-//! under the (port, optional hostname) key (#66) — the edge never parses
-//! visitor HTTP (#83). The reserved `control` address dispatches to the
-//! v4 control channel (HTTP Upgrade with Bearer auth + version negotiation
-//! only; identity and routes move into the protobuf control stream, #91)
-//! on its configured port; passthrough listeners pipe raw TCP end-to-end.
-
 use jumar_common::logging::warn;
 use std::sync::Arc;
 use std::time::Duration;
@@ -85,7 +74,7 @@ pub(crate) async fn accept_loop(
                 // accept, so the phases cannot each get the full budget.
                 let pre_auth_deadline =
                     tokio::time::Instant::now() + shared.limits.handshake_timeout();
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     if mode == ListenerMode::Passthrough {
                         // Passthrough never dispatches to the control route
                         // (the control key carries a hostname). The accept
@@ -155,6 +144,15 @@ pub(crate) async fn accept_loop(
                     )
                     .await;
                 });
+                // #258 (D5): a panicked connection task skips the domain
+                // cleanup (arbiter deregistration, route removal,
+                // generation pruning, visitor shutdown) — fatal, so the
+                // process restart clears the stranded state. Ordinary
+                // returns (every normal connection close) stay silent.
+                jumar_common::startup::supervise_connection(
+                    format!("connection on port {port}"),
+                    handle,
+                );
             }
             Err(e) => {
                 // #87: backoff instead of an instant retry (see

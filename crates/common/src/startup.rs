@@ -208,6 +208,26 @@ pub fn supervise(
     });
 }
 
+/// Supervision for HIGH-VOLUME per-connection tasks (#258): an ordinary
+/// return is the expected end of a connection (silent) and cancellation
+/// is the runtime-shutdown path (silent) — only a PANIC is fatal. A
+/// panicked connection task skipped the domain cleanup (arbiter
+/// deregistration, route removal, generation pruning, visitor
+/// shutdown), so the process exits(1) and systemd/Docker restarts it,
+/// clearing the stranded in-memory state instead of leaving it
+/// half-updated. (The singleton `supervise` cannot be reused here: it
+/// treats an ordinary return as unexpected, which for per-connection
+/// tasks is every normal connection close.)
+pub fn supervise_connection(name: impl Into<String>, handle: tokio::task::JoinHandle<()>) {
+    let name = name.into();
+    tokio::spawn(async move {
+        if let TaskEnd::Panicked(m) = classify_task_end(handle.await) {
+            error!("supervised connection task {name} panicked: {m}");
+            std::process::exit(1);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
