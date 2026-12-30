@@ -34,7 +34,7 @@ pub struct ServerConfig {
     pub certificates: Vec<CertificateConfig>,
     /// Authentication rules: token → allowed hostnames. No per-client
     /// entries — new stacks join with just a token.
-    pub auth: Vec<AuthRule>,
+    pub auth: Vec<RawAuthRule>,
     /// Edge hardening limits (abuse resistance). All optional — defaults
     /// suit a typical single-host setup and can be overridden per deployment.
     #[serde(default)]
@@ -301,14 +301,16 @@ impl LimitsConfig {
     }
 }
 
-/// One authentication rule: a bearer token and the hostnames/ports it may
-/// register (exact hosts or single-level wildcards).
+/// One authentication rule as deserialized from TOML: the raw
+/// `token` / `token_sha256` pair. Validation converts each rule into
+/// the typed [`AuthRule`] (credential enum), so the both-set and
+/// neither-set states never reach runtime.
 ///
 /// Debug is hand-written: the derived impl would print the plaintext
 /// token — a latent leak if anyone ever logs `{config:?}`.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AuthRule {
+pub struct RawAuthRule {
     /// Stable principal identity. Optional; defaults to the rule's
     /// position in the [[auth]] array. Do not reorder rules across a
     /// config reload — positions are principal identities then.
@@ -333,7 +335,7 @@ pub struct AuthRule {
     pub allowed_tcp_ports: Vec<u16>,
 }
 
-impl std::fmt::Debug for AuthRule {
+impl std::fmt::Debug for RawAuthRule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthRule")
             .field("id", &self.id)
@@ -348,16 +350,60 @@ impl std::fmt::Debug for AuthRule {
     }
 }
 
-impl AuthRule {
-    /// Lookup key for the token → principal table: the
-    /// configured hash (normalized to lowercase) or the SHA-256 of the
-    /// plaintext token. Call after config validation, which enforces
-    /// exactly one of `token` / `token_sha256` and the hash format.
+/// The interpreted auth credential: exactly one of plaintext or
+/// SHA-256 hash, by construction. The raw TOML pair is converted into
+/// this at validation, so the both-set and neither-set states never
+/// reach runtime.
+#[derive(Clone, PartialEq, Eq)]
+pub enum AuthCredential {
+    /// Plaintext token — hashed for the lookup key.
+    Plaintext(String),
+    /// Pre-computed SHA-256 hex, normalized to lowercase at validation.
+    Sha256(String),
+}
+
+impl AuthCredential {
+    /// The principal lookup key: the configured hash or the SHA-256 of
+    /// the plaintext (the server never needs the plaintext at runtime).
     pub fn lookup_key(&self) -> String {
-        match &self.token_sha256 {
-            Some(h) => h.to_ascii_lowercase(),
-            None => token_key(&self.token),
+        match self {
+            AuthCredential::Plaintext(t) => token_key(t),
+            AuthCredential::Sha256(h) => h.clone(),
         }
+    }
+}
+
+impl std::fmt::Debug for AuthCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // never print the secret, whichever form it takes
+        f.write_str("<redacted>")
+    }
+}
+
+/// One validated authentication rule: the credential is an enum, so
+/// the both-set and neither-set states are unrepresentable at runtime.
+#[derive(Clone)]
+pub struct AuthRule {
+    pub id: Option<String>,
+    pub credential: AuthCredential,
+    pub allowed_hostnames: Vec<String>,
+    pub allowed_tcp_ports: Vec<u16>,
+}
+
+impl AuthRule {
+    pub fn lookup_key(&self) -> String {
+        self.credential.lookup_key()
+    }
+}
+
+impl std::fmt::Debug for AuthRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthRule")
+            .field("id", &self.id)
+            .field("credential", &self.credential)
+            .field("allowed_hostnames", &self.allowed_hostnames)
+            .field("allowed_tcp_ports", &self.allowed_tcp_ports)
+            .finish()
     }
 }
 
@@ -389,20 +435,24 @@ pub fn token_key(token: &str) -> String {
 
 /// The principal id of an auth rule: the explicit `id` if set,
 /// otherwise the rule's position in the [[auth]] array as a string.
-pub fn principal_id(rule: &AuthRule, index: usize) -> String {
-    rule.id.clone().unwrap_or_else(|| index.to_string())
+pub fn principal_id(id: &Option<String>, index: usize) -> String {
+    id.clone().unwrap_or_else(|| index.to_string())
 }
 
 // ---------------------------------------------------------------------------
 // Config validation
 // ---------------------------------------------------------------------------
 
-pub fn validate_config(config: &ServerConfig) -> Result<(), ConfigError> {
+/// Validate the whole config and convert the raw auth rules into the
+/// typed form. The returned rules are what runtime uses — the raw
+/// token pair never reaches it.
+pub fn validate_config(config: &ServerConfig) -> Result<Vec<AuthRule>, ConfigError> {
     let listener_modes = validate_listeners(config)?;
     validate_certificates(config)?;
     validate_control(config, &listener_modes)?;
-    validate_auth(config, &listener_modes)?;
-    validate_limits(config)
+    let auth = validate_auth(config, &listener_modes)?;
+    validate_limits(config)?;
+    Ok(auth)
 }
 
 /// Listeners: one entry per port, at least one sni-mode listener (the
@@ -553,14 +603,15 @@ fn validate_control(
 fn validate_auth(
     config: &ServerConfig,
     listener_modes: &HashMap<u16, ListenerMode>,
-) -> Result<(), ConfigError> {
+) -> Result<Vec<AuthRule>, ConfigError> {
     // principal ids must be unique across rules — the explicit `id`
     // or, when absent, the rule's array position. Two rules sharing a
     // principal would silently share route ownership.
     let mut principal_ids = std::collections::HashSet::new();
     let mut tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut rules = Vec::with_capacity(config.auth.len());
     for (i, rule) in config.auth.iter().enumerate() {
-        let pid = principal_id(rule, i);
+        let pid = principal_id(&rule.id, i);
         if !principal_ids.insert(pid.clone()) {
             return Err(ConfigError::Validation(format!(
                 "duplicate principal id {pid:?} (explicit id or array position)"
@@ -573,10 +624,10 @@ fn validate_auth(
                 )));
             }
         }
-        // exactly one of `token` / `token_sha256` must be set; the
-        // lookup key is the configured hash or the SHA-256 of the
-        // plaintext (the server never needs the plaintext at runtime).
-        let key = match (&rule.token_sha256, rule.token.is_empty()) {
+        // exactly one of `token` / `token_sha256` must be set; the raw
+        // pair converts into the credential enum here, so the invalid
+        // combinations never reach runtime.
+        let credential = match (&rule.token_sha256, rule.token.is_empty()) {
             (Some(_), false) => {
                 return Err(ConfigError::Validation(format!(
                     "auth rule {pid:?} sets both token and token_sha256: set exactly one"
@@ -593,7 +644,7 @@ fn validate_auth(
                         "auth rule {pid:?} token_sha256 must be 64 hex characters (print with `openssl dgst -sha256`)"
                     )));
                 }
-                rule.lookup_key()
+                AuthCredential::Sha256(h.to_ascii_lowercase())
             }
             (None, false) => {
                 // candidate tokens are trimmed before hashing while rule
@@ -615,7 +666,7 @@ fn validate_auth(
                         rule.token.len()
                     )));
                 }
-                rule.lookup_key()
+                AuthCredential::Plaintext(rule.token.clone())
             }
         };
         if rule.allowed_hostnames.is_empty() && rule.allowed_tcp_ports.is_empty() {
@@ -658,13 +709,19 @@ fn validate_auth(
         // used by many clients, not two rules.) Compared on the lookup KEY,
         // so a plaintext rule and a hash rule of the same token
         // collide too.
-        if !tokens.insert(key) {
+        if !tokens.insert(credential.lookup_key()) {
             return Err(ConfigError::Validation(
                 "duplicate token in [[auth]] rules".to_string(),
             ));
         }
+        rules.push(AuthRule {
+            id: rule.id.clone(),
+            credential,
+            allowed_hostnames: rule.allowed_hostnames.clone(),
+            allowed_tcp_ports: rule.allowed_tcp_ports.clone(),
+        });
     }
-    Ok(())
+    Ok(rules)
 }
 
 /// Limits: positive base knobs, bounded durations (shared
@@ -766,7 +823,9 @@ allowed_hostnames = ["*.example.com"]
     fn check(toml: &str) -> Result<(), String> {
         // Test-local helper: string assertions below stay unchanged;
         // the production callers match on ConfigError variants directly.
-        validate_config(&toml::from_str(toml).unwrap()).map_err(|e| e.to_string())
+        validate_config(&toml::from_str(toml).unwrap())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     #[test]
@@ -1229,35 +1288,24 @@ mod model_tests {
 
     #[test]
     fn lookup_key_uses_hash_or_plaintext() {
-        let mut rule = AuthRule {
-            id: None,
-            token: "abc".into(),
-            token_sha256: None,
-            allowed_hostnames: vec![],
-            allowed_tcp_ports: vec![],
-        };
-        assert_eq!(rule.lookup_key(), token_key("abc"));
-        // Hash rule: normalized to lowercase, plaintext ignored.
-        rule.token_sha256 =
-            Some("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD".into());
+        let plaintext = AuthCredential::Plaintext("abc".into());
+        assert_eq!(plaintext.lookup_key(), token_key("abc"));
+        // Hash rule: normalized to lowercase at validation.
+        let hashed = AuthCredential::Sha256(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+        );
         assert_eq!(
-            rule.lookup_key(),
+            hashed.lookup_key(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
 
     #[test]
     fn principal_id_prefers_explicit_id() {
-        let mut rule = AuthRule {
-            id: None,
-            token: "t".into(),
-            token_sha256: None,
-            allowed_hostnames: vec![],
-            allowed_tcp_ports: vec![],
-        };
-        assert_eq!(principal_id(&rule, 3), "3");
-        rule.id = Some("mail-stack".into());
-        assert_eq!(principal_id(&rule, 3), "mail-stack");
+        let mut id = None;
+        assert_eq!(principal_id(&id, 3), "3");
+        id = Some("mail-stack".into());
+        assert_eq!(principal_id(&id, 3), "mail-stack");
     }
 
     #[test]
@@ -1267,19 +1315,20 @@ mod model_tests {
         // tests).
         let rule = AuthRule {
             id: None,
-            token: "0123456789abcdef0123456789abcdef".to_string(),
-            token_sha256: None,
+            credential: AuthCredential::Plaintext("0123456789abcdef0123456789abcdef".to_string()),
             allowed_hostnames: vec!["*.example.com".to_string()],
             allowed_tcp_ports: vec![],
         };
         let dbg = format!("{rule:?}");
-        assert!(!dbg.contains(&rule.token), "Debug leaked the token: {dbg}");
+        assert!(
+            !dbg.contains("0123456789abcdef0123456789abcdef"),
+            "Debug leaked the token: {dbg}"
+        );
         assert!(dbg.contains("<redacted>"), "{dbg}");
 
         let hashed = AuthRule {
             id: None,
-            token: String::new(),
-            token_sha256: Some("ab".repeat(32)),
+            credential: AuthCredential::Sha256("ab".repeat(32)),
             allowed_hostnames: vec![],
             allowed_tcp_ports: vec![],
         };

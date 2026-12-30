@@ -64,14 +64,19 @@ async fn main() {
         eprintln!("{}", jumar_common::logging::error_chain(&e));
         std::process::exit(1);
     });
-    if let Err(e) = validate_config(&config) {
-        // pre-init, see above.
-        eprintln!(
-            "invalid config {path}: {}",
-            jumar_common::logging::error_chain(&e)
-        );
-        std::process::exit(1);
-    }
+    // validation also converts the raw auth rules into the typed form
+    // runtime uses (credential enum — see config::AuthRule).
+    let auth = match validate_config(&config) {
+        Ok(auth) => auth,
+        Err(e) => {
+            // pre-init, see above.
+            eprintln!(
+                "invalid config {path}: {}",
+                jumar_common::logging::error_chain(&e)
+            );
+            std::process::exit(1);
+        }
+    };
 
     // structured logging — installed once the config is known.
     jumar_common::logging::init(&config.log);
@@ -161,11 +166,11 @@ async fn main() {
     // the rule's explicit `id`, defaulting to its array position (do not
     // reorder [[auth]] rules across a config reload).
     let mut principals = HashMap::new();
-    for (i, rule) in config.auth.iter().enumerate() {
+    for (i, rule) in auth.iter().enumerate() {
         principals.insert(
             rule.lookup_key(),
             Principal {
-                id: crate::config::principal_id(rule, i),
+                id: crate::config::principal_id(&rule.id, i),
                 allowed_hostnames: rule.allowed_hostnames.clone(),
                 allowed_tcp_ports: rule.allowed_tcp_ports.clone(),
             },
