@@ -30,8 +30,9 @@ pub struct ServerConfig {
     /// Certificates the edge terminates TLS with. Each entry covers one
     /// wildcard zone and is selected by SNI name. Since an SNI name
     /// matching no zone is refused at the handshake (strict) — there
-    /// is no default-certificate fallback.
-    pub certificates: Vec<CertificateConfig>,
+    /// is no default-certificate fallback. Raw on the wire; validation
+    /// converts each entry into the typed [`CertificateConfig`].
+    pub certificates: Vec<RawCertificateConfig>,
     /// Authentication rules: token → allowed hostnames. No per-client
     /// entries — new stacks join with just a token.
     pub auth: Vec<RawAuthRule>,
@@ -407,13 +408,15 @@ impl std::fmt::Debug for AuthRule {
     }
 }
 
-/// One certificate: a wildcard zone plus its PEM files. Certificates are
-/// renewed by an external ACME client (acme.sh, lego, certbot, ...) and
-/// picked up automatically by the file watcher; native ACME was
-/// removed in 0.3.
+/// One certificate as configured: a wildcard zone plus its PEM files.
+/// Certificates are renewed by an external ACME client (acme.sh, lego,
+/// certbot, ...) and picked up automatically by the file watcher;
+/// native ACME was removed in 0.3. The `cert_file`/`key_file` pair is
+/// optional here so a half-configured pair parses; validation rejects
+/// it and converts the entry into the typed [`CertificateConfig`].
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CertificateConfig {
+pub struct RawCertificateConfig {
     /// Wildcard zone this certificate covers, e.g. "*.example.com".
     /// Also used to select the certificate for an incoming SNI name.
     pub zone: String,
@@ -421,6 +424,21 @@ pub struct CertificateConfig {
     pub cert_file: Option<String>,
     /// PEM private key file.
     pub key_file: Option<String>,
+}
+
+/// One certificate's PEM file pair — both paths present by
+/// construction; a half-configured pair never reaches runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PemFiles {
+    pub cert_file: String,
+    pub key_file: String,
+}
+
+/// One validated certificate: a wildcard zone plus its PEM file pair.
+#[derive(Debug, Clone)]
+pub struct CertificateConfig {
+    pub zone: String,
+    pub pem: PemFiles,
 }
 
 /// Lookup key for the token → principal table: hex SHA-256 of the
@@ -446,13 +464,22 @@ pub fn principal_id(id: &Option<String>, index: usize) -> String {
 /// Validate the whole config and convert the raw auth rules into the
 /// typed form. The returned rules are what runtime uses — the raw
 /// token pair never reaches it.
-pub fn validate_config(config: &ServerConfig) -> Result<Vec<AuthRule>, ConfigError> {
+/// The typed form validation produces: raw serde structures converted
+/// into the runtime types (auth credential enum, certificate PEM
+/// pair), so invalid combinations never reach runtime.
+#[derive(Debug)]
+pub struct ValidatedConfig {
+    pub auth: Vec<AuthRule>,
+    pub certificates: Vec<CertificateConfig>,
+}
+
+pub fn validate_config(config: &ServerConfig) -> Result<ValidatedConfig, ConfigError> {
     let listener_modes = validate_listeners(config)?;
-    validate_certificates(config)?;
+    let certificates = validate_certificates(config)?;
     validate_control(config, &listener_modes)?;
     let auth = validate_auth(config, &listener_modes)?;
     validate_limits(config)?;
-    Ok(auth)
+    Ok(ValidatedConfig { auth, certificates })
 }
 
 /// Listeners: one entry per port, at least one sni-mode listener (the
@@ -508,7 +535,7 @@ fn validate_listeners(config: &ServerConfig) -> Result<HashMap<u16, ListenerMode
 
 /// Certificates: at least one zone, no duplicates, no overlaps (SNI
 /// picks the first match, so a shadowed certificate is unreachable).
-fn validate_certificates(config: &ServerConfig) -> Result<(), ConfigError> {
+fn validate_certificates(config: &ServerConfig) -> Result<Vec<CertificateConfig>, ConfigError> {
     if config.certificates.is_empty() {
         return Err(ConfigError::Validation(
             "at least one [[certificates]] entry is required".into(),
@@ -547,7 +574,27 @@ fn validate_certificates(config: &ServerConfig) -> Result<(), ConfigError> {
             }
         }
     }
-    Ok(())
+    // Convert raw → typed: a half-configured pair is rejected here
+    // (it previously surfaced later, from the TLS build).
+    config
+        .certificates
+        .iter()
+        .map(|c| {
+            let (Some(cert_file), Some(key_file)) = (&c.cert_file, &c.key_file) else {
+                return Err(ConfigError::Validation(format!(
+                    "certificate {}: set both cert_file and key_file (PEM pair)",
+                    c.zone
+                )));
+            };
+            Ok(CertificateConfig {
+                zone: c.zone.clone(),
+                pem: PemFiles {
+                    cert_file: cert_file.clone(),
+                    key_file: key_file.clone(),
+                },
+            })
+        })
+        .collect()
 }
 
 /// Control channel: hostname mandatory, its port must be an sni-mode
@@ -871,6 +918,23 @@ allowed_hostnames = ["*.example.com"]
             .unwrap_err()
             .to_string()
             .contains("certificates"));
+    }
+
+    #[test]
+    fn rejects_half_configured_pem_pair() {
+        // a half-configured pair parses (both fields are Option in the
+        // raw form) but must not reach runtime — validation rejects it.
+        let toml = VALID.replace("key_file = \"key.pem\"\n", "");
+        let err = check(&toml).unwrap_err();
+        assert!(
+            err.contains("set both cert_file and key_file"),
+            "unexpected error: {err}"
+        );
+        // same for a missing cert_file
+        let toml = VALID.replace("cert_file = \"cert.pem\"\n", "");
+        assert!(check(&toml)
+            .unwrap_err()
+            .contains("set both cert_file and key_file"));
     }
 
     #[test]

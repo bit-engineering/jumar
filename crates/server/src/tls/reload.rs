@@ -11,13 +11,14 @@ use rustls::sign::CertifiedKey;
 use jumar_common::fsutil::{self, MAX_PEM_BYTES};
 use jumar_common::logging::{info, warn};
 
-use super::{check_leaf_certificate, load_certified_key, LeafStatus};
+use crate::config::PemFiles;
+
+use super::{check_leaf_certificate, load_certified_key, LeafStatus, TlsError};
 
 /// One PEM-sourced certificate slot to watch for file changes.
 pub struct PendingReload {
     pub zone: String,
-    pub cert_file: String,
-    pub key_file: String,
+    pub pem: PemFiles,
     pub slot: Arc<RwLock<Arc<CertifiedKey>>>,
     /// CONTENT of the pair as loaded by build_tls_config (read
     /// BEFORE the load). The watcher compares content against these bytes —
@@ -25,7 +26,15 @@ pub struct PendingReload {
     /// init is still detected on the first poll, and timestamp-preserving
     /// replaces (cp -p, rsync -t) are detected too; mtime-only watching
     /// missed those.
-    pub loaded_content: (Option<Vec<u8>>, Option<Vec<u8>>),
+    pub loaded_content: PemBytes,
+}
+
+/// The content of one PEM pair as read from disk — both files present
+/// by construction; an unreadable file is an `Err`, not a `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PemBytes {
+    pub cert_pem: Vec<u8>,
+    pub key_pem: Vec<u8>,
 }
 
 /// How often PEM certificate files are checked for changes. Renewal
@@ -45,14 +54,13 @@ pub(super) struct PemSlot {
     // Fields are pub(super): the parent module's tests construct and
     // inspect PemSlot directly.
     pub(super) zone: String,
-    pub(super) cert_file: String,
-    pub(super) key_file: String,
+    pub(super) pem: PemFiles,
     pub(super) slot: Arc<RwLock<Arc<CertifiedKey>>>,
-    /// Content of the last successfully loaded pair. A failed reload leaves
+    /// Content of the last successfully read pair. A failed reload leaves
     /// it untouched so the attempt is retried on the next poll: a writer
     /// may replace cert and key in two steps, and the intermediate
     /// mismatched pair must not stick.
-    pub(super) last_ok: (Option<Vec<u8>>, Option<Vec<u8>>),
+    pub(super) last_ok: PemBytes,
 }
 
 /// Max PEM file size the loader will read: a local writer
@@ -60,14 +68,24 @@ pub(super) struct PemSlot {
 /// read it fully (memory + CPU on the blocking thread, retried forever
 /// on parse failure). Larger files are treated as unreadable — a failed
 /// reload that keeps the previous certificate serving.
-/// Read the current content of a cert/key pair (None when unreadable or
-/// over the size cap). Uses the shared capped reader, which
-/// additionally rejects non-regular files.
-pub(super) fn read_pair(cert_file: &str, key_file: &str) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-    (
-        fsutil::read_file_capped(cert_file, MAX_PEM_BYTES).ok(),
-        fsutil::read_file_capped(key_file, MAX_PEM_BYTES).ok(),
-    )
+/// Read the current content of a cert/key pair. Uses the shared capped
+/// reader, which additionally rejects non-regular files; the typed
+/// FsError (permission vs not-found vs size cap) is kept as the
+/// TlsError source so the reload log names the actual cause.
+pub(super) fn read_pair(pem: &PemFiles) -> Result<PemBytes, TlsError> {
+    let cert_pem = fsutil::read_file_capped(&pem.cert_file, MAX_PEM_BYTES).map_err(|source| {
+        TlsError::Read {
+            path: pem.cert_file.clone(),
+            source,
+        }
+    })?;
+    let key_pem = fsutil::read_file_capped(&pem.key_file, MAX_PEM_BYTES).map_err(|source| {
+        TlsError::Read {
+            path: pem.key_file.clone(),
+            source,
+        }
+    })?;
+    Ok(PemBytes { cert_pem, key_pem })
 }
 
 impl PemSlot {
@@ -77,8 +95,7 @@ impl PemSlot {
     pub(super) fn from_pending(p: PendingReload) -> Self {
         PemSlot {
             zone: p.zone,
-            cert_file: p.cert_file,
-            key_file: p.key_file,
+            pem: p.pem,
             slot: p.slot,
             last_ok: p.loaded_content,
         }
@@ -88,31 +105,39 @@ impl PemSlot {
 pub(super) fn poll_pem_slot(state: &mut PemSlot) -> PollOutcome {
     // CONTENT comparison, not mtime — a timestamp-preserving replace
     // (cp -p, rsync -t, some ACME hooks) must still trigger a reload.
-    let cur = read_pair(&state.cert_file, &state.key_file);
+    let cur = match read_pair(&state.pem) {
+        Ok(cur) => cur,
+        Err(e) => {
+            // Unreadable/missing file: keep the previous certificate and
+            // retry on the next poll (last_ok stays unchanged).
+            let msg = jumar_common::logging::error_chain(&e);
+            warn!(
+                "tls: reload of {} from {} failed: {msg}; keeping previous certificate",
+                state.zone, state.pem.cert_file
+            );
+            return PollOutcome::Failed(msg);
+        }
+    };
     if cur == state.last_ok {
         return PollOutcome::Unchanged;
     }
-    let (Some(cert_pem), Some(key_pem)) = (&cur.0, &cur.1) else {
-        // Unreadable/missing file: keep the previous certificate and retry
-        // on the next poll (last_ok stays unchanged).
-        warn!(
-            "tls: reload of {} from {} failed: file unreadable; keeping previous certificate",
-            state.zone, state.cert_file
-        );
-        return PollOutcome::Failed("file unreadable".to_string());
-    };
-    match load_certified_key(cert_pem, key_pem, &state.cert_file, &state.key_file) {
+    match load_certified_key(
+        &cur.cert_pem,
+        &cur.key_pem,
+        &state.pem.cert_file,
+        &state.pem.key_file,
+    ) {
         Ok(ck) => {
             // (decision A): reload stays STRICT — an expired or
             // not-yet-valid new pair is not swapped in; the previous
             // certificate keeps serving and the attempt is retried on
             // the next poll (last_ok stays unchanged).
             if let LeafStatus::Invalid(msg) =
-                check_leaf_certificate(&ck.cert[0], &state.zone, &state.cert_file)
+                check_leaf_certificate(&ck.cert[0], &state.zone, &state.pem.cert_file)
             {
                 warn!(
                     "tls: reload of {} from {} refused: {msg}; keeping previous certificate",
-                    state.zone, state.cert_file
+                    state.zone, state.pem.cert_file
                 );
                 return PollOutcome::Failed(msg);
             }
@@ -120,7 +145,7 @@ pub(super) fn poll_pem_slot(state: &mut PemSlot) -> PollOutcome {
             state.last_ok = cur;
             info!(
                 "tls: {} reloaded from {} (file change detected)",
-                state.zone, state.cert_file
+                state.zone, state.pem.cert_file
             );
             PollOutcome::Reloaded
         }
@@ -130,7 +155,7 @@ pub(super) fn poll_pem_slot(state: &mut PemSlot) -> PollOutcome {
             warn!(
                 "tls: reload of {} from {} failed: {}; keeping previous certificate",
                 state.zone,
-                state.cert_file,
+                state.pem.cert_file,
                 jumar_common::logging::error_chain(&e)
             );
             PollOutcome::Failed(jumar_common::logging::error_chain(&e))

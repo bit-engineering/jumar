@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 
-use crate::config::ServerConfig;
+use crate::config::CertificateConfig;
 use jumar_common::{host_matches, normalize_hostname, validate_pattern};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -19,31 +19,36 @@ pub use reload::{spawn_pem_watcher, PendingReload};
 
 /// Failure classes of the server TLS layer: domain errors are no
 /// longer packed into `std::io::Error` (InvalidData/InvalidInput/other);
-/// callers can match on the variant instead. Display renders the EXACT
-/// message text the layer always produced, so log output is unchanged.
+/// callers can match on the variant instead. Display renders the
+/// context only; the typed cause travels in `source` and the logs
+/// render the chain via `logging::error_chain`.
 ///
-/// Genuine OS I/O errors never arise inside this layer — every file read
-/// goes through `jumar_common::fsutil` and fails closed into `Option`
-/// before this code runs — so there is no io::Error source to keep; if one
-/// ever does arise it must stay an io::Error source variant here rather
-/// than being packed into a domain message.
+/// File reads go through `jumar_common::fsutil`, which keeps the OS
+/// error typed (`FsError`) — that typed cause is preserved here as the
+/// `source` of the `Read` variant rather than being flattened into a
+/// message.
 #[derive(Debug, thiserror::Error)]
 pub enum TlsError {
-    /// Operator-config problems: invalid zone pattern, incomplete
-    /// cert_file/key_file pair, no certificates configured. `source`
-    /// carries the typed cause where one exists (the pattern
-    /// validation's ConfigError).
+    /// Operator-config problems: invalid zone pattern, no certificates
+    /// configured. (A half-configured cert_file/key_file pair is
+    /// rejected earlier, at config validation.) `source` carries the
+    /// typed cause where one exists (the pattern validation's
+    /// ConfigError).
     #[error("{message}")]
     Config {
         message: String,
         #[source]
         source: Option<jumar_common::BoxError>,
     },
-    /// The certificate/key pair could not be read from disk. No typed
-    /// cause reaches this layer — the read fails closed into `Option`
-    /// upstream — so the variant stays a plain message.
-    #[error("{0}")]
-    Read(String),
+    /// The certificate/key pair could not be read from disk. `source`
+    /// keeps the typed FsError (permission vs not-found vs size cap),
+    /// so a silent cert-renewal failure logs its actual cause.
+    #[error("cannot read {path}")]
+    Read {
+        path: String,
+        #[source]
+        source: jumar_common::fsutil::FsError,
+    },
     /// Structural pair failures: unparseable PEM, empty chain,
     /// unsupported key, key/cert mismatch. `source` keeps the typed
     /// cause (PEM parse error, rustls error).
@@ -109,7 +114,7 @@ impl TlsError {
             | Self::Certificate { source, .. }
             | Self::Leaf { source, .. }
             | Self::Builder { source, .. } => *source = Some(Box::new(cause)),
-            Self::Read(_) => {}
+            Self::Read { .. } => {}
         }
         self
     }
@@ -391,64 +396,56 @@ fn check_leaf_certificate(leaf: &CertificateDer, zone: &str, cert_file: &str) ->
 }
 
 pub async fn build_tls_config(
-    config: &ServerConfig,
+    certificates: &[CertificateConfig],
 ) -> Result<(RustlsConfig, Vec<PendingReload>), TlsError> {
     let mut slots = Vec::new();
     let mut reloads: Vec<PendingReload> = Vec::new();
-    for c in &config.certificates {
+    for c in certificates {
         validate_pattern(&c.zone).map_err(|e| {
             TlsError::config(format!("invalid zone pattern {:?}", c.zone)).caused_by(e)
         })?;
-        let key: Arc<RwLock<Arc<CertifiedKey>>> = match (&c.cert_file, &c.key_file) {
-            (Some(cf), Some(kf)) => {
-                // read the pair BEFORE loading and carry the
-                // exact bytes into the watcher — it must compare against
-                // what was actually loaded (a replace between load and
-                // watcher init would otherwise stick unnoticed), and
-                // content comparison catches timestamp-preserving replaces
-                // that mtime-only watching missed. Reading before the load
-                // means a change during the load causes one harmless extra
-                // reload on the next poll rather than a missed one.
-                let loaded_content = read_pair(cf, kf);
-                let (Some(cert_pem), Some(key_pem)) = (&loaded_content.0, &loaded_content.1) else {
-                    return Err(TlsError::Read(format!(
-                        "cannot read certificate pair {cf} / {kf}"
-                    )));
-                };
-                let key = load_certified_key(cert_pem, key_pem, cf, kf)?;
-                // (decision A): at startup a leaf failing only the
-                // validity check is served ANYWAY with a loud
-                // warning — one expired zone must not take down all
-                // zones + the control port (clients reject this zone
-                // until renewed; the pre- blast radius). Structural
-                // errors above still fail startup fast.
-                if let LeafStatus::Invalid(msg) = check_leaf_certificate(&key.cert[0], &c.zone, cf)
-                {
-                    warn!(
-                        "tls: zone {:?}: {msg} — serving anyway at startup; clients will reject this zone until the certificate is renewed",
-                        c.zone
-                    );
-                }
-                let slot = Arc::new(RwLock::new(key));
-                reloads.push(PendingReload {
-                    zone: c.zone.clone(),
-                    cert_file: cf.clone(),
-                    key_file: kf.clone(),
-                    slot: slot.clone(),
-                    loaded_content,
-                });
-                slot
-            }
-            _ => {
-                return Err(TlsError::config(format!(
-                    "certificate {}: set both cert_file and key_file (PEM pair)",
-                    c.zone
-                )))
-            }
-        };
+        // The pair is complete by construction (PemFiles) — a
+        // half-configured pair was rejected at config validation.
+        // Read the pair BEFORE loading and carry the exact bytes into
+        // the watcher — it must compare against what was actually
+        // loaded (a replace between load and watcher init would
+        // otherwise stick unnoticed), and content comparison catches
+        // timestamp-preserving replaces that mtime-only watching
+        // missed. Reading before the load means a change during the
+        // load causes one harmless extra reload on the next poll rather
+        // than a missed one. An unreadable file is a typed TlsError::Read
+        // the caller retries with backoff.
+        let loaded_content = read_pair(&c.pem)?;
+        let key = load_certified_key(
+            &loaded_content.cert_pem,
+            &loaded_content.key_pem,
+            &c.pem.cert_file,
+            &c.pem.key_file,
+        )?;
+        // (decision A): at startup a leaf failing only the
+        // validity check is served ANYWAY with a loud
+        // warning — one expired zone must not take down all
+        // zones + the control port (clients reject this zone
+        // until renewed; the pre- blast radius). Structural
+        // errors above still fail startup fast.
+        if let LeafStatus::Invalid(msg) =
+            check_leaf_certificate(&key.cert[0], &c.zone, &c.pem.cert_file)
+        {
+            warn!(
+                "tls: zone {:?}: {msg} — serving anyway at startup; clients will reject this zone until the certificate is renewed",
+                c.zone
+            );
+        }
+        let slot = Arc::new(RwLock::new(key));
+        reloads.push(PendingReload {
+            zone: c.zone.clone(),
+            pem: c.pem.clone(),
+            slot: slot.clone(),
+            loaded_content,
+        });
         slots.push(CertSlot {
             zone: c.zone.clone(),
-            key,
+            key: slot,
         });
     }
     if slots.is_empty() {
@@ -477,6 +474,7 @@ pub async fn build_tls_config(
 mod tests {
     use super::reload::{poll_pem_slot, PemSlot, PollOutcome};
     use super::*;
+    use crate::config::PemFiles;
     use jumar_common::fsutil::{self, MAX_PEM_BYTES};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -542,23 +540,24 @@ mod tests {
 
     /// Build a watched slot from files on disk, mirroring spawn_pem_watcher.
     fn pem_slot(cert_file: &Path, key_file: &Path) -> (PemSlot, Arc<CertifiedKey>) {
-        let cert_file = cert_file.to_string_lossy().into_owned();
-        let key_file = key_file.to_string_lossy().into_owned();
+        let pem = PemFiles {
+            cert_file: cert_file.to_string_lossy().into_owned(),
+            key_file: key_file.to_string_lossy().into_owned(),
+        };
         // mirror build_tls_config — read before loading.
-        let loaded_content = read_pair(&cert_file, &key_file);
+        let loaded_content = read_pair(&pem).unwrap();
         let loaded = load_certified_key(
-            loaded_content.0.as_deref().unwrap(),
-            loaded_content.1.as_deref().unwrap(),
-            &cert_file,
-            &key_file,
+            &loaded_content.cert_pem,
+            &loaded_content.key_pem,
+            &pem.cert_file,
+            &pem.key_file,
         )
         .unwrap();
         let slot = Arc::new(RwLock::new(loaded.clone()));
         let state = PemSlot {
             zone: "a.test".into(),
+            pem,
             last_ok: loaded_content,
-            cert_file,
-            key_file,
             slot: slot.clone(),
         };
         (state, loaded)
@@ -751,29 +750,23 @@ mod tests {
         // test: before this fix the expired zone failed the whole build.
         let (b_cert, b_key) =
             gen_pair_dates(&dir, "b", vec!["b.test".into()], (2020, 1, 1), (2035, 1, 1));
-        let cfg = ServerConfig {
-            listeners: vec![],
-            control: jumar_common::RouteKey {
-                port: 443,
-                hostname: Some("edge.a.test".into()),
+        let certificates = vec![
+            CertificateConfig {
+                zone: "a.test".into(),
+                pem: PemFiles {
+                    cert_file: exp_cert.to_string_lossy().into_owned(),
+                    key_file: exp_key.to_string_lossy().into_owned(),
+                },
             },
-            certificates: vec![
-                crate::config::CertificateConfig {
-                    zone: "a.test".into(),
-                    cert_file: Some(exp_cert.to_string_lossy().into_owned()),
-                    key_file: Some(exp_key.to_string_lossy().into_owned()),
+            CertificateConfig {
+                zone: "b.test".into(),
+                pem: PemFiles {
+                    cert_file: b_cert.to_string_lossy().into_owned(),
+                    key_file: b_key.to_string_lossy().into_owned(),
                 },
-                crate::config::CertificateConfig {
-                    zone: "b.test".into(),
-                    cert_file: Some(b_cert.to_string_lossy().into_owned()),
-                    key_file: Some(b_key.to_string_lossy().into_owned()),
-                },
-            ],
-            auth: vec![],
-            limits: Default::default(),
-            log: Default::default(),
-        };
-        let (tls, reloads) = build_tls_config(&cfg)
+            },
+        ];
+        let (tls, reloads) = build_tls_config(&certificates)
             .await
             .expect("startup must not fail on an expired zone");
         assert_eq!(reloads.len(), 2, "both zones loaded and watched");
@@ -877,21 +870,22 @@ mod tests {
         let (cert_a, key_a) = gen_pair(&dir, "a", "a.test");
         let (cert_b, key_b) = gen_pair(&dir, "b", "b.test");
         // Phase 1: build_tls_config loads pair A (read before load).
-        let cert_file = cert_a.to_string_lossy().into_owned();
-        let key_file = key_a.to_string_lossy().into_owned();
-        let loaded_content = read_pair(&cert_file, &key_file);
+        let pem = PemFiles {
+            cert_file: cert_a.to_string_lossy().into_owned(),
+            key_file: key_a.to_string_lossy().into_owned(),
+        };
+        let loaded_content = read_pair(&pem).unwrap();
         let loaded = load_certified_key(
-            loaded_content.0.as_deref().unwrap(),
-            loaded_content.1.as_deref().unwrap(),
-            &cert_file,
-            &key_file,
+            &loaded_content.cert_pem,
+            &loaded_content.key_pem,
+            &pem.cert_file,
+            &pem.key_file,
         )
         .unwrap();
         let slot = Arc::new(RwLock::new(loaded.clone()));
         let pending = PendingReload {
             zone: "*.test".into(),
-            cert_file,
-            key_file,
+            pem,
             slot: slot.clone(),
             loaded_content,
         };

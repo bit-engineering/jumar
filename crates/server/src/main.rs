@@ -64,10 +64,11 @@ async fn main() {
         eprintln!("{}", jumar_common::logging::error_chain(&e));
         std::process::exit(1);
     });
-    // validation also converts the raw auth rules into the typed form
-    // runtime uses (credential enum — see config::AuthRule).
-    let auth = match validate_config(&config) {
-        Ok(auth) => auth,
+    // validation also converts the raw rules into the typed form
+    // runtime uses (credential enum, certificate PEM pair — see
+    // config::ValidatedConfig).
+    let validated = match validate_config(&config) {
+        Ok(v) => v,
         Err(e) => {
             // pre-init, see above.
             eprintln!(
@@ -108,7 +109,7 @@ async fn main() {
     let mut pending_reloads: Vec<PendingReload> = Vec::new();
     let mut wait = Duration::from_secs(2);
     for attempt in 1..=30 {
-        match build_tls_config(&config).await {
+        match build_tls_config(&validated.certificates).await {
             Ok((c, reloads)) => {
                 tls_config = Some(c);
                 pending_reloads = reloads;
@@ -166,7 +167,7 @@ async fn main() {
     // the rule's explicit `id`, defaulting to its array position (do not
     // reorder [[auth]] rules across a config reload).
     let mut principals = HashMap::new();
-    for (i, rule) in auth.iter().enumerate() {
+    for (i, rule) in validated.auth.iter().enumerate() {
         principals.insert(
             rule.lookup_key(),
             Principal {
@@ -230,14 +231,10 @@ async fn main() {
         "  control  : {} (sni-mode listener)",
         format_edge(&control_key)
     );
-    for c in &config.certificates {
-        info!(
-            "  cert     : {} ({})",
-            c.zone,
-            c.cert_file.as_deref().unwrap_or("?")
-        );
+    for c in &validated.certificates {
+        info!("  cert     : {} ({})", c.zone, c.pem.cert_file);
     }
-    info!("  auth     : {} rule(s)", config.auth.len());
+    info!("  auth     : {} rule(s)", validated.auth.len());
 
     // Kept as Arc<ServerConfig> (not a prebuilt acceptor): each connection
     // clones the config to wrap the cert resolver with an SniRecorder, so a
