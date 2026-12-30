@@ -29,7 +29,7 @@
 //!   rate (≤1 probe per owner key per liveness timeout).
 
 use std::collections::{HashMap, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::arbitration::{ArbAction, Arbitrator, AskEvent, ConnId, OwnerKey, TellEvent};
 use jumar_common::control::machine;
@@ -43,12 +43,6 @@ use crate::state::ArbMsg;
 /// bound exists so a bug cannot grow the queue without limit — senders
 /// feel backpressure, events are never dropped.
 const MAILBOX_CAP: usize = 256;
-
-/// Arbitration clock interval. Matches the per-driver machine tick
-/// (500 ms in `drive_control_v4`), so deadline-enforcement granularity
-/// is the same; this clock keeps running even when every driver is
-/// flooded.
-const TICK_INTERVAL: Duration = Duration::from_millis(500);
 
 enum ArbRequest {
     /// Round-trip event (arms that can emit actions). The reply carries
@@ -216,7 +210,10 @@ impl Arbiter {
 async fn actor(mut arbitrator: Arbitrator, mut rx: mpsc::Receiver<ArbRequest>) {
     let mut registry: HashMap<ConnId, mpsc::UnboundedSender<ArbMsg>> = HashMap::new();
     let mut queue: VecDeque<ArbAction> = VecDeque::new();
-    let mut tick = tokio::time::interval(TICK_INTERVAL);
+    // the shared driver tick — same deadline-enforcement granularity
+    // as the per-driver machine tick; this clock keeps running even
+    // when every driver is flooded.
+    let mut tick = tokio::time::interval(jumar_common::timing::DRIVER_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -431,7 +428,7 @@ fn route_action(
 mod tests {
     use super::*;
     use crate::arbitration::{AskEvent, TellEvent};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     fn key(label: &str) -> OwnerKey {
         OwnerKey {
