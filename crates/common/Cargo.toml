@@ -14,7 +14,9 @@ toml = "1.2"
 # Wire v4 protobuf messages (#91/#100): hand-written derive structs, no
 # protoc at build time (the .proto in proto/ is the reference).
 prost = "0.14"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+# TCP keepalive helper shared by both binaries (timing::set_tcp_keepalive).
+socket2 = "0.6"
 # Structured logging facade (#4): macros re-exported via logging.rs so the
 # binaries need no direct tracing dependency.
 tracing = "0.1"

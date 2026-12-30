@@ -192,10 +192,7 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, DialError> 
     // TCP keepalive: detect silently dead peers (NAT idle
     // timeouts, router reconnects). Best effort — the v4 ping/pong
     // liveness is the primary mechanism (PROTOCOL.md §4.4).
-    let keepalive = socket2::TcpKeepalive::new()
-        .with_time(jumar_common::timing::TCP_KEEPALIVE_TIME)
-        .with_interval(jumar_common::timing::TCP_KEEPALIVE_INTERVAL);
-    let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
+    jumar_common::timing::set_tcp_keepalive(&stream);
     let connector = tls_connector(&config.ca_cert, config.ca_cert_only).await?;
     let server_name =
         ServerName::try_from(host.clone()).map_err(|e| DialError::ServerName(Box::new(e)))?;

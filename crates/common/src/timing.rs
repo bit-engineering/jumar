@@ -21,3 +21,15 @@ pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// liveness is the primary mechanism (PROTOCOL.md §4.4).
 pub const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(60);
 pub const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Best-effort TCP keepalive so silently dead peers are noticed (NAT
+/// idle timeouts, router reconnects). The v4 ping/pong liveness is the
+/// primary mechanism (PROTOCOL.md §4.4); this is the backstop for
+/// half-open TCP. Failures are ignored — keepalive is hardening, not a
+/// correctness mechanism. One helper so a tuning change lands once.
+pub fn set_tcp_keepalive(stream: &tokio::net::TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_TIME)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
+}

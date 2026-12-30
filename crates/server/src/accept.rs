@@ -63,10 +63,7 @@ pub(crate) async fn accept_loop(
                 };
                 // TCP keepalive so silently dead control/data connections
                 // are noticed. Best effort.
-                let keepalive = socket2::TcpKeepalive::new()
-                    .with_time(jumar_common::timing::TCP_KEEPALIVE_TIME)
-                    .with_interval(jumar_common::timing::TCP_KEEPALIVE_INTERVAL);
-                let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
+                jumar_common::timing::set_tcp_keepalive(&stream);
                 let tls_config = tls_config.clone();
                 let shared = shared.clone();
                 // ONE total deadline for the whole pre-auth
