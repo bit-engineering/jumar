@@ -299,6 +299,13 @@ impl ControlDriver {
         if let ControlStream::Open { reader, .. } = &self.stream {
             reader.abort();
         }
+        // Order invariant: unregister BEFORE arbiter.closed() (a third
+        // Hello must not register the freed key while the arbitration
+        // still references it), and prune AFTER closed() — the
+        // in_progress answer is only correct once the dying
+        // connection's arbitration has resolved. The two Registry lock
+        // takes with the arbiter round-trip between them are therefore
+        // load-bearing, not accidental.
         let registered = self.registration.registered().map(|(o, g)| (o.clone(), g));
         if let Some((owner, _generation)) = registered {
             let removed = shared.registry.unregister_if_current(&owner, conn_id).await;
