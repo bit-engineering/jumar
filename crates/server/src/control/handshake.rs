@@ -214,5 +214,7 @@ pub(crate) async fn handle_control(
         inner: tls,
     };
     let conn = yamux::Connection::new(io.compat(), yamux::Config::default(), yamux::Mode::Server);
-    super::driver::drive_control_v4(conn, shared, principal, peer).await;
+    // the accept-time deadline travels into the driver: the
+    // control-stream-open wait and the Hello wait share it.
+    super::driver::drive_control_v4(conn, shared, principal, peer, pre_auth_deadline).await;
 }

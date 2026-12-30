@@ -202,18 +202,18 @@ impl ServerMachine {
         self.core.is_closed()
     }
 
-    /// arm the Hello deadline (AwaitHello state) — called by the
-    /// adapter when the control stream opens. A connection that never
-    /// sends a Hello must not hold its permits indefinitely. Re-arming
-    /// while still awaiting the Hello overwrites the deadline.
-    pub fn arm_hello_deadline(&mut self, now: Instant) {
+    /// Arm the Hello deadline (AwaitHello state) with the ABSOLUTE
+    /// accept-time deadline — called by the adapter when the control
+    /// stream opens. ONE total pre-auth budget covers TLS + headers +
+    /// control-stream open + Hello wait (LIMITS.md), so a slowloris
+    /// drip cannot restart the clock per phase. A connection that
+    /// never sends a Hello must not hold its permits indefinitely.
+    pub fn arm_hello_deadline(&mut self, deadline: Instant) {
         if matches!(
             self.state,
             ServerState::AwaitHello | ServerState::AwaitHelloArmed { .. }
         ) {
-            self.state = ServerState::AwaitHelloArmed {
-                deadline: now + self.core.cfg.hello_timeout,
-            };
+            self.state = ServerState::AwaitHelloArmed { deadline };
         }
     }
 

@@ -153,13 +153,13 @@ pub const AUTH_FAIL_WINDOW_SECS: u64 = 60;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LimitsConfig {
-    /// ONE total deadline for the whole pre-auth handshake phase —
-    /// TLS handshake PLUS upgrade-header read — merged from the former
-    /// header_timeout_secs + tls_handshake_timeout_secs.
+    /// ONE total deadline for the whole pre-auth phase — TLS handshake,
+    /// upgrade-header read, control-stream open and the Hello wait all
+    /// share this one absolute budget, started at accept — merged from
+    /// the former header_timeout_secs + tls_handshake_timeout_secs.
     /// One total deadline, not per-phase, so a slowloris drip cannot
-    /// get 2× the time by splitting across phases. Also used for the
-    /// post-upgrade Hello/control-stream wait and as the per-write
-    /// backpressure deadline of handshake responses. Must be > 0.
+    /// get 2× the time by splitting across phases. Also used as the
+    /// per-write backpressure deadline of handshake responses. Must be > 0.
     pub handshake_timeout_secs: u64,
     /// Base knob C: the number of client connections this server
     /// expects (across all tokens). Derives the control-plane caps
@@ -293,10 +293,6 @@ impl LimitsConfig {
             liveness_timeout: self.liveness_timeout(),
             max_snapshot_routes: u32::try_from(self.max_routes_per_snapshot())
                 .expect("derived max_routes_per_snapshot is validated to fit u32"),
-            // a control stream that never receives a Hello is closed
-            // after this deadline (pre-Hello connections must not hold
-            // their permits indefinitely).
-            hello_timeout: self.handshake_timeout(),
             ..jumar_common::control::machine::Config::default()
         }
     }

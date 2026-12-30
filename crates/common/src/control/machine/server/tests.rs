@@ -1032,7 +1032,9 @@ fn hello_deadline_closes_pre_hello_connection() {
     // indefinitely).
     let mut m = ServerMachine::new(cfg(), t0());
     let start = t0();
-    m.arm_hello_deadline(start);
+    // the adapter arms the ABSOLUTE accept-time deadline; the machine
+    // no longer owns the duration (one total pre-auth budget).
+    m.arm_hello_deadline(start + Duration::from_secs(10));
     // Before the deadline: ticks (with answered pings) keep it alive.
     let mut now = start;
     for _ in 0..5 {
@@ -1050,7 +1052,7 @@ fn hello_deadline_closes_pre_hello_connection() {
         }
         assert!(!m.is_closed(), "alive before the hello deadline");
     }
-    // Past the deadline (default hello_timeout = 10 s): protocol-error close.
+    // Past the deadline: protocol-error close.
     now = start + Duration::from_secs(11);
     let actions = m.handle(ServerEvent::Tick { now });
     assert!(m.is_closed());
@@ -1065,7 +1067,7 @@ fn hello_deadline_disarms_once_hello_arrives() {
     // the connection moves to AwaitHelloDecision/AwaitSnapshot.
     let mut m = ServerMachine::new(cfg(), t0());
     let start = t0();
-    m.arm_hello_deadline(start);
+    m.arm_hello_deadline(start + Duration::from_secs(10));
     let actions = m.handle(frame(start, 1, &hello("stack-a")));
     assert!(actions
         .iter()

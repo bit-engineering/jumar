@@ -67,12 +67,6 @@ pub struct Config {
     /// effective cap is min(hint, max_wait_secs, 4× liveness_timeout),
     /// so it scales with timing config and live reloads.
     pub max_wait_secs: u32,
-    /// server — no Hello within this timeout after the control
-    /// stream opens (armed by the adapter via arm_hello_deadline) →
-    /// protocol-error close. Pre-Hello connections answer pings and
-    /// would otherwise hold their permits indefinitely. Injected by the
-    /// server adapter (limits.handshake_timeout).
-    pub hello_timeout: Duration,
     /// Capability bits this side honors (Hello/HelloAck intersection).
     /// No bits are defined yet (SERVER_EVENTS is reserved).
     pub local_capabilities: u64,
@@ -88,7 +82,6 @@ impl Default for Config {
             // no separate absolute cap by default; the effective
             // cap below is 4× liveness_timeout (60 s at the default 15 s).
             max_wait_secs: u32::MAX,
-            hello_timeout: Duration::from_secs(10),
             local_capabilities: 0,
         }
     }

@@ -85,6 +85,10 @@ pub(crate) async fn drive_control_v4(
     shared: Arc<Shared>,
     principal: Principal,
     peer: String,
+    // ONE total pre-auth deadline, started at accept — TLS, headers,
+    // control-stream open and the Hello wait all share it (LIMITS.md),
+    // so a slowloris drip cannot restart the budget per phase.
+    pre_auth_deadline: tokio::time::Instant,
 ) {
     let conn_id = shared.next_conn_id();
     let (out_tx, mut out_rx) = mpsc::channel::<OpenRequest>(64);
@@ -122,8 +126,9 @@ pub(crate) async fn drive_control_v4(
     // permit, so legitimate load never reaches it.
     let mut opener = OutboundOpener::new(shared.limits.max_streams_per_client());
     // A connected client that never opens its control stream must not
-    // hold the connection (and its semaphore permit) forever.
-    let control_deadline = tokio::time::sleep(shared.limits.handshake_timeout());
+    // hold the connection (and its semaphore permit) forever — the
+    // accept-time deadline covers this phase too (one total budget).
+    let control_deadline = tokio::time::sleep_until(pre_auth_deadline);
     tokio::pin!(control_deadline);
     let mut tick = tokio::time::interval(jumar_common::timing::DRIVER_TICK);
 
@@ -207,11 +212,10 @@ pub(crate) async fn drive_control_v4(
                             break 'drive ServerTeardown::SecondClientStream;
                         }
                         let (rd, wr) = tokio::io::split(stream.compat());
-                        // the Hello deadline starts when the control
-                        // stream opens — until then the client may still
-                        // be setting up, and the accept-time deadline
-                        // covered that phase.
-                        driver.machine.arm_hello_deadline(Instant::now());
+                        // the Hello wait shares the accept-time
+                        // deadline — one total pre-auth budget, so a
+                        // slow earlier phase cannot restart the clock.
+                        driver.machine.arm_hello_deadline(pre_auth_deadline.into_std());
                         // MOVE the reader sender out of the Awaiting
                         // state into the reader task — no clone remains in
                         // the drive loop, so a reader panic drops the last
