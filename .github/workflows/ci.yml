@@ -34,6 +34,10 @@ jobs:
       - run: cargo test --workspace -- --skip fuzz
       # Fuzz tests are time-seeded (#217): this re-run prints the seeds
       # (--nocapture); reproduce via JUMAR_FUZZ_SEED=<seed>.
+      # one seed for the whole job: both fuzz runs (and every target
+      # within them) derive from it, so a failed run is reproducible
+      # with a single JUMAR_FUZZ_SEED.
+      - run: echo "JUMAR_FUZZ_SEED=$(date +%s%N)" >> "$GITHUB_ENV"
       - run: cargo test -p jumar-common fuzz -- --nocapture
       - run: cargo test -p jumar-client fuzz -- --nocapture
       - run: cargo build --workspace --release

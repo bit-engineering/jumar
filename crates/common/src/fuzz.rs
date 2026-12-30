@@ -6,8 +6,9 @@
 //! shows it in its output (cargo displays failing tests' output).
 //!
 //! Reproduce a run: `JUMAR_FUZZ_SEED=<master> cargo test -p jumar-common
-//! fuzz -- --nocapture` — all targets derive their streams from the one
-//! master seed, so a single variable reproduces everything.
+//! fuzz -- --nocapture` — the master seed is initialized once per test
+//! process (env override, else one clock read) and all targets derive
+//! their streams from it, so a single variable reproduces everything.
 //!
 //! The differential targets assert the walker/prost agreement invariant:
 //! whenever the raw walker accepts an input (fail-closed walk, count

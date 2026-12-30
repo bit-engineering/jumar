@@ -12,14 +12,20 @@
 // Not every consumer uses every helper; the ones with varying use carry
 // #[allow(dead_code)].
 
+/// The master seed, initialized ONCE per test process: the env
+/// override wins, else one clock read. All targets in the process
+/// derive their streams from this one seed (per-target XOR), so a
+/// single JUMAR_FUZZ_SEED reproduces a whole run — including across
+/// the parallel test threads.
 fn master_seed() -> u64 {
-    match std::env::var("JUMAR_FUZZ_SEED") {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| match std::env::var("JUMAR_FUZZ_SEED") {
         Ok(s) => s.parse().expect("JUMAR_FUZZ_SEED must be a u64"),
         Err(_) => std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock after epoch")
             .as_nanos() as u64,
-    }
+    })
 }
 
 struct Rng(u64);
