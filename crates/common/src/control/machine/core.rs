@@ -240,8 +240,15 @@ impl ChannelCore {
                 );
                 Prelude::Handled
             }
-            Err(_) => {
-                self.protocol_error(actions, format!("malformed message type {msg_type:#04x}"));
+            Err(e) => {
+                // keep the decode reason (invalid wire type vs
+                // truncated vs bad enum) — prost error strings are
+                // static, not peer-controlled text, so log-forging
+                // risk is unchanged.
+                self.protocol_error(
+                    actions,
+                    format!("malformed message type {msg_type:#04x}: {e}"),
+                );
                 Prelude::Closed
             }
         }
