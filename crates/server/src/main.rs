@@ -120,16 +120,17 @@ async fn main() {
     }
     let tls_config = tls_config.unwrap_or_else(|| std::process::exit(1));
     // #55: watch PEM certificate files so externally renewed certificates
-    // are picked up without a restart. #82/C8: supervise the handle — the
-    // watcher loop never exits normally, so any exit means reloads stopped
-    // (e.g. a panic) and must be logged, not swallowed.
+    // are picked up without a restart. The watcher loop never exits
+    // normally, so any exit means reloads stopped (e.g. a panic).
+    // #272 (decision 7 of 9): ExitProcess — a dead watcher means certificate
+    // reloads silently stop (the server would keep serving a stale cert
+    // until expiry), so the operator's supervisor restarts the process.
     if let Some(handle) = spawn_pem_watcher(pending_reloads) {
-        tokio::spawn(async move {
-            match handle.await {
-                Ok(()) => warn!("tls: PEM watcher exited — certificate reloads stopped"),
-                Err(e) => warn!("tls: PEM watcher failed: {e} — certificate reloads stopped"),
-            }
-        });
+        jumar_common::startup::supervise(
+            "pem-watcher",
+            handle,
+            jumar_common::startup::SupervisePolicy::ExitProcess,
+        );
     }
 
     // #66: the control route is preseeded under its (port, hostname) key —
