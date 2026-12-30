@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 
 /// First value of a header (case-insensitive name), as UTF-8.
 pub fn header<'h>(headers: &'h [httparse::Header<'h>], name: &str) -> Option<&'h str> {
@@ -28,43 +27,6 @@ pub async fn write_deadline<W: tokio::io::AsyncWrite + Unpin>(
     )
 }
 
-pub async fn send_401(
-    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
-    msg: &str,
-    write_timeout: Duration,
-) {
-    let body = msg.as_bytes();
-    let _ = write_deadline(
-        tls,
-        format!(
-            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )
-        .as_bytes(),
-        write_timeout,
-    )
-    .await;
-    let _ = write_deadline(tls, body, write_timeout).await;
-}
-
-/// Minimal error response with optional extra headers (e.g. Retry-After).
-pub async fn send_simple(
-    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
-    status: &str,
-    extra_headers: &str,
-    write_timeout: Duration,
-) {
-    let _ = write_deadline(
-        tls,
-        format!(
-            "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
-        )
-        .as_bytes(),
-        write_timeout,
-    )
-    .await;
-}
-
 /// Pre-built minimal responses, byte-identical to the literals they
 /// replace, so every edge status line lives in one place.
 pub const RESP_400: &[u8] =
@@ -73,6 +35,32 @@ pub const RESP_431: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\nCo
 pub const RESP_502: &[u8] =
     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 pub const RESP_503: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+/// 429 with Retry-After: 60 — the control-handshake throttle and limit
+/// rejections (rate limit, auth throttle, principal/global control caps).
+/// Byte-identical to the send_simple format it replaces.
+pub const RESP_429: &[u8] = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+/// 401 for a bad Bearer token. Byte-identical on the wire to the
+/// send_401("unauthorized") headers+body it replaces (now one write
+/// instead of two).
+pub const RESP_401: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunauthorized";
+
+/// The response a control-handshake rejection answers with, derived
+/// from the logged reason so the two cannot drift apart. None = close
+/// without bytes (header deadline, closed connection, local
+/// misconfiguration).
+pub fn control_response(reason: crate::edge_log::EdgeRejectReason) -> Option<&'static [u8]> {
+    use crate::edge_log::EdgeRejectReason::*;
+    match reason {
+        ControlHeaderTooLarge => Some(RESP_431),
+        ControlHeaderUnparseable => Some(RESP_400),
+        ControlRateLimit | AuthThrottled | PrincipalConnectionLimit | ControlConnectionLimit => {
+            Some(RESP_429)
+        }
+        AuthFailed => Some(RESP_401),
+        UnsupportedVersion => Some(unsupported_version_response().as_bytes()),
+        _ => None,
+    }
+}
 
 // control-handshake response builders — pure functions extracted
 // from handle_control so the response shapes are unit-testable without

@@ -9,7 +9,7 @@ use tokio::net::TcpStream;
 
 use crate::admission::PreAuthBudget;
 use crate::edge_log::EdgeRejectReason;
-use crate::http::{header, send_401, send_simple, RESP_400, RESP_431};
+use crate::http::header;
 use crate::state::Shared;
 use jumar_common::headers::{read_headers, HeaderReadError};
 use jumar_common::prefixed::PrefixedStream;
@@ -28,6 +28,28 @@ use tokio_util::compat::TokioAsyncReadCompatExt;
 // keys go through probe-first arbitration (PROTOCOL.md §4.3), replacing v3's
 // last-one-wins eviction and soft-drain.
 // ---------------------------------------------------------------------------
+
+/// One rejection path for the control handshake: aggregate-log the
+/// reason and write the response DERIVED from it
+/// (http::control_response) under the handshake write deadline — the
+/// response cannot drift from the logged reason. Reasons mapping to
+/// None close without bytes.
+async fn reject(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    shared: &Arc<Shared>,
+    ip: std::net::IpAddr,
+    reason: EdgeRejectReason,
+    detail: Option<&str>,
+    write_timeout: std::time::Duration,
+) {
+    match detail {
+        Some(d) => shared.edge_log.record_with_detail(reason, ip, d),
+        None => shared.edge_log.record(reason, ip),
+    }
+    if let Some(resp) = crate::http::control_response(reason) {
+        let _ = crate::http::write_deadline(tls, resp, write_timeout).await;
+    }
+}
 
 /// Handle a request to the reserved control address: authenticate via
 /// Bearer token, negotiate jumar-control-v4, answer 101, then run the v4
@@ -61,16 +83,27 @@ pub(crate) async fn handle_control(
     let (buf, header_end) = match read_headers(&mut tls, remaining, 64 * 1024).await {
         Ok(r) => r,
         Err(HeaderReadError::Deadline) => {
-            shared
-                .edge_log
-                .record(EdgeRejectReason::ControlHeaderDeadline, ip);
+            reject(
+                &mut tls,
+                &shared,
+                ip,
+                EdgeRejectReason::ControlHeaderDeadline,
+                None,
+                write_timeout,
+            )
+            .await;
             return;
         }
         Err(HeaderReadError::TooLarge) => {
-            shared
-                .edge_log
-                .record(EdgeRejectReason::ControlHeaderTooLarge, ip);
-            let _ = crate::http::write_deadline(&mut tls, RESP_431, write_timeout).await;
+            reject(
+                &mut tls,
+                &shared,
+                ip,
+                EdgeRejectReason::ControlHeaderTooLarge,
+                None,
+                write_timeout,
+            )
+            .await;
             return;
         }
         Err(HeaderReadError::Closed) => return,
@@ -84,10 +117,15 @@ pub(crate) async fn handle_control(
         match req.parse(&buf) {
             Ok(httparse::Status::Complete(_)) => {}
             _ => {
-                shared
-                    .edge_log
-                    .record(EdgeRejectReason::ControlHeaderUnparseable, ip);
-                let _ = crate::http::write_deadline(&mut tls, RESP_400, write_timeout).await;
+                reject(
+                    &mut tls,
+                    &shared,
+                    ip,
+                    EdgeRejectReason::ControlHeaderUnparseable,
+                    None,
+                    write_timeout,
+                )
+                .await;
                 return;
             }
         }
@@ -96,13 +134,12 @@ pub(crate) async fn handle_control(
 
     // per-IP handshake rate limit, before any auth work.
     if !shared.control_rate.allow(ip) {
-        shared
-            .edge_log
-            .record(EdgeRejectReason::ControlRateLimit, ip);
-        send_simple(
+        reject(
             &mut tls,
-            "429 Too Many Requests",
-            "Retry-After: 60\r\n",
+            &shared,
+            ip,
+            EdgeRejectReason::ControlRateLimit,
+            None,
             write_timeout,
         )
         .await;
@@ -119,17 +156,15 @@ pub(crate) async fn handle_control(
             // (backpressure permit-hold + log-forging vector), written
             // under the handshake write deadline; the log field is
             // sanitized and capped.
-            let _ = crate::http::write_deadline(
+            reject(
                 &mut tls,
-                crate::http::unsupported_version_response().as_bytes(),
+                &shared,
+                ip,
+                EdgeRejectReason::UnsupportedVersion,
+                Some(&format!("{other:?}")),
                 write_timeout,
             )
             .await;
-            shared.edge_log.record_with_detail(
-                EdgeRejectReason::UnsupportedVersion,
-                ip,
-                &format!("{other:?}"),
-            );
             return;
         }
     }
@@ -144,17 +179,25 @@ pub(crate) async fn handle_control(
         // count bad-token failures per source IP; over the threshold
         // the response changes from 401 to 429. Valid tokens are unaffected.
         if shared.auth_failures.record(ip) {
-            shared.edge_log.record(EdgeRejectReason::AuthThrottled, ip);
-            send_simple(
+            reject(
                 &mut tls,
-                "429 Too Many Requests",
-                "Retry-After: 60\r\n",
+                &shared,
+                ip,
+                EdgeRejectReason::AuthThrottled,
+                None,
                 write_timeout,
             )
             .await;
         } else {
-            shared.edge_log.record(EdgeRejectReason::AuthFailed, ip);
-            send_401(&mut tls, "unauthorized", write_timeout).await;
+            reject(
+                &mut tls,
+                &shared,
+                ip,
+                EdgeRejectReason::AuthFailed,
+                None,
+                write_timeout,
+            )
+            .await;
         }
         return;
     };
@@ -167,13 +210,9 @@ pub(crate) async fn handle_control(
     // the connection never holds neither. Both rejections answer the same
     // 429; the specific reason is recorded inside crate::admission::authed.
     let Ok(authed) = budget.into_authed(&shared, &principal.id, ip) else {
-        send_simple(
-            &mut tls,
-            "429 Too Many Requests",
-            "Retry-After: 60\r\n",
-            write_timeout,
-        )
-        .await;
+        // the specific reason (principal vs global cap) is recorded
+        // inside admission; both answer the same 429.
+        let _ = crate::http::write_deadline(&mut tls, crate::http::RESP_429, write_timeout).await;
         return;
     };
     // The authed budget (conn guard + principal guard + control permit)
