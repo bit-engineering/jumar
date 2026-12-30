@@ -877,7 +877,6 @@ mod tests {
 #[cfg(test)]
 mod fuzz {
     use super::*;
-    use prost::Message as _;
 
     include!("../../build-support/fuzz.rs");
 
