@@ -16,6 +16,7 @@ pub struct InboundFrame {
     pub seq: u32,
     pub payload: Vec<u8>,
     /// Read timestamp — becomes the machine `Event::Frame` `now`.
+    /// #256: stamped at read completion, BEFORE the read hook runs.
     pub at: Instant,
 }
 
@@ -30,11 +31,18 @@ pub trait FrameSink: Send + 'static {
     /// backpressure instead of growing the queue without bound).
     fn on_frame(&mut self, frame: InboundFrame) -> impl Future<Output = bool> + Send;
 
-    /// Hook invoked at READ time with the raw frame header type and
-    /// payload, before the frame is delivered (#163: the server records
-    /// Pong arrivals here so a timely Pong cannot lose to a cross-driver
-    /// tick while still queued in the incumbent's driver channel).
-    fn on_read_hook(&mut self, _msg_type: u8, _payload: &[u8]) -> impl Future<Output = ()> + Send {
+    /// Hook invoked at READ time with the raw frame header type, payload
+    /// and the read-completion timestamp, before the frame is delivered
+    /// (#163: the server records Pong arrivals here so a timely Pong cannot
+    /// lose to a cross-driver tick while still queued in the incumbent's
+    /// driver channel. #256: `at` is the reader's read-completion stamp —
+    /// the hook must not substitute a fresh now()).
+    fn on_read_hook(
+        &mut self,
+        _msg_type: u8,
+        _payload: &[u8],
+        _at: Instant,
+    ) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
 
@@ -88,15 +96,20 @@ where
                 sink.on_eof().await;
                 return;
             }
-            // Read-time hook first, then stamp `now` and deliver — the
-            // original adapters stamped the event timestamp after the
-            // hook's await, and that ordering is preserved here.
-            sink.on_read_hook(h.msg_type, &payload).await;
+            // #256: stamp the arrival at READ COMPLETION, before the hook
+            // await — a post-hook stamp can post-date a probe start and
+            // defeat the pre-transmission Pong guard (arbitration #181: a
+            // Pong that arrived before the probe was written is not
+            // liveness proof; the fallback `pong_arrival.unwrap_or(now)`
+            // must see the real arrival). The same value goes to the hook
+            // and the frame.
+            let at = Instant::now();
+            sink.on_read_hook(h.msg_type, &payload, at).await;
             let frame = InboundFrame {
                 msg_type: h.msg_type,
                 seq: h.seq,
                 payload,
-                at: Instant::now(),
+                at,
             };
             if !sink.on_frame(frame).await {
                 return;
@@ -141,5 +154,76 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(WriteError::Io(e)),
         Err(_) => Err(WriteError::Stalled),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncWriteExt;
+
+    /// Sink that records when the hook ran, which `at` it received, and
+    /// which `at` the delivered frame carried.
+    struct RecordingSink {
+        hook_started: Arc<Mutex<Option<Instant>>>,
+        hook_at: Arc<Mutex<Option<Instant>>>,
+        frame_at: Arc<Mutex<Option<Instant>>>,
+        hook_delay: Duration,
+    }
+
+    impl FrameSink for RecordingSink {
+        async fn on_read_hook(&mut self, _msg_type: u8, _payload: &[u8], at: Instant) {
+            *self.hook_started.lock().unwrap() = Some(Instant::now());
+            *self.hook_at.lock().unwrap() = Some(at);
+            tokio::time::sleep(self.hook_delay).await; // hook latency
+        }
+
+        async fn on_frame(&mut self, frame: InboundFrame) -> bool {
+            *self.frame_at.lock().unwrap() = Some(frame.at);
+            false // stop the reader after one frame
+        }
+
+        async fn on_eof(&mut self) {}
+        async fn on_protocol_error(&mut self, _err: String) {}
+    }
+
+    #[tokio::test]
+    async fn frame_arrival_is_stamped_before_the_read_hook_runs() {
+        // #256 regression: the arrival timestamp must be captured at read
+        // completion, BEFORE the hook await. A post-hook stamp can post-date
+        // a probe start and let a pre-transmission Pong pass the #181 guard
+        // (arbitration fallback `pong_arrival.unwrap_or(now)`). With a
+        // sleeping hook, a post-hook stamp would land after hook start;
+        // the fixed stamp lands before it and is shared with the hook.
+        let hook_started = Arc::new(Mutex::new(None));
+        let hook_at = Arc::new(Mutex::new(None));
+        let frame_at = Arc::new(Mutex::new(None));
+        let sink = RecordingSink {
+            hook_started: hook_started.clone(),
+            hook_at: hook_at.clone(),
+            frame_at: frame_at.clone(),
+            hook_delay: Duration::from_millis(50),
+        };
+
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let mut buf = Vec::new();
+        frame::encode_frame(0x01, 1, b"ping", &mut buf);
+        writer.write_all(&buf).await.unwrap();
+
+        let handle = spawn_reader(reader, frame::MAX_FRAME_PAYLOAD, sink);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("reader must finish after the one frame")
+            .expect("reader task joined");
+
+        let started = hook_started.lock().unwrap().expect("hook ran");
+        let hat = hook_at.lock().unwrap().expect("hook received at");
+        let fat = frame_at.lock().unwrap().expect("frame delivered");
+        assert_eq!(hat, fat, "hook and frame must share the same stamp");
+        assert!(
+            fat <= started,
+            "frame.at must be stamped before the hook runs (got frame.at={fat:?} hook_start={started:?})"
+        );
     }
 }

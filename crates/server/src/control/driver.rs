@@ -679,15 +679,17 @@ impl channel::FrameSink for ServerFrameSink {
             .is_ok()
     }
 
-    async fn on_read_hook(&mut self, msg_type: u8, payload: &[u8]) {
+    async fn on_read_hook(&mut self, msg_type: u8, payload: &[u8], at: Instant) {
         // #163: record Pong arrivals at the arbitrator at READ time
         // (before the frame queues in the driver channel). Decode
         // failure → skip the record; the machine still validates the
         // frame and protocol-errors on malformed payloads.
         // #177 step 2: fire-and-forget `tell` — no round-trip await on
-        // the read path; the arrival timestamp is stamped here and
-        // mailbox FIFO orders this record before the driver-processed
-        // Pong that depends on it (#163/#180).
+        // the read path; mailbox FIFO orders this record before the
+        // driver-processed Pong that depends on it (#163/#180).
+        // #256: the timestamp is the reader's read-completion stamp
+        // (passed in), not a fresh now() — a post-hook stamp could
+        // post-date a probe start and defeat the #181 guard.
         if msg_type == msg_type::PONG {
             if let Ok(l) = Liveness::decode(payload) {
                 self.shared
@@ -695,7 +697,7 @@ impl channel::FrameSink for ServerFrameSink {
                     .tell(TellEvent::PongArrived {
                         conn: self.conn_id,
                         nonce: l.nonce,
-                        at: Instant::now(),
+                        at,
                     })
                     .await;
             }
@@ -2039,14 +2041,16 @@ mod tests {
             })
             .await;
 
-        // The reader's read-time hook records the Pong arrival (#163).
+        // The reader's read-time hook records the Pong arrival (#163);
+        // #256: the timestamp is the reader's read-completion stamp —
+        // t0 here, a timely arrival within the probe deadline.
         let (tx, _rx) = mpsc::channel(8);
         let mut sink = ServerFrameSink {
             tx,
             shared,
             conn_id: 1,
         };
-        sink.on_read_hook(msg_type::PONG, &Liveness { nonce }.encode_to_vec())
+        sink.on_read_hook(msg_type::PONG, &Liveness { nonce }.encode_to_vec(), t0)
             .await;
 
         // The driver-processed Pong is handled far past the deadline; the
