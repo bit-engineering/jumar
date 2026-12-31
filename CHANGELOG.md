@@ -63,6 +63,17 @@ only at visitor dispatch (post-SNI), and knob derivation.
   60 s per source IP. Unknown keys are rejected at startup — delete the
   old keys from your config.
 
+- **Client DNS resolution changed (#332, #361).** Hostnames are
+  resolved through hickory-resolver instead of getaddrinfo: it reads
+  `/etc/resolv.conf` and the hosts file but NOT the NSS
+  configuration, so names served only via nss-mdns (`.local`), LDAP
+  or nss-resolve (without the stub listener) no longer resolve — use
+  DNS-resolvable names or IP literals for `server_addr` and
+  backends. Resolution is cancellable and shares the dial deadline.
+  A resolver construction failure (e.g. `/etc/resolv.conf` missing
+  at boot) is no longer cached for the process lifetime — the next
+  dial retries (#361).
+
 ### Other changes
 
 - **Docs restructure (#223).** New [docs/HARDENING.md](docs/HARDENING.md)

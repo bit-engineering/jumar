@@ -12,7 +12,6 @@
 //! past its budget.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::OnceLock;
 
 use hickory_resolver::TokioResolver;
 use tokio::net::TcpStream;
@@ -46,19 +45,34 @@ pub enum DialTcpError {
 
 /// The shared resolver, built once from the system configuration
 /// (resolv.conf plus the hosts file, so `localhost` and friends keep
-/// working). Cloning the resolver is cheap (Arc inside); the
-/// OnceLock also caches a load failure so every dial reports the
-/// same honest error.
-fn resolver() -> Result<&'static TokioResolver, DialTcpError> {
-    static RESOLVER: OnceLock<Result<TokioResolver, String>> = OnceLock::new();
-    match RESOLVER.get_or_init(|| {
+/// working). Cloning the resolver is cheap (Arc inside). Only a
+/// SUCCESS is cached: a construction failure leaves the cell empty
+/// so the next dial retries — a transient boot-time failure
+/// (resolv.conf not yet present) must not poison the process
+/// lifetime.
+async fn resolver() -> Result<&'static TokioResolver, DialTcpError> {
+    static RESOLVER: tokio::sync::OnceCell<TokioResolver> = tokio::sync::OnceCell::const_new();
+    init_cached(&RESOLVER, || {
         TokioResolver::builder_tokio()
             .and_then(|builder| builder.build())
-            .map_err(|e| e.to_string())
-    }) {
-        Ok(resolver) => Ok(resolver),
-        Err(e) => Err(DialTcpError::ResolverUnavailable(e.clone().into())),
-    }
+            .map_err(|e| DialTcpError::ResolverUnavailable(Box::new(e)))
+    })
+    .await
+}
+
+/// Initialise `cell` on first success only (see `resolver`). The
+/// build runs on the blocking pool: reading the system configuration
+/// is synchronous fs and must not park an async worker.
+async fn init_cached<T: Send + 'static>(
+    cell: &tokio::sync::OnceCell<T>,
+    build: impl FnOnce() -> Result<T, DialTcpError> + Send + 'static,
+) -> Result<&T, DialTcpError> {
+    cell.get_or_try_init(|| async {
+        tokio::task::spawn_blocking(build)
+            .await
+            .map_err(|e| DialTcpError::ResolverUnavailable(Box::new(e)))?
+    })
+    .await
 }
 
 /// One TCP dial under a single absolute deadline. Literal IPs skip
@@ -69,7 +83,7 @@ pub async fn dial_tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStr
     let addrs: Vec<IpAddr> = match host.parse::<IpAddr>() {
         Ok(ip) => vec![ip],
         Err(_) => {
-            let lookup = resolver()?.lookup_ip(host);
+            let lookup = resolver().await?.lookup_ip(host);
             match tokio::time::timeout_at(deadline, lookup).await {
                 Ok(Ok(ips)) => ips.iter().collect(),
                 Ok(Err(e)) => {
@@ -159,6 +173,24 @@ mod tests {
             matches!(err, DialTcpError::Connect(_)),
             "a refused literal-IP dial is a connect error, got {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_resolver_build_is_not_cached() {
+        // a transient construction failure (boot before resolv.conf
+        // exists) is reported once and NOT latched: the cell stays
+        // empty, the next dial retries, and only the success is
+        // cached.
+        let cell: tokio::sync::OnceCell<usize> = tokio::sync::OnceCell::new();
+        let first = init_cached(&cell, || {
+            Err(DialTcpError::ResolverUnavailable("boom".into()))
+        })
+        .await;
+        assert!(matches!(first, Err(DialTcpError::ResolverUnavailable(_))));
+        assert!(cell.get().is_none(), "a failed build must not be cached");
+        let second = init_cached(&cell, || Ok(42usize)).await;
+        assert_eq!(second.ok(), Some(&42));
+        assert_eq!(cell.get(), Some(&42), "the success is cached");
     }
 
     #[tokio::test]
