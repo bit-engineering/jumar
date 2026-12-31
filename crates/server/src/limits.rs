@@ -375,7 +375,13 @@ pub struct FailureTracker {
 
 struct FailWindow {
     count: usize,
+    /// fixed-window start — solely for window expiry.
     start: Instant,
+    /// last recorded failure — the eviction age, so an old-but-active
+    /// window is not evicted ahead of newer idle entries (which would
+    /// reset its count and let a persistent attacker dodge the
+    /// threshold).
+    last_activity: Instant,
 }
 
 impl FailWindow {
@@ -388,6 +394,7 @@ impl FailWindow {
             self.start = now;
         }
         self.count = self.count.saturating_add(1);
+        self.last_activity = now;
         self.count
     }
 }
@@ -419,13 +426,17 @@ impl FailureTracker {
     pub fn record_at(&self, ip: IpAddr, now: Instant) -> bool {
         let keys = hier_keys(ip);
         let mut inner = self.inner.lock();
-        evict_oldest(&mut inner, |w| w.start);
+        // eviction age is the LAST ACTIVITY, not the window start: an
+        // old-but-active window must survive ahead of newer idle
+        // entries.
+        evict_oldest(&mut inner, |w| w.last_activity);
         let mut over = false;
         for (level, key) in keys.iter().enumerate() {
             let threshold = self.level_threshold(level);
             let w = inner.entry(*key).or_insert_with(|| FailWindow {
                 count: 0,
                 start: now,
+                last_activity: now,
             });
             if w.record(now, self.window) > threshold {
                 over = true;
@@ -548,6 +559,7 @@ mod tests {
         let mut w = FailWindow {
             count: usize::MAX,
             start: now,
+            last_activity: now,
         };
         assert_eq!(
             w.record(now, Duration::from_secs(60)),
@@ -599,6 +611,42 @@ mod tests {
         assert!(
             tracker.record(active),
             "recently active IP keeps its counter across overflow"
+        );
+    }
+
+    #[test]
+    fn failure_tracker_eviction_spares_old_but_active_windows() {
+        // eviction age is the LAST ACTIVITY, not the window start.
+        // Setup: the active IP has an OLD window start but RECENT
+        // activity; the idle fill entries sit between the two in
+        // time. Evicting by window start would remove the active
+        // window first and reset its count (attacker dodges the
+        // threshold); evicting by last activity removes the idle
+        // entries first.
+        let t0 = Instant::now();
+        let tracker = FailureTracker::new(2, Duration::from_secs(3600));
+        let active = ip(1);
+        // old window start, count 1.
+        tracker.record_at(active, t0);
+        // idle entries NEWER than the active window's start.
+        for i in 0..9000u32 {
+            tracker.record_at(fill_ip(11, i), t0 + Duration::from_secs(100));
+        }
+        // active again: count 2 (at threshold, still 401), window
+        // start unchanged (window not expired), last activity recent.
+        tracker.record_at(active, t0 + Duration::from_secs(200));
+        // new idle entries push the map over the cap and force
+        // evictions — the idle batch must go first, not the active
+        // window.
+        for i in 0..2000u32 {
+            tracker.record_at(fill_ip(12, i), t0 + Duration::from_secs(300));
+        }
+        // the active window survived with its count: the next failure
+        // trips the threshold (429). Had it been evicted, the count
+        // would have restarted at 1 (still 401).
+        assert!(
+            tracker.record_at(active, t0 + Duration::from_secs(400)),
+            "old-but-active window keeps its count across overflow evictions"
         );
     }
 
