@@ -27,7 +27,9 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 /// exponential backoff to the minimum: only a STABLE connection
 /// (at least STABLE_CONNECTION) does. A peer that accepts and
 /// immediately drops every attempt keeps the backoff advancing
-/// instead of pinning the reconnect cadence at the 1 s minimum.
+/// instead of pinning the reconnect cadence at the 1 s minimum — and
+/// so does one that never lets the handshake complete: connected_for
+/// is None until ReadyForSnapshot.
 fn resets_backoff(connected_for: Option<Duration>) -> bool {
     connected_for.is_some_and(|d| d >= STABLE_CONNECTION)
 }

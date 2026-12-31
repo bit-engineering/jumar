@@ -152,6 +152,11 @@ pub struct ClientDriver<W> {
     /// must not be able to flood the client log with nonterminal Result
     /// frames.
     result_logs: LogBudget,
+    /// When the machine reached Established (ReadyForSnapshot). The
+    /// supervisor's stability timer starts HERE, not at TCP connect:
+    /// a peer that never completes the handshake must not reset the
+    /// backoff, however long the attempt lived.
+    registered_at: Option<Instant>,
 }
 
 impl<W: AsyncWrite + Unpin> ClientDriver<W> {
@@ -183,6 +188,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
             inbound,
             unknown_logs: LogBudget::every_k(64),
             result_logs: LogBudget::first_then_suppress(8),
+            registered_at: None,
         }
     }
 
@@ -195,6 +201,12 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
     /// it before deadline enforcement.
     pub fn arrivals(&self) -> PongArrivals {
         self.arrivals.clone()
+    }
+
+    /// When this connection registered (ReadyForSnapshot), if it ever
+    /// did — the stability timer's start for the supervisor.
+    pub fn registered_at(&self) -> Option<Instant> {
+        self.registered_at
     }
 
     /// Write one Send action to the control stream. Returns false on
@@ -308,6 +320,11 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                                 "connection to {host}:{port}: arbitration wait expired — reconnecting"
                             )
                         }
+                        machine::CloseReason::HelloAckTimeout => {
+                            warn!(
+                                "connection to {host}:{port}: no HelloAck within the liveness timeout — reconnecting"
+                            )
+                        }
                         machine::CloseReason::Superseded => {
                             warn!(
                                 "connection to {host}:{port}: superseded — a live connection holds this owner key"
@@ -317,6 +334,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                     return false;
                 }
                 machine::ClientAction::ReadyForSnapshot => {
+                    self.registered_at = Some(Instant::now());
                     self.pending.push_back(machine::ClientEvent::PushSnapshot {
                         routes: self
                             .config

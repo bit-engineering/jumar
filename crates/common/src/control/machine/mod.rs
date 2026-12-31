@@ -122,6 +122,11 @@ pub enum CloseReason {
     },
     PeerDead,
     WaitExpired,
+    /// The HelloAck never arrived within the liveness timeout,
+    /// measured from the Hello (client side — a server that answers
+    /// pings but withholds the HelloAck cannot park the client
+    /// unregistered; liveness only fires on unanswered pings).
+    HelloAckTimeout,
     Superseded,
 }
 

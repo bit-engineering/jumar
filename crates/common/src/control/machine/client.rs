@@ -104,8 +104,12 @@ struct ClientWait {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ClientState {
     /// Waiting for the HelloAck; `hello_seq` correlates a terminal
-    /// Result (in_reply_to) against our Hello.
-    AwaitHelloAck { hello_seq: u32 },
+    /// Result (in_reply_to) against our Hello. `started_at` arms the
+    /// HelloAck deadline (the liveness timeout, measured from the
+    /// Hello): a server that answers pings but withholds the HelloAck
+    /// would otherwise park the client connected-but-unregistered
+    /// indefinitely — liveness only fires on UNANSWERED pings.
+    AwaitHelloAck { hello_seq: u32, started_at: Instant },
     /// Deferred by arbitration; the wait data and the Hello seq live
     /// in the state.
     AwaitFinalAck { wait: ClientWait, hello_seq: u32 },
@@ -163,7 +167,10 @@ impl ClientMachine {
         );
         let m = Self {
             core,
-            state: ClientState::AwaitHelloAck { hello_seq },
+            state: ClientState::AwaitHelloAck {
+                hello_seq,
+                started_at: now,
+            },
             max_wait_secs,
         };
         (m, actions)
@@ -279,7 +286,7 @@ impl ClientMachine {
         // arbitration wait (AwaitFinalAck).
         if let Message::HelloAck(ack) = &msg {
             match &self.state {
-                ClientState::AwaitHelloAck { hello_seq } => {
+                ClientState::AwaitHelloAck { hello_seq, .. } => {
                     let hello_seq = *hello_seq;
                     if ack.wait_hint_secs == 0 {
                         self.state = ClientState::Established {
@@ -395,7 +402,7 @@ impl ClientMachine {
             // negotiation. (The unsolicited SEQ_EXHAUSTED farewell,
             // in_reply_to == 0, is handled by the arm above.)
             (
-                ClientState::AwaitHelloAck { hello_seq }
+                ClientState::AwaitHelloAck { hello_seq, .. }
                 | ClientState::AwaitFinalAck { hello_seq, .. },
                 Some(c),
             ) => {
@@ -422,6 +429,16 @@ impl ClientMachine {
     fn on_tick(&mut self, now: Instant, actions: &mut Vec<ClientAction>) {
         if !self.core.on_tick(now, actions) {
             return;
+        }
+        // HelloAck deadline: the liveness timeout measured from the
+        // Hello. Derived at tick time from the CURRENT timeout, so a
+        // live timing reload moves it like the arbitration wait cap.
+        if let ClientState::AwaitHelloAck { started_at, .. } = &self.state {
+            if now >= *started_at + self.core.cfg.liveness_timeout {
+                actions.push(ClientAction::Close(CloseReason::HelloAckTimeout));
+                self.core.close();
+                return;
+            }
         }
         // Client arbitration wait cap: min(hint, absolute cap, 4× local timeout).
         if let ClientState::AwaitFinalAck { wait, .. } = &self.state {

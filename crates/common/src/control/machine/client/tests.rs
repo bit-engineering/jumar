@@ -264,6 +264,56 @@ fn live_timing_reload_rescales_an_existing_arbitration_wait() {
 }
 
 #[test]
+fn hello_ack_deadline_bounds_the_unregistered_wait() {
+    // A server that ANSWERS pings but withholds the HelloAck bypasses
+    // liveness (which only fires on unanswered pings) — the HelloAck
+    // wait needs its own deadline, measured from the Hello.
+    let now = t0();
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
+    // Answer every ping promptly so PeerDead can never fire; only the
+    // HelloAck deadline may close the connection.
+    for (i, secs) in [5u64, 10].iter().enumerate() {
+        let at = now + Duration::from_secs(*secs);
+        let actions = m.handle(ClientEvent::Tick { now: at });
+        let nonce = sends(&actions)
+            .iter()
+            .find_map(|(_, msg)| match msg {
+                Message::Ping(l) => Some(l.nonce),
+                _ => None,
+            })
+            .expect("a ping is due every liveness/3");
+        let actions = m.handle(frame(at, i as u32 + 1, &Message::Pong(Liveness { nonce })));
+        assert!(closes(&actions).is_empty(), "answered pings keep liveness");
+    }
+    // +15 s — the liveness timeout measured from the Hello: the
+    // HelloAck deadline fires even though every ping was answered.
+    let actions = m.handle(ClientEvent::Tick {
+        now: now + Duration::from_secs(15),
+    });
+    assert!(closes(&actions).contains(&CloseReason::HelloAckTimeout));
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
+}
+
+#[test]
+fn hello_ack_deadline_follows_live_timing_reload() {
+    // The deadline derives from the Hello time and the CURRENT
+    // liveness timeout, so a reload moves it like the arbitration
+    // wait cap does.
+    let now = t0();
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
+    // Lower the timeout to 10 s at +5 s → the deadline moves to +10 s.
+    m.set_liveness_timeout(Duration::from_secs(10), now + Duration::from_secs(5));
+    let actions = m.handle(ClientEvent::Tick {
+        now: now + Duration::from_secs(9),
+    });
+    assert!(!closes(&actions).contains(&CloseReason::HelloAckTimeout));
+    let actions = m.handle(ClientEvent::Tick {
+        now: now + Duration::from_secs(10),
+    });
+    assert!(closes(&actions).contains(&CloseReason::HelloAckTimeout));
+}
+
+#[test]
 fn client_deferred_flow_and_wait_cap() {
     let now = t0();
     let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
@@ -499,6 +549,10 @@ fn ping_schedule_and_pong_matching() {
 fn liveness_deadline_declares_the_peer_dead() {
     let now = t0();
     let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
+    // Registered first: pre-registration the HelloAck deadline (the
+    // same liveness timeout, measured from the Hello) is the binding
+    // constraint and always fires before any ping could die.
+    m.handle(frame(now, 1, &hello_ack(0)));
     // Pings at +5, +10, +15 … none answered. The oldest unanswered ping
     // (sent at +5) exceeds the 15 s timeout at +21.
     for secs in [5, 10, 15, 20] {
@@ -884,6 +938,9 @@ fn liveness_timeout_update_with_outstanding_ping_enforces_new_deadline() {
         ..cfg()
     };
     let (mut m, _) = ClientMachine::new(cfg, now, "stack-a".into(), 0, NO_WAIT_CAP);
+    // Registered first — pre-registration the HelloAck deadline would
+    // preempt the liveness close this test exercises.
+    m.handle(frame(now, 1, &hello_ack(0)));
     // An outstanding ping at the old schedule time — observed via the
     // Send action, not the internal outstanding list.
     let ping_time = now + Duration::from_secs(1200);

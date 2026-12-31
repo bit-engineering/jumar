@@ -353,6 +353,11 @@ impl ControlDriver {
                         machine::CloseReason::WaitExpired => {
                             warn!("control {}: arbitration wait expired", self.peer)
                         }
+                        // client-only reason — the server machine never
+                        // emits it; the arm keeps the match exhaustive.
+                        machine::CloseReason::HelloAckTimeout => {
+                            warn!("control {}: hello ack timeout", self.peer)
+                        }
                         machine::CloseReason::Superseded => {
                             warn!("control {}: superseded by a live connection", self.peer)
                         }

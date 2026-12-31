@@ -224,6 +224,13 @@ closes without correlation.
 - **Capabilities**: `Hello.capabilities` ∩ server capabilities is
   echoed in `HelloAck`. No bits are defined yet (`SERVER_EVENTS` is
   #98).
+- **HelloAck deadline (client side)**: the client bounds its HelloAck
+  wait by its liveness timeout measured from the Hello — a server
+  that answers pings but never sends HelloAck cannot park the client
+  connected-but-unregistered (liveness only fires on UNANSWERED
+  pings). Expiry closes with a distinct reason, and a connection that
+  never reached `HelloAck{wait:0}` counts as never-registered for
+  backoff purposes (the stability timer starts at registration).
 
 ### §4.2 Desired-state snapshots (WYSIWYG)
 
