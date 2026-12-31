@@ -261,7 +261,23 @@ pub(crate) async fn handle_control(
         prefix: std::io::Cursor::new(buf[header_end..].to_vec()),
         inner: tls,
     };
-    let conn = yamux::Connection::new(io.compat(), yamux::Config::default(), yamux::Mode::Server);
+    // Yamux receive-side sizing aligned with the derived app caps
+    // (data_plane_stream_budget): the stream cap is the per-client
+    // data-stream cap plus the one client-opened control stream, and
+    // the aggregate receive window gives every allowed stream its
+    // initial credit — worst-case buffering per connection is the
+    // window (~64 MiB at the default V=64) instead of the 1 GiB yamux
+    // default. The window is lifted while reconfiguring because every
+    // yamux setter cross-checks it against the CURRENT stream count.
+    let (streams, window) = jumar_common::timing::data_plane_stream_budget(
+        shared.limits.max_streams_per_client(),
+        yamux::DEFAULT_CREDIT as usize,
+    );
+    let mut yamux_config = yamux::Config::default();
+    yamux_config.set_max_connection_receive_window(None);
+    yamux_config.set_max_num_streams(streams);
+    yamux_config.set_max_connection_receive_window(Some(window));
+    let conn = yamux::Connection::new(io.compat(), yamux_config, yamux::Mode::Server);
     // the accept-time deadline and the authed budget travel into the
     // driver: the control-stream-open wait and the Hello wait share the
     // deadline, and the budget is held for the whole driver lifetime.

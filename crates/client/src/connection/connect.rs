@@ -278,8 +278,23 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, DialError> 
         inner: tls,
     };
     let edge_ip: Option<IpAddr> = io.inner.get_ref().0.peer_addr().ok().map(|a| a.ip());
-    let mut conn =
-        yamux::Connection::new(io.compat(), yamux::Config::default(), yamux::Mode::Client);
+    // Yamux receive-side sizing aligned with the derived app caps
+    // (data_plane_stream_budget): the stream cap is the inbound
+    // data-stream cap plus the one control stream, and the aggregate
+    // receive window gives every allowed stream its initial credit —
+    // worst-case buffering per connection is the window (~64 MiB at
+    // the default V=64) instead of the 1 GiB yamux default. The
+    // window is lifted while reconfiguring because every yamux
+    // setter cross-checks it against the CURRENT stream count.
+    let (streams, window) = jumar_common::timing::data_plane_stream_budget(
+        config.max_inbound_streams(),
+        yamux::DEFAULT_CREDIT as usize,
+    );
+    let mut yamux_config = yamux::Config::default();
+    yamux_config.set_max_connection_receive_window(None);
+    yamux_config.set_max_num_streams(streams);
+    yamux_config.set_max_connection_receive_window(Some(window));
+    let mut conn = yamux::Connection::new(io.compat(), yamux_config, yamux::Mode::Client);
 
     // Open the control stream (the one client-opened stream, PROTOCOL.md §3.2).
     let control = match tokio::time::timeout(
