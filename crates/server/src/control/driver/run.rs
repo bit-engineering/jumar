@@ -126,10 +126,15 @@ pub(crate) async fn drive_control_v4(
     // so a slowloris drip cannot restart the budget per phase.
     pre_auth_deadline: tokio::time::Instant,
     // The authenticated budget (conn guard + principal guard + control
-    // permit) is held for the WHOLE driver lifetime — as a parameter,
-    // not a caller convention: driving without it does not compile.
-    // The binding is never read; its Drop releases the permits.
-    _authed: crate::admission::AuthedBudget,
+    // permit) is held for the driver lifetime — as a parameter, not a
+    // caller convention: driving without it does not compile. A
+    // connection that never sent a Hello holds no registry entry and
+    // no arbitration reference, so its permits are released BEFORE the
+    // graceful close and cleanup (see the drop at the end) — a client
+    // that completes the upgrade but never sends Hello must not hold a
+    // control permit through the close-drain + close + cleanup
+    // round-trips.
+    authed: crate::admission::AuthedBudget,
 ) {
     let conn_id = shared.next_conn_id();
     let (out_tx, mut out_rx) = mpsc::channel::<OpenRequest>(64);
@@ -148,7 +153,18 @@ pub(crate) async fn drive_control_v4(
     // (mailbox FIFO orders it before any later event naming conn_id).
     let (driver_tx, mut driver_rx) = mpsc::channel::<ReaderMsg>(32);
     let (arb_tx, mut arb_rx) = mpsc::unbounded_channel::<ArbMsg>();
-    shared.arbiter.register_conn(conn_id, arb_tx).await;
+    // Registration shares the ONE pre-auth deadline: a full arbiter
+    // mailbox must not hold the admission permits past it unbounded.
+    // A cancelled send enqueues nothing, so on expiry this connection
+    // never became an arbitration target and teardown's deregister is
+    // a no-op (if the send did complete at the boundary, the FIFO
+    // deregister removes it).
+    let registered = tokio::time::timeout_at(
+        pre_auth_deadline,
+        shared.arbiter.register_conn(conn_id, arb_tx),
+    )
+    .await
+    .is_ok();
 
     let mut driver = ControlDriver::new(
         shared.clone(),
@@ -176,6 +192,11 @@ pub(crate) async fn drive_control_v4(
     let mut tick_pending = false;
 
     let reason: ServerTeardown = 'drive: loop {
+        if !registered {
+            // the pre-auth deadline expired during registration — the
+            // same deadline reason as every other pre-Hello phase.
+            break 'drive ServerTeardown::ControlStreamTimeout;
+        }
         // Liveness ordering: queue already-read reader events BEFORE a
         // pending tick — a timely Pong that arrived in the channel since
         // the last iteration must be processed before the tick can
@@ -317,6 +338,13 @@ pub(crate) async fn drive_control_v4(
         }
     };
 
+    if driver.registration.hello_owner().is_none() {
+        // never sent a Hello: no registry entry, no arbitration
+        // reference — cleanup needs no admission permit, so release
+        // the permits before the graceful close (see the parameter
+        // doc above).
+        drop(authed);
+    }
     driver.teardown(&mut conn, reason).await;
 }
 
