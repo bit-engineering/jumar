@@ -549,6 +549,89 @@ fn timely_pong_matches_and_honors_its_arrival_time() {
 }
 
 #[test]
+fn pre_transmission_pong_is_a_spray_not_an_answer() {
+    // Regression: match_ping_at accepted a Pong whose arrival stamp
+    // predates the ping's confirmed transmission — the saturated
+    // duration looked timely. Ping nonces are sequential, hence
+    // guessable: such a Pong is a spray and must never count, and it
+    // must not erase the liveness deadline.
+    let (mut m, now) = server_ready();
+    let tick_at = now + Duration::from_secs(5);
+    let actions = m.handle(tick(tick_at)); // ping decided, not yet confirmed
+    let nonce = ping_nonce(&actions);
+    let seq = sends(&actions)[0].0;
+
+    // The write completes at +10 s; a sprayed Pong for the guessed
+    // nonce arrived at +7 s (before transmission) and was queued.
+    m.handle(ServerEvent::Sent {
+        seq,
+        at: now + Duration::from_secs(10),
+    });
+    let actions = m.handle(frame(
+        now + Duration::from_secs(7),
+        2,
+        &Message::Pong(Liveness { nonce }),
+    ));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, ServerAction::PongMatched { .. })),
+        "a pre-transmission Pong must not match: {actions:?}"
+    );
+    assert!(closes(&actions).is_empty());
+
+    // The spray did not erase the deadline: the ping is still
+    // outstanding and expires measured from its transmission (+10 s).
+    let at = now + Duration::from_secs(26);
+    let actions = m.handle(tick(at));
+    assert!(
+        closes(&actions).contains(&CloseReason::PeerDead),
+        "the sprayed Pong must not buy the connection more time: {actions:?}"
+    );
+}
+
+#[test]
+fn pre_transmission_probe_pong_is_a_spray_not_an_answer() {
+    // The same postdating rule for arbitration probes: a Pong that
+    // arrived before the probe's confirmed transmission never
+    // matches, and the probe stays matchable for the real Pong.
+    let now = t0();
+    let mut m = ServerMachine::new(cfg(), now, 0);
+    let nonce = (1u64 << 63) | 7;
+    m.handle(ServerEvent::Probe { nonce });
+    // The probe write completes at +10 s.
+    m.handle(ServerEvent::ProbeSent {
+        nonce,
+        at: now + Duration::from_secs(10),
+    });
+    // A sprayed Pong arrived at +7 s (before transmission).
+    let actions = m.handle(frame(
+        now + Duration::from_secs(7),
+        1,
+        &Message::Pong(Liveness { nonce }),
+    ));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, ServerAction::PongMatched { .. })),
+        "a pre-transmission probe Pong must not match: {actions:?}"
+    );
+    // The real Pong, arrived after transmission, still matches.
+    let actions = m.handle(frame(
+        now + Duration::from_secs(12),
+        2,
+        &Message::Pong(Liveness { nonce }),
+    ));
+    assert_eq!(
+        actions,
+        vec![ServerAction::PongMatched {
+            nonce,
+            at: now + Duration::from_secs(12),
+        }]
+    );
+}
+
+#[test]
 fn probe_event_sends_ping_with_the_given_nonce() {
     let now = t0();
     let mut m = ServerMachine::new(cfg(), now, 0);
@@ -558,7 +641,10 @@ fn probe_event_sends_ping_with_the_given_nonce() {
         sends(&actions),
         vec![(1, Message::Ping(Liveness { nonce: probe_nonce }))]
     );
-    m.handle(ServerEvent::ProbeSent { nonce: probe_nonce });
+    m.handle(ServerEvent::ProbeSent {
+        nonce: probe_nonce,
+        at: now,
+    });
     // The Pong for it is surfaced as PongMatched (adapter → arbitrator),
     // carrying the frame-arrival time.
     let actions = m.handle(frame(
@@ -605,7 +691,7 @@ fn probe_sent_enables_matching_without_generic_peer_dead() {
     // ProbeSent enables matching: a Pong for the probe nonce is surfaced
     // as PongMatched (adapter → arbitrator), carrying the frame-arrival
     // time.
-    m.handle(ServerEvent::ProbeSent { nonce });
+    m.handle(ServerEvent::ProbeSent { nonce, at: t20 });
     let actions = m.handle(frame(t20, seq, &Message::Pong(Liveness { nonce })));
     seq += 1;
     assert_eq!(actions, vec![ServerAction::PongMatched { nonce, at: t20 }]);
@@ -631,9 +717,9 @@ fn abort_before_send_feedback_retracts_the_queued_probe() {
 
     m.handle(ServerEvent::Probe { nonce });
     m.handle(ServerEvent::ProbeAborted { nonce });
-    m.handle(ServerEvent::ProbeSent { nonce }); // stale feedback
-                                                // The retracted probe must not match: a Pong for its nonce is ignored
-                                                // entirely (no PongMatched) — observably, no matching state remains.
+    m.handle(ServerEvent::ProbeSent { nonce, at: now }); // stale feedback
+                                                         // The retracted probe must not match: a Pong for its nonce is ignored
+                                                         // entirely (no PongMatched) — observably, no matching state remains.
     let actions = m.handle(frame(now, seq, &Message::Pong(Liveness { nonce })));
     seq += 1;
     assert!(
@@ -670,7 +756,7 @@ fn abort_after_send_feedback_removes_the_outstanding_probe() {
     // A sent probe matches — the observable presence of the outstanding
     // probe (the match consumes it).
     m.handle(ServerEvent::Probe { nonce });
-    m.handle(ServerEvent::ProbeSent { nonce });
+    m.handle(ServerEvent::ProbeSent { nonce, at: now });
     let actions = m.handle(frame(now, seq, &Message::Pong(Liveness { nonce })));
     seq += 1;
     assert_eq!(actions, vec![ServerAction::PongMatched { nonce, at: now }]);
@@ -678,7 +764,7 @@ fn abort_after_send_feedback_removes_the_outstanding_probe() {
     // Re-queue the same nonce, then abort after the send feedback: the
     // outstanding probe is removed — its Pong no longer matches.
     m.handle(ServerEvent::Probe { nonce });
-    m.handle(ServerEvent::ProbeSent { nonce });
+    m.handle(ServerEvent::ProbeSent { nonce, at: now });
     m.handle(ServerEvent::ProbeAborted { nonce });
     let actions = m.handle(frame(now, seq, &Message::Pong(Liveness { nonce })));
     seq += 1;
@@ -714,7 +800,7 @@ fn abort_then_stale_probe_and_sent_is_inert() {
         sends(&actions).is_empty(),
         "stale Probe emits no Ping (floor check precedes the pending insert)"
     );
-    m.handle(ServerEvent::ProbeSent { nonce });
+    m.handle(ServerEvent::ProbeSent { nonce, at: now });
     // No matching state was recreated: a Pong for the nonce is ignored.
     let actions = m.handle(frame(now, seq, &Message::Pong(Liveness { nonce })));
     seq += 1;
@@ -761,7 +847,7 @@ fn outstanding_probes_cap_holds_without_evicting_ordinary_pings() {
     for i in 0..70u64 {
         let nonce = (1 << 63) | i; // probe nonces carry the top bit
         m.handle(ServerEvent::Probe { nonce });
-        m.handle(ServerEvent::ProbeSent { nonce });
+        m.handle(ServerEvent::ProbeSent { nonce, at: t5 });
     }
 
     // The cap evicted the early probes: a Pong for an early nonce no

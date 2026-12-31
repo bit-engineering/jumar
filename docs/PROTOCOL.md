@@ -302,6 +302,11 @@ The timeout is measured from the ping's confirmed transmission
 (write completion), not from when the send was decided — a stalled
 write must not eat the liveness budget, and a Pong that arrives
 within the timeout of the actual transmission always counts.
+A Pong that arrived BEFORE the ping's transmission never counts:
+ping nonces are sequential and hence guessable, so a pre-transmission
+Pong is a guessed-nonce spray, not an answer. The same postdating
+rule (arrival >= confirmed transmission) applies to arbitration
+probe Pongs.
 Arbitration deadline = the same timeout, measured from successful probe
 transmission. `wait_hint_secs` = **4× the timeout**: queue (1×) +
 bounded write (1×) + response (1×) + scheduling margin (1×). The client

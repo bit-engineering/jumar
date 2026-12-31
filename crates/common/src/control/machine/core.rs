@@ -23,6 +23,16 @@ pub(crate) enum Prelude {
     Closed,
 }
 
+/// The unified temporal validation for Pong matching — ordinary
+/// pings and arbitration probes alike: an answer must POSTDATE the
+/// confirmed transmission of what it answers. An arrival before
+/// that is a nonce spray (ping nonces are sequential, hence
+/// guessable), not an answer, and never counts — even though the
+/// saturated duration would look timely.
+pub(crate) fn postdates(arrived_at: Instant, sent: Instant) -> bool {
+    arrived_at >= sent
+}
+
 /// One ordinary ping awaiting its Pong. `sent` is the CONFIRMED
 /// transmission time: None until the adapter's Sent feedback arrives
 /// (the write is still in flight; a failed write tears the connection
@@ -327,6 +337,11 @@ impl ChannelCore {
             // unconfirmed ping as liveness.
             return PingMatch::Unmatched;
         };
+        if !postdates(arrived_at, sent) {
+            // Pre-transmission arrival: a guessed-nonce spray, not an
+            // answer — never count it (see postdates).
+            return PingMatch::Unmatched;
+        }
         if arrived_at.saturating_duration_since(sent) > self.cfg.liveness_timeout {
             actions.push(CoreAction::Close(CloseReason::PeerDead).into());
             self.closed = true;
@@ -355,9 +370,9 @@ impl ChannelCore {
             let Some(sent) = p.sent else {
                 return true;
             };
-            !arrivals
-                .get(&p.nonce)
-                .is_some_and(|at| *at >= sent && at.saturating_duration_since(sent) <= timeout)
+            !arrivals.get(&p.nonce).is_some_and(|at| {
+                postdates(*at, sent) && at.saturating_duration_since(sent) <= timeout
+            })
         });
     }
 

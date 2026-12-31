@@ -314,7 +314,7 @@ impl ControlDriver {
                 })
                 .await;
             self.pending
-                .push_back(machine::ServerEvent::ProbeSent { nonce });
+                .push_back(machine::ServerEvent::ProbeSent { nonce, at: sent_at });
         }
         true
     }

@@ -13,7 +13,7 @@ use crate::control::proto::{
 };
 use crate::{is_valid_client_label, RouteKey};
 
-use super::core::{ChannelCore, PingMatch, Prelude};
+use super::core::{postdates, ChannelCore, PingMatch, Prelude};
 use super::{CloseReason, Config, CoreAction, RejectedRoute};
 
 /// The server adapter's decision for a received Hello.
@@ -81,10 +81,12 @@ pub enum ServerEvent {
     /// with this exact nonce (top bit set by the arbitrator). No timestamp
     /// is attached: queueing time is not transmission time.
     Probe { nonce: u64 },
-    /// Server adapter: the probe Ping was written successfully. The
-    /// arbitrator arms its response window; the machine only enables Pong
-    /// correlation for this nonce.
-    ProbeSent { nonce: u64 },
+    /// Server adapter: the probe Ping was written successfully at `at`
+    /// (write-completion time). The arbitrator arms its response
+    /// window; the machine enables Pong correlation for this nonce and
+    /// validates postdating against `at` (the same rule as ordinary
+    /// pings).
+    ProbeSent { nonce: u64, at: Instant },
     /// Server adapter: the arbitration aborted or its queue timeout fired.
     /// Retire this nonce and remove its pending/sent matching state so a
     /// stale event cannot recreate it.
@@ -178,6 +180,15 @@ enum ServerState {
 }
 
 /// The server-role machine. Owns the shared [`ChannelCore`] plus the
+/// A probe ping whose write is confirmed: Pong correlation is
+/// enabled and `sent` anchors the postdating validation (the same
+/// rule as ordinary pings). The arbitrator owns the actual response
+/// deadline; the machine never expires a probe itself.
+struct OutstandingProbe {
+    nonce: u64,
+    sent: Instant,
+}
+
 /// server-only state; `Closed` is the core's flag, not a state.
 pub struct ServerMachine {
     core: ChannelCore,
@@ -190,7 +201,7 @@ pub struct ServerMachine {
     /// the generic PeerDead check. Only the arbitrator can resolve their
     /// response deadline, so stale Probe/Sent/Abort orderings cannot purge
     /// an incumbent through the machine's ordinary liveness path.
-    outstanding_probes: VecDeque<u64>,
+    outstanding_probes: VecDeque<OutstandingProbe>,
     /// Arbitration probes whose Ping action exists but whose write
     /// feedback has not arrived.
     probes_awaiting_send: HashSet<u64>,
@@ -258,7 +269,7 @@ impl ServerMachine {
             }
             ServerEvent::Sent { seq, at } => self.core.on_sent(seq, at),
             ServerEvent::Probe { nonce } => self.on_probe(nonce, &mut actions),
-            ServerEvent::ProbeSent { nonce } => self.on_probe_sent(nonce),
+            ServerEvent::ProbeSent { nonce, at } => self.on_probe_sent(nonce, at),
             ServerEvent::ProbeAborted { nonce } => self.on_probe_aborted(nonce),
         }
         actions
@@ -291,7 +302,7 @@ impl ServerMachine {
                     // a late Pong already pushed the PeerDead close.
                     PingMatch::Late => return,
                     PingMatch::Unmatched => {
-                        if !self.match_probe(l.nonce) {
+                        if !self.match_probe(l.nonce, now) {
                             // Unmatched/late Pong: ignored, never answered.
                             return;
                         }
@@ -378,13 +389,23 @@ impl ServerMachine {
     }
 
     /// Remove a matching arbitration probe; true when one matched.
-    fn match_probe(&mut self, nonce: u64) -> bool {
-        if let Some(pos) = self.outstanding_probes.iter().position(|n| *n == nonce) {
-            self.outstanding_probes.remove(pos);
-            true
-        } else {
-            false
+    fn match_probe(&mut self, nonce: u64, arrived_at: Instant) -> bool {
+        let Some(pos) = self
+            .outstanding_probes
+            .iter()
+            .position(|p| p.nonce == nonce)
+        else {
+            return false;
+        };
+        // The same postdating rule as ordinary pings: a Pong that
+        // arrived before the probe's confirmed transmission is a
+        // guessed-nonce spray, not an answer. The probe stays
+        // matchable — the real Pong may still arrive.
+        if !postdates(arrived_at, self.outstanding_probes[pos].sent) {
+            return false;
         }
+        self.outstanding_probes.remove(pos);
+        true
     }
 
     fn on_result(&mut self, r: &ResultMsg, actions: &mut Vec<ServerAction>) {
@@ -700,7 +721,7 @@ impl ServerMachine {
         }
     }
 
-    fn on_probe_sent(&mut self, nonce: u64) {
+    fn on_probe_sent(&mut self, nonce: u64, at: Instant) {
         if self.core.is_closed() || nonce <= self.probe_nonce_floor {
             return;
         }
@@ -716,7 +737,8 @@ impl ServerMachine {
         if self.outstanding_probes.len() >= MAX_OUTSTANDING_PROBES {
             self.outstanding_probes.pop_front();
         }
-        self.outstanding_probes.push_back(nonce);
+        self.outstanding_probes
+            .push_back(OutstandingProbe { nonce, sent: at });
     }
 
     fn on_probe_aborted(&mut self, nonce: u64) {
@@ -725,7 +747,7 @@ impl ServerMachine {
         // touched, and probe expiry itself belongs only to the arbitrator.
         self.probe_nonce_floor = self.probe_nonce_floor.max(nonce);
         self.probes_awaiting_send.remove(&nonce);
-        self.outstanding_probes.retain(|n| *n != nonce);
+        self.outstanding_probes.retain(|p| p.nonce != nonce);
     }
 }
 
