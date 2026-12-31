@@ -20,11 +20,12 @@ use tokio::sync::mpsc;
 
 use connect::Established;
 
-/// How one connection task ended: whether a connection existed (drives
-/// the backoff cadence) and the server-directed reconnect delay from a
+/// How one connection task ended: how long a connection existed
+/// (drives the backoff cadence — None = the dial never got a
+/// connection up) and the server-directed reconnect delay from a
 /// Retry-After header on 429/503, if any.
 pub struct ConnectionEnd {
-    pub was_connected: bool,
+    pub connected_for: Option<Duration>,
     pub retry_after: Option<Duration>,
 }
 
@@ -53,12 +54,17 @@ pub async fn run_connection(
                 jumar_common::logging::error_chain(&e)
             );
             return ConnectionEnd {
-                was_connected: e.was_connected(),
+                // a control-stream-stage failure had the data plane up
+                // only momentarily — far below any stability threshold.
+                connected_for: e.was_connected().then_some(Duration::ZERO),
                 retry_after: e.retry_after(),
             };
         }
     };
     let (ctrl_rd, ctrl_w) = tokio::io::split(control);
+    // from HERE the connection existed — the supervisor resets the
+    // backoff only if it lived past the stability threshold.
+    let established_at = Instant::now();
 
     // The sans-I/O machine: construction emits the Hello.
     // the liveness timeout is configurable (was hardcoded 15 s via
@@ -98,14 +104,14 @@ pub async fn run_connection(
             warn!("unexpected initial action on control stream to {host}:{port} — reconnecting");
             reader.abort();
             return ConnectionEnd {
-                was_connected: true,
+                connected_for: Some(established_at.elapsed()),
                 retry_after: None,
             };
         };
         if !driver.write_send(seq, &msg).await {
             reader.abort();
             return ConnectionEnd {
-                was_connected: true,
+                connected_for: Some(established_at.elapsed()),
                 retry_after: None,
             };
         }
@@ -141,7 +147,7 @@ pub async fn run_connection(
         jumar_common::logging::error_chain(&reason)
     );
     ConnectionEnd {
-        was_connected: true,
+        connected_for: Some(established_at.elapsed()),
         retry_after: None,
     }
 }

@@ -101,8 +101,9 @@ pub enum DialError {
 }
 
 impl DialError {
-    /// Whether the data plane was up when the attempt failed (drives
-    /// the backoff reset in the supervisor).
+    /// Whether the data plane was up when the attempt failed (the
+    /// supervisor treats it as a momentary connection for the
+    /// backoff cadence).
     pub fn was_connected(&self) -> bool {
         matches!(
             self,

@@ -13,9 +13,24 @@ use crate::reload;
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// A connection that lived at least this long counts as STABLE:
+/// its teardown resets the exponential backoff to the minimum.
+/// Shorter-lived connections keep the backoff advancing, so a peer
+/// that accepts and immediately drops every attempt cannot pin the
+/// reconnect cadence at the 1 s minimum.
+const STABLE_CONNECTION: Duration = Duration::from_secs(60);
 /// Upper bound for a server-directed Retry-After delay, so a
 /// malicious server cannot park the client indefinitely.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
+
+/// Whether a connection that lived `connected_for` resets the
+/// exponential backoff to the minimum: only a STABLE connection
+/// (at least STABLE_CONNECTION) does. A peer that accepts and
+/// immediately drops every attempt keeps the backoff advancing
+/// instead of pinning the reconnect cadence at the 1 s minimum.
+fn resets_backoff(connected_for: Option<Duration>) -> bool {
+    connected_for.is_some_and(|d| d >= STABLE_CONNECTION)
+}
 
 /// does this reload notice change the connection identity
 /// (server/token/label/CA path, or CA content at the same path)? Identity
@@ -349,7 +364,7 @@ async fn connected(
     }
     if let Some(res) = task_done {
         let ConnectionEnd {
-            was_connected,
+            connected_for,
             retry_after,
         } = match res {
             Ok(v) => v,
@@ -358,13 +373,13 @@ async fn connected(
                 // as an ordinary failed dial.
                 error!("connection task failed: {e}");
                 ConnectionEnd {
-                    was_connected: false,
+                    connected_for: None,
                     retry_after: None,
                 }
             }
         };
-        if was_connected {
-            ctx.backoff = MIN_BACKOFF; // reset after a successful connection
+        if resets_backoff(connected_for) {
+            ctx.backoff = MIN_BACKOFF; // reset after a stable connection
         }
         // a server-directed Retry-After wins over the exponential
         // backoff (clamped to a sane range); otherwise back off
@@ -441,6 +456,18 @@ async fn connected(
 mod tests {
     use super::*;
     use crate::config::RouteConfig;
+
+    #[test]
+    fn backoff_resets_only_after_a_stable_connection() {
+        // never connected / momentary / just under the threshold:
+        // the exponential backoff keeps advancing.
+        assert!(!resets_backoff(None));
+        assert!(!resets_backoff(Some(Duration::ZERO)));
+        assert!(!resets_backoff(Some(Duration::from_secs(59))));
+        // at and past the threshold: reset to the minimum.
+        assert!(resets_backoff(Some(STABLE_CONNECTION)));
+        assert!(resets_backoff(Some(Duration::from_secs(3600))));
+    }
 
     fn base_config() -> ClientConfig {
         ClientConfig {
