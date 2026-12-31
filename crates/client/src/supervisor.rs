@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::config::ClientConfig;
 use crate::connection::{run_connection, ConnCommand, ConnectionEnd};
 use crate::reload;
+use tokio_util::sync::CancellationToken;
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -256,6 +257,9 @@ pub enum Supervisor {
     Connected {
         task: tokio::task::JoinHandle<ConnectionEnd>,
         cmd_tx: tokio::sync::mpsc::Sender<ConnCommand>,
+        /// Operator shutdown for this connection (identity change):
+        /// cancelled to tear the task down even mid-write.
+        shutdown: CancellationToken,
     },
 }
 
@@ -285,7 +289,11 @@ impl Supervisor {
         match self {
             Supervisor::Dial => dial(ctx).await,
             Supervisor::Backoff { deadline } => backoff(ctx, deadline).await,
-            Supervisor::Connected { task, cmd_tx } => connected(ctx, task, cmd_tx).await,
+            Supervisor::Connected {
+                task,
+                cmd_tx,
+                shutdown,
+            } => connected(ctx, task, cmd_tx, shutdown).await,
         }
     }
 }
@@ -309,8 +317,13 @@ async fn dial(ctx: &mut SupervisorCtx) -> Supervisor {
         }
     }
     let (tx, rx) = tokio::sync::mpsc::channel(8);
-    let task = tokio::spawn(run_connection(ctx.config.clone(), rx));
-    Supervisor::Connected { task, cmd_tx: tx }
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(run_connection(ctx.config.clone(), rx, shutdown.clone()));
+    Supervisor::Connected {
+        task,
+        cmd_tx: tx,
+        shutdown,
+    }
 }
 
 /// sleeping before the redial; reloads still apply. An IDENTITY
@@ -354,6 +367,7 @@ async fn connected(
     ctx: &mut SupervisorCtx,
     mut task: tokio::task::JoinHandle<ConnectionEnd>,
     cmd_tx: tokio::sync::mpsc::Sender<ConnCommand>,
+    shutdown: CancellationToken,
 ) -> Supervisor {
     // Record which branch fired; handle after the select so the
     // task/cmd_tx borrows are released before they move back into the
@@ -421,7 +435,10 @@ async fn connected(
                 } else {
                     info!("expected_visitors_per_client changed — tearing down and redialing");
                 }
-                let _ = cmd_tx.send(ConnCommand::Shutdown).await;
+                // the cancellation token tears the task down even
+                // mid-write — a backpressured control stream must not
+                // delay the revocation until the stall timeout.
+                shutdown.cancel();
                 ctx.backoff = MIN_BACKOFF;
             }
             ReloadPlan::Apply {
@@ -451,7 +468,11 @@ async fn connected(
             }
         }
     }
-    Supervisor::Connected { task, cmd_tx }
+    Supervisor::Connected {
+        task,
+        cmd_tx,
+        shutdown,
+    }
 }
 
 #[cfg(test)]

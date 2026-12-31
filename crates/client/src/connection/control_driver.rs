@@ -19,6 +19,7 @@ use prost::Message as _;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
+use tokio_util::sync::CancellationToken;
 
 use super::connect::EdgeConn;
 use super::inbound::InboundGate;
@@ -62,7 +63,11 @@ impl std::fmt::Display for ClientTeardown {
     }
 }
 
-/// Commands from the main loop to a live connection.
+/// Commands from the main loop to a live connection. Identity changes
+/// (token/label/server/CA) do NOT arrive on this channel: they ride the
+/// connection's cancellation token so a backpressured control write
+/// cannot delay the teardown (the main loop redials once the task
+/// ends, PROTOCOL.md §8).
 pub enum ConnCommand {
     /// Config reload → apply the new config to the live connection.
     /// One config Arc is the single source of truth; `update_timing` /
@@ -74,10 +79,6 @@ pub enum ConnCommand {
         update_timing: bool,
         push_routes: bool,
     },
-    /// Config reload changed the identity (token/label/server/CA) → tear
-    /// down first; the main loop redials (PROTOCOL.md §8: a live old
-    /// connection would win arbitration or leak its routes).
-    Shutdown,
 }
 
 /// The client's frame→event constructor for the generic sink.
@@ -157,9 +158,15 @@ pub struct ClientDriver<W> {
     /// a peer that never completes the handshake must not reset the
     /// backoff, however long the attempt lived.
     registered_at: Option<Instant>,
+    /// Operator shutdown (identity change): selected against the drive
+    /// loop and every control write, so a backpressured write cannot
+    /// delay revocation until the stall timeout (the liveness timeout)
+    /// expires.
+    shutdown: CancellationToken,
 }
 
 impl<W: AsyncWrite + Unpin> ClientDriver<W> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: Arc<ClientConfig>,
         host: String,
@@ -168,6 +175,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
         machine: machine::ClientMachine,
         cfg: machine::Config,
         ctrl_w: W,
+        shutdown: CancellationToken,
     ) -> Self {
         let inbound = InboundGate::new(
             &config,
@@ -189,6 +197,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
             unknown_logs: LogBudget::every_k(64),
             result_logs: LogBudget::first_then_suppress(8),
             registered_at: None,
+            shutdown,
         }
     }
 
@@ -209,41 +218,52 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
         self.registered_at
     }
 
-    /// Write one Send action to the control stream. Returns false on
-    /// write failure. Callers match the action variant explicitly — a
-    /// non-Send action is a caller bug, never a silent no-op.
+    /// Write one Send action to the control stream. `Err(reason)`
+    /// means tear down with that reason. Callers match the action
+    /// variant explicitly — a non-Send action is a caller bug, never
+    /// a silent no-op.
     pub async fn write_send(
         &mut self,
         seq: u32,
         msg: &jumar_common::control::proto::Message,
-    ) -> bool {
+    ) -> Result<(), ClientTeardown> {
         let host = self.host.clone();
         let port = self.port;
         let payload = msg.encode();
+        let max_frame_payload = self.cfg.max_frame_payload;
+        let stall_timeout = self.cfg.liveness_timeout;
         // shared bounded write (cap + stall bound); the Display
-        // text is shared, the prefix and consequence are not.
-        if let Err(e) = channel::write_frame(
-            &mut self.ctrl_w,
-            msg.type_id(),
-            seq,
-            &payload,
-            self.cfg.max_frame_payload,
-            self.cfg.liveness_timeout,
-        )
-        .await
-        {
-            warn!(
-                "control stream to {host}:{port}: {} — reconnecting",
-                error_chain(&e)
-            );
-            return false;
+        // text is shared, the prefix and consequence are not. The
+        // operator shutdown token is selected AGAINST THE WRITE
+        // itself: a backpressured control stream (a server that
+        // stopped reading) must not delay revocation until the stall
+        // timeout — which is the liveness timeout — expires.
+        tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => Err(ClientTeardown::IdentityChange),
+            r = channel::write_frame(
+                &mut self.ctrl_w,
+                msg.type_id(),
+                seq,
+                &payload,
+                max_frame_payload,
+                stall_timeout,
+            ) => match r {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    warn!(
+                        "control stream to {host}:{port}: {} — reconnecting",
+                        error_chain(&e)
+                    );
+                    Err(Teardown::MachineClosed.into())
+                }
+            },
         }
-        true
     }
 
-    /// Feed one event to the machine and drain the actions. Returns false
-    /// when the connection must be torn down. Self-targeted feedback
-    /// (ReadyForSnapshot) goes back into `pending`.
+    /// Feed one event to the machine and drain the actions.
+    /// `Err(reason)` means tear down with that reason. Self-targeted
+    /// feedback (ReadyForSnapshot) goes back into `pending`.
     /// Queue one reader message into the pending queue; terminal
     /// messages (EOF, protocol error) return the teardown reason.
     /// Shared by the select arm and the top-of-loop drain so both
@@ -272,7 +292,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
         }
     }
 
-    pub async fn process(&mut self, event: machine::ClientEvent) -> bool {
+    pub async fn process(&mut self, event: machine::ClientEvent) -> Result<(), ClientTeardown> {
         let host = self.host.clone();
         let port = self.port;
         if matches!(event, machine::ClientEvent::Tick { .. }) {
@@ -287,16 +307,14 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
             // iteration, before the next tick is queued.
             let snapshot = self.arrivals.snapshot_for(ARRIVAL_CONN_KEY);
             if self.machine.has_timely_pong_arrival(&snapshot) {
-                return true;
+                return Ok(());
             }
         }
         let actions = self.machine.handle(event);
         for action in actions {
             match action {
                 machine::ClientAction::Send { seq, msg } => {
-                    if !self.write_send(seq, &msg).await {
-                        return false;
-                    }
+                    self.write_send(seq, &msg).await?;
                 }
                 machine::ClientAction::Close(reason) => {
                     match &reason {
@@ -331,7 +349,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                             )
                         }
                     }
-                    return false;
+                    return Err(Teardown::MachineClosed.into());
                 }
                 machine::ClientAction::ReadyForSnapshot => {
                     self.registered_at = Some(Instant::now());
@@ -410,7 +428,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                 }
             }
         }
-        true
+        Ok(())
     }
 
     /// Apply one main-loop command; `Err(reason)` means tear down.
@@ -462,9 +480,6 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                     });
                 }
             }
-            ConnCommand::Shutdown => {
-                return Err(ClientTeardown::IdentityChange);
-            }
         }
         Ok(())
     }
@@ -487,6 +502,11 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
         // (liveness ordering).
         let mut tick_pending = false;
         loop {
+            // An operator shutdown is checked before any reader work
+            // is drained or processed.
+            if self.shutdown.is_cancelled() {
+                return ClientTeardown::IdentityChange;
+            }
             // Liveness ordering: queue already-read reader events BEFORE
             // a pending tick — a timely Pong that arrived in the channel
             // since the last iteration must be processed before the tick
@@ -514,12 +534,15 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                 });
             }
             while let Some(ev) = self.pending.pop_front() {
-                if !self.process(ev).await {
-                    return Teardown::MachineClosed.into();
+                if let Err(t) = self.process(ev).await {
+                    return t;
                 }
             }
             tokio::select! {
                 biased;
+                _ = self.shutdown.cancelled() => {
+                    return ClientTeardown::IdentityChange;
+                }
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(c) => {
@@ -621,6 +644,7 @@ mod tests {
         ClientDriver<tokio::io::DuplexStream>,
         tokio::io::DuplexStream,
         Vec<machine::ClientAction>,
+        CancellationToken,
     ) {
         let config = base_config();
         let cfg = machine::Config {
@@ -635,6 +659,7 @@ mod tests {
             machine::NO_WAIT_CAP,
         );
         let (w, reader) = tokio::io::duplex(4096);
+        let token = CancellationToken::new();
         (
             ClientDriver::new(
                 Arc::new(config),
@@ -644,9 +669,11 @@ mod tests {
                 machine,
                 cfg,
                 w,
+                token.clone(),
             ),
             reader,
             initial,
+            token,
         )
     }
 
@@ -654,11 +681,11 @@ mod tests {
     async fn write_send_emits_a_well_formed_hello_frame() {
         // The initial actions of a fresh client machine are the Hello;
         // the shared bounded write must put exactly that frame on the wire.
-        let (mut d, mut reader, initial) = driver();
+        let (mut d, mut reader, initial, _token) = driver();
         let machine::ClientAction::Send { seq, msg } = initial.into_iter().next().unwrap() else {
             panic!("expected a Send initial action");
         };
-        assert!(d.write_send(seq, &msg).await);
+        assert!(d.write_send(seq, &msg).await.is_ok());
 
         let mut hdr = [0u8; frame::HEADER_LEN];
         reader.read_exact(&mut hdr).await.unwrap();
@@ -675,7 +702,7 @@ mod tests {
 
     #[test]
     fn apply_push_routes_replaces_routes_and_queues_a_snapshot() {
-        let (mut d, _reader, _initial) = driver();
+        let (mut d, _reader, _initial, _token) = driver();
         let mut new_config = base_config();
         new_config.routes = vec![RouteConfig {
             edge: jumar_common::parse_edge("new.example.com:443").expect("valid route"),
@@ -697,18 +724,72 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn shutdown_tears_down_with_identity_change() {
-        let (mut d, _reader, _initial) = driver();
-        match d.handle_command(ConnCommand::Shutdown) {
-            Err(ClientTeardown::IdentityChange) => {}
-            other => panic!("expected IdentityChange, got {other:?}"),
-        }
+    #[tokio::test]
+    async fn cancelled_token_tears_down_with_identity_change() {
+        // the operator shutdown rides the cancellation token, not the
+        // command channel.
+        let (mut d, _reader, initial, token) = driver();
+        token.cancel();
+        let machine::ClientAction::Send { seq, msg } = initial.into_iter().next().unwrap() else {
+            panic!("expected a Send initial action");
+        };
+        assert!(matches!(
+            d.write_send(seq, &msg).await,
+            Err(ClientTeardown::IdentityChange)
+        ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_token_interrupts_a_backpressured_write() {
+        // regression: a server that stopped reading backpressures the
+        // control write; the operator shutdown must interrupt it
+        // immediately instead of waiting out the stall timeout (the
+        // liveness timeout — 30 s in this fixture).
+        let config = base_config();
+        let cfg = machine::Config {
+            liveness_timeout: config.liveness_timeout(),
+            ..machine::Config::default()
+        };
+        let (machine, initial) = machine::ClientMachine::new(
+            cfg.clone(),
+            Instant::now(),
+            config.client_id.clone(),
+            0,
+            machine::NO_WAIT_CAP,
+        );
+        // capacity 1: any frame write blocks until read — and nothing
+        // ever reads.
+        let (w, _reader) = tokio::io::duplex(1);
+        let token = CancellationToken::new();
+        let mut d = ClientDriver::new(
+            Arc::new(config),
+            "edge.example.com".to_string(),
+            443,
+            None,
+            machine,
+            cfg,
+            w,
+            token.clone(),
+        );
+        let machine::ClientAction::Send { seq, msg } = initial.into_iter().next().unwrap() else {
+            panic!("expected a Send initial action");
+        };
+        let canceller = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            canceller.cancel();
+        });
+        let r = tokio::time::timeout(Duration::from_secs(5), d.write_send(seq, &msg))
+            .await
+            .expect(
+                "the shutdown must interrupt the stalled write, not wait out the stall timeout",
+            );
+        assert!(matches!(r, Err(ClientTeardown::IdentityChange)));
     }
 
     #[test]
     fn apply_update_timing_applies_to_config_machine_and_inbound() {
-        let (mut d, _reader, _initial) = driver();
+        let (mut d, _reader, _initial, _token) = driver();
         let mut new_config = base_config();
         new_config.backend_connect_timeout_secs = 7;
         new_config.liveness_timeout_secs = 45;
@@ -777,12 +858,15 @@ mod tests {
 
     #[tokio::test]
     async fn expiry_tick_is_dropped_when_a_timely_arrival_is_recorded() {
-        let (mut d, mut reader, _initial) = driver();
+        let (mut d, mut reader, _initial, _token) = driver();
         let start = Instant::now();
         // the first ping fires one ping interval (liveness/3 = 10 s)
         // after machine construction
         let tick_at = start + Duration::from_secs(11);
-        assert!(d.process(machine::ClientEvent::Tick { now: tick_at }).await);
+        assert!(d
+            .process(machine::ClientEvent::Tick { now: tick_at })
+            .await
+            .is_ok());
         let (t, _seq, msg) = read_wire_message(&mut reader).await;
         let nonce = match (t, msg) {
             (proto::msg_type::PING, proto::Message::Ping(l)) => l.nonce,
@@ -797,7 +881,8 @@ mod tests {
             .process(machine::ClientEvent::Tick {
                 now: tick_at + Duration::from_secs(31),
             })
-            .await;
+            .await
+            .is_ok();
         assert!(alive, "the tick must be dropped, not close the machine");
         assert!(!d.machine.is_closed());
     }
@@ -805,17 +890,21 @@ mod tests {
     #[tokio::test]
     async fn expiry_tick_closes_when_no_arrival_is_recorded() {
         // control: without a read-time arrival the same tick closes.
-        let (mut d, mut reader, _initial) = driver();
+        let (mut d, mut reader, _initial, _token) = driver();
         let start = Instant::now();
         let tick_at = start + Duration::from_secs(11);
-        assert!(d.process(machine::ClientEvent::Tick { now: tick_at }).await);
+        assert!(d
+            .process(machine::ClientEvent::Tick { now: tick_at })
+            .await
+            .is_ok());
         let (_t, _seq, msg) = read_wire_message(&mut reader).await;
         assert!(matches!(msg, proto::Message::Ping(_)));
         let alive = d
             .process(machine::ClientEvent::Tick {
                 now: tick_at + Duration::from_secs(31),
             })
-            .await;
+            .await
+            .is_ok();
         assert!(!alive, "an unanswered ping past the deadline must close");
         assert!(d.machine.is_closed());
     }

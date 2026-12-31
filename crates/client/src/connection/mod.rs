@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use crate::config::ClientConfig;
 use jumar_common::control::machine;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use connect::Established;
 
@@ -34,32 +35,33 @@ pub struct ConnectionEnd {
 pub async fn run_connection(
     config: ClientConfig,
     mut cmd_rx: mpsc::Receiver<ConnCommand>,
+    shutdown: CancellationToken,
 ) -> ConnectionEnd {
     // one Arc is the connection's single config source; routes derive
     // from it (see ConnCommand::Apply).
     let config = Arc::new(config);
-    // Cancellation-aware dial: a Shutdown queued while the attempt is
-    // still in flight (operator identity change, supervisor reconnect)
-    // aborts the dial instead of parking the task until every phase
-    // timeout expires. cmd_rx is ALWAYS polled (biased first, like the
-    // drive loop) — a parked Apply must not mask a following Shutdown.
-    // An Apply that arrives mid-dial is stashed and delivered to the
-    // driver once the connection is up.
+    // Cancellation-aware dial: an operator shutdown (identity change)
+    // while the attempt is still in flight aborts the dial instead of
+    // parking the task until every phase timeout expires — it rides
+    // the cancellation token, selected biased-first like the drive
+    // loop. cmd_rx is ALWAYS polled too: a parked Apply must not mask
+    // a gone supervisor. An Apply that arrives mid-dial is stashed and
+    // delivered to the driver once the connection is up.
     let mut deferred: Option<ConnCommand> = None;
     let mut establish = std::pin::pin!(connect::establish(&config));
     let established = loop {
         tokio::select! {
             biased;
+            _ = shutdown.cancelled() => {
+                info!("shutdown during dial to {} — abandoning the attempt", config.server_addr);
+                return ConnectionEnd {
+                    connected_for: None,
+                    retry_after: None,
+                };
+            }
             cmd = cmd_rx.recv() => {
                 match dial_command(cmd, &mut deferred) {
                     DialCmd::Continue => {}
-                    DialCmd::Shutdown => {
-                        info!("shutdown during dial to {} — abandoning the attempt", config.server_addr);
-                        return ConnectionEnd {
-                            connected_for: None,
-                            retry_after: None,
-                        };
-                    }
                     // the supervisor is gone — stop the attempt.
                     DialCmd::SupervisorGone => {
                         return ConnectionEnd {
@@ -129,6 +131,7 @@ pub async fn run_connection(
         machine,
         cfg,
         ctrl_w,
+        shutdown.clone(),
     );
     // the reader hook records Pong arrivals into the driver's shared
     // read-time record (tick reconciliation).
@@ -151,7 +154,7 @@ pub async fn run_connection(
                 retry_after: None,
             };
         };
-        if !driver.write_send(seq, &msg).await {
+        if driver.write_send(seq, &msg).await.is_err() {
             reader.abort();
             return ConnectionEnd {
                 connected_for: None,
@@ -209,8 +212,6 @@ pub async fn run_connection(
 enum DialCmd {
     /// Keep dialing — an Apply was parked in `deferred`.
     Continue,
-    /// Abandon the attempt: operator Shutdown (identity change).
-    Shutdown,
     /// Abandon the attempt: the supervisor is gone.
     SupervisorGone,
 }
@@ -218,11 +219,11 @@ enum DialCmd {
 /// Handle one command received during the dial. An Apply is parked in
 /// `deferred` for post-establish delivery — the latest replaces any
 /// earlier one (applies are full state) — and a parked Apply never
-/// masks a following Shutdown or a gone supervisor: the command channel
-/// is always polled while the dial is in flight.
+/// masks a gone supervisor: the command channel is always polled while
+/// the dial is in flight. An operator shutdown rides the cancellation
+/// token, not this channel.
 fn dial_command(cmd: Option<ConnCommand>, deferred: &mut Option<ConnCommand>) -> DialCmd {
     match cmd {
-        Some(ConnCommand::Shutdown) => DialCmd::Shutdown,
         Some(c) => {
             *deferred = Some(c);
             DialCmd::Continue
@@ -252,17 +253,6 @@ mod tests {
             update_timing: true,
             push_routes: true,
         }
-    }
-
-    #[test]
-    fn shutdown_abandons_the_dial_even_with_an_apply_parked() {
-        // regression: a parked Apply must not mask a following Shutdown
-        // (the old `if deferred.is_none()` arm guard did exactly that).
-        let mut deferred = Some(apply("old"));
-        assert_eq!(
-            dial_command(Some(ConnCommand::Shutdown), &mut deferred),
-            DialCmd::Shutdown
-        );
     }
 
     #[test]
