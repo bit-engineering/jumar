@@ -93,16 +93,18 @@ pub fn init(log: &LogConfig) {
 ///   zero-width spaces/joiners/marks (U+200B–U+200F, U+061C), word joiner
 ///   and invisible operators (U+2060–U+2064), BOM (U+FEFF), soft hyphen
 ///   (U+00AD), interlinear annotations (U+FFF9–U+FFFB), variation
-///   selectors (U+FE00–U+FE0F, U+180B–U+180D)
+///   selectors (U+FE00–U+FE0F, U+180B–U+180D, U+E0100–U+E01EF)
 ///
 /// Rust's Debug escaping (`{:?}`) does not escape these either, so log
 /// sites must not rely on `{:?}` for peer-controlled strings.
 pub fn is_log_unsafe_char(c: char) -> bool {
     // the COMPLETE Unicode Cf (format control) set as of
-    // Unicode 16.0, plus the Mongolian free variation selectors
-    // (U+180B..U+180D, category Mn) the list already covered. The
-    // original hand-maintained partial list let U+0600, U+180E, the tag
-    // characters and others through raw into logs and labels.
+    // Unicode 16.0, plus the variation selectors outside Cf:
+    // Mongolian free variation selectors (U+180B..U+180D) and the
+    // supplementary variation selectors (U+E0100..U+E01EF), all
+    // category Mn. The original hand-maintained partial list let
+    // U+0600, U+180E, the tag characters and others through raw into
+    // logs and labels.
     // Cf characters are invisible or reordering — they must never reach
     // logs unescaped or labels unvalidated. This includes ZWJ (U+200D)
     // and variation selectors (U+FE00..U+FE0F): labels built from emoji
@@ -133,6 +135,7 @@ pub fn is_log_unsafe_char(c: char) -> bool {
             | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0001}'
             | '\u{E0020}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
 }
 
@@ -277,6 +280,20 @@ mod tests {
         );
         assert_eq!(sanitize_log_field("plain string", 256), "plain string");
         assert_eq!(sanitize_log_field("", 256), "");
+    }
+
+    #[test]
+    fn sanitize_escapes_supplementary_variation_selectors() {
+        // U+E0100–U+E01EF (category Mn, outside Cf) must not reach
+        // the log raw — both range boundaries are escaped.
+        let out = sanitize_log_field("a\u{E0100}b\u{E01EF}c", 256);
+        assert!(!out.contains('\u{E0100}'), "{out:?}");
+        assert!(!out.contains('\u{E01EF}'), "{out:?}");
+        assert!(out.contains("\\u{e0100}"), "{out:?}");
+        assert!(out.contains("\\u{e01ef}"), "{out:?}");
+        // ordinary text around them passes through unchanged.
+        assert!(out.starts_with('a'));
+        assert!(out.ends_with('c'));
     }
 
     #[test]

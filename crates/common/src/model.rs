@@ -338,6 +338,10 @@ mod tests {
         assert!(!is_valid_client_label("bad\u{E0020}label"));
         assert!(!is_valid_client_label("family\u{200D}emoji"));
         assert!(!is_valid_client_label("emoji\u{FE0F}selector"));
+        // supplementary variation selectors (category Mn, outside
+        // Cf) — both range boundaries.
+        assert!(!is_valid_client_label("bad\u{E0100}label"));
+        assert!(!is_valid_client_label("bad\u{E01EF}label"));
         // Ordinary international text remains valid.
         assert!(is_valid_client_label("Grüße-München"));
         assert!(is_valid_client_label("client-🔒"));
