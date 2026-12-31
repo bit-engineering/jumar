@@ -4,7 +4,7 @@
 //! client counterpart of the server's ControlDriver. The writer is
 //! generic so the driver can be unit-tested against an in-memory duplex.
 
-use jumar_common::logging::{info, sanitize_log_field, warn, LogBudget, LogDecision};
+use jumar_common::logging::{error_chain, info, sanitize_log_field, warn, LogBudget, LogDecision};
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -220,7 +220,10 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
         )
         .await
         {
-            warn!("control stream to {host}:{port}: {e} — reconnecting");
+            warn!(
+                "control stream to {host}:{port}: {} — reconnecting",
+                error_chain(&e)
+            );
             return false;
         }
         true

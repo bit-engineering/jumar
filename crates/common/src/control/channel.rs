@@ -224,32 +224,21 @@ where
 /// Why a control-frame write failed. The Display text is shared by
 /// both roles; each role adds its own prefix and consequence
 /// ("— closing" on the server, "— reconnecting" on the client).
-#[derive(Debug)]
+/// Display carries context only — the I/O cause travels in `source`
+/// and log sites render the chain via `logging::error_chain`, so the
+/// operator line is unchanged while the cause stays typed.
+#[derive(Debug, thiserror::Error)]
 pub enum WriteError {
     /// the payload exceeds the protocol cap (internal-bug guard;
     /// acks are bounded by the snapshot hard cap).
+    #[error("outbound {0} B frame exceeds the cap (internal error)")]
     CapExceeded(usize),
     /// The write itself failed.
-    Io(std::io::Error),
+    #[error("control stream write failed")]
+    Io(#[source] std::io::Error),
     /// the peer stopped reading; the stall bound fired.
+    #[error("control stream write stalled for {0:?} (peer not reading)")]
     Stalled(Duration),
-}
-
-impl std::fmt::Display for WriteError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            WriteError::CapExceeded(len) => {
-                write!(f, "outbound {len} B frame exceeds the cap (internal error)")
-            }
-            WriteError::Io(e) => write!(f, "control stream write failed: {e}"),
-            WriteError::Stalled(d) => {
-                write!(
-                    f,
-                    "control stream write stalled for {d:?} (peer not reading)"
-                )
-            }
-        }
-    }
 }
 
 /// Encode and write one control frame with the protocol cap and
@@ -383,6 +372,36 @@ mod tests {
             .expect("reader task joined");
         let outcome = terminal.lock().unwrap().clone();
         outcome.expect("terminal outcome recorded")
+    }
+
+    #[test]
+    fn write_error_display_is_context_only_and_keeps_the_source() {
+        // Display texts are pinned — operator log lines must not
+        // change accidentally; the cause stays typed in `source` and
+        // the chain renders via error_chain (the FsError precedent).
+        let e = WriteError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "pipe broken",
+        ));
+        assert_eq!(e.to_string(), "control stream write failed");
+        let src = std::error::Error::source(&e).expect("io source kept");
+        assert_eq!(
+            src.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::BrokenPipe)
+        );
+        assert_eq!(
+            crate::logging::error_chain(&e),
+            "control stream write failed: pipe broken"
+        );
+        // source-less variants render as their Display alone.
+        assert_eq!(
+            crate::logging::error_chain(&WriteError::CapExceeded(70000)),
+            "outbound 70000 B frame exceeds the cap (internal error)"
+        );
+        assert_eq!(
+            crate::logging::error_chain(&WriteError::Stalled(Duration::from_secs(15))),
+            "control stream write stalled for 15s (peer not reading)"
+        );
     }
 
     #[tokio::test]

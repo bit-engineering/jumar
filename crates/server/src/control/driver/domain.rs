@@ -4,7 +4,7 @@
 //! feedback). The select loop and teardown live in [`super::run`], the
 //! bounded stream-open queue in [`super::outbound`].
 
-use jumar_common::logging::{info, sanitize_log_field, warn, LogBudget, LogDecision};
+use jumar_common::logging::{error_chain, info, sanitize_log_field, warn, LogBudget, LogDecision};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
@@ -288,7 +288,7 @@ impl ControlDriver {
         )
         .await
         {
-            warn!("control {}: {e} — closing", self.peer);
+            warn!("control {}: {} — closing", self.peer, error_chain(&e));
             return false;
         }
         if let Some((nonce, key)) = probe {

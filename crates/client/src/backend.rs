@@ -8,7 +8,7 @@
 //! it to its configured backend locally; the backend address never leaves
 //! the client.
 
-use jumar_common::logging::{warn, LogTokens};
+use jumar_common::logging::{error_chain, warn, LogTokens};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -288,7 +288,10 @@ pub async fn handle_request<S>(
             if proxy_log_budget.take() {
                 match e {
                     OpenError::Dial(e) => {
-                        warn!("request for {label:?}: cannot reach backend {backend}: {e}")
+                        warn!(
+                            "request for {label:?}: cannot reach backend {backend}: {}",
+                            error_chain(&e)
+                        )
                     }
                     OpenError::ProxyBuild(e) => {
                         // e is a static message (no peer content); the
@@ -296,7 +299,7 @@ pub async fn handle_request<S>(
                         warn!("request for {label:?}: cannot build PROXY header: {e}")
                     }
                     OpenError::ProxyWrite(e) => {
-                        warn!("request for {label:?}: cannot write PROXY header: {e}")
+                        warn!("request for {label:?}: {}", error_chain(&e))
                     }
                 }
             }
@@ -458,21 +461,17 @@ async fn probe_stream_write<S: tokio::io::AsyncWrite + Unpin>(stream: &mut S) ->
     }
 }
 
-/// Why the PROXY header write failed.
-#[derive(Debug)]
+/// Why the PROXY header write failed. Display carries the context
+/// only — the I/O cause travels in `source` and the log site renders
+/// the chain via `logging::error_chain`, so the operator line is
+/// unchanged while the cause stays typed.
+#[derive(Debug, thiserror::Error)]
 enum ProxyHeaderWriteError {
-    Io(std::io::Error),
+    #[error("cannot write PROXY header")]
+    Io(#[source] std::io::Error),
     /// the opening deadline expired — the backend is not reading.
+    #[error("cannot write PROXY header: timed out (backend not reading)")]
     Deadline,
-}
-
-impl std::fmt::Display for ProxyHeaderWriteError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "{e}"),
-            Self::Deadline => write!(f, "timed out (backend not reading)"),
-        }
-    }
 }
 
 /// Write the PROXY header within the remaining opening budget. A
@@ -1064,6 +1063,30 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ProxyHeaderWriteError::Deadline));
+    }
+
+    #[test]
+    fn proxy_header_write_error_display_is_context_only_and_keeps_the_source() {
+        // pinned operator lines; the I/O cause stays typed in source
+        // and renders via error_chain.
+        let e = ProxyHeaderWriteError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "pipe broken",
+        ));
+        assert_eq!(e.to_string(), "cannot write PROXY header");
+        let src = std::error::Error::source(&e).expect("io source kept");
+        assert_eq!(
+            src.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::BrokenPipe)
+        );
+        assert_eq!(
+            jumar_common::logging::error_chain(&e),
+            "cannot write PROXY header: pipe broken"
+        );
+        assert_eq!(
+            jumar_common::logging::error_chain(&ProxyHeaderWriteError::Deadline),
+            "cannot write PROXY header: timed out (backend not reading)"
+        );
     }
 
     #[tokio::test]
