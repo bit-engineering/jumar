@@ -10,7 +10,7 @@ mod inbound;
 
 pub use control_driver::ConnCommand;
 
-use jumar_common::logging::warn;
+use jumar_common::logging::{info, warn};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,18 +32,49 @@ pub struct ConnectionEnd {
 /// One connection attempt. Returns how it ended (see [`ConnectionEnd`]).
 pub async fn run_connection(
     config: ClientConfig,
-    cmd_rx: mpsc::Receiver<ConnCommand>,
+    mut cmd_rx: mpsc::Receiver<ConnCommand>,
 ) -> ConnectionEnd {
     // one Arc is the connection's single config source; routes derive
     // from it (see ConnCommand::Apply).
     let config = Arc::new(config);
+    // Cancellation-aware dial: a Shutdown queued while the attempt is
+    // still in flight (operator identity change, supervisor reconnect)
+    // aborts the dial instead of parking the task until every phase
+    // timeout expires. An Apply that arrives mid-dial is stashed and
+    // delivered to the driver once the connection is up.
+    let mut deferred: Option<ConnCommand> = None;
+    let mut establish = std::pin::pin!(connect::establish(&config));
+    let established = loop {
+        tokio::select! {
+            r = &mut establish => break r,
+            cmd = cmd_rx.recv(), if deferred.is_none() => {
+                match cmd {
+                    Some(ConnCommand::Shutdown) => {
+                        info!("shutdown during dial to {} — abandoning the attempt", config.server_addr);
+                        return ConnectionEnd {
+                            connected_for: None,
+                            retry_after: None,
+                        };
+                    }
+                    Some(c) => deferred = Some(c),
+                    // the supervisor is gone — stop the attempt.
+                    None => {
+                        return ConnectionEnd {
+                            connected_for: None,
+                            retry_after: None,
+                        };
+                    }
+                }
+            }
+        }
+    };
     let Established {
         host,
         port,
         edge_ip,
         mut conn,
         control,
-    } = match connect::establish(&config).await {
+    } = match established {
         Ok(e) => e,
         Err(e) => {
             // one boundary log for the whole dial: the stage plus the
@@ -117,7 +148,16 @@ pub async fn run_connection(
         }
     }
 
-    let reason = driver.drive(&mut conn, cmd_rx, ctrl_rx).await;
+    // a command stashed mid-dial (Apply) is delivered to the driver
+    // now that the connection is up; a failure tears down like the
+    // drive loop's own command handling.
+    let reason = match deferred {
+        Some(cmd) => match driver.handle_command(cmd) {
+            Ok(()) => driver.drive(&mut conn, cmd_rx, ctrl_rx).await,
+            Err(reason) => reason,
+        },
+        None => driver.drive(&mut conn, cmd_rx, ctrl_rx).await,
+    };
 
     // Flush + graceful close: a final frame (e.g. the SEQ_EXHAUSTED
     // farewell) must reach the socket before the connection is dropped.

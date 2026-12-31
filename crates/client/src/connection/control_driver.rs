@@ -339,7 +339,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
     }
 
     /// Apply one main-loop command; `Err(reason)` means tear down.
-    fn handle_command(&mut self, cmd: ConnCommand) -> Result<(), ClientTeardown> {
+    pub(super) fn handle_command(&mut self, cmd: ConnCommand) -> Result<(), ClientTeardown> {
         match cmd {
             ConnCommand::Apply {
                 config,

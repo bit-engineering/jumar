@@ -76,6 +76,10 @@ pub enum DialError {
     /// The handshake request write failed.
     #[error("handshake request write failed")]
     HandshakeWrite(#[source] std::io::Error),
+    /// The handshake request write exceeded its deadline — a
+    /// backpressured peer (zero window) must not park the dial task.
+    #[error("handshake request write timed out after {0:?}")]
+    HandshakeWriteTimeout(Duration),
     /// The handshake response headers exceeded the cap.
     #[error("handshake response headers too large")]
     HeadersTooLarge,
@@ -170,6 +174,23 @@ pub async fn tls_connector(
     Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
 }
 
+/// Write the handshake request within one deadline — a peer that
+/// negotiates TLS but then advertises a zero window must not park the
+/// dial task in write_all before the reader/driver starts. Generic
+/// over AsyncWrite so the backpressure behavior is unit-testable with
+/// a duplex stream.
+async fn write_handshake_request<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    request: &str,
+    timeout: Duration,
+) -> Result<(), DialError> {
+    match tokio::time::timeout(timeout, w.write_all(request.as_bytes())).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(DialError::HandshakeWrite(e)),
+        Err(_) => Err(DialError::HandshakeWriteTimeout(timeout)),
+    }
+}
+
 /// One connection attempt: TCP + keepalive + TLS + the slim control
 /// handshake (auth + version only), then the yamux data plane with the
 /// client-opened control stream.
@@ -201,11 +222,12 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, DialError> 
         };
 
     // Control handshake (v4): HTTP/1.1 Upgrade with Bearer auth and the
-    // version offer only (PROTOCOL.md §3.1).
+    // version offer only (PROTOCOL.md §3.1). The write is bounded like
+    // every other dial phase — a peer that negotiates TLS but then
+    // advertises a zero window must not park the dial task in write_all
+    // before the reader/driver starts.
     let request = build_handshake_request(&host, &config.token);
-    tls.write_all(request.as_bytes())
-        .await
-        .map_err(DialError::HandshakeWrite)?;
+    write_handshake_request(&mut tls, &request, HANDSHAKE_TIMEOUT).await?;
 
     // Read the response headers; keep any bytes past the header terminator
     // — they may already be the server's first yamux frame.
@@ -276,6 +298,38 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, DialError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn handshake_request_write_times_out_on_a_backpressured_peer() {
+        // regression: the request write had no deadline — a peer that
+        // negotiates TLS but advertises a zero window parked the dial
+        // task in write_all. A duplex stream with capacity smaller
+        // than the request blocks the write deterministically (the
+        // read half stays alive; dropping it would fail with
+        // BrokenPipe instead of blocking).
+        let (mut w, _r) = tokio::io::duplex(8);
+        let request = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let err = write_handshake_request(&mut w, request, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DialError::HandshakeWriteTimeout(_)),
+            "expected HandshakeWriteTimeout, got {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_request_write_succeeds_within_the_deadline() {
+        let (mut w, mut r) = tokio::io::duplex(1024);
+        let request = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        write_handshake_request(&mut w, request, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; request.len()];
+        r.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, request.as_bytes());
+    }
 
     #[tokio::test]
     async fn ca_trust_only_without_a_readable_ca_fails_closed() {
