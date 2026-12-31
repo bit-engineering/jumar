@@ -196,6 +196,10 @@ header strings had.
 `in_reply_to` — the client correlates acks to snapshots **FIFO over the
 ordered control stream** (exactly one ack per snapshot, in send order — stale updates from
 purged connections are dropped inert as the connection is torn down).
+The client keeps at most **one snapshot outstanding**: a desired-state
+change while one awaits its ack is parked and sent when the ack
+arrives (every snapshot is full state, so nothing is lost) — a server
+that never acks cannot grow client state without bound.
 `Result.in_reply_to`, by contrast, is validated against the outstanding
 request where one exists (e.g. a Hello rejection must answer the Hello's
 seq; the unsolicited `SEQ_EXHAUSTED` farewell uses `in_reply_to = 0`).

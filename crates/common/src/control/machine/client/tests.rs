@@ -119,6 +119,51 @@ fn push_snapshot_contract_drop_until_established_then_latest_wins() {
 }
 
 #[test]
+fn snapshot_pushes_coalesce_to_one_outstanding_plus_one_parked() {
+    // every snapshot is full desired state: a push while one awaits
+    // its ack parks the newer routes (replacing any older parked
+    // value) instead of queueing unboundedly — a server that never
+    // acks cannot grow client state without bound.
+    let now = t0();
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
+    m.handle(frame(now, 1, &hello_ack(0)));
+
+    // the first push goes out.
+    let actions = m.handle(ClientEvent::PushSnapshot {
+        routes: vec![key("a.example.com", 443)],
+    });
+    assert_eq!(sends(&actions).len(), 1);
+
+    // pushes while outstanding are parked, not sent — and only the
+    // LATEST parked state is kept.
+    for host in ["b.example.com", "c.example.com", "d.example.com"] {
+        let actions = m.handle(ClientEvent::PushSnapshot {
+            routes: vec![key(host, 443)],
+        });
+        assert!(
+            sends(&actions).is_empty(),
+            "parked while a snapshot is outstanding: {host}"
+        );
+    }
+
+    // the ack releases the parked LATEST state as the next snapshot.
+    let ack = Message::SnapshotAck(SnapshotAck {
+        accepted: vec![],
+        rejected: vec![],
+    });
+    let actions = m.handle(frame(now, 2, &ack));
+    let sent = sends(&actions);
+    assert_eq!(sent.len(), 1, "the parked snapshot is sent on the ack");
+    assert_eq!(
+        sent[0].1,
+        Message::RouteSnapshot(RouteSnapshot {
+            routes: vec![Route::from_key(&key("d.example.com", 443))],
+        }),
+        "the parked snapshot carries the latest desired state"
+    );
+}
+
+#[test]
 fn snapshot_ack_unknown_reject_code_is_preserved_not_mapped_to_ok() {
     // a rejection code this binary does not know must stay unknown
     // (code: None) with the raw value preserved — never misreported as Ok.
@@ -519,11 +564,19 @@ fn seq_exhaustion_sends_farewell_and_closes() {
     let (mut m, actions) = ClientMachine::new(cfg, now, "stack-a".into(), 0, NO_WAIT_CAP);
     assert_eq!(sends(&actions)[0].0, 1, "Hello seq 1");
     m.handle(frame(now, 1, &hello_ack(0)));
-    // Snapshots take seqs 2 and 3 (threshold inclusive).
+    // Snapshots take seqs 2 and 3 (threshold inclusive). At most one
+    // snapshot is outstanding, so each push needs its ack before the
+    // next is sent.
+    let ack = Message::SnapshotAck(SnapshotAck {
+        accepted: vec![],
+        rejected: vec![],
+    });
     let actions = m.handle(ClientEvent::PushSnapshot { routes: vec![] });
     assert_eq!(sends(&actions)[0].0, 2);
+    m.handle(frame(now, 2, &ack));
     let actions = m.handle(ClientEvent::PushSnapshot { routes: vec![] });
     assert_eq!(sends(&actions)[0].0, 3);
+    m.handle(frame(now, 3, &ack));
     // The next send would exceed the threshold → farewell + graceful close.
     let actions = m.handle(ClientEvent::PushSnapshot { routes: vec![] });
     let sent = sends(&actions);

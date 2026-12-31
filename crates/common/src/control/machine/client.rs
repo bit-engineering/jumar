@@ -3,7 +3,6 @@
 //! correlation. Sans-I/O like the server machine: `handle(Event) ->
 //! Vec<Action>`, all times arrive with events, no I/O, no clock reads.
 
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::control::proto::{self, ErrorCode, Hello, Message, ResultMsg, Route, RouteSnapshot};
@@ -110,10 +109,17 @@ enum ClientState {
     /// Deferred by arbitration; the wait data and the Hello seq live
     /// in the state.
     AwaitFinalAck { wait: ClientWait, hello_seq: u32 },
-    /// Registered; the seqs of snapshots awaiting their SnapshotAck
-    /// (FIFO correlation) live in the state.
+    /// Registered. Every snapshot is FULL desired state, so at most
+    /// one is outstanding: a push while one awaits its ack parks the
+    /// newer routes (replacing any older parked value — nothing is
+    /// lost) and they are sent when the ack arrives. A server that
+    /// never acks therefore cannot grow client state without bound.
     Established {
-        outstanding_snapshots: VecDeque<u32>,
+        /// Seq of the one sent-but-unacked snapshot, if any.
+        outstanding_snapshot: Option<u32>,
+        /// Latest desired routes parked while a snapshot is
+        /// outstanding — sent on the next SnapshotAck.
+        pending_routes: Option<Vec<RouteKey>>,
     },
 }
 
@@ -265,7 +271,8 @@ impl ClientMachine {
                     let hello_seq = *hello_seq;
                     if ack.wait_hint_secs == 0 {
                         self.state = ClientState::Established {
-                            outstanding_snapshots: VecDeque::new(),
+                            outstanding_snapshot: None,
+                            pending_routes: None,
                         };
                         actions.push(ClientAction::ReadyForSnapshot);
                     } else {
@@ -283,7 +290,8 @@ impl ClientMachine {
                 ClientState::AwaitFinalAck { .. } => {
                     if ack.wait_hint_secs == 0 {
                         self.state = ClientState::Established {
-                            outstanding_snapshots: VecDeque::new(),
+                            outstanding_snapshot: None,
+                            pending_routes: None,
                         };
                         actions.push(ClientAction::ReadyForSnapshot);
                     } else {
@@ -317,7 +325,8 @@ impl ClientMachine {
                 return;
             }
             let ClientState::Established {
-                outstanding_snapshots,
+                outstanding_snapshot,
+                pending_routes,
             } = &mut self.state
             else {
                 // guarded above
@@ -325,17 +334,25 @@ impl ClientMachine {
             };
             // SnapshotAck carries no in_reply_to — correlation
             // is FIFO over the ordered control stream (one ack per
-            // snapshot, in order). This assumption is documented in
-            // PROTOCOL.md; the popped seq is discarded by design.
-            if outstanding_snapshots.pop_front().is_none() {
+            // snapshot, in order). With at most one snapshot
+            // outstanding the correlation is the Option itself; the
+            // seq value is discarded by design. This assumption is
+            // documented in PROTOCOL.md.
+            if outstanding_snapshot.take().is_none() {
                 self.core
                     .protocol_error(actions, "SnapshotAck without outstanding snapshot".into());
                 return;
             }
+            let pending = pending_routes.take();
             actions.push(ClientAction::SnapshotApplied {
                 accepted: ack.accepted.iter().filter_map(route_key).collect(),
                 rejected: ack.rejected.iter().map(rejected_route).collect(),
             });
+            // a parked newer desired state goes out now that the
+            // previous snapshot was acked.
+            if let Some(routes) = pending {
+                self.on_push_snapshot(routes, actions);
+            }
             return;
         }
 
@@ -408,11 +425,20 @@ impl ClientMachine {
         // current routes on ReadyForSnapshot, so a deferred contender's
         // newer desired state is picked up at establishment.
         let ClientState::Established {
-            outstanding_snapshots,
+            outstanding_snapshot,
+            pending_routes,
         } = &mut self.state
         else {
             return;
         };
+        if outstanding_snapshot.is_some() {
+            // one snapshot already awaits its ack: park the newer
+            // desired state (every snapshot is full state, so this
+            // replaces any older parked value — nothing is lost) and
+            // send it when the ack arrives.
+            *pending_routes = Some(routes);
+            return;
+        }
         // self-tune the inbound SnapshotAck hard cap from the
         // snapshots we actually send — a legit ack's element total equals
         // its snapshot's route count, so the cap (4× this, min 256)
@@ -425,7 +451,7 @@ impl ClientMachine {
         };
         let seq = self.core.send(Message::RouteSnapshot(snapshot), actions);
         if !self.core.is_closed() {
-            outstanding_snapshots.push_back(seq);
+            *outstanding_snapshot = Some(seq);
         }
     }
 }
