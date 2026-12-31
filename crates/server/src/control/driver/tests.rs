@@ -1078,21 +1078,29 @@ async fn reader_records_pong_arrivals_in_the_shared_map_at_read_time() {
     .expect("the reader must record the arrival at read time");
 }
 
+/// Build a tick event like the drive loop does: with the read-time
+/// Pong arrival snapshot attached.
+fn tick_event(fx: &Fixture, now: Instant) -> machine::ServerEvent {
+    machine::ServerEvent::Tick {
+        now,
+        pong_arrivals: fx.shared.arbiter.arrivals().snapshot_for(fx.driver.conn_id),
+    }
+}
+
 #[tokio::test]
-async fn expiry_tick_is_dropped_when_a_timely_arrival_is_recorded() {
+async fn timely_arrival_reconciles_the_ping_on_the_tick() {
     // the ping's Pong event is NOT fed to the driver (it waits in the
-    // reader channel); the read-time record must still protect the
-    // ping from an expiry tick.
+    // reader channel); the tick carries the read-time arrivals
+    // snapshot and the machine reconciles the answered ping itself —
+    // the tick is never dropped adapter-side.
     let mut fx = Fixture::new().await;
     register_hello(&mut fx, "stack-a").await;
     let start = Instant::now();
     // the first ping fires one ping interval (liveness/3 = 5 s) after
     // machine construction
     let tick_at = start + Duration::from_secs(6);
-    assert!(
-        fx.process_drained(machine::ServerEvent::Tick { now: tick_at })
-            .await
-    );
+    let ev = tick_event(&fx, tick_at);
+    assert!(fx.process_drained(ev).await);
     let (t, _seq, msg) = fx.read_message().await;
     let nonce = match (t, msg) {
         (msg_type::PING, Message::Ping(l)) => l.nonce,
@@ -1104,13 +1112,11 @@ async fn expiry_tick_is_dropped_when_a_timely_arrival_is_recorded() {
         .arbiter
         .arrivals()
         .record(fx.driver.conn_id, nonce, tick_at + Duration::from_secs(5));
-    // past the deadline, with the Pong event still unprocessed
-    let alive = fx
-        .process_drained(machine::ServerEvent::Tick {
-            now: tick_at + Duration::from_secs(16),
-        })
-        .await;
-    assert!(alive, "the tick must be dropped, not close the machine");
+    // past the deadline, with the Pong event still unprocessed: the
+    // tick carries the snapshot and the machine reconciles.
+    let ev = tick_event(&fx, tick_at + Duration::from_secs(16));
+    let alive = fx.process_drained(ev).await;
+    assert!(alive, "the reconciled ping must not expire");
     assert!(!fx.driver.machine.is_closed());
 }
 
@@ -1121,17 +1127,48 @@ async fn expiry_tick_closes_when_no_arrival_is_recorded() {
     register_hello(&mut fx, "stack-a").await;
     let start = Instant::now();
     let tick_at = start + Duration::from_secs(6);
-    assert!(
-        fx.process_drained(machine::ServerEvent::Tick { now: tick_at })
-            .await
-    );
+    let ev = tick_event(&fx, tick_at);
+    assert!(fx.process_drained(ev).await);
     let (_t, _seq, msg) = fx.read_message().await;
     assert!(matches!(msg, Message::Ping(_)));
-    let alive = fx
-        .process_drained(machine::ServerEvent::Tick {
-            now: tick_at + Duration::from_secs(16),
-        })
-        .await;
+    let ev = tick_event(&fx, tick_at + Duration::from_secs(16));
+    let alive = fx.process_drained(ev).await;
     assert!(!alive, "an unanswered ping past the deadline must close");
+    assert!(fx.driver.machine.is_closed());
+}
+
+#[tokio::test]
+async fn timely_arrival_does_not_skip_the_hello_deadline() {
+    // Regression: adapter-side tick dropping used to skip ALL tick
+    // logic — a recorded timely arrival made every tick return early,
+    // so the pre-Hello deadline never fired and a connection that
+    // never sent a Hello stayed open past its bound.
+    let mut fx = Fixture::new().await;
+    let start = Instant::now();
+    fx.driver
+        .machine
+        .arm_hello_deadline(start + Duration::from_secs(10));
+    // A ping, confirmed at write time.
+    let tick_at = start + Duration::from_secs(6);
+    let ev = tick_event(&fx, tick_at);
+    assert!(fx.process_drained(ev).await);
+    let (t, _seq, msg) = fx.read_message().await;
+    let nonce = match (t, msg) {
+        (msg_type::PING, Message::Ping(l)) => l.nonce,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+    // a timely read-time arrival for the ping
+    fx.shared
+        .arbiter
+        .arrivals()
+        .record(fx.driver.conn_id, nonce, start + Duration::from_secs(8));
+    // past the Hello deadline (+10 s), with the Pong event still
+    // unprocessed: the tick is delivered and the deadline still fires.
+    let ev = tick_event(&fx, start + Duration::from_secs(11));
+    let alive = fx.process_drained(ev).await;
+    assert!(
+        !alive,
+        "the Hello deadline must still fire despite the timely arrival"
+    );
     assert!(fx.driver.machine.is_closed());
 }

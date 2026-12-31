@@ -4,7 +4,7 @@
 //! client machine: `handle(Event) -> Vec<Action>`, all times arrive with
 //! events, no I/O, no clock reads.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use crate::control::frame;
@@ -49,8 +49,14 @@ pub enum ServerEvent {
         payload: Vec<u8>,
     },
     /// Adapter timer tick — drives the ping schedule, the liveness deadline
-    /// and the Hello deadline.
-    Tick { now: Instant },
+    /// and the Hello deadline. `pong_arrivals` is the read-time Pong
+    /// arrival snapshot the adapter attaches: the machine reconciles
+    /// queued-but-timely Pongs itself and never has its tick logic
+    /// dropped adapter-side.
+    Tick {
+        now: Instant,
+        pong_arrivals: HashMap<u64, Instant>,
+    },
     /// Adapter feedback: the write of the frame with this seq completed
     /// at `at` (write-completion time). Queued immediately after the
     /// write, before any frame read afterwards is processed. Arms the
@@ -226,15 +232,6 @@ impl ServerMachine {
         }
     }
 
-    /// Read-only query for the adapter's tick reconciliation — see
-    /// [`ChannelCore::has_timely_pong_arrival`].
-    pub fn has_timely_pong_arrival(
-        &self,
-        arrivals: &std::collections::HashMap<u64, std::time::Instant>,
-    ) -> bool {
-        self.core.has_timely_pong_arrival(arrivals)
-    }
-
     pub fn handle(&mut self, event: ServerEvent) -> Vec<ServerAction> {
         let mut actions = Vec::new();
         match event {
@@ -244,7 +241,9 @@ impl ServerMachine {
                 seq,
                 payload,
             } => self.on_frame(now, msg_type, seq, &payload, &mut actions),
-            ServerEvent::Tick { now } => self.on_tick(now, &mut actions),
+            ServerEvent::Tick { now, pong_arrivals } => {
+                self.on_tick(now, &pong_arrivals, &mut actions)
+            }
             ServerEvent::HelloDecision { seq, decision } => {
                 self.on_hello_decision(seq, decision, &mut actions)
             }
@@ -508,7 +507,12 @@ impl ServerMachine {
         Some((routes, malformed))
     }
 
-    fn on_tick(&mut self, now: Instant, actions: &mut Vec<ServerAction>) {
+    fn on_tick(
+        &mut self,
+        now: Instant,
+        pong_arrivals: &HashMap<u64, Instant>,
+        actions: &mut Vec<ServerAction>,
+    ) {
         // Enforcement pass first (check-then-act): the Hello deadline
         // is evaluated before any emit — adapters process Send before
         // Close, so emitting a Ping first would delay the Close
@@ -524,7 +528,7 @@ impl ServerMachine {
                 return;
             }
         }
-        self.core.on_tick(now, actions);
+        self.core.on_tick(now, pong_arrivals, actions);
     }
 
     // ------------------------------------------------------------------

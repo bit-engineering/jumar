@@ -205,21 +205,10 @@ impl ControlDriver {
     /// Feed one event to the machine and drain the resulting actions.
     /// Returns false when the connection must be torn down.
     pub(super) async fn process(&mut self, event: machine::ServerEvent) -> bool {
-        if matches!(event, machine::ServerEvent::Tick { .. }) {
-            // Tick reconciliation: a Pong read before the liveness
-            // deadline but still queued behind earlier pending events
-            // must not lose to this tick. The reader recorded its
-            // arrival synchronously at read time; only an arrival that
-            // postdates the ping and lands within the timeout counts
-            // (a nonce spray predating the ping is not an answer). The
-            // tick is DROPPED, not deferred — the interval re-fires and
-            // the in-flight Pong event drains at the top of the next
-            // iteration, before the next tick is queued.
-            let snapshot = self.shared.arbiter.arrivals().snapshot_for(self.conn_id);
-            if self.machine.has_timely_pong_arrival(&snapshot) {
-                return true;
-            }
-        }
+        // No adapter-side tick reconciliation: the drive loop attaches
+        // the read-time Pong arrival snapshot to every tick and the
+        // machine reconciles queued-but-timely Pongs itself — no
+        // machine tick logic is ever dropped here.
         let actions = self.machine.handle(event);
         self.drain(actions).await
     }

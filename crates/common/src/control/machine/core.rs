@@ -336,27 +336,29 @@ impl ChannelCore {
         PingMatch::Matched
     }
 
-    /// Read-only query for the adapter's tick reconciliation: does the
-    /// OLDEST outstanding ping have a read-time Pong arrival that
-    /// postdates the ping's confirmed transmission and lands within
-    /// the liveness timeout? An arrival predating the ping is a nonce
-    /// spray, not an answer (ping nonces are sequential, hence
-    /// guessable), so it never counts. A ping whose write has not been
-    /// confirmed yet has nothing to reconcile — under the ordering
-    /// contract no later ping is confirmed either.
-    pub(crate) fn has_timely_pong_arrival(
-        &self,
+    /// Machine-side tick reconciliation: a Pong that ARRIVED in time
+    /// but is still queued behind earlier pending events must not lose
+    /// to this tick. Remove every outstanding ping whose confirmed
+    /// transmission has a read-time arrival that postdates it and
+    /// lands within the liveness timeout — the ping is answered; the
+    /// frame event, processed later, finds no outstanding ping and is
+    /// ignored as a duplicate. An arrival predating the transmission
+    /// is a nonce spray, not an answer (ping nonces are sequential,
+    /// hence guessable), so it never counts. Unconfirmed pings (write
+    /// still in flight) cannot be validated and are left alone.
+    pub(crate) fn reconcile_pong_arrivals(
+        &mut self,
         arrivals: &std::collections::HashMap<u64, Instant>,
-    ) -> bool {
-        let Some(ping) = self.outstanding_pings.front() else {
-            return false;
-        };
-        let Some(sent) = ping.sent else {
-            return false;
-        };
-        arrivals.get(&ping.nonce).is_some_and(|at| {
-            *at >= sent && at.saturating_duration_since(sent) <= self.cfg.liveness_timeout
-        })
+    ) {
+        let timeout = self.cfg.liveness_timeout;
+        self.outstanding_pings.retain(|p| {
+            let Some(sent) = p.sent else {
+                return true;
+            };
+            !arrivals
+                .get(&p.nonce)
+                .is_some_and(|at| *at >= sent && at.saturating_duration_since(sent) <= timeout)
+        });
     }
 
     /// Transmission feedback: the adapter confirms that the write of
@@ -376,17 +378,24 @@ impl ChannelCore {
         }
     }
 
-    /// The shared tick mechanics: the ping schedule and the liveness
-    /// deadline. Returns false when the connection closed — the caller
-    /// stops processing the tick.
+    /// The shared tick mechanics: reconciliation of read-time Pong
+    /// arrivals, the liveness deadline and the ping schedule. The
+    /// adapter always delivers the tick WITH the arrivals snapshot
+    /// attached — it never drops or defers machine logic. Returns
+    /// false when the connection closed — the caller stops processing
+    /// the tick.
     pub(crate) fn on_tick<A: From<CoreAction>>(
         &mut self,
         now: Instant,
+        pong_arrivals: &std::collections::HashMap<u64, Instant>,
         actions: &mut Vec<A>,
     ) -> bool {
         if self.closed {
             return false;
         }
+        // Reconcile first: a Pong that arrived in time but is still
+        // queued must not lose to this tick's expiry check.
+        self.reconcile_pong_arrivals(pong_arrivals);
         // Enforcement pass first (check-then-act): an expired liveness
         // deadline closes immediately, BEFORE any new emit — adapters
         // process Send before Close, so emitting a Ping first would

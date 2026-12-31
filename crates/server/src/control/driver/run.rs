@@ -220,7 +220,18 @@ pub(crate) async fn drive_control_v4(
         if tick_pending {
             tick_pending = false;
             let now = Instant::now();
-            driver.pending.push_back(machine::ServerEvent::Tick { now });
+            // Attach the read-time arrivals snapshot: frames the
+            // reader already queued drain BEFORE this tick, so the
+            // snapshot covers exactly the Pongs that arrived before
+            // the tick was created.
+            driver.pending.push_back(machine::ServerEvent::Tick {
+                now,
+                pong_arrivals: driver
+                    .shared
+                    .arbiter
+                    .arrivals()
+                    .snapshot_for(driver.conn_id),
+            });
         }
         // Process self-targeted feedback first. An ArbitrationResolved::Accept
         // event only enters pending AFTER the winner's purge+claim

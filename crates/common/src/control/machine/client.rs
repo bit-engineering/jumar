@@ -3,6 +3,7 @@
 //! correlation. Sans-I/O like the server machine: `handle(Event) ->
 //! Vec<Action>`, all times arrive with events, no I/O, no clock reads.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::control::proto::{self, ErrorCode, Hello, Message, ResultMsg, Route, RouteSnapshot};
@@ -23,8 +24,14 @@ pub enum ClientEvent {
         payload: Vec<u8>,
     },
     /// Adapter timer tick — drives the ping schedule, the liveness deadline
-    /// and the arbitration wait cap.
-    Tick { now: Instant },
+    /// and the arbitration wait cap. `pong_arrivals` is the read-time
+    /// Pong arrival snapshot the adapter attaches: the machine
+    /// reconciles queued-but-timely Pongs itself and never has its
+    /// tick logic dropped adapter-side.
+    Tick {
+        now: Instant,
+        pong_arrivals: HashMap<u64, Instant>,
+    },
     /// Adapter feedback: the write of the frame with this seq completed
     /// at `at` (write-completion time). Queued immediately after the
     /// write, before any frame read afterwards is processed. Arms the
@@ -227,15 +234,6 @@ impl ClientMachine {
         }
     }
 
-    /// Read-only query for the adapter's tick reconciliation — see
-    /// [`ChannelCore::has_timely_pong_arrival`].
-    pub fn has_timely_pong_arrival(
-        &self,
-        arrivals: &std::collections::HashMap<u64, std::time::Instant>,
-    ) -> bool {
-        self.core.has_timely_pong_arrival(arrivals)
-    }
-
     pub fn handle(&mut self, event: ClientEvent) -> Vec<ClientAction> {
         let mut actions = Vec::new();
         match event {
@@ -245,7 +243,9 @@ impl ClientMachine {
                 seq,
                 payload,
             } => self.on_frame(now, msg_type, seq, &payload, &mut actions),
-            ClientEvent::Tick { now } => self.on_tick(now, &mut actions),
+            ClientEvent::Tick { now, pong_arrivals } => {
+                self.on_tick(now, &pong_arrivals, &mut actions)
+            }
             ClientEvent::Sent { seq, at } => self.on_sent(seq, at),
             ClientEvent::PushSnapshot { routes } => self.on_push_snapshot(routes, &mut actions),
         }
@@ -456,7 +456,12 @@ impl ClientMachine {
         }
     }
 
-    fn on_tick(&mut self, now: Instant, actions: &mut Vec<ClientAction>) {
+    fn on_tick(
+        &mut self,
+        now: Instant,
+        pong_arrivals: &HashMap<u64, Instant>,
+        actions: &mut Vec<ClientAction>,
+    ) {
         // Enforcement pass first (check-then-act): every deadline is
         // evaluated before any emit — adapters process Send before
         // Close, so emitting a Ping first would delay a Close behind
@@ -486,7 +491,7 @@ impl ClientMachine {
                 return;
             }
         }
-        self.core.on_tick(now, actions);
+        self.core.on_tick(now, pong_arrivals, actions);
     }
 
     fn on_push_snapshot(&mut self, routes: Vec<RouteKey>, actions: &mut Vec<ClientAction>) {

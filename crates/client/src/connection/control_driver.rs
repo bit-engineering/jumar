@@ -309,21 +309,10 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
     pub async fn process(&mut self, event: machine::ClientEvent) -> Result<(), ClientTeardown> {
         let host = self.host.clone();
         let port = self.port;
-        if matches!(event, machine::ClientEvent::Tick { .. }) {
-            // Tick reconciliation: a Pong read before the liveness
-            // deadline but still queued behind earlier pending events
-            // must not lose to this tick. The reader recorded its
-            // arrival synchronously at read time; only an arrival that
-            // postdates the ping and lands within the timeout counts
-            // (a nonce spray predating the ping is not an answer). The
-            // tick is DROPPED, not deferred — the interval re-fires and
-            // the in-flight Pong event drains at the top of the next
-            // iteration, before the next tick is queued.
-            let snapshot = self.arrivals.snapshot_for(ARRIVAL_CONN_KEY);
-            if self.machine.has_timely_pong_arrival(&snapshot) {
-                return Ok(());
-            }
-        }
+        // No adapter-side tick reconciliation: the drive loop attaches
+        // the read-time Pong arrival snapshot to every tick and the
+        // machine reconciles queued-but-timely Pongs itself — no
+        // machine tick logic is ever dropped here.
         let actions = self.machine.handle(event);
         for action in actions {
             match action {
@@ -544,8 +533,14 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
             }
             if tick_pending {
                 tick_pending = false;
+                // Attach the read-time arrivals snapshot: frames the
+                // reader already queued drain BEFORE this tick (they
+                // were pushed at the top of this iteration), so the
+                // snapshot covers exactly the Pongs that arrived
+                // before the tick was created.
                 self.pending.push_back(machine::ClientEvent::Tick {
                     now: Instant::now(),
+                    pong_arrivals: self.arrivals.snapshot_for(ARRIVAL_CONN_KEY),
                 });
             }
             while let Some(ev) = self.pending.pop_front() {
@@ -885,18 +880,29 @@ mod tests {
         Ok(())
     }
 
+    /// Build a tick event like the drive loop does: with the
+    /// read-time Pong arrival snapshot attached.
+    fn tick_event(d: &ClientDriver<tokio::io::DuplexStream>, now: Instant) -> machine::ClientEvent {
+        machine::ClientEvent::Tick {
+            now,
+            pong_arrivals: d.arrivals.snapshot_for(ARRIVAL_CONN_KEY),
+        }
+    }
+
     #[tokio::test]
-    async fn expiry_tick_is_dropped_when_a_timely_arrival_is_recorded() {
+    async fn timely_arrival_reconciles_the_ping_on_the_tick() {
+        // A Pong read before the liveness deadline but still queued
+        // behind earlier pending events must not lose to a tick: the
+        // drive loop attaches the read-time arrivals snapshot and the
+        // machine reconciles the answered ping itself — the tick is
+        // never dropped adapter-side.
         let (mut d, mut reader, _initial, _token) = driver();
         let start = Instant::now();
         // the first ping fires one ping interval (liveness/3 = 10 s)
         // after machine construction
         let tick_at = start + Duration::from_secs(11);
-        assert!(
-            process_drained(&mut d, machine::ClientEvent::Tick { now: tick_at })
-                .await
-                .is_ok()
-        );
+        let ev = tick_event(&d, tick_at);
+        assert!(process_drained(&mut d, ev).await.is_ok());
         let (t, _seq, msg) = read_wire_message(&mut reader).await;
         let nonce = match (t, msg) {
             (proto::msg_type::PING, proto::Message::Ping(l)) => l.nonce,
@@ -906,16 +912,11 @@ mod tests {
         // 30 s liveness timeout), as the reader hook would record it
         d.arrivals
             .record(ARRIVAL_CONN_KEY, nonce, tick_at + Duration::from_secs(5));
-        // past the deadline, with the Pong event never processed
-        let alive = process_drained(
-            &mut d,
-            machine::ClientEvent::Tick {
-                now: tick_at + Duration::from_secs(31),
-            },
-        )
-        .await
-        .is_ok();
-        assert!(alive, "the tick must be dropped, not close the machine");
+        // past the deadline, with the Pong event never processed: the
+        // tick carries the snapshot and the machine reconciles.
+        let ev = tick_event(&d, tick_at + Duration::from_secs(31));
+        let alive = process_drained(&mut d, ev).await.is_ok();
+        assert!(alive, "the reconciled ping must not expire");
         assert!(!d.machine.is_closed());
     }
 
@@ -925,22 +926,54 @@ mod tests {
         let (mut d, mut reader, _initial, _token) = driver();
         let start = Instant::now();
         let tick_at = start + Duration::from_secs(11);
-        assert!(
-            process_drained(&mut d, machine::ClientEvent::Tick { now: tick_at })
-                .await
-                .is_ok()
-        );
+        let ev = tick_event(&d, tick_at);
+        assert!(process_drained(&mut d, ev).await.is_ok());
         let (_t, _seq, msg) = read_wire_message(&mut reader).await;
         assert!(matches!(msg, proto::Message::Ping(_)));
-        let alive = process_drained(
-            &mut d,
-            machine::ClientEvent::Tick {
-                now: tick_at + Duration::from_secs(31),
-            },
-        )
-        .await
-        .is_ok();
+        let ev = tick_event(&d, tick_at + Duration::from_secs(31));
+        let alive = process_drained(&mut d, ev).await.is_ok();
         assert!(!alive, "an unanswered ping past the deadline must close");
+        assert!(d.machine.is_closed());
+    }
+
+    #[tokio::test]
+    async fn timely_arrival_does_not_skip_the_hello_ack_deadline() {
+        // Regression: adapter-side tick dropping used to skip ALL
+        // tick logic — a recorded timely arrival made every tick
+        // return early, so the HelloAck deadline never fired and an
+        // unregistered connection stayed open past its bound.
+        let (mut d, mut reader, initial, _token) = driver();
+        // Write the initial Hello like connection::mod does, so the
+        // HelloAck deadline is armed by the Sent feedback.
+        for a in &initial {
+            if let machine::ClientAction::Send { seq, msg } = a {
+                d.write_send(*seq, msg).await.unwrap();
+                d.feed_sent(*seq);
+            }
+        }
+        let _hello = read_wire_message(&mut reader).await;
+        let start = Instant::now();
+        // A ping, confirmed at write time.
+        let tick_at = start + Duration::from_secs(11);
+        let ev = tick_event(&d, tick_at);
+        assert!(process_drained(&mut d, ev).await.is_ok());
+        let (t, _seq, msg) = read_wire_message(&mut reader).await;
+        let nonce = match (t, msg) {
+            (proto::msg_type::PING, proto::Message::Ping(l)) => l.nonce,
+            other => panic!("expected Ping, got {other:?}"),
+        };
+        // a timely read-time arrival for the ping
+        d.arrivals
+            .record(ARRIVAL_CONN_KEY, nonce, tick_at + Duration::from_secs(5));
+        // past the HelloAck deadline (30 s from the confirmed Hello),
+        // with the Pong event never processed: the tick is delivered
+        // and the deadline still fires.
+        let ev = tick_event(&d, tick_at + Duration::from_secs(31));
+        let alive = process_drained(&mut d, ev).await.is_ok();
+        assert!(
+            !alive,
+            "the HelloAck deadline must still fire despite the timely arrival"
+        );
         assert!(d.machine.is_closed());
     }
 }
