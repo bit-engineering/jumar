@@ -6,7 +6,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
-use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 use crate::arbitration::{AskEvent, ConnId, OwnerKey};
 use crate::config::{LimitsConfig, ListenerMode};
@@ -196,7 +197,15 @@ pub type OpenRequest = oneshot::Sender<Result<yamux::Stream, OpenFailure>>;
 /// A live control connection's handle: the shutdown signal used to tear
 /// the connection down remotely (arbitration purge, PROTOCOL.md §4.3).
 pub struct ConnHandle {
-    pub shutdown: Arc<Notify>,
+    /// Purge signal (arbitration loss), fired by the winner during
+    /// purge/claim. A CancellationToken (not a Notify) so the loser's
+    /// driver can select it against in-flight control writes and domain
+    /// waits — a backpressured write must not delay purge observation.
+    pub shutdown: CancellationToken,
+    /// This connection's visitor-pipe shutdown, closed synchronously
+    /// during purge/claim so old-owner pipes and their permits do not
+    /// outlive the route transfer, independent of driver progress.
+    pub visitor_shutdown: VisitorShutdown,
 }
 
 /// A control connection registered for an owner key (v4: registration

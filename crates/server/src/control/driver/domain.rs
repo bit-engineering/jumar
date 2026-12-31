@@ -8,7 +8,8 @@ use jumar_common::logging::{error_chain, info, sanitize_log_field, warn, LogBudg
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::arbitration::{AskEvent, ConnId, TellEvent};
 use crate::state::{ArbMsg, ClientDest, ConnHandle, Owner, Principal, ReaderMsg, Shared};
@@ -149,7 +150,7 @@ pub(super) struct ControlDriver {
     /// owner/hello_owner/generation field combination.
     pub(super) registration: Registration,
     pub(super) dest: ClientDest,
-    pub(super) shutdown: Arc<Notify>,
+    pub(super) shutdown: CancellationToken,
     /// PROTOCOL.md §3.3: unknown message types are logged first, then
     /// every 64th with the running total.
     pub(super) unknown_logs: LogBudget,
@@ -185,7 +186,7 @@ impl ControlDriver {
             pending: VecDeque::new(),
             registration: Registration::None,
             dest,
-            shutdown: Arc::new(Notify::new()),
+            shutdown: CancellationToken::new(),
             unknown_logs: LogBudget::every_k(64),
             result_logs: LogBudget::first_then_suppress(8),
         }
@@ -254,10 +255,10 @@ impl ControlDriver {
             // ProbeDeliveryTimeout); self-targeted parts come
             // back pre-mapped as DriverMsg, remote parts are
             // already routed by the actor.
-            let msgs = self
-                .shared
-                .arbiter
-                .handle(
+            let msgs = tokio::select! {
+                biased;
+                _ = self.shutdown.cancelled() => return false,
+                m = self.shared.arbiter.handle(
                     AskEvent::ProbeSending {
                         key: key.clone(),
                         conn: self.conn_id,
@@ -265,8 +266,8 @@ impl ControlDriver {
                         now: Instant::now(),
                     },
                     self.conn_id,
-                )
-                .await;
+                ) => m,
+            };
             // A delayed write can fail the queue deadline here,
             // even when no Tick ran while the driver was stalled.
             if self.deliver_arb(msgs).await.is_some() {
@@ -277,17 +278,26 @@ impl ControlDriver {
             warn!("control {}: send before control stream open", self.peer);
             return false;
         };
-        // shared bounded write (cap backstop + stall bound)
-        if let Err(e) = channel::write_frame(
+        // shared bounded write (cap backstop + stall bound), raced
+        // against the purge token so a backpressured write cannot delay
+        // purge observation (mirrors the client's write_send). The drive
+        // loop maps the cancelled token back to PurgedByArbitration at
+        // its drain check.
+        let write = channel::write_frame(
             w,
             msg.type_id(),
             seq,
             &payload,
             self.cfg.max_frame_payload,
             self.cfg.liveness_timeout,
-        )
-        .await
-        {
+        );
+        tokio::pin!(write);
+        let result = tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => return false,
+            r = &mut write => r,
+        };
+        if let Err(e) = result {
             warn!("control {}: {} — closing", self.peer, error_chain(&e));
             return false;
         }
@@ -474,11 +484,17 @@ impl ControlDriver {
         // Registry::hello for the safety argument).
         let handle = ConnHandle {
             shutdown: self.shutdown.clone(),
+            visitor_shutdown: self.dest.visitor_shutdown.clone(),
         };
-        match self
-            .shared
-            .registry
-            .hello(
+        let outcome = tokio::select! {
+            biased;
+            // A purge during the Hello wait interrupts it: the
+            // connection is being torn down anyway, and dropping the
+            // wait releases the registry lock for the winner's claim.
+            // Drop-safe: hello mutates nothing before its final
+            // register step, and teardown deregisters a late entry.
+            _ = self.shutdown.cancelled() => return,
+            outcome = self.shared.registry.hello(
                 &self.shared.arbiter,
                 crate::state::HelloRequest {
                     owner: &owner,
@@ -488,9 +504,9 @@ impl ControlDriver {
                     now: Instant::now(),
                     peer: &self.peer,
                 },
-            )
-            .await
-        {
+            ) => outcome,
+        };
+        match outcome {
             crate::state::HelloOutcome::Arbitration { msgs } => {
                 // on_hello cannot tear down (its caller continues);
                 // the only teardown-requesting message
@@ -547,7 +563,12 @@ impl ControlDriver {
         // below fails then).
         let handle = ConnHandle {
             shutdown: self.shutdown.clone(),
+            visitor_shutdown: self.dest.visitor_shutdown.clone(),
         };
+        // The claim wait is deliberately NOT raced against the purge
+        // token: a third-party purge needs the same registry lock, so
+        // it serializes behind this claim anyway, and dropping the
+        // claim mid-lock could leave a purge without its claim.
         let (purged, result) = self
             .shared
             .registry
@@ -558,9 +579,12 @@ impl ControlDriver {
                 "control {}: purged conn {incumbent} (owner {}/{}, gen {}) — arbitration loss",
                 self.peer, owner.principal, owner.label, entry.generation
             );
-            // notify_one stores a permit when no one is waiting, so
-            // the signal cannot be lost.
-            entry.handle.shutdown.notify_one();
+            // cancel() is sticky like notify_one's stored permit, so
+            // the signal cannot be lost; the visitor pipes close
+            // synchronously HERE, independent of the loser driver's
+            // progress through its in-flight writes.
+            entry.handle.shutdown.cancel();
+            entry.handle.visitor_shutdown.close();
         }
         let claimed = match result {
             Ok(g) => {

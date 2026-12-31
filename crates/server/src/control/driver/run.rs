@@ -248,11 +248,17 @@ pub(crate) async fn drive_control_v4(
         // succeeded (arb_rx arm), so the claim-before-HelloAck invariant
         // holds here.
         if !driver.drain_pending().await {
-            break 'drive Teardown::MachineClosed.into();
+            // A write interrupted by the purge token surfaces here as a
+            // plain drain failure — map it back to the purge reason.
+            break 'drive if driver.shutdown.is_cancelled() {
+                ServerTeardown::PurgedByArbitration
+            } else {
+                Teardown::MachineClosed.into()
+            };
         }
         tokio::select! {
             biased;
-            _ = driver.shutdown.notified() => {
+            _ = driver.shutdown.cancelled() => {
                 break 'drive ServerTeardown::PurgedByArbitration;
             }
             _ = &mut control_deadline, if matches!(driver.stream, ControlStream::Awaiting(_)) => {

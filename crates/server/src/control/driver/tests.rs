@@ -24,7 +24,8 @@
 
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::arbitration::{AskEvent, TellEvent};
 use crate::state::{
@@ -514,7 +515,8 @@ async fn duplicate_hello_defers_with_wait_hint_and_probes_incumbent() {
                 &o,
                 incumbent_id,
                 ConnHandle {
-                    shutdown: Arc::new(Notify::new()),
+                    shutdown: CancellationToken::new(),
+                    visitor_shutdown: crate::state::VisitorShutdown::new(),
                 },
             );
         })
@@ -575,7 +577,8 @@ async fn arbitration_loss_supersedes_deferred_contender() {
                 &o,
                 incumbent_id,
                 ConnHandle {
-                    shutdown: Arc::new(Notify::new()),
+                    shutdown: CancellationToken::new(),
+                    visitor_shutdown: crate::state::VisitorShutdown::new(),
                 },
             );
         })
@@ -735,6 +738,91 @@ async fn snapshot_from_registered_owner_applies_routes_and_acks() {
 }
 
 #[tokio::test]
+async fn arbitration_purge_cancels_token_and_closes_visitor_pipes_synchronously() {
+    // Regression: the purge fires the loser's cancellation token and
+    // closes its visitor pipes during purge/claim — independent of the
+    // loser driver's progress through in-flight writes.
+    let mut fx = Fixture::new().await;
+    let o = owner("stack-a");
+    let incumbent_id = 999;
+    let incumbent_token = CancellationToken::new();
+    let incumbent_vis = crate::state::VisitorShutdown::new();
+    let mut inc_vis_rx = incumbent_vis.subscribe();
+    let (inc_tx, _inc_rx) = mpsc::unbounded_channel();
+    fx.shared.arbiter.register_conn(incumbent_id, inc_tx).await;
+    fx.shared
+        .registry
+        .with_state(|s| {
+            crate::register::register_conn(
+                s,
+                &o,
+                incumbent_id,
+                ConnHandle {
+                    shutdown: incumbent_token.clone(),
+                    visitor_shutdown: incumbent_vis.clone(),
+                },
+            );
+        })
+        .await;
+
+    // This driver becomes the deferred contender (the incumbent holds
+    // the key), so it has a Hello owner key to claim with.
+    assert!(
+        fx.process(frame_event(msg_type::HELLO, 1, hello_payload("stack-a")))
+            .await
+    );
+    assert!(fx.drain_pending().await);
+    let _hello_ack = fx.read_message().await;
+
+    // The contender wins: the claim purges the incumbent and claims
+    // the key atomically.
+    assert!(
+        fx.driver.claim_after_arbitration_win(incumbent_id).await,
+        "the claim succeeds"
+    );
+
+    // The purge fired the incumbent's token and closed its visitor
+    // pipes synchronously — no incumbent driver progress involved.
+    assert!(
+        incumbent_token.is_cancelled(),
+        "the purge cancels the loser's token"
+    );
+    assert!(
+        *inc_vis_rx.borrow_and_update(),
+        "the purge closes the loser's visitor pipes synchronously"
+    );
+    // And the winner now holds the owner key.
+    assert_eq!(
+        fx.shared
+            .registry
+            .with_state(|s| s.conns.get(&o).expect("winner holds the key").conn_id)
+            .await,
+        fx.driver.conn_id
+    );
+}
+
+#[tokio::test]
+async fn purged_token_interrupts_control_writes() {
+    // Regression: the purge token is selected against every control
+    // write (biased first), so a backpressured write cannot delay purge
+    // observation — a pre-fired token fails the write immediately.
+    let mut fx = Fixture::new().await;
+    register_hello(&mut fx, "stack-a").await;
+    fx.driver.shutdown.cancel();
+    let actions = vec![machine::ServerAction::Send {
+        seq: 99,
+        msg: Message::Ping(Liveness { nonce: 7 }),
+    }];
+    let alive = tokio::time::timeout(TIMEOUT, fx.driver.drain(actions))
+        .await
+        .expect("a cancelled token must not hang the write");
+    assert!(
+        !alive,
+        "a cancelled purge token fails the control write immediately"
+    );
+}
+
+#[tokio::test]
 async fn snapshot_from_purged_connection_is_inert() {
     // PROTOCOL.md §4.5 stale-update guard through the driver: after the owner
     // key was purged and re-claimed by another connection, this
@@ -758,7 +846,8 @@ async fn snapshot_from_purged_connection_is_inert() {
                 &o,
                 4242,
                 ConnHandle {
-                    shutdown: Arc::new(Notify::new()),
+                    shutdown: CancellationToken::new(),
+                    visitor_shutdown: crate::state::VisitorShutdown::new(),
                 },
             );
             purged

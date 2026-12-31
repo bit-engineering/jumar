@@ -6,7 +6,8 @@ use super::*;
 use crate::state::ConnHandle;
 use std::collections::HashSet;
 use std::sync::Arc;
-use tokio::sync::{mpsc, Notify, Semaphore};
+use tokio::sync::{mpsc, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 fn owner(principal: &str, label: &str) -> Arc<Owner> {
     Arc::new(Owner {
@@ -67,7 +68,8 @@ fn policy() -> TestPolicy {
 
 fn handle() -> ConnHandle {
     ConnHandle {
-        shutdown: Arc::new(Notify::new()),
+        shutdown: CancellationToken::new(),
+        visitor_shutdown: crate::state::VisitorShutdown::new(),
     }
 }
 
