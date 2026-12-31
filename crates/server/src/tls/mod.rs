@@ -415,7 +415,7 @@ pub async fn build_tls_config(
         // load causes one harmless extra reload on the next poll rather
         // than a missed one. An unreadable file is a typed TlsError::Read
         // the caller retries with backoff.
-        let loaded_content = read_pair(&c.pem)?;
+        let loaded_content = read_pair(&c.pem).await?;
         let key = load_certified_key(
             &loaded_content.cert_pem,
             &loaded_content.key_pem,
@@ -539,13 +539,13 @@ mod tests {
     }
 
     /// Build a watched slot from files on disk, mirroring spawn_pem_watcher.
-    fn pem_slot(cert_file: &Path, key_file: &Path) -> (PemSlot, Arc<CertifiedKey>) {
+    async fn pem_slot(cert_file: &Path, key_file: &Path) -> (PemSlot, Arc<CertifiedKey>) {
         let pem = PemFiles {
             cert_file: cert_file.to_string_lossy().into_owned(),
             key_file: key_file.to_string_lossy().into_owned(),
         };
         // mirror build_tls_config — read before loading.
-        let loaded_content = read_pair(&pem).unwrap();
+        let loaded_content = read_pair(&pem).await.unwrap();
         let loaded = load_certified_key(
             &loaded_content.cert_pem,
             &loaded_content.key_pem,
@@ -559,6 +559,8 @@ mod tests {
             pem,
             last_ok: loaded_content,
             slot: slot.clone(),
+            consecutive_timeouts: 0,
+            retry_not_before: tokio::time::Instant::now(),
         };
         (state, loaded)
     }
@@ -731,10 +733,10 @@ mod tests {
         // an expired replacement and keeps serving the previous one.
         std::fs::copy(&ok_cert, dir.join("watched.pem")).unwrap();
         std::fs::copy(&ok_key, dir.join("watched.key")).unwrap();
-        let (mut state, _orig) = pem_slot(&dir.join("watched.pem"), &dir.join("watched.key"));
+        let (mut state, _orig) = pem_slot(&dir.join("watched.pem"), &dir.join("watched.key")).await;
         std::fs::copy(&exp_cert, dir.join("watched.pem")).unwrap();
         std::fs::copy(&exp_key, dir.join("watched.key")).unwrap();
-        match poll_pem_slot(&mut state) {
+        match poll_pem_slot(&mut state, tokio::time::Instant::now()).await {
             PollOutcome::Failed(msg) => assert!(msg.contains("expired"), "{msg}"),
             other => panic!("expected Failed, got {other:?}"),
         }
@@ -789,18 +791,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn reload_keeps_old_on_failure_and_retries() {
+    #[tokio::test]
+    async fn reload_keeps_old_on_failure_and_retries() {
         let dir = temp_dir("reload");
         let (cert_a, key_a) = gen_pair(&dir, "a", "a.test");
         let (cert_b, key_b) = gen_pair(&dir, "b", "b.test");
-        let (mut state, orig) = pem_slot(&cert_a, &key_a);
+        let (mut state, orig) = pem_slot(&cert_a, &key_a).await;
 
         // A writer replaces cert and key in two steps; the intermediate
         // state (cert B + key A) is mismatched. Content comparison detects
         // the change deterministically — no mtime granularity involved.
         std::fs::copy(&cert_b, &cert_a).unwrap();
-        match poll_pem_slot(&mut state) {
+        match poll_pem_slot(&mut state, tokio::time::Instant::now()).await {
             PollOutcome::Failed(_) => {}
             other => panic!("expected Failed, got {other:?}"),
         }
@@ -809,39 +811,51 @@ mod tests {
 
         // The writer finishes (key B arrives): the next poll succeeds.
         std::fs::copy(&key_b, &key_a).unwrap();
-        assert_eq!(poll_pem_slot(&mut state), PollOutcome::Reloaded);
+        assert_eq!(
+            poll_pem_slot(&mut state, tokio::time::Instant::now()).await,
+            PollOutcome::Reloaded
+        );
         assert!(!Arc::ptr_eq(&state.slot.read(), &orig));
 
         // No further changes: no reload.
-        assert_eq!(poll_pem_slot(&mut state), PollOutcome::Unchanged);
+        assert_eq!(
+            poll_pem_slot(&mut state, tokio::time::Instant::now()).await,
+            PollOutcome::Unchanged
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn unchanged_files_are_not_reloaded() {
+    #[tokio::test]
+    async fn unchanged_files_are_not_reloaded() {
         let dir = temp_dir("unchanged");
         let (cert_a, key_a) = gen_pair(&dir, "a", "a.test");
-        let (mut state, orig) = pem_slot(&cert_a, &key_a);
-        assert_eq!(poll_pem_slot(&mut state), PollOutcome::Unchanged);
+        let (mut state, orig) = pem_slot(&cert_a, &key_a).await;
+        assert_eq!(
+            poll_pem_slot(&mut state, tokio::time::Instant::now()).await,
+            PollOutcome::Unchanged
+        );
         assert!(Arc::ptr_eq(&state.slot.read(), &orig));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn content_change_triggers_reload() {
+    #[tokio::test]
+    async fn content_change_triggers_reload() {
         let dir = temp_dir("content");
         let (cert_a, key_a) = gen_pair(&dir, "a", "a.test");
         let (cert_b, key_b) = gen_pair(&dir, "b", "b.test");
-        let (mut state, orig) = pem_slot(&cert_a, &key_a);
+        let (mut state, orig) = pem_slot(&cert_a, &key_a).await;
         std::fs::copy(&cert_b, &cert_a).unwrap();
         std::fs::copy(&key_b, &key_a).unwrap();
-        assert_eq!(poll_pem_slot(&mut state), PollOutcome::Reloaded);
+        assert_eq!(
+            poll_pem_slot(&mut state, tokio::time::Instant::now()).await,
+            PollOutcome::Reloaded
+        );
         assert!(!Arc::ptr_eq(&state.slot.read(), &orig));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn mtime_only_change_is_not_a_reload() {
+    #[tokio::test]
+    async fn mtime_only_change_is_not_a_reload() {
         // inverse: detection is content-based, so rewriting the SAME
         // bytes (new mtime) must NOT reload — and conversely a
         // timestamp-preserving replace (same mtime, new content) IS
@@ -849,19 +863,22 @@ mod tests {
         // reads mtimes at all; this test pins the same-content side.
         let dir = temp_dir("mtime-only");
         let (cert_a, key_a) = gen_pair(&dir, "a", "a.test");
-        let (mut state, orig) = pem_slot(&cert_a, &key_a);
+        let (mut state, orig) = pem_slot(&cert_a, &key_a).await;
         let cert_bytes = std::fs::read(&cert_a).unwrap();
         let key_bytes = std::fs::read(&key_a).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&cert_a, &cert_bytes).unwrap();
         std::fs::write(&key_a, &key_bytes).unwrap();
-        assert_eq!(poll_pem_slot(&mut state), PollOutcome::Unchanged);
+        assert_eq!(
+            poll_pem_slot(&mut state, tokio::time::Instant::now()).await,
+            PollOutcome::Unchanged
+        );
         assert!(Arc::ptr_eq(&state.slot.read(), &orig));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn replace_between_load_and_watcher_init_is_detected() {
+    #[tokio::test]
+    async fn replace_between_load_and_watcher_init_is_detected() {
         // the watcher must compare against the content of what
         // was loaded, not re-read at init — otherwise a replace in the gap
         // between build_tls_config's load and watcher init sticks
@@ -874,7 +891,7 @@ mod tests {
             cert_file: cert_a.to_string_lossy().into_owned(),
             key_file: key_a.to_string_lossy().into_owned(),
         };
-        let loaded_content = read_pair(&pem).unwrap();
+        let loaded_content = read_pair(&pem).await.unwrap();
         let loaded = load_certified_key(
             &loaded_content.cert_pem,
             &loaded_content.key_pem,
@@ -894,8 +911,48 @@ mod tests {
         std::fs::copy(&key_b, &key_a).unwrap();
         // Phase 3: watcher init from the PendingReload, then first poll.
         let mut state = PemSlot::from_pending(pending);
-        assert_eq!(poll_pem_slot(&mut state), PollOutcome::Reloaded);
+        assert_eq!(
+            poll_pem_slot(&mut state, tokio::time::Instant::now()).await,
+            PollOutcome::Reloaded
+        );
         assert!(!Arc::ptr_eq(&state.slot.read(), &loaded));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_timeout_backoff_skips_polls_until_retry() {
+        // regression: a timed-out read may still be blocked on a
+        // stalled filesystem (the fs pool cannot cancel the syscall),
+        // so a slot backing off after read timeouts must NOT attempt
+        // reads until the backoff expires — each attempt would park
+        // another blocking thread.
+        let dir = temp_dir("backoff");
+        let (cert_a, key_a) = gen_pair(&dir, "a", "a.test");
+        let (mut state, _orig) = pem_slot(&cert_a, &key_a).await;
+        let t0 = tokio::time::Instant::now();
+        // simulate three consecutive read timeouts.
+        state.consecutive_timeouts = 3;
+        state.retry_not_before = t0 + Duration::from_secs(120);
+
+        // inside the backoff window: skipped, no read attempted.
+        assert_eq!(
+            poll_pem_slot(&mut state, t0 + Duration::from_secs(60)).await,
+            PollOutcome::Skipped
+        );
+        // remove the files: any read attempt from now on fails loudly,
+        // proving whether a read was attempted.
+        std::fs::remove_file(&cert_a).unwrap();
+        std::fs::remove_file(&key_a).unwrap();
+        assert_eq!(
+            poll_pem_slot(&mut state, t0 + Duration::from_secs(90)).await,
+            PollOutcome::Skipped
+        );
+        // after the backoff expires the read is attempted again (and
+        // fails here because the files are gone).
+        match poll_pem_slot(&mut state, t0 + Duration::from_secs(180)).await {
+            PollOutcome::Failed(_) => {}
+            other => panic!("expected Failed after the backoff, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

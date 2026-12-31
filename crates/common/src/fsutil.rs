@@ -2,23 +2,29 @@
 //! path (CA bundle, certificate) must not be read whole into memory on
 //! every watcher poll or dial.
 //!
-//! reads reject non-regular files and bound the whole
-//! operation (open + fstat + read) by `READ_TIMEOUT`, so a stalled
-//! filesystem cannot park a watcher or dial task and stop later
-//! revocation polls. The type check happens via fstat on the OPENED
-//! descriptor, not via a metadata call on the path: a FIFO swapped in
-//! between a path metadata check and the open (TOCTOU) would block a
-//! blocking open forever. On unix the open uses O_NONBLOCK, which never
-//! blocks for FIFOs (and is ignored for regular files), so the fstat on
-//! the opened descriptor sees the true file type and non-regular files
-//! are rejected before any read.
+//! reads reject non-regular files; the ASYNC variant
+//! (`read_file_capped_async`) additionally bounds the whole operation
+//! (open + fstat + read) by `READ_TIMEOUT`, so a stalled filesystem
+//! cannot park a watcher or dial task and stop later revocation
+//! polls. The SYNC variant (`read_file_capped`) has no deadline — it
+//! is only for one-shot startup reads where a stall delays startup
+//! rather than stopping a running loop. The type check happens via
+//! fstat on the OPENED descriptor, not via a metadata call on the
+//! path: a FIFO swapped in between a path metadata check and the open
+//! (TOCTOU) would block a blocking open forever. On unix the open
+//! uses O_NONBLOCK, which never blocks for FIFOs (and is ignored for
+//! regular files), so the fstat on the opened descriptor sees the
+//! true file type and non-regular files are rejected before any read.
 //!
 //! Accepted residual: `tokio::time::timeout` bounds the *await* — the
 //! awaiting task is never parked — but it cannot cancel an underlying
 //! blocking syscall already issued on a blocking thread. A permanently
 //! stalled filesystem (e.g. dead NFS) can therefore still accumulate
 //! blocked threads at the poll rate; the watcher itself keeps polling
-//! and later revocations are not stopped ('s goal).
+//! and later revocations are not stopped. The server's PEM
+//! watcher additionally backs off per slot after repeated timeouts so
+//! the accumulation is one parked thread per backoff step, not per
+//! poll.
 
 use std::io::Read as _;
 use std::time::Duration;
@@ -127,6 +133,10 @@ fn opened_file_type(f: &std::fs::File, path: &str) -> Result<(), FsError> {
 /// non-regular files (FIFO, socket, device) are rejected via fstat
 /// on the opened descriptor after a nonblocking open — no path-metadata
 /// TOCTOU window, and opening a FIFO never blocks.
+///
+/// NO deadline: a stalled filesystem parks the caller. Only for
+/// one-shot startup reads — running loops must use
+/// [`read_file_capped_async`].
 pub fn read_file_capped(path: &str, max_bytes: u64) -> Result<Vec<u8>, FsError> {
     let f = open_nonblocking(path)?;
     opened_file_type(&f, path)?;
