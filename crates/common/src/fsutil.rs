@@ -70,9 +70,27 @@ pub enum FsError {
 /// On unix O_NONBLOCK makes opening a FIFO succeed immediately (reads
 /// would return EAGAIN, but non-regular files are rejected via fstat
 /// before any read); for regular files the flag is ignored. On non-unix
-/// targets there is no O_NONBLOCK; the caller falls back to a metadata
-/// pre-check on the path (remaining TOCTOU window accepted there).
+/// targets there is no O_NONBLOCK; a metadata pre-check on the path
+/// rejects non-regular files before the open (remaining TOCTOU window
+/// accepted there — deployment targets are unix).
 fn open_nonblocking(path: &str) -> Result<std::fs::File, FsError> {
+    // no O_NONBLOCK off unix: a metadata pre-check rejects
+    // non-regular files before the open. The remaining TOCTOU window
+    // is accepted on these targets — deployment targets are unix,
+    // where the opened-descriptor fstat below is authoritative.
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::metadata(path).map_err(|e| FsError::Io {
+            op: "metadata",
+            path: path.to_string(),
+            source: e,
+        })?;
+        if !meta.is_file() {
+            return Err(FsError::NotRegularFile(format!(
+                "{path} is not a regular file"
+            )));
+        }
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -136,6 +154,22 @@ pub fn read_file_capped(path: &str, max_bytes: u64) -> Result<Vec<u8>, FsError> 
 pub async fn read_file_capped_async(path: &str, max_bytes: u64) -> Result<Vec<u8>, FsError> {
     use tokio::io::AsyncReadExt as _;
     let read = async {
+        // no O_NONBLOCK off unix: the same metadata pre-check as the
+        // sync path (see open_nonblocking) rejects non-regular files
+        // before the open.
+        #[cfg(not(unix))]
+        {
+            let meta = tokio::fs::metadata(path).await.map_err(|e| FsError::Io {
+                op: "metadata",
+                path: path.to_string(),
+                source: e,
+            })?;
+            if !meta.is_file() {
+                return Err(FsError::NotRegularFile(format!(
+                    "{path} is not a regular file"
+                )));
+            }
+        }
         let mut opts = tokio::fs::OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
