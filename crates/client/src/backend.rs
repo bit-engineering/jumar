@@ -239,60 +239,222 @@ pub async fn handle_request<S>(
     // the same deadline — TcpStream::connect(&str) would leak
     // blackholed lookups onto the blocking pool.
     let open_deadline = tokio::time::Instant::now() + connect_timeout;
-    let dial = match crate::dial::split_backend(&backend) {
-        Some((host, port)) => crate::dial::dial_tcp(host, port, open_deadline).await,
-        None => {
-            // unreachable after config validation — kept honest.
-            if proxy_log_budget.take() {
-                warn!("request for {label:?}: invalid backend address {backend:?}");
-            }
-            return;
+    let Some((host, port)) = crate::dial::split_backend(&backend) else {
+        // unreachable after config validation — kept honest.
+        if proxy_log_budget.take() {
+            warn!("request for {label:?}: invalid backend address {backend:?}");
         }
+        return;
     };
-    match dial {
-        Ok(mut backend_stream) => {
-            match proxy_header_bytes(
-                mode,
-                &open.peer,
-                edge_ip,
-                open.port as u16,
-                open.tls_terminated,
-            ) {
-                Ok(Some(bytes)) => {
-                    if let Err(e) =
-                        write_proxy_header(&mut backend_stream, &bytes, open_deadline).await
-                    {
-                        if proxy_log_budget.take() {
-                            warn!("request for {label:?}: cannot write PROXY header: {e}");
-                        }
-                        return;
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    // e is a static message (no peer content); the
-                    // budget only bounds log volume.
-                    if proxy_log_budget.take() {
-                        warn!("request for {label:?}: cannot build PROXY header: {e}");
-                    }
-                    return;
-                }
-            }
+    // The open phase additionally races the visitor stream: when the
+    // server resets the stream while the backend dial is still running
+    // (the visitor went away), the task aborts immediately instead of
+    // holding the stream handle, its permit and the yamux stream entry
+    // until the dial deadline. Without this, anonymous visitors could
+    // pile up hanging streams during a backend outage (reset each
+    // stream right after the open frame) and exhaust the transport
+    // stream cap, which terminates the whole control connection. A
+    // half-close (visitor sent its request and closed only the send
+    // side) is NOT an abort — the response path is still alive and the
+    // pipe propagates the EOF to the backend. Bytes the visitor
+    // already sent are stashed (bounded) and handed to the pipe
+    // first, so no payload is lost.
+    match open_with_reset_abort(
+        &mut stream,
+        open_backend(host, port, mode, &open, edge_ip, open_deadline),
+    )
+    .await
+    {
+        Ok(OpenOutcome::Open(mut backend_stream, stash)) => {
             // idle timeout on the client pipe too (mirrors the
             // server's) — a malicious server must not be able to park
             // this task and its backend socket indefinitely.
+            let stream = jumar_common::prefixed::PrefixedStream {
+                prefix: std::io::Cursor::new(stash),
+                inner: stream,
+            };
             let _ = jumar_common::pipe::pipe_with_idle_timeout(
-                &mut stream,
+                stream,
                 &mut backend_stream,
                 idle_timeout,
             )
             .await;
         }
+        // routine: the visitor went away while the backend was
+        // opening; dropping the stream handle here frees the permit
+        // and the yamux stream entry immediately.
+        Ok(OpenOutcome::VisitorGone) => {}
         Err(e) => {
             if proxy_log_budget.take() {
-                warn!("request for {label:?}: cannot reach backend {backend}: {e}");
+                match e {
+                    OpenError::Dial(e) => {
+                        warn!("request for {label:?}: cannot reach backend {backend}: {e}")
+                    }
+                    OpenError::ProxyBuild(e) => {
+                        // e is a static message (no peer content); the
+                        // budget only bounds log volume.
+                        warn!("request for {label:?}: cannot build PROXY header: {e}")
+                    }
+                    OpenError::ProxyWrite(e) => {
+                        warn!("request for {label:?}: cannot write PROXY header: {e}")
+                    }
+                }
             }
         }
+    }
+}
+
+/// Outcome of racing the backend open against the visitor stream.
+enum OpenOutcome<T> {
+    /// The backend opened; the visitor bytes read meanwhile must be
+    /// handed to the pipe before the stream itself.
+    Open(T, Vec<u8>),
+    /// The visitor stream ended (reset or close) while the backend
+    /// was opening — the visitor is gone.
+    VisitorGone,
+}
+
+/// Why opening the backend failed.
+#[derive(Debug)]
+enum OpenError {
+    Dial(crate::dial::DialTcpError),
+    ProxyBuild(&'static str),
+    ProxyWrite(ProxyHeaderWriteError),
+}
+
+/// Dial the backend and write the PROXY header under one absolute
+/// deadline. Does not touch the visitor stream — the caller races
+/// this phase against visitor-stream reads.
+async fn open_backend(
+    host: &str,
+    port: u16,
+    mode: ProxyMode,
+    open: &StreamOpenV4,
+    edge_ip: Option<IpAddr>,
+    open_deadline: tokio::time::Instant,
+) -> Result<tokio::net::TcpStream, OpenError> {
+    let mut backend_stream = crate::dial::dial_tcp(host, port, open_deadline)
+        .await
+        .map_err(OpenError::Dial)?;
+    if let Some(bytes) = proxy_header_bytes(
+        mode,
+        &open.peer,
+        edge_ip,
+        open.port as u16,
+        open.tls_terminated,
+    )
+    .map_err(OpenError::ProxyBuild)?
+    {
+        write_proxy_header(&mut backend_stream, &bytes, open_deadline)
+            .await
+            .map_err(OpenError::ProxyWrite)?;
+    }
+    Ok(backend_stream)
+}
+
+/// Upper bound for visitor bytes stashed while the backend opens.
+/// Beyond the cap the read branch disables and the bytes stay in the
+/// transport's flow-controlled buffer (bounded by the stream receive
+/// window); the pipe drains them once the open completes.
+const VISITOR_STASH_CAP: usize = 64 * 1024;
+
+/// What one read of the visitor stream during the backend open
+/// yielded.
+enum VisitorChunk {
+    /// Payload bytes were stashed.
+    Data,
+    /// EOF but the stream is still writable — a half-close, not a
+    /// reset. Stop reading; the phase continues and the pipe
+    /// propagates the EOF to the backend.
+    HalfClosed,
+    /// Reset or connection error — the visitor is gone.
+    Gone,
+}
+
+/// Race the backend-open phase against the visitor stream: abort when
+/// the stream is reset, stash payload that arrives meanwhile.
+/// Cancel-safe: a stream read moves buffered bytes atomically within
+/// one poll and only parks a waker when nothing is readable, so
+/// dropping the read future when the phase wins loses no bytes.
+async fn open_with_reset_abort<S, F, T>(
+    stream: &mut S,
+    phase: F,
+) -> Result<OpenOutcome<T>, OpenError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: std::future::Future<Output = Result<T, OpenError>>,
+{
+    tokio::pin!(phase);
+    let mut stash: Vec<u8> = Vec::new();
+    let mut reading = true;
+    // `break` carries the outcome out of the select so no branch
+    // handler moves state another branch still borrows: Some(r) is
+    // the finished phase, None means the visitor stream was reset.
+    let step = loop {
+        tokio::select! {
+            r = &mut phase => break Some(r),
+            chunk = read_visitor_chunk(stream, &mut stash), if reading && stash.len() < VISITOR_STASH_CAP => {
+                match chunk {
+                    VisitorChunk::Data => {}
+                    VisitorChunk::HalfClosed => reading = false,
+                    VisitorChunk::Gone => break None,
+                }
+            }
+        }
+    };
+    match step {
+        Some(Ok(t)) => Ok(OpenOutcome::Open(t, stash)),
+        Some(Err(e)) => Err(e),
+        None => Ok(OpenOutcome::VisitorGone),
+    }
+}
+
+/// Read one chunk of visitor payload into the stash. EOF is
+/// ambiguous on the read side — a remote half-close and a remote
+/// reset both read as EOF — so an EOF probes the write side: only a
+/// reset removes write permission.
+async fn read_visitor_chunk<S>(stream: &mut S, stash: &mut Vec<u8>) -> VisitorChunk
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut buf = [0u8; 8192];
+    match stream.read(&mut buf).await {
+        Ok(0) => match probe_stream_write(stream).await {
+            WriteProbe::Reset => VisitorChunk::Gone,
+            WriteProbe::Writable | WriteProbe::Unknown => VisitorChunk::HalfClosed,
+        },
+        Ok(n) => {
+            stash.extend_from_slice(&buf[..n]);
+            VisitorChunk::Data
+        }
+        Err(_) => VisitorChunk::Gone,
+    }
+}
+
+/// Result of the single empty-write poll that distinguishes a reset
+/// from a half-close.
+enum WriteProbe {
+    /// The stream accepted the empty write — still writable.
+    Writable,
+    /// The write failed — the stream was reset.
+    Reset,
+    /// The poll was pending (connection backpressure or an exhausted
+    /// send window) — inconclusive; treated as writable so a
+    /// half-close is never mistaken for a reset.
+    Unknown,
+}
+
+/// Poll an empty write exactly once. A remote reset and a remote
+/// half-close read identically (EOF), but only the reset makes the
+/// stream non-writable. The empty write carries no payload bytes; a
+/// pending poll says nothing about the stream state, so the probe
+/// never parks the task.
+async fn probe_stream_write<S: tokio::io::AsyncWrite + Unpin>(stream: &mut S) -> WriteProbe {
+    let probe = std::future::poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_write(cx, &[]));
+    match tokio::time::timeout(Duration::ZERO, probe).await {
+        Ok(Ok(_)) => WriteProbe::Writable,
+        Ok(Err(_)) => WriteProbe::Reset,
+        Err(_) => WriteProbe::Unknown,
     }
 }
 
@@ -1019,6 +1181,143 @@ mod tests {
             .await;
         }
         flooded(&budget);
+    }
+
+    // ------------------------------------------------------------------
+    // reset-aware backend open: a visitor that goes away during a slow
+    // backend dial must abort the stream task promptly, and payload
+    // that arrived meanwhile must not be lost.
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn visitor_reset_during_backend_open_aborts_promptly() {
+        let (mut a, b) = tokio::io::duplex(64);
+        drop(b); // visitor gone: the stream reads EOF
+        let phase = std::future::pending::<Result<(), OpenError>>();
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(5), open_with_reset_abort(&mut a, phase))
+                .await
+                .expect("the abort must not wait for the phase to complete");
+        assert!(matches!(outcome, Ok(OpenOutcome::VisitorGone)));
+    }
+
+    #[tokio::test]
+    async fn visitor_payload_arriving_during_the_open_is_stashed_not_lost() {
+        // duplex capacity 4 < payload 8: the writer blocks until the
+        // open loop has drained at least 4 bytes into the stash, and
+        // only then completes the phase — so the stash deterministically
+        // holds part of the payload; the rest must remain readable
+        // from the stream afterwards.
+        let (mut a, mut b) = tokio::io::duplex(4);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let writer = tokio::spawn(async move {
+            b.write_all(b"PAYLOAD!").await.unwrap();
+            tx.send(()).unwrap();
+            b
+        });
+        let phase = async move {
+            let _ = rx.await;
+            Ok::<u8, OpenError>(1)
+        };
+        let outcome = open_with_reset_abort(&mut a, phase).await.unwrap();
+        let OpenOutcome::Open(1, stash) = outcome else {
+            panic!("expected the open to complete, got VisitorGone");
+        };
+        assert!(stash.len() >= 4, "stash holds only {stash:?}");
+        drop(writer.await.unwrap()); // visitor closes: EOF on `a`
+        let mut rest = Vec::new();
+        a.read_to_end(&mut rest).await.unwrap();
+        let mut all = stash;
+        all.extend_from_slice(&rest);
+        assert_eq!(all, b"PAYLOAD!");
+    }
+
+    #[tokio::test]
+    async fn half_close_during_the_open_does_not_abort_the_phase() {
+        // EOF with a still-writable stream is a half-close, not a
+        // reset: the phase must keep running and complete normally.
+        // The phase signals its first poll, which happens in the same
+        // select pass that processes the already-pending EOF, so the
+        // half-close has definitely been classified by the time the
+        // test lets the phase complete.
+        let (mut a, mut b) = tokio::io::duplex(64);
+        b.shutdown().await.unwrap(); // visitor half-closes; `a` stays writable
+        let (polled_tx, polled_rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let phase = async move {
+            let _ = polled_tx.send(());
+            let _ = rx.await;
+            Ok::<u8, OpenError>(1)
+        };
+        let helper = tokio::spawn(async move { open_with_reset_abort(&mut a, phase).await });
+        polled_rx.await.unwrap();
+        tx.send(()).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), helper)
+            .await
+            .expect("the phase must complete after a half-close")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, OpenOutcome::Open(1, _)));
+    }
+
+    #[tokio::test]
+    async fn backend_open_errors_propagate_through_the_race() {
+        let (mut a, _b) = tokio::io::duplex(64);
+        let phase = async { Err::<u8, OpenError>(OpenError::ProxyBuild("bad peer")) };
+        let outcome = open_with_reset_abort(&mut a, phase).await;
+        assert!(matches!(outcome, Err(OpenError::ProxyBuild("bad peer"))));
+    }
+
+    #[tokio::test]
+    async fn payload_pipelined_with_the_open_frame_reaches_the_backend() {
+        // The visitor sends its first payload bytes together with the
+        // open frame and half-closes immediately — the bytes must reach
+        // the backend regardless of whether the open loop stashed them
+        // or the pipe read them directly.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind backend listener");
+        let backend_port = listener.local_addr().expect("local addr").port();
+        let backend = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept backend");
+            let mut buf = Vec::new();
+            socket.read_to_end(&mut buf).await.expect("read payload");
+            buf
+        });
+        let routes = Arc::new(RouteTable::new(&[RouteConfig {
+            edge: jumar_common::parse_edge(":443").expect("valid route"),
+            backend: format!("127.0.0.1:{backend_port}"),
+            proxy_protocol: ProxyMode::Off,
+        }]));
+        let (a, mut b) = tokio::io::duplex(4096);
+        let mut bytes = open_frame_bytes(443, None);
+        bytes.extend_from_slice(b"PAYLOAD");
+        b.write_all(&bytes).await.unwrap();
+        b.shutdown().await.unwrap(); // visitor half-closes right after
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap();
+        let done = tokio::spawn(handle_request(
+            a,
+            permit,
+            DataPlaneConfig {
+                routes,
+                edge_ip: None,
+                backend_connect_timeout: Duration::from_secs(5),
+                open_frame_timeout: Duration::from_secs(5),
+                stream_idle_timeout: Duration::from_secs(5),
+                proxy_log_budget: Arc::new(LogTokens::new(8)),
+            },
+        ));
+        let received = tokio::time::timeout(Duration::from_secs(10), backend)
+            .await
+            .expect("backend must see the payload promptly")
+            .unwrap();
+        assert_eq!(received, b"PAYLOAD");
+        tokio::time::timeout(Duration::from_secs(10), done)
+            .await
+            .expect("handle_request must finish after the half-close")
+            .unwrap();
     }
 }
 

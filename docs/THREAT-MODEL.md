@@ -71,8 +71,9 @@ entry, the entry wins.
   the headroom (malicious, or severe misconfiguration) gets the connection
   terminated at the yamux layer. The reset-lag asymmetry — the server frees
   its stream slot on visitor reset while the client keeps counting the stream
-  until its backend dial ends — is covered by the reset-aware dial abort plus
-  this headroom (#351).
+  until its backend dial ends — is covered by the reset-aware dial abort
+  (the client drops the stream as soon as a reset arrives, even mid-dial)
+  plus this headroom.
 
 ### Scope limits (what jumar is not)
 
