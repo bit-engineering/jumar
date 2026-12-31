@@ -636,6 +636,48 @@ fn snapshot_ack_without_outstanding_is_a_protocol_error() {
 }
 
 #[test]
+fn snapshot_ack_nested_identity_flood_is_capped_before_any_decode() {
+    // regression (compromised server → client): an accepted Route
+    // carrying hundreds of thousands of empty Identity occurrences
+    // used to force O(n) prost merge work on the decode. The
+    // pre-decode nested cap bails on the second occurrence — the
+    // connection closes before the ack is processed. A valid
+    // outstanding snapshot makes the test pin the CAP (without it
+    // the ack would be applied, not closed).
+    let now = t0();
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
+    m.handle(frame(now, 1, &hello_ack(0)));
+    let actions = m.handle(ClientEvent::PushSnapshot {
+        routes: vec![key("a.example.com", 443)],
+    });
+    assert_eq!(sends(&actions).len(), 1, "snapshot outstanding");
+
+    // malicious SnapshotAck: one accepted Route whose bytes are
+    // 200k empty Identity occurrences (0a 00).
+    let mut route = Vec::new();
+    for _ in 0..200_000 {
+        route.extend_from_slice(&[0x0a, 0x00]);
+    }
+    let payload = ld_field(1, &route);
+    let actions = m.handle(ClientEvent::Frame {
+        now,
+        msg_type: msg_type::SNAPSHOT_ACK,
+        seq: 2,
+        payload,
+    });
+    assert!(
+        matches!(closes(&actions).as_slice(), [CloseReason::ProtocolError(_)]),
+        "a nested identity flood is raw-wire abuse: {actions:?}"
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, ClientAction::SnapshotApplied { .. })),
+        "the flood must never reach ack processing: {actions:?}"
+    );
+}
+
+#[test]
 fn push_snapshot_is_dropped_until_established() {
     // dropped, not "held" — the adapter re-sends on ReadyForSnapshot.
     let now = t0();

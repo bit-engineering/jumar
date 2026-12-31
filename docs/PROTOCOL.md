@@ -328,9 +328,16 @@ instantly.
   (including the `Route` wrapper, where future payload like `alpn`
   attaches) are ignored — Tier 1 additive growth needs no bump and no
   capability. Caveat: protobuf *groups* (wire types 3/4) are rejected by
-  the raw wire walker — at the outer snapshot level that is a
-  protocol-error close; nested inside a `Route` it is a per-route
-  `malformed_route` rejection.
+  the raw wire walker — anywhere in snapshot wire (outer or nested
+  inside a `Route`/`Rejected`) that is a protocol-error close, checked
+  on the raw bytes BEFORE any prost decode. The same pre-decode nested
+  cap rejects duplicate `Identity` occurrences inside a `Route` (and
+  duplicate wrapper `Route` occurrences inside a `Rejected`) as
+  protocol-error close — raw-wire abuse, like the outer route cap —
+  so an adversarial message cannot force O(n) prost merge work or
+  collection before rejection. Per-route `IDENTITY_UNSUPPORTED`
+  rejections remain for semantic content problems: unknown content
+  inside the single `Identity`, invalid port, missing identity.
 - **Evolution policy**: Tier 1 additive (new optional fields,
   new message types — skipped via `length`); Tier 2 new semantics
   (gated by the negotiated `capabilities` intersection); Tier 3
@@ -370,7 +377,9 @@ instantly.
   in the `SnapshotAck`; the accepted subset applies. Additionally, a
   raw snapshot beyond 4× the soft cap (minimum 256 routes, counted on
   the raw bytes before decoding) is abuse — the connection is
-  protocol-error-closed instead of per-route rejection.
+  protocol-error-closed instead of per-route rejection — and so are
+  the pre-decode nested raw caps (duplicate `Identity` occurrences,
+  groups anywhere in the snapshot wire; see §4.6).
 - Port-only routes are a strict allowlist: only configured passthrough
   listener ports granted to the principal via `allowed_tcp_ports`.
   Clients declare all routes — host and port-only — from one unified

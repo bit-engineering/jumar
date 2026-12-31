@@ -7,8 +7,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
-use prost::Message as _;
-
 use crate::control::frame;
 use crate::control::proto::{
     self, ErrorCode, HelloAck, Liveness, Message, Rejected, ResultMsg, Route, SnapshotAck,
@@ -326,11 +324,11 @@ impl ServerMachine {
 
         // RouteSnapshot: only valid once registered; the correlation
         // queue lives in the state variant.
-        if let Message::RouteSnapshot(_) = &msg {
+        if let Message::RouteSnapshot(snapshot) = &msg {
             if let ServerState::AwaitSnapshot { awaiting_decision }
             | ServerState::Established { awaiting_decision } = &mut self.state
             {
-                match Self::parse_snapshot(payload) {
+                match Self::parse_snapshot(snapshot, payload) {
                     Some((routes, malformed)) => {
                         // track the seq so the adapter's
                         // SnapshotDecision can be correlated.
@@ -384,13 +382,23 @@ impl ServerMachine {
         }
     }
 
-    /// Parse a RouteSnapshot payload into route keys + identity-level
+    /// Parse a RouteSnapshot into route keys + identity-level
     /// rejections. Unknown content inside an Identity is detected on the RAW
     /// bytes (prost discards unknown fields) and rejects just that route
     /// with IDENTITY_UNSUPPORTED (PROTOCOL.md §4.6 identity rule). None = malformed
     /// wire format → protocol-error close (the caller constructs the single
     /// fixed message).
-    fn parse_snapshot(payload: &[u8]) -> Option<(Vec<RouteKey>, Vec<RejectedRoute>)> {
+    ///
+    /// takes the ALREADY-DECODED snapshot alongside the raw payload: the
+    /// raw routes correspond index-by-index to `snapshot.routes` (prost
+    /// decodes repeated fields in order), so adversarial nested bytes are
+    /// never prost-decoded a second time. Duplicate identity occurrences
+    /// and groups are capped at the prelude before any decode on the wire
+    /// path; the capped walk here is defense in depth.
+    fn parse_snapshot(
+        snapshot: &proto::RouteSnapshot,
+        payload: &[u8],
+    ) -> Option<(Vec<RouteKey>, Vec<RejectedRoute>)> {
         if !frame::wire_clean(payload) {
             return None;
         }
@@ -400,7 +408,12 @@ impl ServerMachine {
         // is field 1. The outer walk is fail-closed — wire_clean
         // above already gates it, this is defense in depth.
         let raw_routes = frame::length_delimited_fields(payload, 1)?;
-        for raw_route in raw_routes {
+        if raw_routes.len() != snapshot.routes.len() {
+            // prost decodes one entry per occurrence — a mismatch means
+            // the raw walk and the decode disagree (defense in depth).
+            return None;
+        }
+        for (raw_route, decoded_route) in raw_routes.iter().zip(snapshot.routes.iter()) {
             let echo_key = |identity: Option<&proto::Identity>| RouteKey {
                 // never truncate an out-of-range port into a wrong
                 // echo value — echo 0 (clearly invalid) when it does not
@@ -416,9 +429,8 @@ impl ServerMachine {
                     }
                 }),
             };
-            let decoded = proto::Route::decode(raw_route);
-            let identity = decoded.as_ref().ok().and_then(|r| r.identity.as_ref());
-            let key = echo_key(identity);
+            let decoded_identity = decoded_route.identity.as_ref();
+            let key = echo_key(decoded_identity);
             let reject = |detail: &str, malformed: &mut Vec<RejectedRoute>| {
                 malformed.push(RejectedRoute {
                     key,
@@ -430,34 +442,39 @@ impl ServerMachine {
             // the nested walk is fail-closed too — a group or
             // malformed field inside the Route bytes must not yield
             // partial Identity results that prost then decodes past.
-            let Some(identity_raw) = frame::length_delimited_fields(raw_route, 1) else {
-                reject("malformed_route", &mut malformed);
-                continue;
+            // CAPPED: bails on a second identity occurrence instead of
+            // collecting them all (defense in depth; the prelude caps
+            // this before any decode on the wire path).
+            let identity_raw = match frame::length_delimited_capped(raw_route, 1, 1) {
+                frame::CappedOccurrences::Clean(v) => v,
+                frame::CappedOccurrences::Exceeded => {
+                    // prost merges duplicate occurrences, so checking
+                    // only the first could miss content hidden in a
+                    // later one (defeats the identity evolution
+                    // boundary, PROTOCOL.md §4.6).
+                    reject("duplicate_identity", &mut malformed);
+                    continue;
+                }
+                frame::CappedOccurrences::Malformed => {
+                    reject("malformed_route", &mut malformed);
+                    continue;
+                }
             };
-            let Ok(route) = decoded else {
-                reject("malformed_route", &mut malformed);
-                continue;
-            };
-            let Some(identity) = route.identity else {
+            let Some(identity) = decoded_identity else {
                 reject("missing_identity", &mut malformed);
                 continue;
             };
-            // reject duplicate Identity occurrences outright —
-            // prost merges them, so checking only the first occurrence
-            // could miss content hidden in a later one (defeats the
-            // identity evolution boundary, PROTOCOL.md §4.6).
-            if identity_raw.len() > 1 {
-                reject("duplicate_identity", &mut malformed);
+            if identity_raw.is_empty() {
+                // a decoded identity without a raw occurrence cannot
+                // happen (same bytes) — defense in depth.
+                reject("missing_identity", &mut malformed);
                 continue;
             }
-            // Unknown-content check (PROTOCOL.md §4.6) on the raw identity bytes.
-            // decode-once — the Identity was already decoded with the
-            // Route above (exactly one occurrence, checked before), so the
-            // check re-encodes THAT value instead of decoding the raw bytes
-            // again — a nested Identity that failed to decode would have
-            // failed the Route decode already.
+            // Unknown-content check (PROTOCOL.md §4.6) on the raw identity
+            // bytes, against the ALREADY-DECODED identity — no second
+            // decode of the nested bytes.
             if let Some(raw) = identity_raw.first() {
-                if frame::reencode_len_differs(&identity, raw) {
+                if frame::reencode_len_differs(identity, raw) {
                     reject("unknown_identity_content", &mut malformed);
                     continue;
                 }

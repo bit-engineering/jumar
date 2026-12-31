@@ -874,7 +874,13 @@ fn server_snapshot_decision_correlated_sends_ack() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn duplicate_identity_occurrences_are_rejected() {
+fn duplicate_identity_occurrences_close_the_connection() {
+    // raw-wire abuse is capped BEFORE any prost decode: a Route with
+    // two Identity occurrences is a protocol-error close, not a
+    // per-route rejection (the per-route duplicate check remains in
+    // parse_snapshot as defense in depth). prost would merge the
+    // occurrences — the second one here carries unknown content that
+    // must never be decoded past.
     let (mut m, now) = server_ready();
     let first = proto::Identity {
         listen_match: "a.example.com".into(),
@@ -901,17 +907,10 @@ fn duplicate_identity_occurrences_are_rejected() {
         seq: 2,
         payload,
     });
-    match actions.as_slice() {
-        [ServerAction::SnapshotReceived {
-            routes, malformed, ..
-        }] => {
-            assert!(routes.is_empty(), "duplicate identity must not be accepted");
-            assert_eq!(malformed.len(), 1);
-            assert_eq!(malformed[0].detail, "duplicate_identity");
-            assert_eq!(malformed[0].code, Some(ErrorCode::IdentityUnsupported));
-        }
-        other => panic!("expected SnapshotReceived, got {other:?}"),
-    }
+    assert!(
+        matches!(closes(&actions).as_slice(), [CloseReason::ProtocolError(_)]),
+        "duplicate identity occurrences are raw-wire abuse: {actions:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -919,17 +918,23 @@ fn duplicate_identity_occurrences_are_rejected() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn nested_groups_cannot_bypass_identity_checks() {
-    // A group inside the Route bytes breaks the raw walk fail-closed:
-    // group-carrying routes are rejected as malformed_route, so the
-    // duplicate/unknown-content checks always run on what prost decodes.
-    let (mut m, now) = server_ready();
+fn nested_groups_close_the_connection_at_the_raw_cap() {
+    // A group inside the Route bytes breaks the pre-decode raw walk
+    // fail-closed: group-carrying wire is a protocol-error close
+    // (previously a per-route malformed_route rejection — the nested
+    // cap moved before any prost decode, so the duplicate/
+    // unknown-content checks always run on what prost decodes).
     let good = proto::Identity {
         listen_match: "a.example.com".into(),
         listen_port: 443,
     }
     .encode_to_vec();
-    // Unknown content (field 15) hidden in a second identity occurrence.
+
+    // Route 1: empty group (field 2, wire 3+4) BEFORE the identity.
+    let mut r1 = vec![0x13, 0x14];
+    r1.extend_from_slice(&ld_field(1, &good));
+    // Route 2: identity, then a group, then a second identity carrying
+    // unknown content — the group cannot hide the duplicate (fail-closed walk).
     let mut sneaky = proto::Identity {
         listen_match: String::new(),
         listen_port: 0,
@@ -937,48 +942,56 @@ fn nested_groups_cannot_bypass_identity_checks() {
     .encode_to_vec();
     sneaky.extend_from_slice(&varint(15 << 3));
     sneaky.push(1);
-
-    // Route 1: empty group (field 2, wire 3+4) BEFORE the identity.
-    let mut r1 = vec![0x13, 0x14];
-    r1.extend_from_slice(&ld_field(1, &good));
-    // Route 2: identity, then a group, then a second identity carrying
-    // unknown content — the group cannot hide the duplicate (fail-closed walk).
     let mut r2 = ld_field(1, &good);
     r2.extend_from_slice(&[0x13, 0x14]);
     r2.extend_from_slice(&ld_field(1, &sneaky));
-    // Route 3: clean, must still be accepted (per-route rejection).
-    let r3 = ld_field(1, &good);
 
-    let payload = snapshot_payload(vec![r1, r2, r3]);
+    for route in [r1, r2] {
+        // fresh machine per route — the first close ends the connection.
+        let (mut m, now) = server_ready();
+        let payload = snapshot_payload(vec![route]);
+        let actions = m.handle(ServerEvent::Frame {
+            now,
+            msg_type: msg_type::ROUTE_SNAPSHOT,
+            seq: 2,
+            payload,
+        });
+        assert!(
+            matches!(closes(&actions).as_slice(), [CloseReason::ProtocolError(_)]),
+            "group-carrying wire is raw-wire abuse: {actions:?}"
+        );
+    }
+}
+
+#[test]
+fn nested_identity_flood_is_capped_before_any_decode() {
+    // regression: one Route carrying hundreds of thousands of empty
+    // Identity occurrences (0a 00) within the frame cap used to force
+    // O(n) prost merge work plus an O(n) raw collection before the
+    // duplicate rejection. The pre-decode nested cap bails on the
+    // second occurrence — the connection closes immediately.
+    let (mut m, now) = server_ready();
+    let mut route = Vec::new();
+    for _ in 0..200_000 {
+        route.extend_from_slice(&[0x0a, 0x00]);
+    }
+    let payload = snapshot_payload(vec![route]);
     let actions = m.handle(ServerEvent::Frame {
         now,
         msg_type: msg_type::ROUTE_SNAPSHOT,
         seq: 2,
         payload,
     });
-    match actions.as_slice() {
-        [ServerAction::SnapshotReceived {
-            routes, malformed, ..
-        }] => {
-            assert_eq!(
-                routes,
-                &vec![key("a.example.com", 443)],
-                "only the clean route is accepted"
-            );
-            assert_eq!(malformed.len(), 2);
-            assert!(
-                malformed.iter().all(|r| r.detail == "malformed_route"),
-                "group-carrying routes are rejected as malformed: {malformed:?}"
-            );
-            assert!(
-                malformed
-                    .iter()
-                    .all(|r| r.code == Some(ErrorCode::IdentityUnsupported)),
-                "{malformed:?}"
-            );
-        }
-        other => panic!("expected SnapshotReceived, got {other:?}"),
-    }
+    assert!(
+        matches!(closes(&actions).as_slice(), [CloseReason::ProtocolError(_)]),
+        "a nested identity flood is raw-wire abuse: {actions:?}"
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, ServerAction::SnapshotReceived { .. })),
+        "the flood must never reach snapshot processing: {actions:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

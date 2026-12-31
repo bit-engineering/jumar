@@ -214,6 +214,19 @@ impl ChannelCore {
             _ => {}
         }
 
+        // nested raw caps BEFORE any prost decode: at most one
+        // identity occurrence per Route (and per Rejected wrapper
+        // route) — an adversarial message must not force O(n) merge
+        // work or collection before rejection. Raw-wire abuse closes
+        // the connection, exactly like the outer cap.
+        if frame::snapshot_nested_caps(payload, msg_type).is_none() {
+            self.protocol_error(
+                actions,
+                "snapshot exceeds the nested identity occurrence cap".to_string(),
+            );
+            return Prelude::Closed;
+        }
+
         // reject known wrong-direction message types by header
         // BEFORE payload decode — same external behavior as the
         // role/state match (protocol-error close) without the

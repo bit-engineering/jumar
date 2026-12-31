@@ -365,6 +365,111 @@ pub fn count_fields_capped(buf: &[u8], field_number: u32, cap: usize) -> Option<
     Some(count)
 }
 
+/// Outcome of collecting a length-delimited field under an occurrence
+/// cap — distinguishes a clean walk from an early bail and from
+/// malformed input, so callers keep their rejection reasons precise
+/// while the work stays bounded.
+pub enum CappedOccurrences<'a> {
+    /// Walked cleanly; at most `cap` occurrences collected.
+    Clean(Vec<&'a [u8]>),
+    /// More than `cap` occurrences — bailed early on the (cap+1)-th
+    /// without collecting the rest.
+    Exceeded,
+    /// Malformed wire input (fail-closed, like the other walkers).
+    Malformed,
+}
+
+/// Collect the raw bytes of a length-delimited field's occurrences
+/// under an occurrence cap. Bails early on the (cap+1)-th occurrence
+/// — an adversarial message must not force O(n) collection before
+/// rejection (the uncapped `length_delimited_fields` collects all).
+pub fn length_delimited_capped<'a>(
+    buf: &'a [u8],
+    field_number: u32,
+    cap: usize,
+) -> CappedOccurrences<'a> {
+    let mut out = Vec::new();
+    let mut exceeded = false;
+    let walked = walk_fields(buf, |f| {
+        if f.number == field_number {
+            if let Some(v) = f.value {
+                if out.len() >= cap {
+                    exceeded = true;
+                    return None;
+                }
+                out.push(v);
+            }
+        }
+        Some(())
+    });
+    if exceeded {
+        CappedOccurrences::Exceeded
+    } else if walked.is_none() {
+        CappedOccurrences::Malformed
+    } else {
+        CappedOccurrences::Clean(out)
+    }
+}
+
+/// Raw-wire NESTED caps for snapshot messages, checked BEFORE any
+/// prost decode so an adversarial message cannot force O(n) merge
+/// work or collection before rejection:
+///
+/// - every `Route` carries at most one `Identity` (its field 1);
+/// - every `Rejected` carries at most one wrapper `Route` (its
+///   field 1), itself carrying at most one `Identity`.
+///
+/// Bails early on the first violation. FAIL-CLOSED like the other
+/// walkers: malformed input or groups at any walked level → None.
+/// `None` means raw-wire abuse → protocol-error close, exactly like
+/// the outer route cap. Other message types are not snapshot-shaped
+/// and pass through.
+pub fn snapshot_nested_caps(payload: &[u8], msg_type: u8) -> Option<()> {
+    use super::proto::msg_type;
+    match msg_type {
+        msg_type::ROUTE_SNAPSHOT => walk_fields(payload, |f| {
+            if f.number == 1 {
+                if let Some(route) = f.value {
+                    count_fields_capped(route, 1, 1)?;
+                }
+            }
+            Some(())
+        }),
+        msg_type::SNAPSHOT_ACK => walk_fields(payload, |f| {
+            match f.number {
+                1 => {
+                    // accepted Route: at most one Identity
+                    if let Some(route) = f.value {
+                        count_fields_capped(route, 1, 1)?;
+                    }
+                }
+                2 => {
+                    // Rejected: at most one wrapper Route (field 1),
+                    // itself carrying at most one Identity.
+                    if let Some(rejected) = f.value {
+                        let mut wrappers = 0usize;
+                        walk_fields(rejected, |g| {
+                            if g.number == 1 {
+                                if let Some(route) = g.value {
+                                    wrappers = wrappers.checked_add(1)?;
+                                    if wrappers > 1 {
+                                        return None;
+                                    }
+                                    count_fields_capped(route, 1, 1)?;
+                                }
+                            }
+                            Some(())
+                        })?;
+                    }
+                }
+                _ => {}
+            }
+            Some(())
+        }),
+        _ => Some(()),
+    }
+}
+
 /// True when `decoded` re-encodes to a different LENGTH than the `raw`
 /// bytes it was decoded from — i.e. the peer sent content this binary does
 /// not know (prost discards unknown fields on decode) or used a
