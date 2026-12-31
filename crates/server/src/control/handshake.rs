@@ -218,16 +218,23 @@ pub(crate) async fn handle_control(
     // permit is secured FIRST, then the pre-auth permit is released, so
     // the connection never holds neither. Both rejections answer the same
     // 429; the specific reason is recorded inside crate::admission::authed.
-    let Ok(authed) = budget.into_authed(&shared, &principal.id, ip) else {
-        // the specific reason (principal vs global cap) is recorded
-        // inside admission; both answer the same 429.
-        let _ = crate::http::write_deadline(
-            &mut tls,
-            crate::http::RESP_429,
-            write_budget(pre_auth_deadline),
-        )
-        .await;
-        return;
+    let authed = match budget.into_authed(&shared, &principal.id, ip) {
+        Ok(authed) => authed,
+        Err((_reject, budget)) => {
+            // the specific reason (principal vs global cap) is recorded
+            // inside admission; both answer the same 429. The returned
+            // pre-auth budget stays alive ACROSS the write — a
+            // backpressured peer keeps counting against the connection
+            // and handshake caps until the response is done.
+            let _ = crate::http::write_deadline(
+                &mut tls,
+                crate::http::RESP_429,
+                write_budget(pre_auth_deadline),
+            )
+            .await;
+            drop(budget);
+            return;
+        }
     };
     // 101: echo the negotiated version so the client can verify it.
     // Route results are not sent here — registration happens in the

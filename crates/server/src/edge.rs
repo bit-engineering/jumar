@@ -173,10 +173,6 @@ fn peer_string(peer_addr: SocketAddr) -> String {
 /// unread — dropping immediately could turn the close into a TCP RST.
 /// ONE deadline covers write, close_notify, and drain: a zero-window peer
 /// must not park the visitor task and its permits in any of those phases.
-async fn respond_and_close(tls: &mut tokio_rustls::server::TlsStream<TcpStream>, resp: &[u8]) {
-    respond_and_close_io(tls, resp, Duration::from_secs(2)).await;
-}
-
 async fn respond_and_close_io<W>(tls: &mut W, resp: &[u8], timeout: Duration)
 where
     W: AsyncRead + AsyncWrite + Unpin,
@@ -193,6 +189,25 @@ where
         }
     };
     let _ = tokio::time::timeout(timeout, response).await;
+}
+
+/// Write the error response for a pre-stream rejection while the
+/// visitor budget is still in scope — the permits stay held across
+/// the write and the drain, so a rejected visitor keeps counting
+/// against the per-IP connection guard and the global data cap until
+/// the response is done (a peer that stays open must not slip past
+/// the accounting). TLS-terminated transports get the HTTP status;
+/// passthrough bare-closes — HTTP bytes must never be written into a
+/// raw-TCP visitor connection.
+async fn respond_rejection<S>(io: &mut S, transport: VisitorTransport<'_>, reason: EdgeRejectReason)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if transport.tls_terminated {
+        if let Some(resp) = http_response(reason) {
+            respond_and_close_io(io, resp, Duration::from_secs(2)).await;
+        }
+    }
 }
 
 /// Visitor-transport facts for [`dispatch`]: sni (TLS terminated
@@ -220,9 +235,11 @@ fn http_response(reason: EdgeRejectReason) -> Option<&'static [u8]> {
 /// Forward one visitor to its client's backend: the shared
 /// implementation of the sni and passthrough data paths — per-source
 /// stream budget, stream open, open frame, then the pipe. Rejections
-/// are aggregate-logged here (with the SNI host when known); the caller
-/// only decides how to respond (HTTP status on sni, bare close on
-/// passthrough). The visitor budget must already be constructed
+/// are aggregate-logged here (with the SNI host when known), and the
+/// error response is written HERE on pre-stream rejections while the
+/// visitor budget is still in scope — the permits stay held across
+/// the write + drain (HTTP status on TLS-terminated sni, bare close
+/// on passthrough). The visitor budget must already be constructed
 /// (AcceptBudget::into_visitor) by the caller.
 async fn dispatch<S>(
     io: &mut S,
@@ -240,35 +257,55 @@ where
     let ip = peer_addr.ip();
     // per-source stream budget within this client — one address
     // cannot fill the shared per-client pool and starve the client's
-    // other routes. Held for the stream lifetime.
-    let ip_permit = admission::ip_stream_permit(dest, ip, host, shared)
-        .map_err(|_| EdgeRejectReason::StreamLimitPerIp)?;
+    // other routes. Held for the stream lifetime. Pre-stream
+    // rejections write their response HERE, while the visitor budget
+    // is still in scope (respond_rejection), so the permits stay held
+    // across the write + drain.
+    let ip_permit = match admission::ip_stream_permit(dest, ip, host, shared) {
+        Ok(p) => p,
+        Err(_) => {
+            let reason = EdgeRejectReason::StreamLimitPerIp;
+            respond_rejection(io, transport, reason).await;
+            return Err(reason);
+        }
+    };
     // per-client stream permit, acquired before any I/O — recorded
     // inside admission::stream_permit like its siblings (no double
     // record here).
-    let stream_permit = admission::stream_permit(dest, ip, host, shared)
-        .map_err(|_| EdgeRejectReason::StreamLimit)?;
+    let stream_permit = match admission::stream_permit(dest, ip, host, shared) {
+        Ok(p) => p,
+        Err(_) => {
+            let reason = EdgeRejectReason::StreamLimit;
+            respond_rejection(io, transport, reason).await;
+            return Err(reason);
+        }
+    };
     // one typed budget across the open I/O: the permits move into it
     // here, at their acquisition site.
     let opening = visitor.into_opening(ip_permit, stream_permit);
-    let mut stream = open_stream(dest, shared.limits.liveness_timeout())
-        .await
-        .map_err(|e| match e {
-            OpenError::Gone => {
-                shared
-                    .edge_log
-                    .record_opt(EdgeRejectReason::OwnerGone, ip, host);
-                EdgeRejectReason::OwnerGone
-            }
-            OpenError::Timeout => {
-                // the client's yamux window is exhausted — the
-                // open did not complete within the liveness timeout.
-                shared
-                    .edge_log
-                    .record_opt(EdgeRejectReason::StreamOpenTimeout, ip, host);
-                EdgeRejectReason::StreamOpenTimeout
-            }
-        })?;
+    let mut stream = match open_stream(dest, shared.limits.liveness_timeout()).await {
+        Ok(s) => s,
+        Err(e) => {
+            let reason = match e {
+                OpenError::Gone => {
+                    shared
+                        .edge_log
+                        .record_opt(EdgeRejectReason::OwnerGone, ip, host);
+                    EdgeRejectReason::OwnerGone
+                }
+                OpenError::Timeout => {
+                    // the client's yamux window is exhausted — the
+                    // open did not complete within the liveness timeout.
+                    shared
+                        .edge_log
+                        .record_opt(EdgeRejectReason::StreamOpenTimeout, ip, host);
+                    EdgeRejectReason::StreamOpenTimeout
+                }
+            };
+            respond_rejection(io, transport, reason).await;
+            return Err(reason);
+        }
+    };
     // the open-frame write itself can block on a backpressured client
     // (yamux window full, peer not reading) — bounded with the same liveness
     // budget as the open, so visitor tasks never park holding their permits.
@@ -284,6 +321,7 @@ where
     {
         // the bounded write returns the shared reason directly.
         shared.edge_log.record_opt(reason, ip, host);
+        respond_rejection(io, transport, reason).await;
         return Err(reason);
     }
     // the streaming budget holds visitor + ip-stream + stream
@@ -392,9 +430,11 @@ pub async fn handle_sni(
                 return;
             };
             // one dispatch implementation for both visitor
-            // transports; only the rejection response differs. tls_
-            // terminated: the edge terminated the visitor's TLS.
-            if let Err(reject) = dispatch(
+            // transports. dispatch writes the rejection response
+            // itself while the visitor budget is still in scope —
+            // the permits stay held across the write + drain.
+            // tls_terminated: the edge terminated the visitor's TLS.
+            let _ = dispatch(
                 &mut tls,
                 &dest,
                 &shared,
@@ -406,12 +446,7 @@ pub async fn handle_sni(
                 },
                 visitor,
             )
-            .await
-            {
-                if let Some(resp) = http_response(reject) {
-                    respond_and_close(&mut tls, resp).await;
-                }
-            }
+            .await;
         }
     }
 }
@@ -490,6 +525,45 @@ mod tests {
             std::collections::HashMap::new(),
             std::collections::HashSet::new(),
         ))
+    }
+
+    #[tokio::test]
+    async fn rejection_response_is_written_only_on_tls_terminated() {
+        // regression: the error response is written inside dispatch
+        // while the visitor budget is still in scope — this pins the
+        // respond helper's transport gating. sni: the mapped
+        // HTTP status is written; passthrough: no bytes ever enter
+        // the raw TCP stream.
+        use tokio::io::AsyncReadExt;
+
+        // TLS-terminated: the 503 is written, then the drain ends when
+        // the peer closes.
+        let (mut io, mut peer) = tokio::io::duplex(1024);
+        let transport = VisitorTransport {
+            host: Some("a.example.com"),
+            tls_terminated: true,
+        };
+        let task = tokio::spawn(async move {
+            respond_rejection(&mut io, transport, EdgeRejectReason::StreamLimit).await;
+        });
+        let mut buf = vec![0u8; crate::http::RESP_503.len()];
+        peer.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, crate::http::RESP_503);
+        drop(peer); // EOF ends the drain
+        task.await.unwrap();
+
+        // passthrough: nothing is written — after the helper returns
+        // and the stream drops, the peer reads a clean EOF.
+        let (mut io, mut peer) = tokio::io::duplex(1024);
+        let transport = VisitorTransport {
+            host: None,
+            tls_terminated: false,
+        };
+        respond_rejection(&mut io, transport, EdgeRejectReason::StreamLimit).await;
+        drop(io);
+        let mut buf = [0u8; 16];
+        let n = peer.read(&mut buf).await.unwrap();
+        assert_eq!(n, 0, "passthrough must not write HTTP bytes");
     }
 
     #[tokio::test]

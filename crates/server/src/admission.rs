@@ -279,7 +279,7 @@ impl PreAuthBudget {
         shared: &Arc<Shared>,
         principal_id: &str,
         ip: IpAddr,
-    ) -> Result<AuthedBudget, Reject> {
+    ) -> Result<AuthedBudget, (Reject, PreAuthBudget)> {
         // per-principal cap on live control connections —
         // pre-Hello connections count too, so one token cannot park the
         // global slots with connections that never send a Hello.
@@ -287,7 +287,11 @@ impl PreAuthBudget {
             shared
                 .edge_log
                 .record(EdgeRejectReason::PrincipalConnectionLimit, ip);
-            return Err(Reject);
+            // the failed transition is RECOVERABLE: the caller keeps
+            // the pre-auth budget alive across the 429 write, so a
+            // backpressured peer keeps counting against the handshake
+            // caps until the response is done.
+            return Err((Reject, self));
         };
         // global backstop on live control connections, across all
         // principals. Fail fast rather than queue behind the cap.
@@ -295,7 +299,9 @@ impl PreAuthBudget {
             shared
                 .edge_log
                 .record(EdgeRejectReason::ControlConnectionLimit, ip);
-            return Err(Reject);
+            // principal_guard drops here (local); the pre-auth budget
+            // returns to the caller for the response write.
+            return Err((Reject, self));
         };
         // The swap: handshake guards released only now, after the control
         // permit is secured.
@@ -466,6 +472,49 @@ mod tests {
         );
     }
 
+    /// Invariant: a failed post-auth transition returns the pre-auth
+    /// budget — the caller keeps it alive across the 429 write, so a
+    /// backpressured peer keeps counting against the connection and
+    /// handshake caps until the response is done.
+    #[tokio::test]
+    async fn failed_authed_transition_returns_the_pre_auth_budget() {
+        // control cap 1, per-IP caps 1: the single control slot is
+        // held elsewhere, so the post-auth swap must fail.
+        let shared = test_shared(4, 4, 1, 1);
+        let held = shared
+            .control_semaphore
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+        let budget = accept(&shared, ip(1), AdmissionPolicy::DataCapped).unwrap();
+        let pre = budget.into_pre_auth();
+        let handshake_held = shared.handshake_semaphore.available_permits();
+
+        let (budget, _) = match pre.into_authed(&shared, "principal-a", ip(1)) {
+            Ok(_) => panic!("control cap full must reject"),
+            Err((_reject, budget)) => (budget, ()),
+        };
+        // the returned budget still holds its guards — the caller can
+        // keep it alive across the 429 write.
+        assert_eq!(
+            shared.handshake_semaphore.available_permits(),
+            handshake_held,
+            "the returned budget still holds the handshake backstop slot"
+        );
+        assert!(
+            shared.conn_limiter.try_acquire(ip(1)).is_none(),
+            "the returned budget still holds the per-IP conn guard"
+        );
+        // dropping it (after the response write) releases everything.
+        drop(budget);
+        drop(held);
+        assert_eq!(shared.handshake_semaphore.available_permits(), 4);
+        assert!(
+            shared.conn_limiter.try_acquire(ip(1)).is_some(),
+            "conn guard released on drop"
+        );
+    }
+
     /// Invariant: the post-auth swap releases the handshake guards and
     /// secures the control permit; dropping Authed releases everything.
     #[tokio::test]
@@ -478,7 +527,8 @@ mod tests {
         let authed_phase = budget
             .into_pre_auth()
             .into_authed(&shared, "principal-a", ip(1))
-            .unwrap();
+            .ok()
+            .expect("authed transition succeeds");
         assert_eq!(
             shared.handshake_semaphore.available_permits(),
             4,
@@ -509,7 +559,8 @@ mod tests {
         let authed_phase = budget
             .into_pre_auth()
             .into_authed(&shared, "principal-b", ip(2))
-            .unwrap();
+            .ok()
+            .expect("authed transition succeeds");
         assert_eq!(shared.handshake_semaphore.available_permits(), 4);
         assert_eq!(shared.control_semaphore.available_permits(), 3);
         drop(authed_phase);
@@ -583,7 +634,8 @@ mod tests {
         let authed_phase = budget
             .into_pre_auth()
             .into_authed(&shared, "principal-a", ip(3))
-            .unwrap();
+            .ok()
+            .expect("authed transition succeeds");
         assert_eq!(shared.control_semaphore.available_permits(), 3);
         assert_eq!(
             shared.data_semaphore.available_permits(),
