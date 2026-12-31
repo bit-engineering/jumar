@@ -40,25 +40,27 @@ pub async fn run_connection(
     // Cancellation-aware dial: a Shutdown queued while the attempt is
     // still in flight (operator identity change, supervisor reconnect)
     // aborts the dial instead of parking the task until every phase
-    // timeout expires. An Apply that arrives mid-dial is stashed and
-    // delivered to the driver once the connection is up.
+    // timeout expires. cmd_rx is ALWAYS polled (biased first, like the
+    // drive loop) — a parked Apply must not mask a following Shutdown.
+    // An Apply that arrives mid-dial is stashed and delivered to the
+    // driver once the connection is up.
     let mut deferred: Option<ConnCommand> = None;
     let mut establish = std::pin::pin!(connect::establish(&config));
     let established = loop {
         tokio::select! {
-            r = &mut establish => break r,
-            cmd = cmd_rx.recv(), if deferred.is_none() => {
-                match cmd {
-                    Some(ConnCommand::Shutdown) => {
+            biased;
+            cmd = cmd_rx.recv() => {
+                match dial_command(cmd, &mut deferred) {
+                    DialCmd::Continue => {}
+                    DialCmd::Shutdown => {
                         info!("shutdown during dial to {} — abandoning the attempt", config.server_addr);
                         return ConnectionEnd {
                             connected_for: None,
                             retry_after: None,
                         };
                     }
-                    Some(c) => deferred = Some(c),
                     // the supervisor is gone — stop the attempt.
-                    None => {
+                    DialCmd::SupervisorGone => {
                         return ConnectionEnd {
                             connected_for: None,
                             retry_after: None,
@@ -66,6 +68,7 @@ pub async fn run_connection(
                     }
                 }
             }
+            r = &mut establish => break r,
         }
     };
     let Established {
@@ -196,5 +199,90 @@ pub async fn run_connection(
     ConnectionEnd {
         connected_for: Some(established_at.elapsed()),
         retry_after: None,
+    }
+}
+
+/// What the dial loop does with one command received mid-dial.
+#[derive(Debug, PartialEq, Eq)]
+enum DialCmd {
+    /// Keep dialing — an Apply was parked in `deferred`.
+    Continue,
+    /// Abandon the attempt: operator Shutdown (identity change).
+    Shutdown,
+    /// Abandon the attempt: the supervisor is gone.
+    SupervisorGone,
+}
+
+/// Handle one command received during the dial. An Apply is parked in
+/// `deferred` for post-establish delivery — the latest replaces any
+/// earlier one (applies are full state) — and a parked Apply never
+/// masks a following Shutdown or a gone supervisor: the command channel
+/// is always polled while the dial is in flight.
+fn dial_command(cmd: Option<ConnCommand>, deferred: &mut Option<ConnCommand>) -> DialCmd {
+    match cmd {
+        Some(ConnCommand::Shutdown) => DialCmd::Shutdown,
+        Some(c) => {
+            *deferred = Some(c);
+            DialCmd::Continue
+        }
+        None => DialCmd::SupervisorGone,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply(client_id: &str) -> ConnCommand {
+        ConnCommand::Apply {
+            config: Arc::new(ClientConfig {
+                server_addr: "jumar.example.com".to_string(),
+                client_id: client_id.to_string(),
+                token: "0123456789abcdef0123456789abcdef".to_string(),
+                ca_trust: crate::config::CaTrust::System,
+                backend_connect_timeout_secs: 5,
+                liveness_timeout_secs: 30,
+                stream_idle_timeout_secs: 300,
+                expected_visitors_per_client: 64,
+                log: Default::default(),
+                routes: vec![],
+            }),
+            update_timing: true,
+            push_routes: true,
+        }
+    }
+
+    #[test]
+    fn shutdown_abandons_the_dial_even_with_an_apply_parked() {
+        // regression: a parked Apply must not mask a following Shutdown
+        // (the old `if deferred.is_none()` arm guard did exactly that).
+        let mut deferred = Some(apply("old"));
+        assert_eq!(
+            dial_command(Some(ConnCommand::Shutdown), &mut deferred),
+            DialCmd::Shutdown
+        );
+    }
+
+    #[test]
+    fn gone_supervisor_abandons_the_dial_even_with_an_apply_parked() {
+        let mut deferred = Some(apply("old"));
+        assert_eq!(dial_command(None, &mut deferred), DialCmd::SupervisorGone);
+    }
+
+    #[test]
+    fn applies_coalesce_to_the_latest() {
+        let mut deferred = None;
+        assert_eq!(
+            dial_command(Some(apply("a")), &mut deferred),
+            DialCmd::Continue
+        );
+        assert_eq!(
+            dial_command(Some(apply("b")), &mut deferred),
+            DialCmd::Continue
+        );
+        let Some(ConnCommand::Apply { config, .. }) = deferred else {
+            panic!("expected a parked Apply");
+        };
+        assert_eq!(config.client_id, "b", "the latest Apply wins");
     }
 }
