@@ -153,14 +153,37 @@ where
         // tick/out_rx branches or driving unthrottled snapshot work.
         let mut rate = frame::FrameRateLimit::new();
         loop {
+            // the header is read with an explicit byte counter:
+            // read_exact cannot distinguish a clean close between
+            // frames (0 bytes) from a truncated header (1..9 bytes) —
+            // both surface as UnexpectedEof. Zero bytes then EOF is
+            // the normal teardown path; a PARTIAL header then EOF is
+            // a protocol error.
             let mut hdr = [0u8; frame::HEADER_LEN];
-            if let Err(e) = rd.read_exact(&mut hdr).await {
-                // A clean close between frames reads as UnexpectedEof
-                // on the header — the normal teardown path. Anything
-                // else (reset, timeout) is abnormal and worth logging.
-                let cause = (e.kind() != std::io::ErrorKind::UnexpectedEof).then(|| e.to_string());
-                sink.on_eof(cause).await;
-                return;
+            let mut read = 0usize;
+            while read < frame::HEADER_LEN {
+                match rd.read(&mut hdr[read..]).await {
+                    Ok(0) => {
+                        if read == 0 {
+                            sink.on_eof(None).await;
+                        } else {
+                            sink.on_protocol_error(format!(
+                                "truncated control-frame header ({read} of {} bytes)",
+                                frame::HEADER_LEN
+                            ))
+                            .await;
+                        }
+                        return;
+                    }
+                    Ok(n) => read += n,
+                    Err(e) => {
+                        // a real I/O error (reset, timeout) is
+                        // abnormal regardless of how many header
+                        // bytes arrived — worth logging.
+                        sink.on_eof(Some(e.to_string())).await;
+                        return;
+                    }
+                }
             }
             let h = match frame::decode_header(&hdr, max_frame_payload) {
                 Ok(h) => h,
@@ -327,5 +350,61 @@ mod tests {
             fat <= started,
             "frame.at must be stamped before the hook runs (got frame.at={fat:?} hook_start={started:?})"
         );
+    }
+
+    /// Sink that records which terminal outcome the reader took.
+    struct TerminalSink {
+        terminal: Arc<Mutex<Option<String>>>,
+    }
+
+    impl FrameSink for TerminalSink {
+        async fn on_read_hook(&mut self, _msg_type: u8, _payload: &[u8], _at: Instant) {}
+        async fn on_frame(&mut self, _frame: InboundFrame) -> bool {
+            true // keep reading until a terminal outcome
+        }
+        async fn on_eof(&mut self, cause: Option<String>) {
+            *self.terminal.lock().unwrap() = Some(match cause {
+                Some(c) => format!("eof:{c}"),
+                None => "eof:clean".to_string(),
+            });
+        }
+        async fn on_protocol_error(&mut self, err: String) {
+            *self.terminal.lock().unwrap() = Some(format!("protocol:{err}"));
+        }
+    }
+
+    async fn run_reader_until_terminal(bytes: &[u8]) -> String {
+        let terminal = Arc::new(Mutex::new(None));
+        let sink = TerminalSink {
+            terminal: terminal.clone(),
+        };
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        writer.write_all(bytes).await.unwrap();
+        drop(writer);
+        let handle = spawn_reader(reader, frame::MAX_FRAME_PAYLOAD, sink);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("reader must reach a terminal outcome")
+            .expect("reader task joined");
+        let outcome = terminal.lock().unwrap().clone();
+        outcome.expect("terminal outcome recorded")
+    }
+
+    #[tokio::test]
+    async fn partial_header_then_eof_is_a_protocol_error() {
+        // 5 of 10 header bytes, then the peer closes: a truncated
+        // frame must NOT be misclassified as a clean teardown.
+        let t = run_reader_until_terminal(&[0u8; 5]).await;
+        assert!(
+            t.starts_with("protocol:truncated control-frame header (5 of 10 bytes)"),
+            "got {t}"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_bytes_then_eof_is_a_clean_close() {
+        // the normal teardown path: the peer closes between frames.
+        let t = run_reader_until_terminal(&[]).await;
+        assert_eq!(t, "eof:clean");
     }
 }
