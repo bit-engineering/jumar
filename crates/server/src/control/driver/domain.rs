@@ -486,15 +486,21 @@ impl ControlDriver {
             shutdown: self.shutdown.clone(),
             visitor_shutdown: self.dest.visitor_shutdown.clone(),
         };
-        let outcome = tokio::select! {
-            biased;
-            // A purge during the Hello wait interrupts it: the
-            // connection is being torn down anyway, and dropping the
-            // wait releases the registry lock for the winner's claim.
-            // Drop-safe: hello mutates nothing before its final
-            // register step, and teardown deregisters a late entry.
-            _ = self.shutdown.cancelled() => return,
-            outcome = self.shared.registry.hello(
+        // The registration wait is bounded by the SAME pre-auth
+        // deadline the machine carries (hello_deadline): an arbiter
+        // mailbox backlogged by a Pong flood must not hold the
+        // registry lock — and this connection's permits — past the
+        // pre-auth budget. Drop-safe exactly like the purge cancel
+        // below: hello mutates nothing before its final register
+        // step, and teardown deregisters a late entry.
+        let deadline = self
+            .machine
+            .hello_deadline()
+            .map(tokio::time::Instant::from_std);
+        // Scoped so the in-flight futures (and their borrows of self)
+        // drop before the outcome is applied below.
+        let outcome = {
+            let registration = self.shared.registry.hello(
                 &self.shared.arbiter,
                 crate::state::HelloRequest {
                     owner: &owner,
@@ -504,7 +510,46 @@ impl ControlDriver {
                     now: Instant::now(),
                     peer: &self.peer,
                 },
-            ) => outcome,
+            );
+            tokio::pin!(registration);
+            let bounded = async {
+                match deadline {
+                    Some(d) => tokio::time::timeout_at(d, &mut registration).await.ok(),
+                    None => Some(registration.await),
+                }
+            };
+            tokio::pin!(bounded);
+            tokio::select! {
+                biased;
+                // A purge during the Hello wait interrupts it: the
+                // connection is being torn down anyway, and dropping
+                // the wait releases the registry lock for the winner's
+                // claim. Drop-safe: hello mutates nothing before its
+                // final register step, and teardown deregisters a late
+                // entry.
+                _ = self.shutdown.cancelled() => return,
+                outcome = &mut bounded => match outcome {
+                    Some(outcome) => outcome,
+                    None => {
+                        // The pre-auth deadline expired while the
+                        // registry decision was in flight. Close
+                        // through the machine's own enforcement: the
+                        // fed Tick (real now — the timeout just fired
+                        // because now reached the deadline) trips the
+                        // carried-deadline check, which emits the
+                        // protocol-error close.
+                        warn!(
+                            "control {}: pre-auth deadline expired during registration — closing",
+                            self.peer
+                        );
+                        self.pending.push_back(machine::ServerEvent::Tick {
+                            now: Instant::now(),
+                            pong_arrivals: std::collections::HashMap::new(),
+                        });
+                        return;
+                    }
+                },
+            }
         };
         match outcome {
             crate::state::HelloOutcome::Arbitration { msgs } => {

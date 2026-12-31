@@ -270,8 +270,12 @@ impl Fixture {
             ClientDest::new(&shared, out_tx),
         );
         // production arms the Hello deadline when the control
-        // stream opens.
-        driver.machine.arm_hello_deadline(Instant::now());
+        // stream opens; the fixture arms a far-future deadline so
+        // the arrival check and the registration bound never fire
+        // unless a test arms an expired one deliberately.
+        driver
+            .machine
+            .arm_hello_deadline(Instant::now() + Duration::from_secs(3600));
 
         Self {
             shared,
@@ -494,6 +498,38 @@ async fn hello_for_new_owner_registers_and_acks() {
             .await;
         assert_eq!(g, Some(1));
     }
+}
+
+#[tokio::test]
+async fn hello_registration_is_bounded_by_the_pre_auth_deadline() {
+    // regression: the registry.hello wait was unbounded — an arbiter
+    // mailbox backlogged by a Pong flood could hold the registry lock
+    // and this connection's permits past the pre-auth budget. The
+    // wait is now bounded by the deadline the machine carries; on
+    // expiry the driver feeds a Tick and the machine's own
+    // enforcement closes the connection.
+    let mut fx = Fixture::new().await;
+    // an ALREADY-EXPIRED deadline in real time; the Hello frame
+    // carries an earlier machine-now, so the machine accepts it and
+    // the carried deadline is what bounds the driver's registry wait.
+    fx.driver
+        .machine
+        .arm_hello_deadline(Instant::now() - Duration::from_secs(10));
+    let ev = machine::ServerEvent::Frame {
+        now: Instant::now() - Duration::from_secs(20),
+        msg_type: msg_type::HELLO,
+        seq: 1,
+        payload: hello_payload("stack-a"),
+    };
+    // the timeout path queues the closing Tick; it does not tear
+    // down inline
+    assert!(fx.process(ev).await);
+    // the fed Tick trips the carried-deadline enforcement
+    assert!(
+        !fx.drain_pending().await,
+        "the expired pre-auth deadline must close the connection"
+    );
+    assert!(fx.driver.machine.is_closed());
 }
 
 #[tokio::test]

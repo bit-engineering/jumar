@@ -33,7 +33,7 @@ Threats and accepted residuals: [THREAT-MODEL.md](THREAT-MODEL.md).
 
 | knob | default | semantics |
 |---|---|---|
-| `handshake_timeout_secs` | 10 | ONE total pre-auth deadline (TLS + headers + Hello wait) |
+| `handshake_timeout_secs` | 10 | ONE total pre-auth deadline (TLS + headers + control-stream open + Hello wait + registration); enforced at frame-arrival time and on the tick grid, and the registration wait is bounded by it |
 | `liveness_timeout_secs` | 15 | control-channel liveness; ping interval = /3; arbitration deadlines derive from it |
 | `stream_idle_timeout_secs` | 300 | silent-pipe teardown; 0 disables (the client has its own independent knob — set both to 0 for full opt-out) |
 | `conn_rate_per_sec` | 20 | new edge connections per source IP (token bucket) |

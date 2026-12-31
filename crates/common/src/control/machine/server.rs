@@ -165,7 +165,14 @@ enum ServerState {
     /// Hello received, HelloReceived emitted — waiting for the adapter's
     /// HelloDecision. The client's capabilities live here (for the
     /// HelloAck intersection); a repeated Hello is a protocol error.
-    AwaitHelloDecision { peer_capabilities: u64 },
+    /// The armed pre-auth deadline travels on until the decision is
+    /// applied: registration shares the same pre-auth budget
+    /// (LIMITS.md), so the deadline still binds while the adapter
+    /// decides. `None` when the Hello arrived unarmed.
+    AwaitHelloDecision {
+        peer_capabilities: u64,
+        deadline: Option<Instant>,
+    },
     /// Registered, awaiting the first snapshot; the seqs of received
     /// snapshots awaiting the adapter's SnapshotDecision live here.
     AwaitSnapshot { awaiting_decision: VecDeque<u32> },
@@ -240,6 +247,20 @@ impl ServerMachine {
             ServerState::AwaitHello | ServerState::AwaitHelloArmed { .. }
         ) {
             self.state = ServerState::AwaitHelloArmed { deadline };
+        }
+    }
+
+    /// The armed pre-auth deadline while the Hello phase is still
+    /// open: in AwaitHelloArmed, or carried in AwaitHelloDecision
+    /// until the adapter applies its HelloDecision. The adapter
+    /// bounds its registration wait by this same deadline.
+    pub fn hello_deadline(&self) -> Option<Instant> {
+        match &self.state {
+            ServerState::AwaitHelloArmed { deadline } => Some(*deadline),
+            ServerState::AwaitHelloDecision {
+                deadline: Some(d), ..
+            } => Some(*d),
+            _ => None,
         }
     }
 
@@ -331,6 +352,18 @@ impl ServerMachine {
                 self.state,
                 ServerState::AwaitHello | ServerState::AwaitHelloArmed { .. }
             ) {
+                // Enforcement at frame-arrival time, not only on the
+                // tick grid: reader events are processed before ticks,
+                // so without this check a Hello arriving at or past
+                // the armed deadline would transition the state and
+                // the deadline would never fire.
+                if let ServerState::AwaitHelloArmed { deadline } = &self.state {
+                    if now >= *deadline {
+                        self.core
+                            .protocol_error(actions, "no Hello within the hello deadline".into());
+                        return;
+                    }
+                }
                 if !is_valid_client_label(&h.client_id) {
                     let detail = "invalid client_id".to_string();
                     self.core
@@ -343,7 +376,17 @@ impl ServerMachine {
                     return;
                 }
                 let peer_capabilities = h.capabilities;
-                self.state = ServerState::AwaitHelloDecision { peer_capabilities };
+                // The armed deadline travels into AwaitHelloDecision:
+                // registration shares the pre-auth budget, so it still
+                // binds until the adapter applies its HelloDecision.
+                let deadline = match &self.state {
+                    ServerState::AwaitHelloArmed { deadline } => Some(*deadline),
+                    _ => None,
+                };
+                self.state = ServerState::AwaitHelloDecision {
+                    peer_capabilities,
+                    deadline,
+                };
                 actions.push(ServerAction::HelloReceived {
                     seq,
                     client_id: h.client_id.clone(),
@@ -542,10 +585,23 @@ impl ServerMachine {
         // Hello deadline — a pre-Hello connection answers pings and
         // would otherwise hold its permits (control semaphore, drivers
         // entry, data permit) forever.
-        if let ServerState::AwaitHelloArmed { deadline } = &self.state {
-            if now >= *deadline {
-                self.core
-                    .protocol_error(actions, "no Hello within the hello deadline".into());
+        // The armed deadline binds through the whole Hello phase: in
+        // AwaitHelloArmed (no Hello yet) and in AwaitHelloDecision
+        // (Hello received, registration still pending — the adapter
+        // bounds its registry wait by the same deadline and feeds a
+        // Tick when it expires).
+        let hello_deadline = match &self.state {
+            ServerState::AwaitHelloArmed { deadline } => {
+                Some((*deadline, "no Hello within the hello deadline"))
+            }
+            ServerState::AwaitHelloDecision {
+                deadline: Some(d), ..
+            } => Some((*d, "pre-auth deadline expired during registration")),
+            _ => None,
+        };
+        if let Some((deadline, detail)) = hello_deadline {
+            if now >= deadline {
+                self.core.protocol_error(actions, detail.into());
                 return;
             }
         }
@@ -580,7 +636,10 @@ impl ServerMachine {
         decision: HelloDecision,
         actions: &mut Vec<ServerAction>,
     ) {
-        let ServerState::AwaitHelloDecision { peer_capabilities } = &self.state else {
+        let ServerState::AwaitHelloDecision {
+            peer_capabilities, ..
+        } = &self.state
+        else {
             return;
         };
         let peer_capabilities = *peer_capabilities;

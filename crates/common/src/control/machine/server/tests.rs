@@ -1489,9 +1489,32 @@ fn hello_deadline_closes_pre_hello_connection() {
 }
 
 #[test]
-fn hello_deadline_disarms_once_hello_arrives() {
-    // once the Hello is received the deadline no longer applies —
-    // the connection moves to AwaitHelloDecision/AwaitSnapshot.
+fn hello_arriving_at_or_past_the_deadline_is_refused() {
+    // enforcement at frame-arrival time: reader events are processed
+    // before ticks, so a late Hello must not transition the state and
+    // dodge the deadline — it is refused with the same protocol error
+    // the tick would emit.
+    let mut m = ServerMachine::new(cfg(), t0(), 0);
+    let start = t0();
+    let deadline = start + Duration::from_secs(10);
+    m.arm_hello_deadline(deadline);
+    // exactly at the deadline: refused (now >= deadline).
+    let actions = m.handle(frame(deadline, 1, &hello("stack-a")));
+    assert!(m.is_closed());
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a, ServerAction::HelloReceived { .. })));
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, ServerAction::Close(CloseReason::ProtocolError(_)))));
+}
+
+#[test]
+fn hello_deadline_stays_armed_until_the_decision_is_applied() {
+    // the deadline travels with the state into AwaitHelloDecision:
+    // registration shares the pre-auth budget, so a tick past the
+    // deadline while the adapter still owes the HelloDecision closes
+    // the connection (protocol error).
     let mut m = ServerMachine::new(cfg(), t0(), 0);
     let start = t0();
     m.arm_hello_deadline(start + Duration::from_secs(10));
@@ -1499,7 +1522,38 @@ fn hello_deadline_disarms_once_hello_arrives() {
     assert!(actions
         .iter()
         .any(|a| matches!(a, ServerAction::HelloReceived { .. })));
-    // Well past the deadline: no close from the hello deadline.
+    // past the deadline, still undecided: protocol-error close.
+    let later = start + Duration::from_secs(11);
+    let actions = m.handle(tick(later));
+    assert!(m.is_closed());
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, ServerAction::Close(CloseReason::ProtocolError(_)))));
+}
+
+#[test]
+fn hello_deadline_disarms_once_the_decision_is_applied() {
+    // once the adapter applies its HelloDecision the connection
+    // leaves the pre-auth phase and the deadline no longer applies.
+    let mut m = ServerMachine::new(cfg(), t0(), 0);
+    let start = t0();
+    m.arm_hello_deadline(start + Duration::from_secs(10));
+    let actions = m.handle(frame(start, 1, &hello("stack-a")));
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, ServerAction::HelloReceived { .. })));
+    // the adapter decides before the deadline.
+    let decided = start + Duration::from_secs(5);
+    let _actions = handle_confirmed(
+        &mut m,
+        ServerEvent::HelloDecision {
+            seq: 1,
+            decision: HelloDecision::Accept,
+        },
+        decided,
+    );
+    assert!(!m.is_closed());
+    // well past the deadline: no close from the hello deadline.
     let later = start + Duration::from_secs(3600);
     let actions = handle_confirmed(&mut m, tick(later), later);
     assert!(!m.is_closed());
