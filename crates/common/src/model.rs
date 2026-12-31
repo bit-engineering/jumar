@@ -334,6 +334,10 @@ mod tests {
         // labels are operator-chosen identifiers, see CHANGELOG 0.4.0).
         assert!(!is_valid_client_label("bad\u{0600}label"));
         assert!(!is_valid_client_label("bad\u{180E}label"));
+        // Mongolian free variation selectors, including FVS4 (U+180F,
+        // category Mn, outside Cf) — the gap the range once missed.
+        assert!(!is_valid_client_label("bad\u{180B}label"));
+        assert!(!is_valid_client_label("bad\u{180F}label"));
         assert!(!is_valid_client_label("bad\u{E0001}label"));
         assert!(!is_valid_client_label("bad\u{E0020}label"));
         assert!(!is_valid_client_label("family\u{200D}emoji"));

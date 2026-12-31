@@ -93,18 +93,21 @@ pub fn init(log: &LogConfig) {
 ///   zero-width spaces/joiners/marks (U+200B–U+200F, U+061C), word joiner
 ///   and invisible operators (U+2060–U+2064), BOM (U+FEFF), soft hyphen
 ///   (U+00AD), interlinear annotations (U+FFF9–U+FFFB), variation
-///   selectors (U+FE00–U+FE0F, U+180B–U+180D, U+E0100–U+E01EF)
+///   selectors (U+FE00–U+FE0F, U+180B–U+180D and U+180F,
+///   U+E0100–U+E01EF)
 ///
 /// Rust's Debug escaping (`{:?}`) does not escape these either, so log
 /// sites must not rely on `{:?}` for peer-controlled strings.
 pub fn is_log_unsafe_char(c: char) -> bool {
     // the COMPLETE Unicode Cf (format control) set as of
     // Unicode 16.0, plus the variation selectors outside Cf:
-    // Mongolian free variation selectors (U+180B..U+180D) and the
-    // supplementary variation selectors (U+E0100..U+E01EF), all
-    // category Mn. The original hand-maintained partial list let
-    // U+0600, U+180E, the tag characters and others through raw into
-    // logs and labels.
+    // Mongolian free variation selectors (U+180B..U+180D and U+180F)
+    // and the supplementary variation selectors (U+E0100..U+E01EF),
+    // all category Mn — the complete VariationSelectors.txt set.
+    // U+180E (Mongolian vowel separator, Cf) sits inside the
+    // 180B..=180F range and is covered with it. The original
+    // hand-maintained partial list let U+0600, U+180E, the tag
+    // characters and others through raw into logs and labels.
     // Cf characters are invisible or reordering — they must never reach
     // logs unescaped or labels unvalidated. This includes ZWJ (U+200D)
     // and variation selectors (U+FE00..U+FE0F): labels built from emoji
@@ -120,7 +123,7 @@ pub fn is_log_unsafe_char(c: char) -> bool {
             | '\u{070F}'
             | '\u{0890}'..='\u{0891}'
             | '\u{08E2}'
-            | '\u{180B}'..='\u{180E}'
+            | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
@@ -294,6 +297,27 @@ mod tests {
         // ordinary text around them passes through unchanged.
         assert!(out.starts_with('a'));
         assert!(out.ends_with('c'));
+    }
+
+    #[test]
+    fn sanitize_escapes_mongolian_variation_selectors() {
+        // U+180B..U+180D and U+180F (category Mn, outside Cf) are the
+        // Mongolian free variation selectors — the complete
+        // VariationSelectors.txt set together with FE00..FE0F and
+        // E0100..E01EF. Both range boundaries and the FVS4 gap entry
+        // are escaped.
+        for c in ['\u{180B}', '\u{180D}', '\u{180F}'] {
+            let out = sanitize_log_field(&format!("a{c}b"), 256);
+            assert!(
+                !out.contains(c),
+                "U+{:04X} reached the log raw: {out:?}",
+                c as u32
+            );
+            assert!(out.contains("\\u{"), "{out:?}");
+        }
+        // U+180E (Cf) sits inside the same range and is escaped too.
+        let out = sanitize_log_field("a\u{180E}b", 256);
+        assert!(!out.contains('\u{180E}'), "{out:?}");
     }
 
     #[test]
