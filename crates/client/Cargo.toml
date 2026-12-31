@@ -27,6 +27,7 @@ webpki-roots = "1"
 httparse = "1"
 rustls-pki-types = { version = "1", features = ["std"] }
 socket2 = "0.6"
+hickory-resolver = "0.26.4"
 
 [dev-dependencies]
 toml = "1.2"

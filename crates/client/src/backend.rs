@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use prost::Message as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 use crate::config::{ProxyMode, RouteConfig};
 use jumar_common::control::proto::StreamOpenV4;
@@ -231,14 +230,27 @@ pub async fn handle_request<S>(
         }
         return;
     }
-    // bound the backend OPEN — connect plus the PROXY header write —
-    // by ONE absolute deadline: a backend that accepts TCP but does
-    // not read (zero window) must not hold the stream task, its
-    // inbound permit and the backend socket in write_all before any
-    // idle timeout exists.
+    // bound the backend OPEN — resolution, connect plus the PROXY
+    // header write — by ONE absolute deadline: a backend that
+    // accepts TCP but does not read (zero window) must not hold the
+    // stream task, its inbound permit and the backend socket in
+    // write_all before any idle timeout exists. Resolution goes
+    // through the cancellable async resolver (dial module) inside
+    // the same deadline — TcpStream::connect(&str) would leak
+    // blackholed lookups onto the blocking pool.
     let open_deadline = tokio::time::Instant::now() + connect_timeout;
-    match tokio::time::timeout_at(open_deadline, TcpStream::connect(&backend)).await {
-        Ok(Ok(mut backend_stream)) => {
+    let dial = match crate::dial::split_backend(&backend) {
+        Some((host, port)) => crate::dial::dial_tcp(host, port, open_deadline).await,
+        None => {
+            // unreachable after config validation — kept honest.
+            if proxy_log_budget.take() {
+                warn!("request for {label:?}: invalid backend address {backend:?}");
+            }
+            return;
+        }
+    };
+    match dial {
+        Ok(mut backend_stream) => {
             match proxy_header_bytes(
                 mode,
                 &open.peer,
@@ -276,16 +288,9 @@ pub async fn handle_request<S>(
             )
             .await;
         }
-        Ok(Err(e)) => {
+        Err(e) => {
             if proxy_log_budget.take() {
                 warn!("request for {label:?}: cannot reach backend {backend}: {e}");
-            }
-        }
-        Err(_) => {
-            if proxy_log_budget.take() {
-                warn!(
-                    "request for {label:?}: backend {backend} connect timed out after {connect_timeout:?}"
-                );
             }
         }
     }

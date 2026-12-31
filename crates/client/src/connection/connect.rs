@@ -58,6 +58,10 @@ pub enum DialError {
     Connect(#[source] std::io::Error),
     #[error("tcp connect timed out after {0:?}")]
     ConnectTimeout(Duration),
+    /// The server hostname did not resolve (or the system resolver
+    /// configuration is unavailable).
+    #[error("cannot resolve server address")]
+    Resolve(#[source] jumar_common::BoxError),
     /// The TLS connector setup failed (CA load/parse).
     #[error("tls setup failed")]
     TlsSetup(#[source] ConfigError),
@@ -196,15 +200,18 @@ async fn write_handshake_request<W: tokio::io::AsyncWrite + Unpin>(
 /// client-opened control stream.
 pub async fn establish(config: &ClientConfig) -> Result<Established, DialError> {
     let (host, port) = parse_server_addr(&config.server_addr).map_err(DialError::Address)?;
-    let stream = match tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        TcpStream::connect((host.as_str(), port)),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(DialError::Connect(e)),
-        Err(_) => return Err(DialError::ConnectTimeout(CONNECT_TIMEOUT)),
+    // Resolve + TCP connect share ONE absolute deadline (the dial
+    // module resolves hostnames with a cancellable async resolver —
+    // TcpStream::connect(&str) would leak blackholed lookups onto
+    // the blocking pool).
+    let dial_deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+    let stream = match crate::dial::dial_tcp(&host, port, dial_deadline).await {
+        Ok(s) => s,
+        Err(crate::dial::DialTcpError::Connect(e)) => return Err(DialError::Connect(e)),
+        Err(crate::dial::DialTcpError::ConnectTimeout) => {
+            return Err(DialError::ConnectTimeout(CONNECT_TIMEOUT))
+        }
+        Err(e) => return Err(DialError::Resolve(Box::new(e))),
     };
     // TCP keepalive: detect silently dead peers (NAT idle
     // timeouts, router reconnects). Best effort — the v4 ping/pong

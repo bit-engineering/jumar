@@ -11,6 +11,7 @@
 mod backend;
 mod config;
 mod connection;
+mod dial;
 mod handshake;
 mod reload;
 mod supervisor;
