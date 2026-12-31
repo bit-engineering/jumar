@@ -378,6 +378,26 @@ fn hello_ack_deadline_follows_live_timing_reload() {
 }
 
 #[test]
+fn hello_ack_expiry_tick_emits_close_without_a_preceding_ping_send() {
+    // Regression (check-then-act), client HelloAck path: an
+    // expiry tick must not emit a scheduled Ping before the Close.
+    let now = t0();
+    let (mut m, actions) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
+    confirm_sends(&mut m, &actions, now); // Hello transmitted at construction
+                                          // Past the HelloAck deadline (+15 s) AND past the first ping
+                                          // schedule (+5 s): only the Close may be emitted.
+    let at = now + Duration::from_secs(16);
+    let actions = m.handle(ClientEvent::Tick { now: at });
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [ClientAction::Close(CloseReason::HelloAckTimeout)]
+        ),
+        "a HelloAck-expiry tick emits ONLY the Close: {actions:?}"
+    );
+}
+
+#[test]
 fn hello_ack_deadline_measures_from_transmission_not_decision() {
     // Regression: the HelloAck deadline is armed by the Hello's Sent
     // feedback, not by construction. A Hello write that stalls for

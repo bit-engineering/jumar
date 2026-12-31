@@ -457,9 +457,11 @@ impl ClientMachine {
     }
 
     fn on_tick(&mut self, now: Instant, actions: &mut Vec<ClientAction>) {
-        if !self.core.on_tick(now, actions) {
-            return;
-        }
+        // Enforcement pass first (check-then-act): every deadline is
+        // evaluated before any emit — adapters process Send before
+        // Close, so emitting a Ping first would delay a Close behind
+        // a bounded write. core.on_tick runs the same pass for
+        // liveness before its ping schedule.
         // HelloAck deadline: the liveness timeout measured from the
         // Hello's confirmed transmission. Derived at tick time from
         // the CURRENT timeout, so a live timing reload moves it like
@@ -481,8 +483,10 @@ impl ClientMachine {
             if now >= wait.deadline {
                 actions.push(ClientAction::Close(CloseReason::WaitExpired));
                 self.core.close();
+                return;
             }
         }
+        self.core.on_tick(now, actions);
     }
 
     fn on_push_snapshot(&mut self, routes: Vec<RouteKey>, actions: &mut Vec<ClientAction>) {

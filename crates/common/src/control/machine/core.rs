@@ -387,6 +387,23 @@ impl ChannelCore {
         if self.closed {
             return false;
         }
+        // Enforcement pass first (check-then-act): an expired liveness
+        // deadline closes immediately, BEFORE any new emit — adapters
+        // process Send before Close, so emitting a Ping first would
+        // delay the Close behind a bounded write. Liveness: any
+        // CONFIRMED unanswered ping older than the timeout → dead. An
+        // unconfirmed ping (write still in flight) cannot expire here
+        // — a stalled write is bounded by the write stall timeout,
+        // which tears the connection down on failure. ONE termination
+        // action — Close carries the reason.
+        if self.outstanding_pings.iter().any(|p| {
+            p.sent
+                .is_some_and(|sent| now.saturating_duration_since(sent) > self.cfg.liveness_timeout)
+        }) {
+            actions.push(CoreAction::Close(CloseReason::PeerDead).into());
+            self.closed = true;
+            return false;
+        }
         // Ping schedule: interval = liveness_timeout/3, both directions.
         if now >= self.next_ping_at {
             self.next_ping_at = now + self.cfg.ping_interval();
@@ -404,31 +421,18 @@ impl ChannelCore {
                 sent: None,
             });
         }
-        // Liveness: any CONFIRMED unanswered ping older than the timeout
-        // → dead. An unconfirmed ping (write still in flight) cannot
-        // expire here — a stalled write is bounded by the write stall
-        // timeout, which tears the connection down on failure.
-        // ONE termination action — Close carries the reason.
-        if self.outstanding_pings.iter().any(|p| {
-            p.sent
-                .is_some_and(|sent| now.saturating_duration_since(sent) > self.cfg.liveness_timeout)
-        }) {
-            actions.push(CoreAction::Close(CloseReason::PeerDead).into());
-            self.closed = true;
-            return false;
-        }
         true
     }
 
-    /// update the liveness timeout on a LIVE machine. Outstanding
-    /// pings keep their send timestamps; the new value applies to subsequent
-    /// deadline checks immediately. the ping SCHEDULE is rescheduled
-    /// too — the ping schedule is rescheduled as well, so a lowered
-    /// timeout takes effect immediately instead of waiting for the
-    /// previous schedule to fire. When no
-    /// ping is outstanding, a probe is armed at once so the new timeout is
-    /// enforced from now. Role machines wrap this with their own deadline
-    /// recomputation (the client's arbitration wait).
+    /// Update the liveness timeout on a LIVE machine. Outstanding
+    /// pings keep their confirmed transmission timestamps; the new
+    /// value applies to subsequent deadline checks immediately. The
+    /// ping SCHEDULE is rescheduled as well, so a lowered timeout
+    /// takes effect immediately instead of waiting for the previous
+    /// schedule to fire. When no ping is outstanding, a ping is
+    /// armed at once so the new timeout is enforced from now. Role
+    /// machines wrap this with their own deadline recomputation
+    /// (the client's arbitration wait).
     pub(crate) fn set_liveness_timeout(&mut self, timeout: Duration, now: Instant) {
         self.cfg.liveness_timeout = timeout;
         let interval = self.cfg.ping_interval();

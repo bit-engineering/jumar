@@ -423,6 +423,50 @@ fn liveness_deadline_measures_from_transmission_not_decision() {
 }
 
 #[test]
+fn expiry_tick_emits_close_without_a_preceding_ping_send() {
+    // Regression (check-then-act): an expiry tick must not emit
+    // a scheduled Ping before the Close — adapters process Send
+    // before Close, so the write would delay the teardown by up to
+    // one stall timeout while the connection retains its permits.
+    let (mut m, now) = server_ready();
+    let tick_at = now + Duration::from_secs(5);
+    let actions = handle_confirmed(&mut m, ServerEvent::Tick { now: tick_at }, tick_at);
+    assert_eq!(sends(&actions).len(), 1, "the tick emits its ping");
+
+    // Past the confirmed ping's deadline AND past the next ping
+    // schedule: only the Close may be emitted.
+    let at = tick_at + Duration::from_secs(16);
+    let actions = m.handle(ServerEvent::Tick { now: at });
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [ServerAction::Close(CloseReason::PeerDead)]
+        ),
+        "an expiry tick emits ONLY the Close, no preceding send: {actions:?}"
+    );
+}
+
+#[test]
+fn hello_deadline_tick_emits_close_without_a_preceding_ping_send() {
+    // Regression, server Hello-deadline path: same check-then-act
+    // rule for the pre-Hello deadline.
+    let mut m = ServerMachine::new(cfg(), t0(), 0);
+    let start = t0();
+    m.arm_hello_deadline(start + Duration::from_secs(10));
+    // Past the deadline AND past the first ping schedule (+5 s):
+    // only the Close may be emitted.
+    let at = start + Duration::from_secs(11);
+    let actions = m.handle(ServerEvent::Tick { now: at });
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [ServerAction::Close(CloseReason::ProtocolError(_))]
+        ),
+        "a hello-deadline tick emits ONLY the Close: {actions:?}"
+    );
+}
+
+#[test]
 fn unconfirmed_ping_cannot_expire_but_a_confirmed_one_does() {
     // Contract pin: an unconfirmed ping (write still in flight) never
     // expires — a stalled write is bounded by the write stall timeout,

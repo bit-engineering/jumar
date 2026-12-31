@@ -509,9 +509,11 @@ impl ServerMachine {
     }
 
     fn on_tick(&mut self, now: Instant, actions: &mut Vec<ServerAction>) {
-        if !self.core.on_tick(now, actions) {
-            return;
-        }
+        // Enforcement pass first (check-then-act): the Hello deadline
+        // is evaluated before any emit — adapters process Send before
+        // Close, so emitting a Ping first would delay the Close
+        // behind a bounded write. core.on_tick runs the same pass
+        // for liveness before its ping schedule.
         // Hello deadline — a pre-Hello connection answers pings and
         // would otherwise hold its permits (control semaphore, drivers
         // entry, data permit) forever.
@@ -519,8 +521,10 @@ impl ServerMachine {
             if now >= *deadline {
                 self.core
                     .protocol_error(actions, "no Hello within the hello deadline".into());
+                return;
             }
         }
+        self.core.on_tick(now, actions);
     }
 
     // ------------------------------------------------------------------
