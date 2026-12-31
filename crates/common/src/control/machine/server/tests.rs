@@ -321,6 +321,81 @@ fn unexpected_message_in_state_is_a_protocol_error() {
 // ping/pong liveness + arbitration probes
 // ---------------------------------------------------------------------------
 
+/// Extract the nonce of the single Ping send in `actions`.
+fn ping_nonce(actions: &[ServerAction]) -> u64 {
+    match sends(actions).as_slice() {
+        [(_, Message::Ping(l))] => l.nonce,
+        other => panic!("expected exactly one Ping send, got {other:?}"),
+    }
+}
+
+#[test]
+fn late_pong_does_not_erase_the_liveness_deadline() {
+    // direction (b): a Pong that ARRIVES after sent + liveness_timeout
+    // must close as PeerDead instead of removing the ping — the peer
+    // was already dead by its deadline, and a late Pong must not buy
+    // the connection more time.
+    let (mut m, now) = server_ready();
+    // default config: liveness 15 s, ping interval 5 s.
+    let tick_at = now + Duration::from_secs(5);
+    let actions = m.handle(ServerEvent::Tick { now: tick_at });
+    let nonce = ping_nonce(&actions);
+
+    // arrival at sent + 16 s — one second past the deadline.
+    let actions = m.handle(frame(
+        tick_at + Duration::from_secs(16),
+        2,
+        &Message::Pong(Liveness { nonce }),
+    ));
+    assert!(
+        matches!(closes(&actions).as_slice(), [CloseReason::PeerDead]),
+        "a late Pong must close as PeerDead: {actions:?}"
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, ServerAction::PongMatched { .. })),
+        "a late Pong is not a match: {actions:?}"
+    );
+}
+
+#[test]
+fn timely_pong_matches_and_honors_its_arrival_time() {
+    // the timely counterpart plus the direction-(a) contract: the
+    // driver queues already-read reader events ahead of a pending
+    // tick, so a Pong that ARRIVED within the timeout is processed
+    // before the tick — even when the tick's own clock has already
+    // passed the deadline. The machine honors the arrival stamp.
+    let (mut m, now) = server_ready();
+    let tick_at = now + Duration::from_secs(5);
+    let actions = m.handle(ServerEvent::Tick { now: tick_at });
+    let nonce = ping_nonce(&actions);
+
+    // arrival at sent + 14 s — within the 15 s timeout.
+    let actions = m.handle(frame(
+        tick_at + Duration::from_secs(14),
+        2,
+        &Message::Pong(Liveness { nonce }),
+    ));
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, ServerAction::PongMatched { .. })),
+        "a timely Pong matches: {actions:?}"
+    );
+    assert!(closes(&actions).is_empty());
+
+    // a later tick whose clock is past the original deadline finds no
+    // outstanding ping — the timely arrival was honored.
+    let actions = m.handle(ServerEvent::Tick {
+        now: tick_at + Duration::from_secs(20),
+    });
+    assert!(
+        !closes(&actions).contains(&CloseReason::PeerDead),
+        "the honored arrival keeps liveness green: {actions:?}"
+    );
+}
+
 #[test]
 fn probe_event_sends_ping_with_the_given_nonce() {
     let now = t0();

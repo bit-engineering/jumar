@@ -514,6 +514,41 @@ fn liveness_deadline_declares_the_peer_dead() {
 }
 
 #[test]
+fn late_pong_does_not_erase_the_liveness_deadline() {
+    // direction (b), client side (compromised server): a Pong that
+    // ARRIVES after sent + liveness_timeout must close as PeerDead
+    // instead of removing the ping — a late Pong must not buy the
+    // connection more time.
+    let now = t0();
+    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
+    let actions = m.handle(ClientEvent::Tick {
+        now: now + Duration::from_secs(5),
+    });
+    let sent = sends(&actions);
+    let nonce = match &sent[0].1 {
+        Message::Ping(Liveness { nonce }) => *nonce,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+
+    // arrival at sent + 16 s — one second past the 15 s deadline.
+    let actions = m.handle(frame(
+        now + Duration::from_secs(21),
+        1,
+        &Message::Pong(Liveness { nonce }),
+    ));
+    assert!(
+        matches!(closes(&actions).as_slice(), [CloseReason::PeerDead]),
+        "a late Pong must close as PeerDead: {actions:?}"
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, ClientAction::PongMatched { .. })),
+        "a late Pong is not a match: {actions:?}"
+    );
+}
+
+#[test]
 fn pongs_keep_the_connection_alive() {
     let now = t0();
     let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::control::proto::{self, ErrorCode, Hello, Message, ResultMsg, Route, RouteSnapshot};
 use crate::RouteKey;
 
-use super::core::{ChannelCore, Prelude};
+use super::core::{ChannelCore, PingMatch, Prelude};
 use super::{CloseReason, Config, CoreAction, RejectedRoute};
 
 /// Client-role events: the events the client adapter can send.
@@ -244,9 +244,12 @@ impl ClientMachine {
         // handled in every state here.
         match &msg {
             Message::Pong(l) => {
-                // Unmatched/late Pong: ignored, never answered.
-                if !self.core.match_ping(l.nonce) {
-                    return;
+                match self.core.match_ping_at(l.nonce, now, actions) {
+                    PingMatch::Matched => {}
+                    // a late Pong already pushed the PeerDead close.
+                    PingMatch::Late => return,
+                    // Unmatched Pong: ignored, never answered.
+                    PingMatch::Unmatched => return,
                 }
                 // carry the frame-arrival time (on_frame's `now`,
                 // stamped by the reader at TCP read) through to the adapter.

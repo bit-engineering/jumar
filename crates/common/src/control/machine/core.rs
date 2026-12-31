@@ -38,6 +38,19 @@ pub(crate) struct ChannelCore {
     closed: bool,
 }
 
+/// Outcome of matching an ordinary Pong against the outstanding pings.
+pub(crate) enum PingMatch {
+    /// No outstanding ping carries this nonce — ignored by the caller,
+    /// never answered.
+    Unmatched,
+    /// Matched and removed; the Pong arrived within the liveness timeout.
+    Matched,
+    /// Matched, but the Pong arrived AFTER sent + liveness_timeout — the
+    /// peer was already dead by its deadline. The close action is already
+    /// pushed; the caller stops processing.
+    Late,
+}
+
 impl ChannelCore {
     pub(crate) fn new(cfg: Config, now: Instant) -> Self {
         let ping_interval = cfg.ping_interval();
@@ -279,15 +292,29 @@ impl ChannelCore {
         self.send(Message::Pong(l.clone()), actions);
     }
 
-    /// Remove a matching ordinary ping; true when one matched. An
-    /// unmatched/late Pong is ignored by the caller, never answered.
-    pub(crate) fn match_ping(&mut self, nonce: u64) -> bool {
-        if let Some(pos) = self.outstanding_pings.iter().position(|(n, _)| *n == nonce) {
-            self.outstanding_pings.remove(pos);
-            true
-        } else {
-            false
+    /// Match an ordinary Pong against the outstanding pings, honoring
+    /// the frame's ARRIVAL time (stamped by the reader at TCP read): a
+    /// Pong that arrives after sent + liveness_timeout must not erase
+    /// the deadline — the peer was already dead, so the connection
+    /// closes instead of the ping being removed. A timely Pong removes
+    /// the ping.
+    pub(crate) fn match_ping_at<A: From<CoreAction>>(
+        &mut self,
+        nonce: u64,
+        arrived_at: Instant,
+        actions: &mut Vec<A>,
+    ) -> PingMatch {
+        let Some(pos) = self.outstanding_pings.iter().position(|(n, _)| *n == nonce) else {
+            return PingMatch::Unmatched;
+        };
+        let (_, sent) = self.outstanding_pings[pos];
+        if arrived_at.saturating_duration_since(sent) > self.cfg.liveness_timeout {
+            actions.push(CoreAction::Close(CloseReason::PeerDead).into());
+            self.closed = true;
+            return PingMatch::Late;
         }
+        self.outstanding_pings.remove(pos);
+        PingMatch::Matched
     }
 
     /// The shared tick mechanics: the ping schedule and the liveness

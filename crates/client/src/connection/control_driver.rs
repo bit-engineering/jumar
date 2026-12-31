@@ -190,6 +190,34 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
     /// Feed one event to the machine and drain the actions. Returns false
     /// when the connection must be torn down. Self-targeted feedback
     /// (ReadyForSnapshot) goes back into `pending`.
+    /// Queue one reader message into the pending queue; terminal
+    /// messages (EOF, protocol error) return the teardown reason.
+    /// Shared by the select arm and the top-of-loop drain so both
+    /// queue reader events identically.
+    fn queue_reader_msg(
+        &mut self,
+        msg: channel::ReaderMsg<machine::ClientEvent>,
+        host: &str,
+        port: u16,
+    ) -> Result<(), ClientTeardown> {
+        match msg {
+            channel::ReaderMsg::Event(ev) => {
+                self.pending.push_back(ev);
+                Ok(())
+            }
+            channel::ReaderMsg::Eof(cause) => {
+                if let Some(c) = cause {
+                    warn!("control stream to {host}:{port}: read failed: {c}");
+                }
+                Err(Teardown::ControlStreamClosed.into())
+            }
+            channel::ReaderMsg::ProtocolError(e) => {
+                warn!("control stream to {host}:{port}: frame error: {e}");
+                Err(Teardown::FrameError(e).into())
+            }
+        }
+    }
+
     pub async fn process(&mut self, event: machine::ClientEvent) -> bool {
         let host = self.host.clone();
         let port = self.port;
@@ -379,7 +407,37 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
         let host = self.host.clone();
         let port = self.port;
         let mut tick = tokio::time::interval(jumar_common::timing::DRIVER_TICK);
+        // Set by the tick arm; the Tick itself is queued at the top of
+        // the NEXT iteration, behind reader events drained there
+        // (liveness ordering).
+        let mut tick_pending = false;
         loop {
+            // Liveness ordering: queue already-read reader events BEFORE
+            // a pending tick — a timely Pong that arrived in the channel
+            // since the last iteration must be processed before the tick
+            // can expire the ping it answers. (Residual: a frame
+            // channeled while earlier pending events process still
+            // queues behind the tick; match_ping_at keeps late Pongs
+            // from erasing the deadline.)
+            loop {
+                match ctrl_rx.try_recv() {
+                    Ok(msg) => {
+                        if let Err(t) = self.queue_reader_msg(msg, &host, port) {
+                            return t;
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        return ClientTeardown::ControlChannelClosed;
+                    }
+                }
+            }
+            if tick_pending {
+                tick_pending = false;
+                self.pending.push_back(machine::ClientEvent::Tick {
+                    now: Instant::now(),
+                });
+            }
             while let Some(ev) = self.pending.pop_front() {
                 if !self.process(ev).await {
                     return Teardown::MachineClosed.into();
@@ -399,23 +457,19 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                 }
                 msg = ctrl_rx.recv() => {
                     match msg {
-                        Some(channel::ReaderMsg::Event(ev)) => self.pending.push_back(ev),
-                        Some(channel::ReaderMsg::Eof(cause)) => {
-                            if let Some(c) = cause {
-                                warn!("control stream to {host}:{port}: read failed: {c}");
+                        Some(m) => {
+                            if let Err(t) = self.queue_reader_msg(m, &host, port) {
+                                return t;
                             }
-                            return Teardown::ControlStreamClosed.into();
-                        }
-                        Some(channel::ReaderMsg::ProtocolError(e)) => {
-                            warn!("control stream to {host}:{port}: frame error: {e}");
-                            return Teardown::FrameError(e).into();
                         }
                         None => return ClientTeardown::ControlChannelClosed,
                     }
                 }
                 _ = tick.tick() => {
-                    self.pending
-                        .push_back(machine::ClientEvent::Tick { now: Instant::now() });
+                    // the Tick itself is queued at the top of the next
+                    // iteration, behind reader events drained there
+                    // (liveness ordering).
+                    tick_pending = true;
                     // reap finished request tasks so the set does not
                     // grow for the whole connection lifetime.
                     self.inbound.reap();

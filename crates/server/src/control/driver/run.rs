@@ -78,6 +78,33 @@ pub(super) fn spawn_control_reader(
     )
 }
 
+/// Queue one reader message into the driver's pending queue; terminal
+/// messages (EOF, protocol error) return the teardown reason. Shared by
+/// the select arm and the top-of-loop drain so both queue reader events
+/// identically.
+fn queue_reader_msg(
+    driver: &mut ControlDriver,
+    msg: ReaderMsg,
+    peer: &str,
+) -> Result<(), ServerTeardown> {
+    match msg {
+        ReaderMsg::Event(ev) => {
+            driver.pending.push_back(ev);
+            Ok(())
+        }
+        ReaderMsg::Eof(cause) => {
+            if let Some(c) = cause {
+                warn!("control {peer}: control stream read failed: {c}");
+            }
+            Err(Teardown::ControlStreamClosed.into())
+        }
+        ReaderMsg::ProtocolError(e) => {
+            warn!("control {peer}: frame error: {e}");
+            Err(Teardown::FrameError(e.to_string()).into())
+        }
+    }
+}
+
 /// Drive one v4 control connection until it ends, then clean up
 /// registration, routes and arbitration state.
 pub(crate) async fn drive_control_v4(
@@ -134,8 +161,36 @@ pub(crate) async fn drive_control_v4(
     let control_deadline = tokio::time::sleep_until(pre_auth_deadline);
     tokio::pin!(control_deadline);
     let mut tick = tokio::time::interval(jumar_common::timing::DRIVER_TICK);
+    // Set by the tick arm; the Tick itself is queued at the top of the
+    // NEXT iteration, behind reader events drained there (liveness
+    // ordering — see below).
+    let mut tick_pending = false;
 
     let reason: ServerTeardown = 'drive: loop {
+        // Liveness ordering: queue already-read reader events BEFORE a
+        // pending tick — a timely Pong that arrived in the channel since
+        // the last iteration must be processed before the tick can
+        // expire the ping it answers. (Residual: a frame channeled while
+        // earlier pending events process still queues behind the tick;
+        // match_ping_at keeps late Pongs from erasing the deadline.)
+        loop {
+            match driver_rx.try_recv() {
+                Ok(msg) => {
+                    if let Err(t) = queue_reader_msg(&mut driver, msg, &peer) {
+                        break 'drive t;
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    break 'drive ServerTeardown::DriverChannelClosed;
+                }
+            }
+        }
+        if tick_pending {
+            tick_pending = false;
+            let now = Instant::now();
+            driver.pending.push_back(machine::ServerEvent::Tick { now });
+        }
         // Process self-targeted feedback first. An ArbitrationResolved::Accept
         // event only enters pending AFTER the winner's purge+claim
         // succeeded (arb_rx arm), so the claim-before-HelloAck invariant
@@ -170,16 +225,10 @@ pub(crate) async fn drive_control_v4(
             }
             msg = driver_rx.recv() => {
                 match msg {
-                    Some(ReaderMsg::Event(ev)) => driver.pending.push_back(ev),
-                    Some(ReaderMsg::Eof(cause)) => {
-                        if let Some(c) = cause {
-                            warn!("control {peer}: control stream read failed: {c}");
+                    Some(m) => {
+                        if let Err(t) = queue_reader_msg(&mut driver, m, &peer) {
+                            break 'drive t;
                         }
-                        break 'drive Teardown::ControlStreamClosed.into();
-                    }
-                    Some(ReaderMsg::ProtocolError(e)) => {
-                        warn!("control {peer}: frame error: {e}");
-                        break 'drive Teardown::FrameError(e.to_string()).into();
                     }
                     None => break 'drive ServerTeardown::DriverChannelClosed,
                 }
@@ -188,9 +237,10 @@ pub(crate) async fn drive_control_v4(
                 // The machine tick stays per-driver; the arbitration
                 // clock lives in the arbiter actor
                 // (500 ms interval, MissedTickBehavior::Skip) — drivers
-                // never send arbitration ticks.
-                let now = Instant::now();
-                driver.pending.push_back(machine::ServerEvent::Tick { now });
+                // never send arbitration ticks. The Tick itself is
+                // queued at the top of the next iteration, behind
+                // reader events drained there (liveness ordering).
+                tick_pending = true;
             }
             req = out_rx.recv() => {
                 match req {

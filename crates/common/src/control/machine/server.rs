@@ -13,7 +13,7 @@ use crate::control::proto::{
 };
 use crate::{is_valid_client_label, RouteKey};
 
-use super::core::{ChannelCore, Prelude};
+use super::core::{ChannelCore, PingMatch, Prelude};
 use super::{CloseReason, Config, CoreAction, RejectedRoute};
 
 /// The server adapter's decision for a received Hello.
@@ -271,11 +271,16 @@ impl ServerMachine {
         // handled in every state here.
         match &msg {
             Message::Pong(l) => {
-                let regular = self.core.match_ping(l.nonce);
-                let probe = !regular && self.match_probe(l.nonce);
-                if !regular && !probe {
-                    // Unmatched/late Pong: ignored, never answered.
-                    return;
+                match self.core.match_ping_at(l.nonce, now, actions) {
+                    PingMatch::Matched => {}
+                    // a late Pong already pushed the PeerDead close.
+                    PingMatch::Late => return,
+                    PingMatch::Unmatched => {
+                        if !self.match_probe(l.nonce) {
+                            // Unmatched/late Pong: ignored, never answered.
+                            return;
+                        }
+                    }
                 }
                 // carry the frame-arrival time (on_frame's `now`,
                 // stamped by the reader at TCP read) through to the adapter.
