@@ -23,7 +23,10 @@
 //! - **The actor owns the arbitration clock:** `select!` over the
 //!   mailbox and a 500 ms interval (matching the per-driver machine
 //!   tick); `MissedTickBehavior::Skip`. Ticks keep running when drivers
-//!   are flooded and cannot queue behind an event backlog.
+//!   are flooded and cannot queue behind an event backlog. Before every
+//!   tick the mailbox is drained first (no await in between), so a
+//!   timely PongArrived that is already enqueued is recorded before
+//!   the tick can expire the probe it answers.
 //! - Registry channels stay **unbounded**: a blocked cross-driver send
 //!   can deadlock two flooded drivers; the probe cooldown bounds the
 //!   rate (≤1 probe per owner key per liveness timeout).
@@ -185,6 +188,51 @@ impl Arbiter {
     }
 }
 
+/// Process one mailbox request synchronously — no awaits, no I/O, no
+/// locks. Event requests route their actions immediately (caller reply
+/// included); tells and registry management are action-less or routed
+/// at the top of the loop.
+fn handle_request(
+    arbitrator: &mut Arbitrator,
+    registry: &mut HashMap<ConnId, mpsc::UnboundedSender<ArbMsg>>,
+    queue: &mut VecDeque<ArbAction>,
+    req: ArbRequest,
+) {
+    match req {
+        ArbRequest::Event {
+            event,
+            caller,
+            reply,
+        } => {
+            queue.extend(arbitrator.handle_ask(event));
+            let mut reply_msgs = Vec::new();
+            {
+                let mut router = Router {
+                    registry,
+                    caller: Some(caller),
+                    reply: &mut reply_msgs,
+                };
+                while let Some(action) = queue.pop_front() {
+                    route_action(arbitrator, &mut router, action, queue);
+                }
+            }
+            let _ = reply.send(reply_msgs);
+        }
+        ArbRequest::Tell(event) => {
+            arbitrator.handle_tell(event);
+        }
+        ArbRequest::RegisterConn { conn_id, tx } => {
+            registry.insert(conn_id, tx);
+        }
+        ArbRequest::DeregisterConn { conn_id } => {
+            registry.remove(&conn_id);
+        }
+        ArbRequest::InProgress { key, reply } => {
+            let _ = reply.send(arbitrator.in_progress(&key));
+        }
+    }
+}
+
 /// The actor loop: sole owner of the `Arbitrator` and the routing
 /// registry. All processing is synchronous — no awaits, no I/O, no
 /// locks — so a stalled mailbox cannot cascade into connection tasks.
@@ -212,44 +260,65 @@ async fn actor(mut arbitrator: Arbitrator, mut rx: mpsc::Receiver<ArbRequest>) {
                 route_action(&mut arbitrator, &mut router, action, &mut queue);
             }
         }
+        // Drain every pending mailbox request before waiting — the
+        // mailbox stays empty between iterations, so a fire-and-forget
+        // tell (PongArrived) never blocks past a probe deadline behind
+        // a full mailbox.
+        if !drain_mailbox(&mut arbitrator, &mut registry, &mut queue, &mut rx) {
+            return;
+        }
         tokio::select! {
             maybe = rx.recv() => {
                 let Some(req) = maybe else { break };
-                match req {
-                    ArbRequest::Event { event, caller, reply } => {
-                        queue.extend(arbitrator.handle_ask(event));
-                        let mut reply_msgs = Vec::new();
-                        {
-                            let mut router = Router {
-                                registry: &registry,
-                                caller: Some(caller),
-                                reply: &mut reply_msgs,
-                            };
-                            while let Some(action) = queue.pop_front() {
-                                route_action(&mut arbitrator, &mut router, action, &mut queue);
-                            }
-                        }
-                        let _ = reply.send(reply_msgs);
-                    }
-                    ArbRequest::Tell(event) => {
-                        arbitrator.handle_tell(event);
-                    }
-                    ArbRequest::RegisterConn { conn_id, tx } => {
-                        registry.insert(conn_id, tx);
-                    }
-                    ArbRequest::DeregisterConn { conn_id } => {
-                        registry.remove(&conn_id);
-                    }
-                    ArbRequest::InProgress { key, reply } => {
-                        let _ = reply.send(arbitrator.in_progress(&key));
-                    }
-                }
+                handle_request(&mut arbitrator, &mut registry, &mut queue, req);
             }
             _ = tick.tick() => {
-                queue.extend(arbitrator.handle_tick(Instant::now()));
+                if !tick_arm(&mut arbitrator, &mut registry, &mut queue, &mut rx) {
+                    return;
+                }
             }
         }
     }
+}
+
+/// Drain every pending mailbox request. Returns false when the
+/// mailbox is disconnected — the actor must exit.
+fn drain_mailbox(
+    arbitrator: &mut Arbitrator,
+    registry: &mut HashMap<ConnId, mpsc::UnboundedSender<ArbMsg>>,
+    queue: &mut VecDeque<ArbAction>,
+    rx: &mut mpsc::Receiver<ArbRequest>,
+) -> bool {
+    loop {
+        match rx.try_recv() {
+            Ok(req) => handle_request(arbitrator, registry, queue, req),
+            Err(mpsc::error::TryRecvError::Empty) => return true,
+            Err(mpsc::error::TryRecvError::Disconnected) => return false,
+        }
+    }
+}
+
+/// The tick arm as one ordered composition: drain the mailbox FIRST,
+/// then enforce deadlines. A timely PongArrived that is already
+/// enqueued must be recorded before the tick can expire the probe it
+/// answers — with an unbiased select, the tick and a mailbox arrival
+/// are simultaneously ready in exactly that window, and letting the
+/// tick win wrongfully awards the contender. There is no await
+/// between the drain and handle_tick, so nothing can enqueue in
+/// between; tick actions queue and route at the top of the next
+/// iteration. Returns false when the mailbox is disconnected — the
+/// actor must exit.
+fn tick_arm(
+    arbitrator: &mut Arbitrator,
+    registry: &mut HashMap<ConnId, mpsc::UnboundedSender<ArbMsg>>,
+    queue: &mut VecDeque<ArbAction>,
+    rx: &mut mpsc::Receiver<ArbRequest>,
+) -> bool {
+    if !drain_mailbox(arbitrator, registry, queue, rx) {
+        return false;
+    }
+    queue.extend(arbitrator.handle_tick(Instant::now()));
+    true
 }
 
 /// The action router: bundles the registry, the caller and the
@@ -459,6 +528,99 @@ mod tests {
         ));
         assert!(arbiter.in_progress(&key("a")).await);
         assert!(arbiter.in_progress(&key("a")).await);
+    }
+
+    /// The tick arm must record an enqueued timely PongArrived
+    /// BEFORE expiring the probe it answers. Driven directly against
+    /// the production `tick_arm` composition: the select race itself
+    /// (tick and mailbox arrival simultaneously ready) cannot be
+    /// opened deterministically on a single-threaded runtime — the
+    /// timer only fires when the runtime parks, by which time the
+    /// mailbox has already been drained — so the ordered composition
+    /// is pinned here instead. Removing the drain from `tick_arm`
+    /// fails this test deterministically: the contender would win.
+    #[test]
+    fn tick_arm_records_enqueued_arrival_before_expiring_the_probe() {
+        let cfg = machine::Config::default();
+        let mut arbitrator = Arbitrator::new(&cfg);
+        let mut registry = HashMap::new();
+        let mut queue: VecDeque<ArbAction> = VecDeque::new();
+        let (tx, mut rx) = mpsc::channel(MAILBOX_CAP);
+
+        // Event times are std instants; the probe events are dated in
+        // the recent past so the response deadline (probe_at +
+        // liveness_timeout = t0 - 15 s) is already expired at tick
+        // time, while pong_at sits inside [probe_at, deadline] — the
+        // arrival is timely.
+        let t0 = Instant::now();
+        let probe_at = t0 - Duration::from_secs(30);
+        let pong_at = t0 - Duration::from_secs(20);
+
+        // contender's duplicate Hello -> probe for the incumbent.
+        queue.extend(arbitrator.handle_ask(AskEvent::DuplicateHello {
+            key: key("a"),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 7,
+            now: t0,
+        }));
+        let nonce = queue
+            .iter()
+            .find_map(|a| match a {
+                ArbAction::Probe { nonce, .. } => Some(*nonce),
+                _ => None,
+            })
+            .expect("the duplicate Hello must emit a Probe action");
+        queue.clear();
+
+        // the incumbent starts and completes the probe write — the
+        // (already expired) response deadline is armed.
+        queue.extend(arbitrator.handle_ask(AskEvent::ProbeSending {
+            key: key("a"),
+            conn: 1,
+            nonce,
+            now: probe_at,
+        }));
+        queue.clear();
+        arbitrator.handle_tell(TellEvent::ProbeSent {
+            key: key("a"),
+            conn: 1,
+            nonce,
+            now: probe_at,
+        });
+
+        // the timely arrival is ENQUEUED but not yet processed —
+        // exactly the state the select race leaves behind when the
+        // tick branch wins.
+        tx.try_send(ArbRequest::Tell(TellEvent::PongArrived {
+            conn: 1,
+            nonce,
+            at: pong_at,
+        }))
+        .expect("mailbox has capacity");
+
+        // the production tick arm: drain, then enforce deadlines.
+        assert!(tick_arm(
+            &mut arbitrator,
+            &mut registry,
+            &mut queue,
+            &mut rx
+        ));
+
+        // the timely arrival wins: the contender is superseded, not
+        // awarded the key, and the incumbent is not purged.
+        assert!(
+            queue
+                .iter()
+                .any(|a| matches!(a, ArbAction::SupersedeContender { contender: 2 })),
+            "the timely arrival must supersede the contender"
+        );
+        assert!(
+            !queue
+                .iter()
+                .any(|a| matches!(a, ArbAction::ContenderWon { .. })),
+            "the live incumbent must not lose the key"
+        );
     }
 
     #[tokio::test]
