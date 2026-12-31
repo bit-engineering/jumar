@@ -150,20 +150,46 @@ pub async fn load_config_bytes_async<T: DeserializeOwned>(
     Ok((config, bytes))
 }
 
-/// A TOML decode error sanitized for the cause chain: the crate's own
-/// Display renders the offending source line, which would echo secrets
-/// (a typo on a `token = "..."` line) to stderr and the logs. This
-/// wrapper carries only the message text.
+/// A TOML decode error sanitized for the cause chain: neither the
+/// crate's Display (renders the offending source line) nor its
+/// message() (serde embeds offending VALUES — enum variants,
+/// numbers, secrets pasted into the wrong field, escaped newlines
+/// for log forging) may travel into the logs. The cause carries only
+/// a static CATEGORY; the line/column live in the top-level message.
 #[derive(Debug)]
-struct SanitizedTomlError(String);
+struct SanitizedTomlError(&'static str);
 
 impl std::fmt::Display for SanitizedTomlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.0)
     }
 }
 
 impl std::error::Error for SanitizedTomlError {}
+
+/// The static error category for a TOML decode message. serde and
+/// toml embed offending values into their messages, so only known
+/// static prefixes are allowlisted (the value that follows the
+/// prefix is NOT copied); anything unrecognized collapses to a
+/// generic category.
+fn toml_error_category(message: &str) -> &'static str {
+    const CATEGORIES: &[&str] = &[
+        "missing field",
+        "unknown field",
+        "duplicate field",
+        "invalid type",
+        "invalid value",
+        "invalid length",
+        "unknown variant",
+        "expected value",
+        "expected ident",
+    ];
+    CATEGORIES
+        .iter()
+        .find(|c| message.starts_with(**c))
+        .copied()
+        .unwrap_or("unclassified decode error")
+}
 
 /// Parse a config from a string already read by the caller (the
 /// reload watcher compares file CONTENT and must parse the very bytes it
@@ -172,17 +198,20 @@ impl std::error::Error for SanitizedTomlError {}
 /// `source` names the origin in error messages (usually the path).
 pub fn load_config_str<T: DeserializeOwned>(raw: &str, source: &str) -> Result<T, ConfigError> {
     toml::from_str(raw).map_err(|e| {
-        let line = e
-            .span()
-            .and_then(|s| raw.get(..s.start))
-            .map(|prefix| prefix.matches('\n').count() + 1);
-        let message = match line {
-            Some(l) => format!("invalid config {source}: line {l}"),
+        let position = e.span().and_then(|s| raw.get(..s.start)).map(|prefix| {
+            let line = prefix.matches('\n').count() + 1;
+            let column = prefix.len() - prefix.rfind('\n').map_or(0, |i| i + 1) + 1;
+            (line, column)
+        });
+        let message = match position {
+            Some((l, c)) => format!("invalid config {source}: line {l}, column {c}"),
             None => format!("invalid config {source}"),
         };
-        // the cause travels sanitized (see SanitizedTomlError): the
-        // toml Display would echo the source line, leaking tokens.
-        ConfigError::parse(message).caused_by(SanitizedTomlError(e.message().to_string()))
+        // the cause travels as a static category only (see
+        // SanitizedTomlError): neither the toml Display (source
+        // line) nor the serde message (offending values) may reach
+        // the logs.
+        ConfigError::parse(message).caused_by(SanitizedTomlError(toml_error_category(e.message())))
     })
 }
 
@@ -454,5 +483,54 @@ mod tests {
         // Diagnosability is kept: message + line number.
         assert!(printed.contains("line 1"), "{printed}");
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn load_config_causes_never_embed_values() {
+        // serde embeds offending VALUES into its messages (enum
+        // variants, numbers); the cause chain must carry only a
+        // static category — no secret disclosure, no newline forging.
+        #[derive(serde::Deserialize, Debug)]
+        #[allow(dead_code)]
+        enum Mode {
+            Fast,
+            Slow,
+        }
+        #[derive(serde::Deserialize, Debug)]
+        struct C {
+            #[allow(dead_code)]
+            mode: Mode,
+            #[allow(dead_code)]
+            port: String,
+        }
+
+        // secret enum variant with an escaped newline (log forging).
+        let err = load_config_str::<C>(
+            "mode = \"sup3r-s3cret\\nforged-entry\"\nport = \"x\"\n",
+            "t.toml",
+        )
+        .unwrap_err();
+        let printed = crate::logging::error_chain(&err);
+        assert!(!printed.contains("sup3r-s3cret"), "{printed}");
+        assert!(!printed.contains("forged-entry"), "{printed}");
+        assert_eq!(
+            printed.matches('\n').count(),
+            0,
+            "cause chain must stay one log line: {printed:?}"
+        );
+        // the static category survives for diagnosability.
+        assert!(printed.contains("unknown variant"), "{printed}");
+
+        // numeric value in the wrong field.
+        let err = load_config_str::<C>("mode = \"Fast\"\nport = 12345\n", "t.toml").unwrap_err();
+        let printed = crate::logging::error_chain(&err);
+        assert!(!printed.contains("12345"), "{printed}");
+        assert!(printed.contains("invalid type"), "{printed}");
+
+        // an unrecognized message collapses to the generic category.
+        assert_eq!(
+            toml_error_category("some future toml message with secrets"),
+            "unclassified decode error"
+        );
     }
 }
