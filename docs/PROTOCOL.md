@@ -24,9 +24,10 @@ other docs cite this document by section, not by issue.
   handshake); passthrough listeners pipe raw TCP end-to-end.
 - Since the edge never parses visitor HTTP on data routes: sni-mode
   routing uses the SNI name exclusively, so there is no Host-header
-  confusion and no header-parsing attack surface. HTTP appears in the control
-  handshake itself (an HTTP/1.1 Upgrade request) and in edge error
-  responses (502/503) written to sni visitor paths.
+  confusion and no header-parsing attack surface. HTTP appears ONLY in
+  the control handshake itself (an HTTP/1.1 Upgrade request); visitor
+  rejections on data routes bare-close without any protocol bytes,
+  because the edge never knows the visitor's application protocol.
 
 ## §2 Route keys
 
@@ -439,11 +440,10 @@ Client rule: the frame's (port, hostname) pair is looked up
 server's table.
 
 If the client connection has reached its concurrent stream limit, the
-server answers `503 Service Unavailable` + `Retry-After` instead of
-opening a stream — on **sni** listeners, where visitors speak HTTP. On
-**passthrough** listeners the connection is simply closed: passthrough
-never interprets the visitor's protocol, so HTTP bytes must never be
-written into a raw-TCP stream (reverting). The limit is
+server simply closes the connection instead of opening a stream — on
+**both** listener kinds: the edge never knows the visitor's application
+protocol on data routes, so it never writes protocol bytes (no 503;
+reverting). The limit is
 enforced on both sides: the server's derived stream pool (`4×V`)
 caps streams it opens, and the client's derived inbound cap (`4×V` from
 its own `expected_visitors_per_client`, default 64 → 256)

@@ -26,7 +26,6 @@ use prost::Message as _;
 
 use crate::admission::{self, AcceptBudget, VisitorBudget};
 use crate::edge_log::EdgeRejectReason;
-use crate::http::{RESP_502, RESP_503};
 use crate::state::{ClientDest, OpenFailure, RouteEntry, Shared};
 
 // Permit/guard types and ALL acquisition live in the admission module;
@@ -198,56 +197,40 @@ where
     let _ = tokio::time::timeout(timeout, response).await;
 }
 
-/// Write the error response for a pre-stream rejection while the
-/// visitor budget is still in scope — the permits stay held across
-/// the write and the drain, so a rejected visitor keeps counting
-/// against the per-IP connection guard and the global data cap until
-/// the response is done (a peer that stays open must not slip past
-/// the accounting). TLS-terminated transports get the HTTP status;
-/// passthrough bare-closes — HTTP bytes must never be written into a
-/// raw-TCP visitor connection.
-async fn respond_rejection<S>(io: &mut S, transport: VisitorTransport<'_>, reason: EdgeRejectReason)
+/// Close a rejected visitor connection gracefully while the visitor
+/// budget is still in scope — the permits stay held across the close
+/// and the drain, so a rejected visitor keeps counting against the
+/// per-IP connection guard and the global data cap until the close is
+/// done (a peer that stays open must not slip past the accounting).
+/// NO protocol bytes are ever written: on data routes the edge does
+/// not know the visitor's application protocol, so it must not speak
+/// one — bare close on every visitor rejection, sni and passthrough
+/// alike. The control handshake keeps its HTTP responses because that
+/// protocol is fixed and known.
+async fn respond_rejection<S>(io: &mut S)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if transport.tls_terminated {
-        if let Some(resp) = http_response(reason) {
-            respond_and_close_io(io, resp, Duration::from_secs(2)).await;
-        }
-    }
+    respond_and_close_io(io, b"", Duration::from_secs(2)).await;
 }
 
 /// Visitor-transport facts for [`dispatch`]: sni (TLS terminated
-/// at the edge, SNI host known, HTTP error responses allowed) versus
-/// passthrough (raw TCP, no host, bare close only).
+/// at the edge, SNI host known) versus passthrough (raw TCP, no host).
 #[derive(Clone, Copy)]
 struct VisitorTransport<'a> {
     host: Option<&'a str>,
     tls_terminated: bool,
 }
 
-/// HTTP response for the sni path, mapped on the shared EdgeRejectReason
-/// enum so the response cannot drift from the logged reason. Passthrough
-/// never writes bytes into the visitor's raw TCP connection.
-fn http_response(reason: EdgeRejectReason) -> Option<&'static [u8]> {
-    match reason {
-        EdgeRejectReason::StreamLimitPerIp
-        | EdgeRejectReason::StreamLimit
-        | EdgeRejectReason::StreamOpenTimeout => Some(RESP_503),
-        EdgeRejectReason::OwnerGone => Some(RESP_502),
-        _ => None,
-    }
-}
-
 /// Forward one visitor to its client's backend: the shared
 /// implementation of the sni and passthrough data paths — per-source
 /// stream budget, stream open, open frame, then the pipe. Rejections
 /// are aggregate-logged here (with the SNI host when known), and the
-/// error response is written HERE on pre-stream rejections while the
+/// rejection close happens HERE on pre-stream rejections while the
 /// visitor budget is still in scope — the permits stay held across
-/// the write + drain (HTTP status on TLS-terminated sni, bare close
-/// on passthrough). The visitor budget must already be constructed
-/// (AcceptBudget::into_visitor) by the caller.
+/// the close + drain (bare close on every rejection: no protocol
+/// bytes on data routes). The visitor budget must already be
+/// constructed (AcceptBudget::into_visitor) by the caller.
 async fn dispatch<S>(
     io: &mut S,
     dest: &ClientDest,
@@ -272,7 +255,7 @@ where
         Ok(p) => p,
         Err(_) => {
             let reason = EdgeRejectReason::StreamLimitPerIp;
-            respond_rejection(io, transport, reason).await;
+            respond_rejection(io).await;
             return Err(reason);
         }
     };
@@ -283,7 +266,7 @@ where
         Ok(p) => p,
         Err(_) => {
             let reason = EdgeRejectReason::StreamLimit;
-            respond_rejection(io, transport, reason).await;
+            respond_rejection(io).await;
             return Err(reason);
         }
     };
@@ -317,7 +300,7 @@ where
                     EdgeRejectReason::StreamLimit
                 }
             };
-            respond_rejection(io, transport, reason).await;
+            respond_rejection(io).await;
             return Err(reason);
         }
     };
@@ -342,7 +325,7 @@ where
         shared.edge_log.record_opt(reason, ip, host);
         // the handle dies on return — report the drop to the open guard.
         dest.stream_drops.fetch_add(1, Ordering::Relaxed);
-        respond_rejection(io, transport, reason).await;
+        respond_rejection(io).await;
         return Err(reason);
     }
     // the streaming budget holds visitor + ip-stream + stream
@@ -575,30 +558,24 @@ mod tests {
         // the raw TCP stream.
         use tokio::io::AsyncReadExt;
 
-        // TLS-terminated: the 503 is written, then the drain ends when
-        // the peer closes.
+        // TLS-terminated (sni): no protocol bytes either — the edge
+        // does not know the visitor's application protocol on data
+        // routes, so it bare-closes like passthrough. The peer reads a
+        // clean EOF with zero bytes.
         let (mut io, mut peer) = tokio::io::duplex(1024);
-        let transport = VisitorTransport {
-            host: Some("a.example.com"),
-            tls_terminated: true,
-        };
         let task = tokio::spawn(async move {
-            respond_rejection(&mut io, transport, EdgeRejectReason::StreamLimit).await;
+            respond_rejection(&mut io).await;
         });
-        let mut buf = vec![0u8; crate::http::RESP_503.len()];
-        peer.read_exact(&mut buf).await.unwrap();
-        assert_eq!(buf, crate::http::RESP_503);
+        let mut buf = [0u8; 16];
+        let n = peer.read(&mut buf).await.unwrap();
+        assert_eq!(n, 0, "sni rejections must not write protocol bytes");
         drop(peer); // EOF ends the drain
         task.await.unwrap();
 
         // passthrough: nothing is written — after the helper returns
         // and the stream drops, the peer reads a clean EOF.
         let (mut io, mut peer) = tokio::io::duplex(1024);
-        let transport = VisitorTransport {
-            host: None,
-            tls_terminated: false,
-        };
-        respond_rejection(&mut io, transport, EdgeRejectReason::StreamLimit).await;
+        respond_rejection(&mut io).await;
         drop(io);
         let mut buf = [0u8; 16];
         let n = peer.read(&mut buf).await.unwrap();

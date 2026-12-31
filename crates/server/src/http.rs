@@ -32,9 +32,6 @@ pub async fn write_deadline<W: tokio::io::AsyncWrite + Unpin>(
 pub const RESP_400: &[u8] =
     b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 pub const RESP_431: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-pub const RESP_502: &[u8] =
-    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-pub const RESP_503: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 /// 429 with Retry-After: 60 — the control-handshake throttle and limit
 /// rejections (rate limit, auth throttle, principal/global control caps).
 /// Byte-identical to the send_simple format it replaces.
