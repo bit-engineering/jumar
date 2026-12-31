@@ -41,7 +41,7 @@ pub struct PemBytes {
 
 /// How often PEM certificate files are checked for changes. Renewal
 /// cycles are ~60 days, so a minute of pickup delay is irrelevant.
-const PEM_POLL_INTERVAL: Duration = Duration::from_secs(60);
+pub(super) const PEM_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Outcome of one poll iteration for a single PEM slot.
 #[derive(Debug, PartialEq)]
@@ -143,7 +143,14 @@ pub(super) async fn poll_pem_slot(state: &mut PemSlot, now: tokio::time::Instant
     }
     // CONTENT comparison, not mtime — a timestamp-preserving replace
     // (cp -p, rsync -t, some ACME hooks) must still trigger a reload.
-    let cur = match read_pair(&state.pem).await {
+    let read = read_pair(&state.pem).await;
+    // The backoff anchors to the read's COMPLETION, not the round
+    // start (`now`): the watcher awaits every slot sequentially, so
+    // earlier slots may have consumed the round's time while this
+    // read was still running — a backoff anchored in the past would
+    // retry too early and weaken the parked-thread bound.
+    let completed_at = tokio::time::Instant::now();
+    let cur = match read {
         Ok(cur) => cur,
         Err(e) => {
             let msg = jumar_common::logging::error_chain(&e);
@@ -153,7 +160,7 @@ pub(super) async fn poll_pem_slot(state: &mut PemSlot, now: tokio::time::Instant
                 // parked-thread accumulation to one per backoff step
                 // while still self-healing when the filesystem recovers.
                 let shift = (state.consecutive_timeouts - 1).min(6);
-                state.retry_not_before = now + PEM_POLL_INTERVAL * 2u32.pow(shift);
+                state.retry_not_before = completed_at + PEM_POLL_INTERVAL * 2u32.pow(shift);
                 if state.consecutive_timeouts >= 3 {
                     // alert on repeated timeouts — renewals for this
                     // zone are degraded until the filesystem recovers.
@@ -180,7 +187,7 @@ pub(super) async fn poll_pem_slot(state: &mut PemSlot, now: tokio::time::Instant
     };
     // a successful read resets the timeout backoff.
     state.consecutive_timeouts = 0;
-    state.retry_not_before = now;
+    state.retry_not_before = completed_at;
     if cur == state.last_ok {
         return PollOutcome::Unchanged;
     }

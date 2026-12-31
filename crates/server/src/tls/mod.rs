@@ -472,7 +472,7 @@ pub async fn build_tls_config(
 
 #[cfg(test)]
 mod tests {
-    use super::reload::{poll_pem_slot, PemSlot, PollOutcome};
+    use super::reload::{poll_pem_slot, PemSlot, PollOutcome, PEM_POLL_INTERVAL};
     use super::*;
     use crate::config::PemFiles;
     use jumar_common::fsutil::{self, MAX_PEM_BYTES};
@@ -953,6 +953,46 @@ mod tests {
             PollOutcome::Failed(_) => {}
             other => panic!("expected Failed after the backoff, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn timeout_backoff_anchors_to_the_read_completion_not_the_round_start() {
+        // The watcher awaits slots sequentially, so a slot's read can
+        // end long after the round started. The backoff must run from
+        // the read's COMPLETION — anchoring it at the round start
+        // would retry too early and weaken the parked-thread bound.
+        let dir = temp_dir("backoff-anchor");
+        let (cert, key) = gen_pair(&dir, "a", "a.test");
+        let (state, _orig) = pem_slot(&cert, &key).await;
+        // Pad the cert file to the read cap so the read stays in
+        // flight while the clock jumps past the read deadline.
+        std::fs::write(&cert, vec![b'x'; fsutil::MAX_PEM_BYTES as usize]).unwrap();
+        tokio::time::pause();
+        let round_start = tokio::time::Instant::now();
+        let task = tokio::spawn(async move {
+            let mut state = state;
+            let outcome = poll_pem_slot(&mut state, round_start).await;
+            (state, outcome)
+        });
+        // let the poll reach the read (pending on the blocking pool),
+        // then jump the clock past the read deadline
+        tokio::task::yield_now().await;
+        tokio::time::advance(fsutil::READ_TIMEOUT + Duration::from_secs(1)).await;
+        let (state, outcome) = task.await.expect("poll task joined");
+        // the read timed out — the only path that increments the
+        // counter and arms a backoff
+        assert_eq!(state.consecutive_timeouts, 1, "outcome: {outcome:?}");
+        assert!(matches!(outcome, PollOutcome::Failed(_)));
+        // the backoff runs from the completion (at/after the read
+        // deadline), not from the round start; the old anchoring gave
+        // exactly round_start + one poll interval.
+        assert!(
+            state.retry_not_before >= round_start + fsutil::READ_TIMEOUT + PEM_POLL_INTERVAL,
+            "retry_not_before {:?} must anchor at/after the read deadline (round_start {:?})",
+            state.retry_not_before,
+            round_start
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

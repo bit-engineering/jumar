@@ -37,3 +37,7 @@ x509-parser = "0.18"
 # Test-only: self-signed cert+key pairs in tls.rs tests. Kept out of
 # [dependencies] so release builds do not compile it (cargo lint).
 rcgen = "0.14"
+# Test-only: paused-clock timers (pause/advance) for the PEM watcher
+# backoff regression test. Features are additive, so this enables
+# test-util for test builds only.
+tokio = { version = "1", features = ["full", "test-util"] }
