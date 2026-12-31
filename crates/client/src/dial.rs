@@ -7,11 +7,13 @@
 //! lookups exhaust the growable pool. Here a literal IP connects
 //! directly and a hostname resolves through a shared async resolver
 //! (hickory) whose lookup future is genuinely cancellable — dropping
-//! it abandons the in-flight query. Resolution and connect share ONE
-//! absolute deadline, so a blackholed DNS path cannot stretch a dial
-//! past its budget.
+//! it abandons the in-flight query. Resolution (including the
+//! one-time resolver construction) and connect share ONE absolute
+//! deadline, so a blackholed DNS path cannot stretch a dial past its
+//! budget.
 
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use hickory_resolver::TokioResolver;
 use tokio::net::TcpStream;
@@ -43,36 +45,141 @@ pub enum DialTcpError {
     ConnectTimeout,
 }
 
+/// How long a failed resolver construction is negatively cached
+/// before the next dial retries it: short enough that a transient
+/// boot-time failure (resolv.conf not yet present) recovers quickly,
+/// long enough that a per-stream retry storm cannot amplify stalled
+/// config I/O up to the inbound stream rate.
+const RESOLVER_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
+
 /// The shared resolver, built once from the system configuration
 /// (resolv.conf plus the hosts file, so `localhost` and friends keep
-/// working). Cloning the resolver is cheap (Arc inside). Only a
-/// SUCCESS is cached: a construction failure leaves the cell empty
-/// so the next dial retries — a transient boot-time failure
-/// (resolv.conf not yet present) must not poison the process
-/// lifetime.
-async fn resolver() -> Result<&'static TokioResolver, DialTcpError> {
-    static RESOLVER: tokio::sync::OnceCell<TokioResolver> = tokio::sync::OnceCell::const_new();
-    init_cached(&RESOLVER, || {
-        TokioResolver::builder_tokio()
-            .and_then(|builder| builder.build())
-            .map_err(|e| DialTcpError::ResolverUnavailable(Box::new(e)))
-    })
-    .await
+/// working). Cloning the resolver is cheap (Arc inside).
+static RESOLVER: ResolverCell<TokioResolver> = ResolverCell::new();
+
+/// Build the resolver from the system configuration. Runs on the
+/// blocking pool: reading the configuration is synchronous fs and
+/// must not park an async worker.
+fn build_resolver() -> Result<TokioResolver, DialTcpError> {
+    TokioResolver::builder_tokio()
+        .and_then(|builder| builder.build())
+        .map_err(|e| DialTcpError::ResolverUnavailable(Box::new(e)))
 }
 
-/// Initialise `cell` on first success only (see `resolver`). The
-/// build runs on the blocking pool: reading the system configuration
-/// is synchronous fs and must not park an async worker.
-async fn init_cached<T: Send + 'static>(
-    cell: &tokio::sync::OnceCell<T>,
-    build: impl FnOnce() -> Result<T, DialTcpError> + Send + 'static,
-) -> Result<&T, DialTcpError> {
-    cell.get_or_try_init(|| async {
-        tokio::task::spawn_blocking(build)
-            .await
-            .map_err(|e| DialTcpError::ResolverUnavailable(Box::new(e)))?
-    })
-    .await
+/// A single-flight, cancellation-safe cache for the one-time
+/// resolver construction.
+///
+/// The in-flight build's `JoinHandle` lives INSIDE the mutex state,
+/// and waiters await it through a mutable borrow. A waiter cancelled
+/// while waiting (dial deadline, reset-abort, identity shutdown)
+/// drops the guard but leaves the handle stored: the build is neither
+/// detached nor duplicated, so repeated cancelled dials cannot
+/// strand `spawn_blocking` work and exhaust the blocking pool — the
+/// failure mode a plain `get_or_try_init` has, because dropping its
+/// init future detaches the blocking build and leaves the cell empty
+/// for the next dial to rebuild. Concurrent waiters serialize on the
+/// mutex, which is fine: they all want this same result. A failure
+/// is negatively cached for [`RESOLVER_NEGATIVE_CACHE_TTL`] and then
+/// retried, so recovery stays possible.
+struct ResolverCell<T> {
+    state: tokio::sync::Mutex<ResolverState<T>>,
+    negative_cache_ttl: Duration,
+}
+
+struct ResolverState<T> {
+    value: Option<T>,
+    build: Option<tokio::task::JoinHandle<Result<T, DialTcpError>>>,
+    failed_at: Option<Instant>,
+    last_error: Option<String>,
+}
+
+impl<T: Clone + Send + 'static> ResolverCell<T> {
+    const fn new() -> Self {
+        Self {
+            state: tokio::sync::Mutex::const_new(ResolverState {
+                value: None,
+                build: None,
+                failed_at: None,
+                last_error: None,
+            }),
+            negative_cache_ttl: RESOLVER_NEGATIVE_CACHE_TTL,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_negative_cache_ttl(negative_cache_ttl: Duration) -> Self {
+        Self {
+            state: tokio::sync::Mutex::const_new(ResolverState {
+                value: None,
+                build: None,
+                failed_at: None,
+                last_error: None,
+            }),
+            negative_cache_ttl,
+        }
+    }
+
+    /// Get the cached value, starting the single-flight build on
+    /// first use. `build` runs only when no build is in flight and
+    /// no fresh failure is cached; otherwise it is dropped unused.
+    async fn get(
+        &self,
+        build: impl FnOnce() -> Result<T, DialTcpError> + Send + 'static,
+    ) -> Result<T, DialTcpError> {
+        let mut state = self.state.lock().await;
+        if let Some(value) = &state.value {
+            return Ok(value.clone());
+        }
+        if let Some(at) = state.failed_at {
+            if at.elapsed() < self.negative_cache_ttl {
+                let error = state.last_error.as_deref().unwrap_or("unknown error");
+                return Err(DialTcpError::ResolverUnavailable(
+                    std::io::Error::other(format!(
+                        "resolver construction failed recently: {error}"
+                    ))
+                    .into(),
+                ));
+            }
+        }
+        if state.build.is_none() {
+            // No await between the check and the store: a cancelled
+            // waiter can neither strand nor duplicate the build —
+            // the handle stays in the state either way.
+            state.build = Some(tokio::task::spawn_blocking(build));
+        }
+        // Await the in-flight build through the stored handle. The
+        // guard is held across the await, serializing concurrent
+        // waiters behind the one result they all want; a cancelled
+        // waiter drops the guard and leaves the handle stored.
+        let handle = state.build.as_mut().expect("build just ensured");
+        let result = handle.await;
+        state.build = None;
+        match result {
+            Ok(Ok(value)) => {
+                state.failed_at = None;
+                state.last_error = None;
+                state.value = Some(value.clone());
+                Ok(value)
+            }
+            Ok(Err(e)) => {
+                state.failed_at = Some(Instant::now());
+                state.last_error = Some(e.to_string());
+                Err(e)
+            }
+            Err(join_error) => {
+                let e = DialTcpError::ResolverUnavailable(Box::new(join_error));
+                state.failed_at = Some(Instant::now());
+                state.last_error = Some(e.to_string());
+                Err(e)
+            }
+        }
+    }
+}
+
+/// The shared resolver, cloning the cached instance (cheap: Arc
+/// inside).
+async fn resolver() -> Result<TokioResolver, DialTcpError> {
+    RESOLVER.get(build_resolver).await
 }
 
 /// One TCP dial under a single absolute deadline. Literal IPs skip
@@ -83,15 +190,27 @@ pub async fn dial_tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStr
     let addrs: Vec<IpAddr> = match host.parse::<IpAddr>() {
         Ok(ip) => vec![ip],
         Err(_) => {
-            let lookup = resolver().await?.lookup_ip(host);
-            match tokio::time::timeout_at(deadline, lookup).await {
-                Ok(Ok(ips)) => ips.iter().collect(),
-                Ok(Err(e)) => {
-                    return Err(DialTcpError::Resolve {
+            // Resolver ACQUISITION is inside the deadline too: the
+            // one-time construction reads system config on the
+            // blocking pool, and stalled config I/O must not stretch
+            // a dial past its budget. A cancelled waiter leaves the
+            // in-flight build stored (see ResolverCell), so timing
+            // out here never strands blocking work.
+            let resolved = tokio::time::timeout_at(deadline, async {
+                let resolver = resolver().await?;
+                resolver
+                    .lookup_ip(host)
+                    .await
+                    .map(|ips| ips.iter().collect::<Vec<IpAddr>>())
+                    .map_err(|e| DialTcpError::Resolve {
                         host: host.to_string(),
                         source: Box::new(e),
                     })
-                }
+            })
+            .await;
+            match resolved {
+                Ok(Ok(addrs)) => addrs,
+                Ok(Err(e)) => return Err(e),
                 Err(_) => {
                     return Err(DialTcpError::ResolveTimeout {
                         host: host.to_string(),
@@ -176,21 +295,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_resolver_build_is_not_cached() {
+    async fn failed_build_is_negatively_cached_then_retried() {
         // a transient construction failure (boot before resolv.conf
-        // exists) is reported once and NOT latched: the cell stays
-        // empty, the next dial retries, and only the success is
-        // cached.
-        let cell: tokio::sync::OnceCell<usize> = tokio::sync::OnceCell::new();
-        let first = init_cached(&cell, || {
-            Err(DialTcpError::ResolverUnavailable("boom".into()))
-        })
-        .await;
+        // exists) is reported once, negatively cached briefly — no
+        // per-stream retry storm — and retried after the TTL so
+        // recovery stays possible; only the success is cached.
+        let cell = ResolverCell::with_negative_cache_ttl(Duration::from_millis(50));
+        let first = cell
+            .get(|| Err(DialTcpError::ResolverUnavailable("boom".into())))
+            .await;
         assert!(matches!(first, Err(DialTcpError::ResolverUnavailable(_))));
-        assert!(cell.get().is_none(), "a failed build must not be cached");
-        let second = init_cached(&cell, || Ok(42usize)).await;
-        assert_eq!(second.ok(), Some(&42));
-        assert_eq!(cell.get(), Some(&42), "the success is cached");
+        // within the TTL: no new build, the cached failure returns
+        let second = cell
+            .get(|| -> Result<usize, DialTcpError> {
+                panic!("must not rebuild within the negative-cache TTL")
+            })
+            .await;
+        assert!(matches!(second, Err(DialTcpError::ResolverUnavailable(_))));
+        // after the TTL: the build is retried and the success cached
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let third = cell.get(|| Ok(42usize)).await;
+        assert_eq!(third.ok(), Some(42));
+        let fourth = cell
+            .get(|| -> Result<usize, DialTcpError> { panic!("the success is cached") })
+            .await;
+        assert_eq!(fourth.ok(), Some(42));
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_leaves_the_build_stored() {
+        // regression: with get_or_try_init a cancelled waiter
+        // detached the spawn_blocking build and left the cell empty,
+        // so the next dial started a REPLACEMENT build while the
+        // previous one kept running — repeated cancelled dials could
+        // strand blocking work and exhaust the pool. The handle now
+        // stays in the state: the next waiter awaits the SAME build.
+        let cell = ResolverCell::with_negative_cache_ttl(Duration::ZERO);
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        // first waiter: the build blocks until released, then succeeds
+        let first = tokio::time::timeout(
+            Duration::from_millis(100),
+            cell.get(move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(42usize)
+            }),
+        );
+        assert!(first.await.is_err(), "the first waiter times out mid-build");
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the build started");
+        // second waiter: must await the STORED build, not start a new one
+        let second = cell.get(|| -> Result<usize, DialTcpError> {
+            panic!("a replacement build must not start while one is in flight")
+        });
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            release_tx.send(()).unwrap();
+        });
+        let value = second.await.expect("the stored build completes");
+        assert_eq!(value, 42);
+        releaser.await.unwrap();
+        assert!(started_rx.try_recv().is_err(), "exactly one build ran");
+        // the success is cached
+        let cached = cell
+            .get(|| -> Result<usize, DialTcpError> { panic!("the success is cached") })
+            .await;
+        assert_eq!(cached.ok(), Some(42));
     }
 
     #[tokio::test]
