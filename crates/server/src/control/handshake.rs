@@ -263,15 +263,17 @@ pub(crate) async fn handle_control(
     };
     // Yamux receive-side sizing aligned with the derived app caps
     // (data_plane_stream_budget): the stream cap is the per-client
-    // data-stream cap plus headroom plus the one client-opened control
-    // stream, so the application's stream rejection always fires before
-    // the transport's connection-terminating cap; the aggregate receive
-    // window gives every allowed stream its initial credit. The window
-    // is lifted while reconfiguring because every yamux setter
-    // cross-checks it against the CURRENT stream count.
+    // data-stream cap plus an equal headroom margin (client-style) plus
+    // the one client-opened control stream. Headroom alone does NOT
+    // hold under write backpressure (upstream yamux reclaims dropped
+    // handles only when no write frame is pending) — the outbound
+    // opener's guard covers that case; see outbound.rs. The aggregate
+    // receive window gives every allowed stream its initial credit.
+    // The window is lifted while reconfiguring because every yamux
+    // setter cross-checks it against the CURRENT stream count.
     let (streams, window) = match jumar_common::timing::data_plane_stream_budget(
         shared.limits.max_streams_per_client(),
-        crate::config::SERVER_STREAM_HEADROOM,
+        shared.limits.max_streams_per_client(), // headroom: one more app cap
         yamux::DEFAULT_CREDIT as usize,
     ) {
         Ok(budget) => budget,
@@ -290,7 +292,16 @@ pub(crate) async fn handle_control(
     // the accept-time deadline and the authed budget travel into the
     // driver: the control-stream-open wait and the Hello wait share the
     // deadline, and the budget is held for the whole driver lifetime.
-    super::driver::drive_control_v4(conn, shared, principal, peer, pre_auth_deadline, authed).await;
+    super::driver::drive_control_v4(
+        conn,
+        shared,
+        principal,
+        peer,
+        pre_auth_deadline,
+        authed,
+        streams,
+    )
+    .await;
 }
 
 #[cfg(test)]

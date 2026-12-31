@@ -63,17 +63,30 @@ entry, the entry wins.
   assumptions (fixed caps exist; `last_probe` is TTL-pruned).
 - **Yamux receive buffering** — per control connection each peer buffers at
   most its aggregate receive window: client (2×4×V + 1) × 256 KiB ≈ 128 MiB,
-  server (4×V + 3) × 256 KiB ≈ 64 MiB at the default V=64 (data in both
+  server (2×4×V + 1) × 256 KiB ≈ 128 MiB at the default V=64 (data in both
   directions plus control frames), sized from the derived app caps instead of
-  the 1 GiB yamux default and bounded by an operational ceiling. The transport
-  stream cap sits ABOVE the application stream cap with headroom, so the
-  application's graceful rejection always fires first; a peer exceeding even
-  the headroom (malicious, or severe misconfiguration) gets the connection
-  terminated at the yamux layer. The reset-lag asymmetry — the server frees
-  its stream slot on visitor reset while the client keeps counting the stream
-  until its backend dial ends — is covered by the reset-aware dial abort
-  (the client drops the stream as soon as a reset arrives, even mid-dial)
-  plus this headroom.
+  the 1 GiB yamux default and bounded by an operational ceiling. Both sides
+  size the transport stream cap as app cap + one app cap of headroom + 1
+  control stream.
+- **Yamux stream-cap termination under backpressure** — upstream yamux
+  0.14.1 reclaims dropped stream handles only while no write frame is
+  pending, so under write backpressure its stream count lags the
+  application's slots, and an outbound open at the count cap tears down the
+  WHOLE connection (headroom alone does not hold). Mitigations on the server:
+  the edge drops the yamux handle before releasing the app slot, the driver
+  polls inbound before outbound, and the outbound opener's guard never opens
+  at the estimated transport cap — it briefly pauses visitor data writes so
+  reclamation can catch up and rejects single opens gracefully (stream-limit
+  rejection) when the estimate stays at the cap. Accepted residual: the
+  guard's estimate confirms drops at pause expiry on the assumption that the
+  pause let reclamation run; under a fully stalled peer that assumption can
+  fail, but the write stall timeout tears the connection down regardless, so
+  the residual is bounded by that timeout. Workaround removal condition: a
+  yamux release with non-fatal TooManyStreams and drop reclamation not gated
+  on the pending write frame (libp2p/rust-yamux PR 223 / issue 235); the
+  client side relies on its one-app-cap headroom plus the reset-aware dial
+  abort (the client drops the stream as soon as a reset arrives, even
+  mid-dial).
 
 ### Scope limits (what jumar is not)
 

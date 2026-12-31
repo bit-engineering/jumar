@@ -150,13 +150,6 @@ pub const AUTH_FAIL_THRESHOLD: u32 = 5;
 /// Window for auth-failure counting, in seconds.
 pub const AUTH_FAIL_WINDOW_SECS: u64 = 60;
 
-/// Transport headroom above the per-client data-stream app cap for the
-/// yamux stream cap: covers streams released app-side but not yet
-/// removed from yamux's count (dropped handles are removed on the
-/// connection's next poll), so the application's rejection always fires
-/// before the transport's connection-terminating cap.
-pub(crate) const SERVER_STREAM_HEADROOM: usize = 2;
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LimitsConfig {
@@ -834,7 +827,7 @@ fn validate_limits(config: &ServerConfig) -> Result<(), ConfigError> {
     // instead of failing startup here.
     jumar_common::timing::data_plane_stream_budget(
         l.max_streams_per_client(),
-        SERVER_STREAM_HEADROOM,
+        l.max_streams_per_client(), // headroom: one more app cap (client-style)
         yamux::DEFAULT_CREDIT as usize,
     )?;
     // the control machine stores this cap as u32. Reject values that

@@ -135,6 +135,9 @@ pub(crate) async fn drive_control_v4(
     // control permit through the close-drain + close + cleanup
     // round-trips.
     authed: crate::admission::AuthedBudget,
+    // The yamux max_num_streams set on this connection by the handshake
+    // (same budget call) — the open guard's transport cap.
+    transport_cap: usize,
 ) {
     let conn_id = shared.next_conn_id();
     let (out_tx, mut out_rx) = mpsc::channel::<OpenRequest>(64);
@@ -166,20 +169,27 @@ pub(crate) async fn drive_control_v4(
     .await
     .is_ok();
 
+    let dest = ClientDest::new(&shared, out_tx);
+    // bounded queue for stream-open requests plus the transport-cap
+    // guard (see [`OutboundOpener`]). The queue cap equals the
+    // per-client stream limit: every queued request corresponds to a
+    // visitor holding a stream permit, so legitimate load never reaches
+    // it. The guard reads the edge's drop reports and shares the
+    // data-pause gate with this connection's visitor pipes.
+    let mut opener = OutboundOpener::new(
+        shared.limits.max_streams_per_client(),
+        transport_cap,
+        dest.stream_drops.clone(),
+        dest.data_pause.clone(),
+    );
     let mut driver = ControlDriver::new(
         shared.clone(),
         principal,
         peer.clone(),
         conn_id,
         ControlStream::Awaiting(driver_tx),
-        ClientDest::new(&shared, out_tx),
+        dest,
     );
-
-    // bounded queue for stream-open requests (see
-    // [`OutboundOpener`]). The cap equals the per-client stream limit:
-    // every queued request corresponds to a visitor holding a stream
-    // permit, so legitimate load never reaches it.
-    let mut opener = OutboundOpener::new(shared.limits.max_streams_per_client());
     // A connected client that never opens its control stream must not
     // hold the connection (and its semaphore permit) forever — the
     // accept-time deadline covers this phase too (one total budget).
@@ -291,12 +301,17 @@ pub(crate) async fn drive_control_v4(
                 }
             }
             item = futures::future::poll_fn(|cx| {
-                // The edge maps every open failure to the same
-                // rejection; log the cause here, where it occurs.
+                // Workaround (upstream yamux; see outbound.rs): poll
+                // INBOUND first, so drop commands reclaimed during this
+                // poll are visible before the opener decides the next
+                // outbound open.
+                let inbound = conn.poll_next_inbound(cx);
+                // The edge maps every open failure to a rejection; log
+                // the cause here, where it occurs.
                 if let Some(e) = opener.poll_outbound(&mut conn, cx) {
                     warn!("control {peer}: stream open failed: {e}");
                 }
-                conn.poll_next_inbound(cx)
+                inbound
             }) => {
                 match item {
                     Some(Ok(stream)) => {

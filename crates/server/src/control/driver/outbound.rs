@@ -1,14 +1,38 @@
-//! The bounded stream-open request queue: a dumb container with
-//! push and poll_outbound only — no other behavior. The cap equals the
-//! per-client stream limit: every queued request corresponds to a
-//! visitor holding a stream permit, so legitimate load never reaches it.
+//! The bounded stream-open request queue plus the transport-cap guard.
+//! The queue cap equals the per-client stream limit: every queued
+//! request corresponds to a visitor holding a stream permit, so
+//! legitimate load never reaches it.
+//!
+//! The guard is a WORKAROUND for an upstream yamux 0.14.1 behavior:
+//! drop commands for released stream handles wait behind a pending
+//! write frame, so under write backpressure yamux's stream count lags
+//! the application's slots — and an outbound open at the count cap
+//! tears down the WHOLE connection (TooManyStreams -> cleanup ->
+//! drop_all_streams). REMOVAL CONDITION: remove the guard, the pause
+//! gate (pipe::DataPauseGate) and the drop counter once a yamux release
+//! contains the upstream fix (libp2p/rust-yamux PR 223 / issue 235:
+//! non-fatal TooManyStreams, drop reclamation not gated on the pending
+//! write frame). Until then the guard never calls poll_new_outbound at
+//! the estimated cap: it pauses visitor data writes briefly so
+//! reclamation can catch up, and rejects single opens gracefully when
+//! the estimate stays at the cap.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use futures::io::{AsyncRead, AsyncWrite};
 
-use crate::state::OpenRequest;
+use jumar_common::pipe::DataPauseGate;
+
+use crate::state::{OpenFailure, OpenRequest};
+
+/// How long a guard pause parks visitor data writes. Tuned
+/// empirically; safety never depends on it — when the bound expires
+/// the guard either sees a recovered estimate or rejects that one open.
+const PAUSE_BOUND: Duration = Duration::from_millis(100);
 
 /// Bounded queue of pending stream-open requests. Timed-out visitors
 /// leave their OpenRequest behind (the oneshot receiver is dropped), so
@@ -17,13 +41,105 @@ use crate::state::OpenRequest;
 pub(super) struct OutboundOpener {
     pending: VecDeque<OpenRequest>,
     cap: usize,
+    /// yamux max_num_streams of this connection (the transport cap the
+    /// guard must never reach with a real open).
+    transport_cap: usize,
+    /// Drop reports for handed-out handles, counted by the edge.
+    drops: Arc<AtomicUsize>,
+    /// Drops of streams this opener dropped itself (no live waiter).
+    internal_drops: usize,
+    /// Data-write pause gate shared with this connection's visitor pipes.
+    gate: DataPauseGate,
+    /// Successful opens so far.
+    opened: usize,
+    /// Drops a completed pause cycle confirmed as reclaimed.
+    confirmed_drops: usize,
+    /// Running pause cycle: start time + drop snapshot at its start.
+    pause: Option<PauseCycle>,
+}
+
+#[derive(Clone, Copy)]
+struct PauseCycle {
+    started: Instant,
+    snapshot: usize,
+}
+
+/// What the cap guard decided for this wake.
+#[derive(Debug, PartialEq, Eq)]
+enum Guard {
+    /// Estimated count below the transport cap: open.
+    Open,
+    /// At the estimated cap: hold (pause cycle running or just started).
+    Hold,
+    /// Pause bound expired and the estimate still says cap: reject one.
+    Reject,
 }
 
 impl OutboundOpener {
-    pub(super) fn new(cap: usize) -> Self {
+    pub(super) fn new(
+        cap: usize,
+        transport_cap: usize,
+        drops: Arc<AtomicUsize>,
+        gate: DataPauseGate,
+    ) -> Self {
         OutboundOpener {
             pending: VecDeque::new(),
             cap,
+            transport_cap,
+            drops,
+            internal_drops: 0,
+            gate,
+            opened: 0,
+            confirmed_drops: 0,
+            pause: None,
+        }
+    }
+
+    /// All drop reports observed so far (edge + internal).
+    fn observed_drops(&self) -> usize {
+        self.drops.load(Ordering::Relaxed) + self.internal_drops
+    }
+
+    /// Upper-bound estimate of yamux's stream count: every opened stream
+    /// minus the drops a completed pause cycle confirmed as reclaimed.
+    /// Unconfirmed drops count as still held — the pessimistic direction.
+    /// Residual (documented in THREAT-MODEL): confirming at pause expiry
+    /// assumes the pause gave yamux's poll the chance to reclaim; under a
+    /// fully stalled peer that assumption can fail, but the write stall
+    /// timeout tears the connection down regardless, bounding the residual.
+    fn estimate(&self) -> usize {
+        self.opened.saturating_sub(self.confirmed_drops)
+    }
+
+    /// The cap guard, pure apart from starting the pause gate.
+    fn guard(&mut self, now: Instant) -> Guard {
+        if self.estimate() < self.transport_cap {
+            return Guard::Open;
+        }
+        let Some(c) = self.pause else {
+            // Churn triggered: an open is pending at the estimated cap.
+            // Pause visitor data writes so yamux's poll can reclaim the
+            // dropped handles the estimate still counts.
+            let snapshot = self.observed_drops();
+            self.gate.pause(PAUSE_BOUND);
+            self.pause = Some(PauseCycle {
+                started: now,
+                snapshot,
+            });
+            return Guard::Hold;
+        };
+        if now.saturating_duration_since(c.started) < PAUSE_BOUND {
+            return Guard::Hold;
+        }
+        // Bound expired: confirm the drops that existed when the pause
+        // started (the pause gave reclamation the chance to catch up).
+        let snapshot = c.snapshot;
+        self.pause = None;
+        self.confirmed_drops = self.confirmed_drops.max(snapshot);
+        if self.estimate() >= self.transport_cap {
+            Guard::Reject
+        } else {
+            Guard::Open
         }
     }
 
@@ -37,7 +153,7 @@ impl OutboundOpener {
         self.pending.retain(|r| !r.is_closed());
         if self.pending.len() >= self.cap {
             if let Some(stale) = self.pending.pop_front() {
-                let _ = stale.send(None);
+                let _ = stale.send(Err(OpenFailure::Gone));
             }
         }
         self.pending.push_back(req);
@@ -57,8 +173,10 @@ impl OutboundOpener {
 
     /// Answer one waiter when yamux has a new outbound stream ready.
     /// Returns the yamux error on open failure so the caller can log it
-    /// with the connection context (the waiter itself only learns
-    /// `None`, which the edge maps to its generic rejection).
+    /// with the connection context. The cap guard runs first: at the
+    /// estimated transport cap it holds (pause cycle) or rejects one
+    /// waiter gracefully with `AtCapacity`, which the edge maps to its
+    /// stream-limit rejection — never a fatal poll_new_outbound at cap.
     pub(super) fn poll_outbound<S>(
         &mut self,
         conn: &mut yamux::Connection<S>,
@@ -70,17 +188,30 @@ impl OutboundOpener {
         if self.pending.is_empty() {
             return None;
         }
+        match self.guard(Instant::now()) {
+            Guard::Hold => return None,
+            Guard::Reject => {
+                if let Some(r) = self.pop_live() {
+                    let _ = r.send(Err(OpenFailure::AtCapacity));
+                }
+                return None;
+            }
+            Guard::Open => {}
+        }
         match conn.poll_new_outbound(cx) {
             Poll::Ready(Ok(s)) => {
-                // No live waiter: the opened stream is dropped unused.
+                self.opened += 1;
                 if let Some(r) = self.pop_live() {
-                    let _ = r.send(Some(s));
+                    let _ = r.send(Ok(s));
+                } else {
+                    // No live waiter: the opened stream is dropped unused.
+                    self.internal_drops += 1;
                 }
                 None
             }
             Poll::Ready(Err(e)) => {
                 if let Some(r) = self.pop_live() {
-                    let _ = r.send(None);
+                    let _ = r.send(Err(OpenFailure::Gone));
                 }
                 Some(e)
             }
@@ -94,13 +225,25 @@ mod tests {
     use super::*;
     use tokio::sync::oneshot;
 
-    fn channel() -> (OpenRequest, oneshot::Receiver<Option<yamux::Stream>>) {
+    fn channel() -> (
+        OpenRequest,
+        oneshot::Receiver<Result<yamux::Stream, OpenFailure>>,
+    ) {
         oneshot::channel()
+    }
+
+    fn opener(cap: usize, transport_cap: usize) -> OutboundOpener {
+        OutboundOpener::new(
+            cap,
+            transport_cap,
+            Arc::new(AtomicUsize::new(0)),
+            DataPauseGate::default(),
+        )
     }
 
     #[test]
     fn push_purges_closed_receivers_before_the_cap_check() {
-        let mut opener = OutboundOpener::new(2);
+        let mut opener = opener(2, 8);
         let (live_a, mut rx_a) = channel();
         let (waiter_b, rx_b) = channel();
         opener.push(live_a);
@@ -120,7 +263,7 @@ mod tests {
 
     #[test]
     fn pop_live_skips_closed_receivers_and_keeps_fifo_order() {
-        let mut opener = OutboundOpener::new(4);
+        let mut opener = opener(4, 8);
         let (w_1, rx_1) = channel();
         let (w_2, mut rx_2) = channel();
         let (w_3, rx_3) = channel();
@@ -151,5 +294,55 @@ mod tests {
             rx_4.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         ));
+    }
+
+    #[test]
+    fn guard_never_pauses_below_the_cap() {
+        let mut o = opener(4, 8);
+        o.opened = 3;
+        let now = Instant::now();
+        for i in 0..10u64 {
+            assert_eq!(o.guard(now + Duration::from_millis(i * 50)), Guard::Open);
+        }
+        assert!(!o.gate.is_paused(), "no pause below the cap");
+    }
+
+    #[test]
+    fn guard_pauses_at_the_cap_then_recovers_or_rejects() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut o = OutboundOpener::new(4, 4, drops.clone(), DataPauseGate::default());
+        let now = Instant::now();
+        // Four opened streams, no confirmed drops: estimate == cap.
+        o.opened = 4;
+        // First wake at the cap: starts a pause cycle and holds.
+        assert_eq!(o.guard(now), Guard::Hold);
+        assert!(o.gate.is_paused(), "the cycle parks visitor data writes");
+        // Within the bound: still holding.
+        assert_eq!(o.guard(now + Duration::from_millis(50)), Guard::Hold);
+        // Drops reported during the pause; bound expired: the snapshot
+        // taken at pause start (0) is confirmed, the estimate stays at
+        // the cap, so exactly one waiter is rejected.
+        drops.store(2, Ordering::Relaxed);
+        assert_eq!(o.guard(now + PAUSE_BOUND), Guard::Reject);
+        // The next wake starts a new cycle (snapshot now includes the 2
+        // reported drops) and holds again.
+        assert_eq!(o.guard(now + PAUSE_BOUND), Guard::Hold);
+        // That cycle confirms the 2 drops: the estimate recovers below
+        // the cap and opens resume.
+        assert_eq!(o.guard(now + 2 * PAUSE_BOUND), Guard::Open);
+        assert_eq!(o.estimate(), 2);
+    }
+
+    #[test]
+    fn internal_drops_feed_the_pause_snapshot() {
+        let mut o = opener(4, 4);
+        o.opened = 4;
+        o.internal_drops = 1; // an opened stream dropped with no waiter
+        let now = Instant::now();
+        assert_eq!(o.guard(now), Guard::Hold); // starts the cycle
+                                               // The snapshot includes the internal drop; after the bound the
+                                               // estimate recovers by exactly that drop.
+        assert_eq!(o.guard(now + PAUSE_BOUND), Guard::Open);
+        assert_eq!(o.estimate(), 3);
     }
 }

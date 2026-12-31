@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -108,6 +109,14 @@ pub struct ClientDest {
     /// client's proxy_log_budget. An idle-timeout flood at low idle
     /// settings must not produce one log line per pipe.
     pub visitor_log_budget: Arc<jumar_common::logging::LogTokens>,
+    /// Drop reports for yamux stream handles handed out on this
+    /// connection, counted by the edge when it drops a handle. The
+    /// outbound opener's cap estimate reads this (upstream-yamux
+    /// workaround — see pipe::DataPauseGate for the removal condition).
+    pub stream_drops: Arc<AtomicUsize>,
+    /// Connection-wide data-write pause gate for the open guard
+    /// (upstream-yamux workaround — see pipe::DataPauseGate).
+    pub data_pause: jumar_common::pipe::DataPauseGate,
 }
 
 /// Terminal shutdown signal for a client connection's visitor pipes.
@@ -159,15 +168,30 @@ impl ClientDest {
             )),
             visitor_shutdown: VisitorShutdown::new(),
             visitor_log_budget: Arc::new(jumar_common::logging::LogTokens::new(8)),
+            stream_drops: Arc::new(AtomicUsize::new(0)),
+            data_pause: jumar_common::pipe::DataPauseGate::default(),
         }
     }
 }
 
+/// Why a stream open failed, transported to the edge so it can map the
+/// rejection reason honestly (a bare Option forced every failure into
+/// the same bucket).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenFailure {
+    /// The owning connection is gone, or the bounded open queue evicted
+    /// the waiter.
+    Gone,
+    /// The transport stream cap is estimated to be reached (open guard,
+    /// upstream-yamux workaround — see pipe::DataPauseGate); the visitor
+    /// may retry later.
+    AtCapacity,
+}
+
 /// Request to open a new stream on a client's connection; the driver task
-/// answers through the oneshot once the stream is established. `None`
-/// means the open failed (queue full, yamux error) — the edge maps every
-/// failure to the same rejection, so no error payload is transported.
-pub type OpenRequest = oneshot::Sender<Option<yamux::Stream>>;
+/// answers through the oneshot once the stream is established. `Err`
+/// carries the failure kind so the edge maps the rejection reason.
+pub type OpenRequest = oneshot::Sender<Result<yamux::Stream, OpenFailure>>;
 
 /// A live control connection's handle: the shutdown signal used to tear
 /// the connection down remotely (arbitration purge, PROTOCOL.md §4.3).

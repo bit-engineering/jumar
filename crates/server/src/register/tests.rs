@@ -78,6 +78,8 @@ fn dest() -> ClientDest {
         ip_streams: Arc::new(crate::limits::IpStreamBudget::new(0)),
         visitor_shutdown: crate::state::VisitorShutdown::new(),
         visitor_log_budget: Arc::new(jumar_common::logging::LogTokens::new(8)),
+        stream_drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        data_pause: jumar_common::pipe::DataPauseGate::default(),
     }
 }
 

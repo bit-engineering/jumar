@@ -4,12 +4,13 @@
 //! timeout bounds every pipe, so a malicious server cannot park request
 //! tasks indefinitely.
 
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -131,6 +132,111 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityStream<S> {
             }
         }
         r
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Connection-wide data-write pause gate.
+///
+/// Workaround for an upstream yamux 0.14.1 behavior: drop commands for
+/// released stream handles wait behind a pending write frame, so yamux
+/// reclaims them only once the write path drains. The server's
+/// stream-open guard pauses visitor data writes briefly so that
+/// reclamation can catch up. REMOVAL CONDITION: delete this gate,
+/// [`PauseStream`] and the guard in the server outbound opener once a
+/// yamux release contains the upstream fix (libp2p/rust-yamux PR 223 /
+/// issue 235: non-fatal TooManyStreams, drop reclamation not gated on
+/// the pending write frame).
+#[derive(Clone, Default)]
+pub struct DataPauseGate {
+    /// Pause deadline as milliseconds since the UNIX epoch; 0 = open.
+    until_ms: Arc<AtomicU64>,
+}
+
+impl DataPauseGate {
+    /// Park data writes for `d` from now. Self-expiring by deadline, so
+    /// a dead opener task cannot leave the gate stuck.
+    pub fn pause(&self, d: Duration) {
+        let ms = SystemTime::now()
+            .checked_add(d)
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.until_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        !self.remaining().is_zero()
+    }
+
+    /// Time left on the current pause (zero when open).
+    pub fn remaining(&self) -> Duration {
+        let until = self.until_ms.load(Ordering::Relaxed);
+        if until == 0 {
+            return Duration::ZERO;
+        }
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Duration::from_millis(until.saturating_sub(now))
+    }
+}
+
+/// Stream wrapper that parks WRITES while a [`DataPauseGate`] is
+/// paused. Reads, flush and shutdown are never gated — teardown must
+/// not be delayed — and the control stream never wraps itself in this:
+/// the gate rides only the visitor data pipes.
+pub struct PauseStream<S> {
+    inner: S,
+    gate: DataPauseGate,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<S> PauseStream<S> {
+    pub fn new(inner: S, gate: DataPauseGate) -> Self {
+        PauseStream {
+            inner,
+            gate,
+            sleep: Box::pin(tokio::time::sleep(Duration::ZERO)),
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PauseStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PauseStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.gate.is_paused() {
+            // Park until the gate's deadline; the sleep registers the
+            // waker so the task resumes exactly when the pause ends.
+            let rem = self.gate.remaining();
+            self.sleep.as_mut().reset(tokio::time::Instant::now() + rem);
+            match self.sleep.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => {}
+            }
+        }
+        Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

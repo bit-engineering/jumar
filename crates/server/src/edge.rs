@@ -9,6 +9,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +27,7 @@ use prost::Message as _;
 use crate::admission::{self, AcceptBudget, VisitorBudget};
 use crate::edge_log::EdgeRejectReason;
 use crate::http::{RESP_502, RESP_503};
-use crate::state::{ClientDest, RouteEntry, Shared};
+use crate::state::{ClientDest, OpenFailure, RouteEntry, Shared};
 
 // Permit/guard types and ALL acquisition live in the admission module;
 // this file keeps routing, stream establishment and pipes.
@@ -40,6 +41,10 @@ enum OpenError {
     /// client's yamux window is exhausted (e.g. a malicious client that
     /// stopped reading); visitor tasks must not park indefinitely.
     Timeout,
+    /// The open guard estimated the transport stream cap reached and
+    /// rejected this one open gracefully (upstream-yamux workaround —
+    /// see pipe::DataPauseGate); the visitor may retry later.
+    AtCapacity,
 }
 
 /// Open a request stream on a client connection. Pure I/O: the
@@ -57,8 +62,9 @@ async fn open_stream(
     let open = async {
         dest.open.send(resp_tx).await.map_err(|_| OpenError::Gone)?;
         match resp_rx.await {
-            Ok(Some(s)) => Ok(s),
-            Ok(None) | Err(_) => Err(OpenError::Gone),
+            Ok(Ok(s)) => Ok(s),
+            Ok(Err(OpenFailure::Gone)) | Err(_) => Err(OpenError::Gone),
+            Ok(Err(OpenFailure::AtCapacity)) => Err(OpenError::AtCapacity),
         }
     };
     match tokio::time::timeout(timeout, open).await {
@@ -284,7 +290,7 @@ where
     // one typed budget across the open I/O: the permits move into it
     // here, at their acquisition site.
     let opening = visitor.into_opening(ip_permit, stream_permit);
-    let mut stream = match open_stream(dest, shared.limits.liveness_timeout()).await {
+    let stream = match open_stream(dest, shared.limits.liveness_timeout()).await {
         Ok(s) => s,
         Err(e) => {
             let reason = match e {
@@ -302,11 +308,23 @@ where
                         .record_opt(EdgeRejectReason::StreamOpenTimeout, ip, host);
                     EdgeRejectReason::StreamOpenTimeout
                 }
+                OpenError::AtCapacity => {
+                    // the open guard rejected this one open at the
+                    // estimated transport cap — a stream-limit rejection.
+                    shared
+                        .edge_log
+                        .record_opt(EdgeRejectReason::StreamLimit, ip, host);
+                    EdgeRejectReason::StreamLimit
+                }
             };
             respond_rejection(io, transport, reason).await;
             return Err(reason);
         }
     };
+    // Workaround (upstream yamux; see pipe::DataPauseGate): park visitor
+    // data writes while the open guard pauses this connection so yamux
+    // can reclaim dropped handles. Reads, flush and shutdown stay ungated.
+    let mut stream = jumar_common::pipe::PauseStream::new(stream, dest.data_pause.clone());
     // the open-frame write itself can block on a backpressured client
     // (yamux window full, peer not reading) — bounded with the same liveness
     // budget as the open, so visitor tasks never park holding their permits.
@@ -322,6 +340,8 @@ where
     {
         // the bounded write returns the shared reason directly.
         shared.edge_log.record_opt(reason, ip, host);
+        // the handle dies on return — report the drop to the open guard.
+        dest.stream_drops.fetch_add(1, Ordering::Relaxed);
         respond_rejection(io, transport, reason).await;
         return Err(reason);
     }
@@ -332,14 +352,20 @@ where
     // Idle timeout (default 300 s; 0 opts out). The teardown is logged
     // through this control connection's visitor budget — at low idle
     // settings an idle flood must not produce one line per pipe.
-    if let Err(e) = pipe_with_owner_shutdown(
+    let pipe_result = pipe_with_owner_shutdown(
         io,
         &mut stream,
         shared.limits.stream_idle_timeout(),
         dest.visitor_shutdown.subscribe(),
     )
-    .await
-    {
+    .await;
+    // Workaround (upstream yamux; see outbound.rs): drop the yamux handle
+    // BEFORE the app slot (`_stream`, declared later, drops at scope end)
+    // so the drop command reaches yamux before the slot can be re-issued,
+    // and report the drop to the open guard's estimate.
+    drop(stream);
+    dest.stream_drops.fetch_add(1, Ordering::Relaxed);
+    if let Err(e) = pipe_result {
         if let Some(t) = jumar_common::pipe::idle_timeout(&e) {
             if dest.visitor_log_budget.take() {
                 info!(
@@ -594,6 +620,8 @@ mod tests {
             ip_streams: Arc::new(crate::limits::IpStreamBudget::new(0)),
             visitor_shutdown: crate::state::VisitorShutdown::new(),
             visitor_log_budget: Arc::new(jumar_common::logging::LogTokens::new(8)),
+            stream_drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            data_pause: jumar_common::pipe::DataPauseGate::default(),
         };
         let err = open_stream(&dest, Duration::from_millis(50))
             .await
@@ -617,6 +645,8 @@ mod tests {
             ip_streams: Arc::new(crate::limits::IpStreamBudget::new(0)),
             visitor_shutdown: crate::state::VisitorShutdown::new(),
             visitor_log_budget: Arc::new(jumar_common::logging::LogTokens::new(8)),
+            stream_drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            data_pause: jumar_common::pipe::DataPauseGate::default(),
         };
         let shared = test_shared();
         let result = admission::stream_permit(
