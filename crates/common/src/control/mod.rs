@@ -4,6 +4,8 @@
 //!   `.proto` reference lives in `crates/common/proto/`).
 //! - [`channel`]: the shared frame reader task and bounded frame write
 //!   used by both adapters.
+//! - [`arrivals`]: the read-time Pong arrival record the enforcers
+//!   reconcile before expiring a ping or probe.
 //! - [`frame`]: wire framing — the 10-byte control header and the minimal
 //!   data-frame prefix, plus the raw-bytes protobuf walker used for
 //!   unknown-identity-content detection.
@@ -14,6 +16,7 @@
 //! serialized per owner key) lives in the server crate
 //! (server/src/arbitration.rs) since — only the server uses it.
 
+pub mod arrivals;
 pub mod channel;
 pub mod frame;
 pub mod machine;

@@ -1107,6 +1107,56 @@ fn invalid_port_echo_does_not_truncate() {
 }
 
 // ---------------------------------------------------------------------------
+// the tick-reconciliation query (adapter-side liveness guard)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn timely_arrival_query_postdates_the_ping_and_respects_the_timeout() {
+    let mut m = ServerMachine::new(cfg(), t0(), 0);
+    let start = t0();
+    // the first ping fires one ping interval (liveness/3) after
+    // construction; tick past it and capture the ping off the actions
+    let tick_at = start + Duration::from_secs(6);
+    let mut sent = None;
+    let mut nonce = None;
+    for a in m.handle(ServerEvent::Tick { now: tick_at }) {
+        if let ServerAction::Send {
+            msg: Message::Ping(l),
+            ..
+        } = a
+        {
+            nonce = Some(l.nonce);
+            sent = Some(tick_at);
+        }
+    }
+    let nonce = nonce.expect("the tick emits the initial ping");
+    let sent = sent.unwrap();
+    let timeout = cfg().liveness_timeout;
+
+    // no arrival recorded → false
+    assert!(!m.has_timely_pong_arrival(&std::collections::HashMap::new()));
+
+    let mut map = std::collections::HashMap::new();
+    // timely: postdates the ping, within the timeout → true
+    map.insert(nonce, sent + timeout / 2);
+    assert!(m.has_timely_pong_arrival(&map));
+    // exactly at the deadline still counts (<=)
+    map.insert(nonce, sent + timeout);
+    assert!(m.has_timely_pong_arrival(&map));
+    // late arrival → false
+    map.insert(nonce, sent + timeout + Duration::from_secs(1));
+    assert!(!m.has_timely_pong_arrival(&map));
+    // pre-ping spray → false (ping nonces are sequential, hence
+    // guessable — an arrival predating the ping is not an answer)
+    map.insert(nonce, sent - Duration::from_secs(1));
+    assert!(!m.has_timely_pong_arrival(&map));
+    // a different nonce → false
+    map.remove(&nonce);
+    map.insert(nonce + 1000, sent + Duration::from_secs(1));
+    assert!(!m.has_timely_pong_arrival(&map));
+}
+
+// ---------------------------------------------------------------------------
 // the pre-Hello deadline
 // ---------------------------------------------------------------------------
 

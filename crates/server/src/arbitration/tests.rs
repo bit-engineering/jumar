@@ -1206,3 +1206,100 @@ fn duplicate_probe_sent_does_not_rearm_the_deadline() {
         "duplicate ProbeSent must not re-arm the deadline, got {actions:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// read-time arrival reconciliation: the expiry tick must not overtake a
+// timely Pong whose mailbox tell is still in flight (cross-thread enqueue
+// after the drain, or a sender blocked on a full mailbox)
+// ---------------------------------------------------------------------------
+
+/// Drive a fresh arbitrator with a shared arrival record into
+/// AwaitingPong: duplicate Hello, probe sent at `now` (deadline
+/// now + 15 s).
+fn awaiting_pong_with_arrivals() -> (Arbitrator, PongArrivals, u64, Instant) {
+    let arrivals = PongArrivals::new();
+    let mut a = Arbitrator::with_arrivals(&cfg(), arrivals.clone());
+    let now = t0();
+    let initial = a.handle_ask(AskEvent::DuplicateHello {
+        key: key(),
+        incumbent: 1,
+        contender: 2,
+        hello_seq: 1,
+        now,
+    });
+    let nonce = probe_nonce(&initial);
+    mark_probe_sent(&mut a, key(), 1, nonce, now);
+    (a, arrivals, nonce, now)
+}
+
+#[test]
+fn tick_reconciles_a_timely_read_time_arrival_whose_tell_is_in_flight() {
+    let (mut a, arrivals, nonce, now) = awaiting_pong_with_arrivals();
+    // read before the deadline, recorded in the shared map, tell not
+    // yet processed
+    arrivals.record(1, nonce, now + Duration::from_secs(5));
+    let actions = a.handle_tick(now + Duration::from_secs(16));
+    assert_eq!(
+        actions,
+        vec![ArbAction::SupersedeContender { contender: 2 }]
+    );
+}
+
+#[test]
+fn tick_ignores_a_late_read_time_arrival() {
+    let (mut a, arrivals, nonce, now) = awaiting_pong_with_arrivals();
+    arrivals.record(1, nonce, now + Duration::from_secs(16)); // past deadline
+    let actions = a.handle_tick(now + Duration::from_secs(17));
+    assert_eq!(
+        actions,
+        vec![ArbAction::ContenderWon {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+        }]
+    );
+}
+
+#[test]
+fn tick_ignores_a_pre_transmission_read_time_arrival() {
+    // nonce spray: recorded before the probe write started — not
+    // liveness proof, the purge stands.
+    let (mut a, arrivals, nonce, now) = awaiting_pong_with_arrivals();
+    arrivals.record(1, nonce, now - Duration::from_secs(1));
+    let actions = a.handle_tick(now + Duration::from_secs(16));
+    assert_eq!(
+        actions,
+        vec![ArbAction::ContenderWon {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+        }]
+    );
+}
+
+#[test]
+fn tick_ignores_an_arrival_from_the_wrong_connection() {
+    let (mut a, arrivals, nonce, now) = awaiting_pong_with_arrivals();
+    arrivals.record(99, nonce, now + Duration::from_secs(5)); // other conn
+    let actions = a.handle_tick(now + Duration::from_secs(16));
+    assert_eq!(
+        actions,
+        vec![ArbAction::ContenderWon {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+        }]
+    );
+}
+
+#[test]
+fn mailbox_tell_consumes_the_shared_entry() {
+    let (mut a, arrivals, nonce, now) = awaiting_pong_with_arrivals();
+    arrivals.record(1, nonce, now + Duration::from_secs(5));
+    a.handle_tell(TellEvent::PongArrived {
+        conn: 1,
+        nonce,
+        at: now + Duration::from_secs(5),
+    });
+    assert_eq!(arrivals.get(1, nonce), None);
+}

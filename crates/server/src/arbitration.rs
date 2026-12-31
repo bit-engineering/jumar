@@ -23,6 +23,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use jumar_common::control::arrivals::{arrival_ttl, PongArrivals};
 use jumar_common::control::machine::Config;
 use jumar_common::control::proto::ErrorCode;
 
@@ -201,6 +202,13 @@ struct Arbitration {
 pub struct Arbitrator {
     liveness_timeout: Duration,
     next_nonce: u64,
+    /// Read-time Pong arrival record, written synchronously by the
+    /// readers and reconciled here before a tick expires a probe — a
+    /// timely Pong whose mailbox tell is still in flight (cross-thread
+    /// enqueue after the drain, or a blocked sender on a full mailbox)
+    /// must not lose to the tick. Empty unless constructed with
+    /// [`Arbitrator::with_arrivals`].
+    arrivals: PongArrivals,
     in_progress: HashMap<OwnerKey, Arbitration>,
     /// O(1) lookup from an active probe to its owner key. Entries
     /// are inserted with `in_progress` and removed by `remove_arbitration`,
@@ -211,10 +219,21 @@ pub struct Arbitrator {
 }
 
 impl Arbitrator {
+    /// Test constructor with an empty arrival record; production
+    /// wiring uses [`Arbitrator::with_arrivals`].
+    #[cfg(test)]
     pub fn new(cfg: &Config) -> Self {
+        Self::with_arrivals(cfg, PongArrivals::new())
+    }
+
+    /// Construct with the shared read-time arrival record (production
+    /// wiring; tests use [`Arbitrator::new`] unless they exercise the
+    /// reconciliation).
+    pub fn with_arrivals(cfg: &Config, arrivals: PongArrivals) -> Self {
         Self {
             liveness_timeout: cfg.liveness_timeout,
             next_nonce: 1,
+            arrivals,
             in_progress: HashMap::new(),
             active_probes: HashMap::new(),
             last_probe: HashMap::new(),
@@ -443,6 +462,11 @@ impl Arbitrator {
         let Some(key) = self.active_probes.get(&(conn, nonce)).cloned() else {
             return;
         };
+        // The mailbox record makes the shared read-time entry
+        // redundant — consume it. In Queued/AwaitingClaim the entry
+        // was inert anyway (pre-transmission arrivals are not
+        // liveness proof and those phases consult no arrival record).
+        self.arrivals.remove(conn, nonce);
         if let Some(arb) = self.in_progress.get_mut(&key) {
             // Record only once transmission has begun (Sending or
             // AwaitingPong — the only phases carrying the record).
@@ -568,6 +592,8 @@ impl Arbitrator {
         // it is stored on, and removed with, each active arbitration.
         self.last_probe
             .retain(|_, ts| now.saturating_duration_since(*ts) < self.liveness_timeout);
+        // bounded growth of the shared read-time arrival record.
+        self.arrivals.prune(now, arrival_ttl(self.liveness_timeout));
         let timeout = self.liveness_timeout;
         let expired: Vec<OwnerKey> = self
             .in_progress
@@ -611,6 +637,17 @@ impl Arbitrator {
                 Some(at) => at >= started && at <= deadline,
                 None => false,
             };
+            // Reconcile the shared read-time record: a timely Pong
+            // whose mailbox tell is still in flight (enqueued after
+            // the drain on another worker, or blocked on a full
+            // mailbox) must not lose to this tick. Same guards as the
+            // mailbox record — postdating the write start, within the
+            // deadline.
+            let timely_pong = timely_pong
+                || self
+                    .arrivals
+                    .get(arb.incumbent, arb.probe_nonce)
+                    .is_some_and(|at| at >= started && at <= deadline);
             if timely_pong {
                 let arb = self.remove_arbitration(&key);
                 actions.push(ArbAction::SupersedeContender {

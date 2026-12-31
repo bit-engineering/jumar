@@ -220,6 +220,15 @@ impl ServerMachine {
         }
     }
 
+    /// Read-only query for the adapter's tick reconciliation — see
+    /// [`ChannelCore::has_timely_pong_arrival`].
+    pub fn has_timely_pong_arrival(
+        &self,
+        arrivals: &std::collections::HashMap<u64, std::time::Instant>,
+    ) -> bool {
+        self.core.has_timely_pong_arrival(arrivals)
+    }
+
     pub fn handle(&mut self, event: ServerEvent) -> Vec<ServerAction> {
         let mut actions = Vec::new();
         match event {

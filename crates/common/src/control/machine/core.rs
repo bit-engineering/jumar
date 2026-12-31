@@ -317,6 +317,25 @@ impl ChannelCore {
         PingMatch::Matched
     }
 
+    /// Read-only query for the adapter's tick reconciliation: does the
+    /// OLDEST outstanding ping have a read-time Pong arrival that
+    /// postdates the ping and lands within the liveness timeout? Only
+    /// the oldest ping matters — the tick's deadline check looks at
+    /// exactly that one. An arrival predating the ping is a nonce
+    /// spray, not an answer (ping nonces are sequential, hence
+    /// guessable), so it never counts.
+    pub(crate) fn has_timely_pong_arrival(
+        &self,
+        arrivals: &std::collections::HashMap<u64, Instant>,
+    ) -> bool {
+        let Some((nonce, sent)) = self.outstanding_pings.front() else {
+            return false;
+        };
+        arrivals.get(nonce).is_some_and(|at| {
+            *at >= *sent && at.saturating_duration_since(*sent) <= self.cfg.liveness_timeout
+        })
+    }
+
     /// The shared tick mechanics: the ping schedule and the liveness
     /// deadline. Returns false when the connection closed — the caller
     /// stops processing the tick.

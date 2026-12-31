@@ -1040,3 +1040,90 @@ async fn read_hook_stamps_pong_arrival_at_the_arbiter() {
     ));
     assert!(!arbiter.in_progress(&key).await);
 }
+
+// ---------------------------------------------------------------------------
+// read-time Pong arrival record: the reader records synchronously at read
+// time, and the tick reconciliation protects a ping whose Pong event is
+// still queued behind earlier pending work
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reader_records_pong_arrivals_in_the_shared_map_at_read_time() {
+    // through the REAL reader task: a Pong frame written by the client
+    // must appear in the shared arrival map (keyed by this connection)
+    // even though its driver event is never processed here.
+    let mut fx = Fixture::new().await;
+    register_hello(&mut fx, "stack-a").await;
+    let nonce = 0xdead_beef;
+    fx.send_message(&Message::Pong(Liveness { nonce }), 2).await;
+    let arrivals = fx.shared.arbiter.arrivals();
+    let conn_id = fx.driver.conn_id;
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if arrivals.get(conn_id, nonce).is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the reader must record the arrival at read time");
+}
+
+#[tokio::test]
+async fn expiry_tick_is_dropped_when_a_timely_arrival_is_recorded() {
+    // the ping's Pong event is NOT fed to the driver (it waits in the
+    // reader channel); the read-time record must still protect the
+    // ping from an expiry tick.
+    let mut fx = Fixture::new().await;
+    register_hello(&mut fx, "stack-a").await;
+    let start = Instant::now();
+    // the first ping fires one ping interval (liveness/3 = 5 s) after
+    // machine construction
+    let tick_at = start + Duration::from_secs(6);
+    assert!(
+        fx.process(machine::ServerEvent::Tick { now: tick_at })
+            .await
+    );
+    let (t, _seq, msg) = fx.read_message().await;
+    let nonce = match (t, msg) {
+        (msg_type::PING, Message::Ping(l)) => l.nonce,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+    // a timely read-time arrival (postdates the ping, within the
+    // liveness timeout), as the reader would have recorded it
+    fx.shared
+        .arbiter
+        .arrivals()
+        .record(fx.driver.conn_id, nonce, tick_at + Duration::from_secs(5));
+    // past the deadline, with the Pong event still unprocessed
+    let alive = fx
+        .process(machine::ServerEvent::Tick {
+            now: tick_at + Duration::from_secs(16),
+        })
+        .await;
+    assert!(alive, "the tick must be dropped, not close the machine");
+    assert!(!fx.driver.machine.is_closed());
+}
+
+#[tokio::test]
+async fn expiry_tick_closes_when_no_arrival_is_recorded() {
+    // control: without a read-time arrival the same tick closes.
+    let mut fx = Fixture::new().await;
+    register_hello(&mut fx, "stack-a").await;
+    let start = Instant::now();
+    let tick_at = start + Duration::from_secs(6);
+    assert!(
+        fx.process(machine::ServerEvent::Tick { now: tick_at })
+            .await
+    );
+    let (_t, _seq, msg) = fx.read_message().await;
+    assert!(matches!(msg, Message::Ping(_)));
+    let alive = fx
+        .process(machine::ServerEvent::Tick {
+            now: tick_at + Duration::from_secs(16),
+        })
+        .await;
+    assert!(!alive, "an unanswered ping past the deadline must close");
+    assert!(fx.driver.machine.is_closed());
+}

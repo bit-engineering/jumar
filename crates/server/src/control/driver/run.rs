@@ -20,16 +20,21 @@ use jumar_common::prefixed::PrefixedStream;
 use prost::Message as _;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
-/// Server read-time hook: records Pong arrivals at the arbitrator when
-/// the frame is read, before it queues in the driver channel, so a
-/// timely Pong cannot lose to a cross-driver tick while still queued
-/// in the incumbent's driver channel. Fire-and-forget `tell` —
-/// no round-trip await on the read path; mailbox FIFO orders this
-/// record before the driver-processed Pong that depends on it.
-/// The timestamp is the reader's
-/// read-completion stamp (passed in), not a fresh now() — a post-hook
-/// stamp could post-date a probe start and defeat the pre-transmission
-/// Pong guard.
+/// Server read-time hook: records Pong arrivals when the frame is
+/// read, before it queues in the driver channel, so a timely Pong
+/// cannot lose to a deadline tick that overtakes its channel delivery.
+/// Two records, in order. First the shared read-time map — written
+/// SYNCHRONOUSLY, before any await, so the record exists even when the
+/// mailbox send below blocks (full mailbox) or lands on another worker
+/// after the actor's drain; the arbitrator and this driver reconcile
+/// it before expiring a probe or ping. Then the fire-and-forget
+/// mailbox `tell` — no round-trip await on the read path; mailbox FIFO
+/// orders this record before the driver-processed Pong that depends on
+/// it, and the arbitrator consumes the map entry once the tell is
+/// processed.
+/// The timestamp is the reader's read-completion stamp (passed in),
+/// not a fresh now() — a post-hook stamp could post-date a probe
+/// start and defeat the pre-transmission Pong guard.
 pub(super) struct PongHook {
     pub(super) shared: Arc<Shared>,
     pub(super) conn_id: ConnId,
@@ -41,6 +46,10 @@ impl channel::ReadHook for PongHook {
         // the frame and protocol-errors on malformed payloads.
         if msg_type == msg_type::PONG {
             if let Ok(l) = Liveness::decode(payload) {
+                self.shared
+                    .arbiter
+                    .arrivals()
+                    .record(self.conn_id, l.nonce, at);
                 self.shared
                     .arbiter
                     .tell(TellEvent::PongArrived {
@@ -170,9 +179,10 @@ pub(crate) async fn drive_control_v4(
         // Liveness ordering: queue already-read reader events BEFORE a
         // pending tick — a timely Pong that arrived in the channel since
         // the last iteration must be processed before the tick can
-        // expire the ping it answers. (Residual: a frame channeled while
-        // earlier pending events process still queues behind the tick;
-        // match_ping_at keeps late Pongs from erasing the deadline.)
+        // expire the ping it answers. A frame channeled while earlier
+        // pending events process still queues behind the tick, but its
+        // read-time arrival is already in the shared record, which
+        // `process` reconciles before running the tick.
         loop {
             match driver_rx.try_recv() {
                 Ok(msg) => {

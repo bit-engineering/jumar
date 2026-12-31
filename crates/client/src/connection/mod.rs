@@ -115,8 +115,7 @@ pub async fn run_connection(
     // bounded — a flooding server backs up against TCP instead of
     // growing this queue without bound.
     let (ctrl_tx, ctrl_rx) = mpsc::channel(32);
-    let reader = control_driver::spawn_control_reader(ctrl_rd, ctrl_tx, cfg.max_frame_payload);
-
+    let max_frame_payload = cfg.max_frame_payload;
     let mut driver = control_driver::ClientDriver::new(
         config.clone(),
         host.clone(),
@@ -125,6 +124,14 @@ pub async fn run_connection(
         machine,
         cfg,
         ctrl_w,
+    );
+    // the reader hook records Pong arrivals into the driver's shared
+    // read-time record (tick reconciliation).
+    let reader = control_driver::spawn_control_reader(
+        ctrl_rd,
+        ctrl_tx,
+        max_frame_payload,
+        driver.arrivals(),
     );
     // Write the initial actions (the Hello) directly, then run the loop.
     // A fresh machine's initial actions are exactly one Hello send; any

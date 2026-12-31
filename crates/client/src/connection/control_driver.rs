@@ -12,7 +12,10 @@ use std::time::Instant;
 
 use crate::backend::RouteTable;
 use crate::config::ClientConfig;
+use jumar_common::control::arrivals::{arrival_ttl, PongArrivals};
+use jumar_common::control::proto::{msg_type, Liveness};
 use jumar_common::control::{channel, machine, Teardown};
+use prost::Message as _;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
@@ -87,19 +90,44 @@ fn client_event(frame: channel::InboundFrame) -> machine::ClientEvent {
     }
 }
 
+/// Connection key for the arrival record: the map is created per
+/// control connection (the client runs one at a time), so a single
+/// fixed key is unambiguous within its lifetime.
+const ARRIVAL_CONN_KEY: u64 = 0;
+
+/// Client read-time hook: records Pong arrivals in the shared map
+/// SYNCHRONOUSLY at read completion, before the frame event queues in
+/// the driver channel, so a timely Pong cannot lose to a tick that
+/// overtakes its channel delivery. Decode failure → skip the record;
+/// the machine still validates the frame and protocol-errors on
+/// malformed payloads.
+struct PongHook {
+    arrivals: PongArrivals,
+}
+
+impl channel::ReadHook for PongHook {
+    async fn on_read(&mut self, msg_type: u8, payload: &[u8], at: Instant) {
+        if msg_type == msg_type::PONG {
+            if let Ok(l) = Liveness::decode(payload) {
+                self.arrivals.record(ARRIVAL_CONN_KEY, l.nonce, at);
+            }
+        }
+    }
+}
+
 pub fn spawn_control_reader<R>(
     rd: R,
     tx: mpsc::Sender<channel::ReaderMsg<machine::ClientEvent>>,
     max_frame_payload: u32,
+    arrivals: PongArrivals,
 ) -> tokio::task::JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
-    // No read-time hook — the client has no arbitration record.
     channel::spawn_reader(
         rd,
         max_frame_payload,
-        channel::ChannelSink::new(tx, client_event, channel::NoHook),
+        channel::ChannelSink::new(tx, client_event, PongHook { arrivals }),
     )
 }
 
@@ -112,6 +140,9 @@ pub struct ClientDriver<W> {
     port: u16,
     machine: machine::ClientMachine,
     cfg: machine::Config,
+    /// Read-time Pong arrival record shared with the reader hook;
+    /// reconciled before a tick can expire the ping it answers.
+    arrivals: PongArrivals,
     ctrl_w: W,
     pending: VecDeque<machine::ClientEvent>,
     inbound: InboundGate,
@@ -146,6 +177,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
             port,
             machine,
             cfg,
+            arrivals: PongArrivals::new(),
             ctrl_w,
             pending: VecDeque::new(),
             inbound,
@@ -156,6 +188,13 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
 
     pub fn inbound_mut(&mut self) -> &mut InboundGate {
         &mut self.inbound
+    }
+
+    /// The read-time Pong arrival record — the reader hook writes into
+    /// it (spawn the reader with this clone), the drive loop reconciles
+    /// it before deadline enforcement.
+    pub fn arrivals(&self) -> PongArrivals {
+        self.arrivals.clone()
     }
 
     /// Write one Send action to the control stream. Returns false on
@@ -221,6 +260,21 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
     pub async fn process(&mut self, event: machine::ClientEvent) -> bool {
         let host = self.host.clone();
         let port = self.port;
+        if matches!(event, machine::ClientEvent::Tick { .. }) {
+            // Tick reconciliation: a Pong read before the liveness
+            // deadline but still queued behind earlier pending events
+            // must not lose to this tick. The reader recorded its
+            // arrival synchronously at read time; only an arrival that
+            // postdates the ping and lands within the timeout counts
+            // (a nonce spray predating the ping is not an answer). The
+            // tick is DROPPED, not deferred — the interval re-fires and
+            // the in-flight Pong event drains at the top of the next
+            // iteration, before the next tick is queued.
+            let snapshot = self.arrivals.snapshot_for(ARRIVAL_CONN_KEY);
+            if self.machine.has_timely_pong_arrival(&snapshot) {
+                return true;
+            }
+        }
         let actions = self.machine.handle(event);
         for action in actions {
             match action {
@@ -415,10 +469,10 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
             // Liveness ordering: queue already-read reader events BEFORE
             // a pending tick — a timely Pong that arrived in the channel
             // since the last iteration must be processed before the tick
-            // can expire the ping it answers. (Residual: a frame
-            // channeled while earlier pending events process still
-            // queues behind the tick; match_ping_at keeps late Pongs
-            // from erasing the deadline.)
+            // can expire the ping it answers. A frame channeled while
+            // earlier pending events process still queues behind the
+            // tick, but its read-time arrival is already in the shared
+            // record, which `process` reconciles before running the tick.
             loop {
                 match ctrl_rx.try_recv() {
                     Ok(msg) => {
@@ -470,6 +524,11 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                     // iteration, behind reader events drained there
                     // (liveness ordering).
                     tick_pending = true;
+                    // bounded growth of the read-time arrival record.
+                    self.arrivals.prune(
+                        Instant::now(),
+                        arrival_ttl(self.cfg.liveness_timeout),
+                    );
                     // reap finished request tasks so the set does not
                     // grow for the whole connection lifetime.
                     self.inbound.reap();
@@ -499,7 +558,7 @@ mod tests {
     use crate::config::RouteConfig;
     use jumar_common::control::{frame, proto};
     use std::time::Duration;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn client_teardown_display_matches_historical_log_lines() {
@@ -646,5 +705,97 @@ mod tests {
             d.inbound.data_plane_timeouts(),
             (Duration::from_secs(7), Duration::from_secs(42))
         );
+    }
+
+    // ------------------------------------------------------------------
+    // read-time Pong arrival record: the reader hook records
+    // synchronously at read time, and the tick reconciliation protects
+    // a ping whose Pong event is still queued behind earlier work
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn reader_hook_records_pong_arrivals_at_read_time() {
+        let arrivals = PongArrivals::new();
+        let (mut w, r) = tokio::io::duplex(1024);
+        let (tx, _rx) = mpsc::channel(4);
+        let handle = spawn_control_reader(r, tx, frame::MAX_FRAME_PAYLOAD, arrivals.clone());
+        let nonce = 0xdead_beef;
+        let mut buf = Vec::new();
+        frame::encode_frame(
+            proto::msg_type::PONG,
+            1,
+            &proto::Liveness { nonce }.encode_to_vec(),
+            &mut buf,
+        );
+        w.write_all(&buf).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if arrivals.get(ARRIVAL_CONN_KEY, nonce).is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the hook must record the arrival at read time");
+        handle.abort();
+    }
+
+    /// Read one frame the driver wrote to the duplex and decode it.
+    async fn read_wire_message(reader: &mut tokio::io::DuplexStream) -> (u8, u32, proto::Message) {
+        let mut hdr = [0u8; frame::HEADER_LEN];
+        reader.read_exact(&mut hdr).await.unwrap();
+        let h = frame::decode_header(&hdr, frame::MAX_FRAME_PAYLOAD).unwrap();
+        let mut payload = vec![0u8; h.payload_len as usize];
+        reader.read_exact(&mut payload).await.unwrap();
+        let msg = proto::decode_message(h.msg_type, &payload)
+            .unwrap()
+            .expect("known message type");
+        (h.msg_type, h.seq, msg)
+    }
+
+    #[tokio::test]
+    async fn expiry_tick_is_dropped_when_a_timely_arrival_is_recorded() {
+        let (mut d, mut reader, _initial) = driver();
+        let start = Instant::now();
+        // the first ping fires one ping interval (liveness/3 = 10 s)
+        // after machine construction
+        let tick_at = start + Duration::from_secs(11);
+        assert!(d.process(machine::ClientEvent::Tick { now: tick_at }).await);
+        let (t, _seq, msg) = read_wire_message(&mut reader).await;
+        let nonce = match (t, msg) {
+            (proto::msg_type::PING, proto::Message::Ping(l)) => l.nonce,
+            other => panic!("expected Ping, got {other:?}"),
+        };
+        // a timely read-time arrival (postdates the ping, within the
+        // 30 s liveness timeout), as the reader hook would record it
+        d.arrivals
+            .record(ARRIVAL_CONN_KEY, nonce, tick_at + Duration::from_secs(5));
+        // past the deadline, with the Pong event never processed
+        let alive = d
+            .process(machine::ClientEvent::Tick {
+                now: tick_at + Duration::from_secs(31),
+            })
+            .await;
+        assert!(alive, "the tick must be dropped, not close the machine");
+        assert!(!d.machine.is_closed());
+    }
+
+    #[tokio::test]
+    async fn expiry_tick_closes_when_no_arrival_is_recorded() {
+        // control: without a read-time arrival the same tick closes.
+        let (mut d, mut reader, _initial) = driver();
+        let start = Instant::now();
+        let tick_at = start + Duration::from_secs(11);
+        assert!(d.process(machine::ClientEvent::Tick { now: tick_at }).await);
+        let (_t, _seq, msg) = read_wire_message(&mut reader).await;
+        assert!(matches!(msg, proto::Message::Ping(_)));
+        let alive = d
+            .process(machine::ClientEvent::Tick {
+                now: tick_at + Duration::from_secs(31),
+            })
+            .await;
+        assert!(!alive, "an unanswered ping past the deadline must close");
+        assert!(d.machine.is_closed());
     }
 }

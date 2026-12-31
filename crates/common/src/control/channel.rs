@@ -30,8 +30,10 @@ pub enum ReaderMsg<E> {
 
 /// Read-time hook for [`ChannelSink`]: invoked with the raw frame header
 /// type, payload and read-completion timestamp before the frame is
-/// delivered. The server records Pong arrivals here; the client uses
-/// [`NoHook`].
+/// delivered. Both roles record Pong arrivals here — synchronously,
+/// before any channel send — so a timely Pong cannot lose to a
+/// deadline tick that overtakes its channel delivery (see
+/// [`super::arrivals`]).
 pub trait ReadHook: Send + 'static {
     fn on_read(
         &mut self,
@@ -39,13 +41,6 @@ pub trait ReadHook: Send + 'static {
         payload: &[u8],
         at: Instant,
     ) -> impl Future<Output = ()> + Send;
-}
-
-/// A read-time hook that does nothing.
-pub struct NoHook;
-
-impl ReadHook for NoHook {
-    async fn on_read(&mut self, _msg_type: u8, _payload: &[u8], _at: Instant) {}
 }
 
 /// The generic reader sink: maps the shared reader's outcomes to

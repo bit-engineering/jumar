@@ -78,22 +78,34 @@ enum ArbRequest {
 #[derive(Clone)]
 pub struct Arbiter {
     tx: mpsc::Sender<ArbRequest>,
+    /// Read-time Pong arrival record shared with the reader hooks and
+    /// the drive loops; the actor's `Arbitrator` reconciles it before
+    /// expiring a probe.
+    arrivals: jumar_common::control::arrivals::PongArrivals,
 }
 
 impl Arbiter {
     /// Spawn the actor task owning a fresh `Arbitrator` built from `cfg`.
     pub fn spawn(cfg: &machine::Config) -> Self {
         let (tx, rx) = mpsc::channel(MAILBOX_CAP);
+        let arrivals = jumar_common::control::arrivals::PongArrivals::new();
         // supervise — a dead arbiter would answer every in_progress
         // query with the fail-closed default (misleading "arbitration
         // or claim already in progress" for every Hello); exit loudly
         // so the operator's supervisor restarts the server.
         jumar_common::startup::supervise(
             "arbiter",
-            tokio::spawn(actor(Arbitrator::new(cfg), rx)),
+            tokio::spawn(actor(Arbitrator::with_arrivals(cfg, arrivals.clone()), rx)),
             jumar_common::startup::SupervisePolicy::ExitProcess,
         );
-        Self { tx }
+        Self { tx, arrivals }
+    }
+
+    /// The shared read-time Pong arrival record — reader hooks write
+    /// into it synchronously at read completion; the drive loops and
+    /// the actor reconcile it before deadline enforcement.
+    pub fn arrivals(&self) -> jumar_common::control::arrivals::PongArrivals {
+        self.arrivals.clone()
     }
 
     /// Round-trip event send: returns the caller-targeted action parts
