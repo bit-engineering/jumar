@@ -152,10 +152,14 @@ for i in 1 2 3 4 5; do
 done
 wait
 ok_count=$(grep -l 'slow ok' /tmp/jumar-lim-*.out 2>/dev/null | wc -l)
-code_503=$(grep -l 503 /tmp/jumar-lim-*.code 2>/dev/null | wc -l)
-[ "$ok_count" -eq 4 ] && [ "$code_503" -eq 1 ] \
-    && ok "per-source stream budget: 4 of 5 concurrent served, 1 got 503 (derived cap max(4, V/8) = 4)" \
-    || bad "per-source stream budget: ok=$ok_count 503=$code_503 (codes: $(cat /tmp/jumar-lim-*.code 2>/dev/null | tr '\n' ' '))"
+# Visitor rejections on the SNI path are a BARE CLOSE since #379: the
+# application protocol behind the TLS SNI is unknown, so no HTTP status
+# may be written. curl reports 000 when the peer closes without a
+# response.
+code_000=$(grep -l 000 /tmp/jumar-lim-*.code 2>/dev/null | wc -l)
+[ "$ok_count" -eq 4 ] && [ "$code_000" -eq 1 ] \
+    && ok "per-source stream budget: 4 of 5 concurrent served, 1 bare-closed (derived cap max(4, V/8) = 4)" \
+    || bad "per-source stream budget: ok=$ok_count closed=$code_000 (codes: $(cat /tmp/jumar-lim-*.code 2>/dev/null | tr '\n' ' '))"
 rm -f /tmp/jumar-lim-*.out /tmp/jumar-lim-*.code
 
 # E. Auth-failure throttling (FIXED constants 5 failures / 60 s, #252):
