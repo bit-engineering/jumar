@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::config::ClientConfig;
 use crate::connection::{run_connection, ConnCommand, ConnectionEnd};
 use crate::reload;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::sync::CancellationToken;
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
@@ -452,13 +453,31 @@ async fn connected(
                     // stream — no reconnect, no routing gap.
                     // (If no connection is live, the redial
                     // picks the new config up.)
-                    let _ = cmd_tx
-                        .send(ConnCommand::Apply {
-                            config: Arc::new(ctx.config.clone()),
-                            update_timing,
-                            push_routes,
-                        })
-                        .await;
+                    // try_send, never an awaited send: a full queue
+                    // means the driver is not draining (a
+                    // backpressured control stream can wedge it),
+                    // and blocking here would stop the supervisor
+                    // from observing shutdown signals and further
+                    // reloads. On Full, reconnect instead — the
+                    // next dial picks the latest config up.
+                    match cmd_tx.try_send(ConnCommand::Apply {
+                        config: Arc::new(ctx.config.clone()),
+                        update_timing,
+                        push_routes,
+                    }) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(_)) => {
+                            warn!(
+                                "connection command queue full — reconnecting to apply the new config"
+                            );
+                            shutdown.cancel();
+                            ctx.backoff = MIN_BACKOFF;
+                        }
+                        // the task is gone; the task-done arm
+                        // reconnects and the next dial picks the
+                        // config up.
+                        Err(TrySendError::Closed(_)) => {}
+                    }
                 } else {
                     // Logging-only (or no effective) change:
                     // the classification already warned about
@@ -490,6 +509,56 @@ mod tests {
         // at and past the threshold: reset to the minimum.
         assert!(resets_backoff(Some(STABLE_CONNECTION)));
         assert!(resets_backoff(Some(Duration::from_secs(3600))));
+    }
+
+    #[tokio::test]
+    async fn full_command_queue_reconnects_instead_of_blocking() {
+        // regression: the Apply arm used an awaited send; with the
+        // driver not draining (queue full) the supervisor blocked
+        // inside the send and could observe neither shutdown nor
+        // further reloads. It now reconnects — the next dial picks
+        // the latest config up.
+        let (reload_tx, reload_rx) = tokio::sync::mpsc::channel::<reload::ReloadEvent>(8);
+        let mut ctx = SupervisorCtx::new(base_config(), reload_rx);
+        let task = tokio::spawn(std::future::pending::<ConnectionEnd>());
+        // a command queue filled to its cap: the driver is wedged
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel::<ConnCommand>(8);
+        for _ in 0..8 {
+            cmd_tx
+                .try_send(ConnCommand::Apply {
+                    config: Arc::new(base_config()),
+                    update_timing: true,
+                    push_routes: true,
+                })
+                .unwrap();
+        }
+        let shutdown = CancellationToken::new();
+        // a routes-only reload arrives
+        let mut new = base_config();
+        new.routes = vec![route("app.example.com", "127.0.0.1:3000")];
+        reload_tx
+            .send(reload::ReloadEvent::Config(new))
+            .await
+            .unwrap();
+        let next = tokio::time::timeout(
+            Duration::from_secs(5),
+            connected(&mut ctx, task, cmd_tx, shutdown),
+        )
+        .await
+        .expect("the supervisor must not block on a full command queue");
+        match next {
+            Supervisor::Connected { task, shutdown, .. } => {
+                assert!(
+                    shutdown.is_cancelled(),
+                    "a full queue must tear the connection down"
+                );
+                task.abort();
+            }
+            _ => panic!("expected the Connected state back"),
+        }
+        assert_eq!(ctx.backoff, MIN_BACKOFF);
+        // the reloaded config was picked up for the next dial
+        assert_eq!(ctx.config.routes.len(), 1);
     }
 
     fn base_config() -> ClientConfig {
