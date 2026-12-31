@@ -134,7 +134,7 @@ pub trait FrameSink: Send + 'static {
 }
 
 /// Spawn the shared control-frame reader: header decode with the
-/// payload cap, the / rate bucket over ALL inbound frames, the
+/// payload cap, the rate bucket over ALL inbound frames, the
 /// read-time hook, then delivery to the sink. Terminal outcomes go to
 /// the sink exactly once, then the task ends.
 pub fn spawn_reader<R, S>(
@@ -183,7 +183,7 @@ where
             }
             // stamp the arrival at READ COMPLETION, before the hook
             // await — a post-hook stamp can post-date a probe start and
-            // defeat the pre-transmission Pong guard (arbitration : a
+            // defeat the pre-transmission Pong guard (arbitration: a
             // Pong that arrived before the probe was written is not
             // liveness proof; the fallback `pong_arrival.unwrap_or(now)`
             // must see the real arrival). The same value goes to the hook
