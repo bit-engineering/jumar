@@ -31,24 +31,36 @@ use tokio_util::compat::TokioAsyncReadCompatExt;
 
 /// One rejection path for the control handshake: aggregate-log the
 /// reason and write the response DERIVED from it
-/// (http::control_response) under the handshake write deadline — the
-/// response cannot drift from the logged reason. Reasons mapping to
-/// None close without bytes.
+/// (http::control_response) within the remaining pre-auth budget —
+/// the response cannot drift from the logged reason. Reasons mapping
+/// to None close without bytes.
 async fn reject(
     tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
     shared: &Arc<Shared>,
     ip: std::net::IpAddr,
     reason: EdgeRejectReason,
     detail: Option<&str>,
-    write_timeout: std::time::Duration,
+    pre_auth_deadline: tokio::time::Instant,
 ) {
     match detail {
         Some(d) => shared.edge_log.record_with_detail(reason, ip, d),
         None => shared.edge_log.record(reason, ip),
     }
     if let Some(resp) = crate::http::control_response(reason) {
-        let _ = crate::http::write_deadline(tls, resp, write_timeout).await;
+        let _ = crate::http::write_deadline(tls, resp, write_budget(pre_auth_deadline)).await;
     }
+}
+
+/// The remaining pre-auth budget for one handshake write, with a 1 s
+/// floor. The writes share the ONE absolute deadline started at
+/// accept — a peer cannot extend the phase by backpressuring a
+/// rejection — but a small response that fits the kernel send buffer
+/// still gets a minimal chance to reach the peer after the deadline
+/// has passed.
+fn write_budget(pre_auth_deadline: tokio::time::Instant) -> std::time::Duration {
+    pre_auth_deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .max(std::time::Duration::from_secs(1))
 }
 
 /// Handle a request to the reserved control address: authenticate via
@@ -73,9 +85,6 @@ pub(crate) async fn handle_control(
     // dual-stack listener appear as plain IPv4 — in logs.
     let peer = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port()).to_string();
     let ip = peer_addr.ip();
-    // deadline for every post-header handshake WRITE — a
-    // backpressured peer must not hold the task's permits indefinitely.
-    let write_timeout = shared.limits.handshake_timeout();
 
     // read the handshake header block here. Caps: one total deadline
     // (the REMAINING pre-auth budget), 64 KiB, 64 headers.
@@ -89,7 +98,7 @@ pub(crate) async fn handle_control(
                 ip,
                 EdgeRejectReason::ControlHeaderDeadline,
                 None,
-                write_timeout,
+                pre_auth_deadline,
             )
             .await;
             return;
@@ -101,7 +110,7 @@ pub(crate) async fn handle_control(
                 ip,
                 EdgeRejectReason::ControlHeaderTooLarge,
                 None,
-                write_timeout,
+                pre_auth_deadline,
             )
             .await;
             return;
@@ -123,7 +132,7 @@ pub(crate) async fn handle_control(
                     ip,
                     EdgeRejectReason::ControlHeaderUnparseable,
                     None,
-                    write_timeout,
+                    pre_auth_deadline,
                 )
                 .await;
                 return;
@@ -140,7 +149,7 @@ pub(crate) async fn handle_control(
             ip,
             EdgeRejectReason::ControlRateLimit,
             None,
-            write_timeout,
+            pre_auth_deadline,
         )
         .await;
         return;
@@ -162,7 +171,7 @@ pub(crate) async fn handle_control(
                 ip,
                 EdgeRejectReason::UnsupportedVersion,
                 Some(&format!("{other:?}")),
-                write_timeout,
+                pre_auth_deadline,
             )
             .await;
             return;
@@ -185,7 +194,7 @@ pub(crate) async fn handle_control(
                 ip,
                 EdgeRejectReason::AuthThrottled,
                 None,
-                write_timeout,
+                pre_auth_deadline,
             )
             .await;
         } else {
@@ -195,7 +204,7 @@ pub(crate) async fn handle_control(
                 ip,
                 EdgeRejectReason::AuthFailed,
                 None,
-                write_timeout,
+                pre_auth_deadline,
             )
             .await;
         }
@@ -212,14 +221,21 @@ pub(crate) async fn handle_control(
     let Ok(authed) = budget.into_authed(&shared, &principal.id, ip) else {
         // the specific reason (principal vs global cap) is recorded
         // inside admission; both answer the same 429.
-        let _ = crate::http::write_deadline(&mut tls, crate::http::RESP_429, write_timeout).await;
+        let _ = crate::http::write_deadline(
+            &mut tls,
+            crate::http::RESP_429,
+            write_budget(pre_auth_deadline),
+        )
+        .await;
         return;
     };
     // 101: echo the negotiated version so the client can verify it.
     // Route results are not sent here — registration happens in the
     // control stream (PROTOCOL.md §3.1).
     let resp = crate::http::switching_protocols_response(CONTROL_PROTOCOL_V4);
-    if !crate::http::write_deadline(&mut tls, resp.as_bytes(), write_timeout).await {
+    if !crate::http::write_deadline(&mut tls, resp.as_bytes(), write_budget(pre_auth_deadline))
+        .await
+    {
         return;
     }
     info!(
@@ -243,4 +259,26 @@ pub(crate) async fn handle_control(
     // driver: the control-stream-open wait and the Hello wait share the
     // deadline, and the budget is held for the whole driver lifetime.
     super::driver::drive_control_v4(conn, shared, principal, peer, pre_auth_deadline, authed).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn write_budget_floors_at_one_second_after_the_deadline() {
+        // a peer that consumed the whole pre-auth budget still gets
+        // the minimal floor for a small response — never zero, never
+        // a fresh full timeout.
+        let past = tokio::time::Instant::now() - Duration::from_secs(30);
+        assert_eq!(write_budget(past), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn write_budget_is_the_remaining_budget_before_the_deadline() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let budget = write_budget(deadline);
+        assert!(budget > Duration::from_secs(8) && budget <= Duration::from_secs(10));
+    }
 }

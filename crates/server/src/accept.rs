@@ -83,7 +83,12 @@ pub(crate) async fn accept_loop(
                         match budget.into_visitor(&shared, ip, None) {
                             Ok(visitor) => {
                                 crate::edge::handle_passthrough(
-                                    stream, shared, peer_addr, port, visitor,
+                                    stream,
+                                    shared,
+                                    peer_addr,
+                                    port,
+                                    pre_auth_deadline,
+                                    visitor,
                                 )
                                 .await
                             }

@@ -316,10 +316,11 @@ pub async fn handle_sni(
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
     port: u16,
-    // the ONE total pre-auth deadline (TLS + headers),
-    // started at accept; forwarded to handle_control on the control
-    // dispatch. Visitor routes never read headers, so it is unused on
-    // the visitor path.
+    // the ONE total pre-auth deadline (TLS + route lookup +
+    // headers), started at accept; forwarded to handle_control on
+    // the control dispatch. On visitor routes it bounds the route
+    // lookup — a contended Registry lock must not hold the accept
+    // budget past it.
     pre_auth_deadline: tokio::time::Instant,
     // the connection's accept budget from the
     // admission module.
@@ -344,7 +345,21 @@ pub async fn handle_sni(
         port,
         hostname: Some(host.clone()),
     };
-    match lookup(&shared, &key).await {
+    // the lookup shares the ONE pre-auth deadline: a contended
+    // Registry lock must not hold the accept budget (per-IP conn
+    // guard + handshake guards) past it.
+    let entry = match tokio::time::timeout_at(pre_auth_deadline, lookup(&shared, &key)).await {
+        Ok(entry) => entry,
+        Err(_) => {
+            shared.edge_log.record_with_detail(
+                EdgeRejectReason::RouteLookupDeadline,
+                peer_addr.ip(),
+                &host,
+            );
+            return;
+        }
+    };
+    match entry {
         None => {
             shared
                 .edge_log
@@ -409,6 +424,10 @@ pub async fn handle_passthrough(
     shared: Arc<Shared>,
     peer_addr: SocketAddr,
     port: u16,
+    // the ONE total pre-auth deadline, started at accept — it
+    // bounds the route lookup below (a contended Registry lock must
+    // not hold the visitor budget past it).
+    pre_auth_deadline: tokio::time::Instant,
     // the visitor budget from the admission module
     // (constructed by the accept loop, which never dispatches
     // passthrough to the control route).
@@ -419,7 +438,16 @@ pub async fn handle_passthrough(
         hostname: None,
     };
 
-    let Some(RouteEntry::Client { dest, .. }) = lookup(&shared, &key).await else {
+    let entry = match tokio::time::timeout_at(pre_auth_deadline, lookup(&shared, &key)).await {
+        Ok(entry) => entry,
+        Err(_) => {
+            shared
+                .edge_log
+                .record(EdgeRejectReason::RouteLookupDeadline, peer_addr.ip());
+            return;
+        }
+    };
+    let Some(RouteEntry::Client { dest, .. }) = entry else {
         shared
             .edge_log
             .record(EdgeRejectReason::NoRoute, peer_addr.ip());
