@@ -59,7 +59,8 @@ pub async fn read_headers<S: AsyncRead + Unpin>(
         Some(d) => d,
         None => return Err(HeaderReadError::InvalidTimeout),
     };
-    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    // Initial allocation respects caps below one read chunk.
+    let mut buf: Vec<u8> = Vec::with_capacity(cap.min(8192));
     // everything before `scanned` was already searched and cannot
     // start a terminator — rescanning the whole buffer after every read
     // would be O(n²) on drip-fed headers.
@@ -69,8 +70,16 @@ pub async fn read_headers<S: AsyncRead + Unpin>(
         if remaining.is_zero() {
             return Err(HeaderReadError::Deadline);
         }
+        // Read at most one byte past the cap and reject BEFORE
+        // extending: an over-cap header must never grow the buffer by
+        // a full read chunk (per-handshake memory stays within cap+1).
+        let room = cap.saturating_add(1).saturating_sub(buf.len());
+        if room == 0 {
+            return Err(HeaderReadError::TooLarge);
+        }
         let mut tmp = [0u8; 8192];
-        let n = match tokio::time::timeout(remaining, stream.read(&mut tmp)).await {
+        let take = room.min(tmp.len());
+        let n = match tokio::time::timeout(remaining, stream.read(&mut tmp[..take])).await {
             Ok(Ok(n)) => n,
             Ok(Err(_)) => return Err(HeaderReadError::Closed),
             Err(_) => return Err(HeaderReadError::Deadline),
@@ -78,10 +87,11 @@ pub async fn read_headers<S: AsyncRead + Unpin>(
         if n == 0 {
             return Err(HeaderReadError::Closed);
         }
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.len() > cap {
+        if n > cap.saturating_sub(buf.len()) {
+            // the read reached past the cap (the +1 probe byte)
             return Err(HeaderReadError::TooLarge);
         }
+        buf.extend_from_slice(&tmp[..n]);
         // Search only the new bytes plus a 3-byte overlap: a terminator
         // can straddle the previous read boundary by at most 3 bytes.
         let from = scanned.saturating_sub(3);
@@ -177,5 +187,62 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, HeaderReadError::Closed);
+    }
+
+    #[tokio::test]
+    async fn header_exactly_at_cap_with_terminator_is_accepted() {
+        let (mut a, mut b) = tokio::io::duplex(256);
+        let header = b"GET / HTTP/1.1\r\n\r\n"; // 16 bytes
+        b.write_all(header).await.unwrap();
+        let (buf, end) = read_headers(&mut a, Duration::from_secs(5), header.len())
+            .await
+            .unwrap();
+        assert_eq!(&buf[..end], header);
+    }
+
+    #[tokio::test]
+    async fn one_byte_over_cap_is_rejected_even_with_terminator() {
+        let (mut a, mut b) = tokio::io::duplex(256);
+        let mut header = b"GET / HTTP/1.1\r\n\r\n".to_vec(); // 16 bytes
+        header.insert(0, b'x'); // 17 bytes, terminator still present
+        b.write_all(&header).await.unwrap();
+        let err = read_headers(&mut a, Duration::from_secs(5), 16)
+            .await
+            .unwrap_err();
+        assert_eq!(err, HeaderReadError::TooLarge);
+    }
+
+    #[tokio::test]
+    async fn over_cap_header_never_grows_the_buffer_past_cap_plus_one() {
+        // A 64 KiB header against a 32-byte cap must be rejected after
+        // at most cap+1 bytes are buffered — not after a full 8 KiB
+        // read chunk. Observable via the read side: the writer can
+        // only have written what the reader consumed plus the duplex
+        // buffer; assert the rejection arrives while the writer is
+        // still blocked (i.e. the reader stopped consuming early).
+        let (mut a, mut b) = tokio::io::duplex(64);
+        let writer = tokio::spawn(async move {
+            let chunk = [b'x'; 4096];
+            let mut written = 0usize;
+            loop {
+                match b.write(&chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => written += n,
+                }
+            }
+            written
+        });
+        let err = read_headers(&mut a, Duration::from_secs(5), 32)
+            .await
+            .unwrap_err();
+        assert_eq!(err, HeaderReadError::TooLarge);
+        drop(a);
+        let written = writer.await.unwrap();
+        // 64 (duplex) + at most 33 (cap+1) consumed — far below the
+        // 8 KiB a chunk-sized read would have allowed.
+        assert!(
+            written <= 64 + 33,
+            "reader consumed {written} bytes, far past cap+1"
+        );
     }
 }
