@@ -8,7 +8,7 @@
 //! it to its configured backend locally; the backend address never leaves
 //! the client.
 
-use jumar_common::logging::{error_chain, warn, LogTokens};
+use jumar_common::logging::{error_chain, info, warn, LogTokens};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -273,12 +273,25 @@ pub async fn handle_request<S>(
                 prefix: std::io::Cursor::new(stash),
                 inner: stream,
             };
-            let _ = jumar_common::pipe::pipe_with_idle_timeout(
+            if let Err(e) = jumar_common::pipe::pipe_with_idle_timeout(
                 stream,
                 &mut backend_stream,
                 idle_timeout,
             )
-            .await;
+            .await
+            {
+                // the idle teardown is logged through the per-connection
+                // budget — common stays log-free so a flood at low idle
+                // settings cannot produce one line per stream.
+                if let Some(t) = jumar_common::pipe::idle_timeout(&e) {
+                    if proxy_log_budget.take() {
+                        info!(
+                            "request for {label:?}: backend pipe idle for {:?} (limit {:?}), tearing down",
+                            t.silent, t.idle
+                        );
+                    }
+                }
+            }
         }
         // routine: the visitor went away while the backend was
         // opening; dropping the stream handle here frees the permit
@@ -1289,6 +1302,55 @@ mod tests {
         let phase = async { Err::<u8, OpenError>(OpenError::ProxyBuild("bad peer")) };
         let outcome = open_with_reset_abort(&mut a, phase).await;
         assert!(matches!(outcome, Err(OpenError::ProxyBuild("bad peer"))));
+    }
+
+    #[tokio::test]
+    async fn idle_pipe_teardown_logs_through_the_budget() {
+        // a silent backend and a silent visitor: the idle timeout fires
+        // and the adapter logs it through the per-connection budget
+        // (common stays log-free).
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind backend listener");
+        let backend_port = listener.local_addr().expect("local addr").port();
+        let backend = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.expect("accept backend");
+            // accept and stay silent until the pipe tears down
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let routes = Arc::new(RouteTable::new(&[RouteConfig {
+            edge: jumar_common::parse_edge(":443").expect("valid route"),
+            backend: format!("127.0.0.1:{backend_port}"),
+            proxy_protocol: ProxyMode::Off,
+        }]));
+        let budget = Arc::new(LogTokens::new(8));
+        let (a, mut b) = tokio::io::duplex(4096);
+        b.write_all(&open_frame_bytes(443, None)).await.unwrap();
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap();
+        let done = tokio::spawn(handle_request(
+            a,
+            permit,
+            DataPlaneConfig {
+                routes,
+                edge_ip: None,
+                backend_connect_timeout: Duration::from_secs(5),
+                open_frame_timeout: Duration::from_secs(5),
+                stream_idle_timeout: Duration::from_millis(150),
+                proxy_log_budget: budget.clone(),
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(5), done)
+            .await
+            .expect("the pipe must idle out")
+            .unwrap();
+        assert_eq!(
+            budget.remaining(),
+            7,
+            "the idle teardown draws exactly one budget token"
+        );
+        backend.abort();
     }
 
     #[tokio::test]

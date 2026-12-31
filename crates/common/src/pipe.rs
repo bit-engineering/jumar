@@ -4,7 +4,6 @@
 //! timeout bounds every pipe, so a malicious server cannot park request
 //! tasks indefinitely.
 
-use crate::logging::info;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,12 +13,32 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// The idle-timeout teardown, typed so adapters can recognize it and
+/// log through their own budgets — common stays log-free (an ungated
+/// log here flooded at low idle-timeout settings, one line per pipe).
+#[derive(Debug, thiserror::Error)]
+#[error("no traffic for {silent:?} (idle limit {idle:?}), tearing down")]
+pub struct IdleTimeout {
+    /// how long the pipe had been silent when the limit fired.
+    pub silent: Duration,
+    /// the configured idle limit.
+    pub idle: Duration,
+}
+
+/// Extract the typed idle timeout from a pipe error, if it is one.
+/// Carried inside the `io::Error` (kind `TimedOut`) so existing
+/// kind-based handling keeps working.
+pub fn idle_timeout(e: &io::Error) -> Option<&IdleTimeout> {
+    e.get_ref().and_then(|r| r.downcast_ref::<IdleTimeout>())
+}
+
 /// Pipe `a` <-> `b` bidirectionally. If `idle` is zero this is a plain
 /// copy_bidirectional. Otherwise the pipe is torn down when no bytes have
 /// moved in either direction for `idle`: idle connections must not
 /// hold the per-client stream budget forever. The default is 300 s;
 /// 0 opts out explicitly for long-lived streams (WebSockets, downloads,
-/// SSE).
+/// SSE). The idle teardown returns a typed [`IdleTimeout`] inside the
+/// `io::Error` — adapters log it through their own budgets.
 pub async fn pipe_with_idle_timeout<A, B>(
     mut a: A,
     mut b: B,
@@ -55,8 +74,10 @@ where
                     .elapsed()
                     .saturating_sub(Duration::from_millis(last.load(Ordering::Relaxed)));
                 if silent >= idle {
-                    info!("pipe: no traffic for {silent:?}, tearing down");
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "idle timeout"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        IdleTimeout { silent, idle },
+                    ));
                 }
             }
         }
@@ -168,6 +189,19 @@ mod tests {
         );
         drop(a);
         drop(b);
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_is_typed_for_adapter_budgets() {
+        let (_a, _b, handle) = wired(Duration::from_millis(100));
+        let err = handle.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let t = idle_timeout(&err).expect("typed idle timeout");
+        assert!(t.silent >= Duration::from_millis(100));
+        assert_eq!(t.idle, Duration::from_millis(100));
+        // a plain io error is not an idle timeout
+        let plain = io::Error::new(io::ErrorKind::BrokenPipe, "x");
+        assert!(idle_timeout(&plain).is_none());
     }
 
     #[tokio::test]

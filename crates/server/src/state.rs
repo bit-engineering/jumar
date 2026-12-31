@@ -103,6 +103,11 @@ pub struct ClientDest {
     /// cleanup. Visitor pipes select on it so idle-timeout=0 cannot leave
     /// tasks/permits parked after the owning client disappears.
     pub visitor_shutdown: VisitorShutdown,
+    /// Log budget for visitor-pipe events of this control connection,
+    /// shared by all its visitor tasks — the server counterpart of the
+    /// client's proxy_log_budget. An idle-timeout flood at low idle
+    /// settings must not produce one log line per pipe.
+    pub visitor_log_budget: Arc<jumar_common::logging::LogTokens>,
 }
 
 /// Terminal shutdown signal for a client connection's visitor pipes.
@@ -153,6 +158,7 @@ impl ClientDest {
                 shared.limits.max_streams_per_ip_per_client(),
             )),
             visitor_shutdown: VisitorShutdown::new(),
+            visitor_log_budget: Arc::new(jumar_common::logging::LogTokens::new(8)),
         }
     }
 }

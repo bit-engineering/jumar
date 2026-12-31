@@ -77,6 +77,7 @@ fn dest() -> ClientDest {
         streams: Arc::new(Semaphore::new(4)),
         ip_streams: Arc::new(crate::limits::IpStreamBudget::new(0)),
         visitor_shutdown: crate::state::VisitorShutdown::new(),
+        visitor_log_budget: Arc::new(jumar_common::logging::LogTokens::new(8)),
     }
 }
 

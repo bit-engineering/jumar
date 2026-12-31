@@ -19,6 +19,7 @@ use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 
 use jumar_common::control::frame;
 use jumar_common::control::proto::StreamOpenV4;
+use jumar_common::logging::info;
 use jumar_common::{is_valid_hostname, normalize_hostname, RouteKey};
 use prost::Message as _;
 
@@ -328,14 +329,26 @@ where
     // permits across the pipe.
     let _stream = opening.into_streaming();
     // Pipe raw from the first byte — the edge read nothing.
-    // Idle timeout (default 300 s; 0 opts out).
-    let _ = pipe_with_owner_shutdown(
+    // Idle timeout (default 300 s; 0 opts out). The teardown is logged
+    // through this control connection's visitor budget — at low idle
+    // settings an idle flood must not produce one line per pipe.
+    if let Err(e) = pipe_with_owner_shutdown(
         io,
         &mut stream,
         shared.limits.stream_idle_timeout(),
         dest.visitor_shutdown.subscribe(),
     )
-    .await;
+    .await
+    {
+        if let Some(t) = jumar_common::pipe::idle_timeout(&e) {
+            if dest.visitor_log_budget.take() {
+                info!(
+                    "visitor pipe from {ip} port {port} idle for {:?} (limit {:?}), tearing down",
+                    t.silent, t.idle
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -580,6 +593,7 @@ mod tests {
             streams: Arc::new(tokio::sync::Semaphore::new(4)),
             ip_streams: Arc::new(crate::limits::IpStreamBudget::new(0)),
             visitor_shutdown: crate::state::VisitorShutdown::new(),
+            visitor_log_budget: Arc::new(jumar_common::logging::LogTokens::new(8)),
         };
         let err = open_stream(&dest, Duration::from_millis(50))
             .await
@@ -602,6 +616,7 @@ mod tests {
             streams: Arc::new(tokio::sync::Semaphore::new(0)),
             ip_streams: Arc::new(crate::limits::IpStreamBudget::new(0)),
             visitor_shutdown: crate::state::VisitorShutdown::new(),
+            visitor_log_budget: Arc::new(jumar_common::logging::LogTokens::new(8)),
         };
         let shared = test_shared();
         let result = admission::stream_permit(
@@ -661,6 +676,24 @@ mod tests {
             .expect("pipe task joined")
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_propagates_typed_through_owner_shutdown() {
+        // the wrapper passes the pipe error through untouched, so the
+        // call site can recognize the idle teardown and log it through
+        // the connection's visitor budget.
+        let (_a_keep, a) = tokio::io::duplex(64);
+        let (_b_keep, b) = tokio::io::duplex(64);
+        let shutdown = crate::state::VisitorShutdown::new();
+        let err = pipe_with_owner_shutdown(a, b, Duration::from_millis(100), shutdown.subscribe())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let t = jumar_common::pipe::idle_timeout(&err)
+            .expect("typed idle timeout survives the wrapper");
+        assert_eq!(t.idle, Duration::from_millis(100));
+        assert!(t.silent >= Duration::from_millis(100));
     }
 
     #[tokio::test]
