@@ -16,7 +16,7 @@ mod reload;
 mod supervisor;
 
 use crate::config::ClientConfig;
-use jumar_common::logging::info;
+use jumar_common::logging::{error, info};
 
 #[tokio::main]
 async fn main() {
@@ -84,7 +84,13 @@ async fn main() {
     // full SIGKILL grace period. Direct exit is fine: the client is
     // stateless and simply redials on the next start.
     #[cfg(unix)]
-    jumar_common::startup::spawn_exit_on_signal();
+    if let Err(e) = jumar_common::startup::spawn_exit_on_signal() {
+        // a missing shutdown handler must fail startup loudly —
+        // docker stop would otherwise wait out the SIGKILL grace
+        // period on every stop.
+        error!("cannot install signal handlers: {e}");
+        std::process::exit(1);
+    }
 
     info!("jumar-client");
     info!("  server   : {} ({})", config.server_addr, config.client_id);

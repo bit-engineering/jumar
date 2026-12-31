@@ -103,7 +103,13 @@ async fn main() {
     // Exiting directly is fine: the routing table is in-memory and
     // clients re-register on reconnect.
     #[cfg(unix)]
-    jumar_common::startup::spawn_exit_on_signal();
+    if let Err(e) = jumar_common::startup::spawn_exit_on_signal() {
+        // a missing shutdown handler must fail startup loudly —
+        // docker stop / systemd would otherwise wait out the
+        // SIGKILL grace period on every stop.
+        error!("cannot install signal handlers: {e}");
+        std::process::exit(1);
+    }
 
     // Certificate files may not be readable yet at startup (freshly mounted
     // volume, an external ACME client mid-renewal); retry with backoff

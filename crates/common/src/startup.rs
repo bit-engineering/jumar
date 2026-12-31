@@ -215,24 +215,30 @@ pub fn load_config_str<T: DeserializeOwned>(raw: &str, source: &str) -> Result<T
     })
 }
 
-/// item 4: one shared SIGTERM/SIGINT handler for both binaries.
+/// one shared SIGTERM/SIGINT handler for both binaries.
 /// Installed early so `docker stop` does not wait out the SIGKILL grace
 /// period (the client usually runs as PID 1, where the kernel delivers
 /// signals only to PID 1 when a handler is installed). Direct exit is
 /// fine: the server's routing table is in-memory (clients re-register on
 /// reconnect) and the client is stateless (redials on next start).
+///
+/// Both handlers are installed SYNCHRONOUSLY and a registration
+/// failure is returned to startup — it must fail loudly there, not
+/// panic inside a detached task and leave the process running
+/// without a shutdown handler.
 #[cfg(unix)]
-pub fn spawn_exit_on_signal() {
-    tokio::spawn(async {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut term = signal(SignalKind::terminate()).expect("cannot install SIGTERM handler");
-        let mut int = signal(SignalKind::interrupt()).expect("cannot install SIGINT handler");
+pub fn spawn_exit_on_signal() -> std::io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    tokio::spawn(async move {
         tokio::select! {
             _ = term.recv() => info!("SIGTERM received, shutting down"),
             _ = int.recv() => info!("SIGINT received, shutting down"),
         }
         std::process::exit(0);
     });
+    Ok(())
 }
 
 /// How a supervised long-running task's termination is handled.
