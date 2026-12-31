@@ -45,6 +45,30 @@ fn closes(actions: &[ClientAction]) -> Vec<CloseReason> {
         .collect()
 }
 
+/// Feed Sent feedback for every Send action in `actions` at `at` —
+/// simulating an adapter whose writes complete at `at`. Models the
+/// adapter contract: a frame's transmission is confirmed before any
+/// later-read frame is processed.
+fn confirm_sends(m: &mut ClientMachine, actions: &[ClientAction], at: Instant) {
+    for a in actions {
+        if let ClientAction::Send { seq, .. } = a {
+            let feedback = m.handle(ClientEvent::Sent { seq: *seq, at });
+            debug_assert!(feedback.is_empty(), "Sent feedback emits no actions");
+        }
+    }
+}
+
+/// Handle an event, then confirm transmission of every Send action it
+/// emitted at `at` (an instantly-completing adapter write). Returns
+/// the original actions. With `at` equal to the event's own timestamp
+/// this reproduces the pre-feedback semantics (deadline stamped at
+/// decision time) while exercising the Sent feedback path.
+fn handle_confirmed(m: &mut ClientMachine, event: ClientEvent, at: Instant) -> Vec<ClientAction> {
+    let actions = m.handle(event);
+    confirm_sends(m, &actions, at);
+    actions
+}
+
 // ---------------------------------------------------------------------------
 // handshake choreography
 // ---------------------------------------------------------------------------
@@ -224,13 +248,21 @@ fn live_timing_reload_rescales_an_existing_arbitration_wait() {
     // Initial wait: default 15 s timeout → cap 60 s from the HelloAck.
     let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     m.handle(frame(now, 1, &hello_ack(120)));
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(59),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(59),
+        },
+        now + Duration::from_secs(59),
+    );
     assert!(!closes(&actions).contains(&CloseReason::WaitExpired));
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(60),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(60),
+        },
+        now + Duration::from_secs(60),
+    );
     assert!(closes(&actions).contains(&CloseReason::WaitExpired));
 
     // Raising the timeout to 30 s at +10 s recomputes the deadline from
@@ -238,13 +270,21 @@ fn live_timing_reload_rescales_an_existing_arbitration_wait() {
     let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     m.handle(frame(now, 1, &hello_ack(120)));
     m.set_liveness_timeout(Duration::from_secs(30), now + Duration::from_secs(10));
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(119),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(119),
+        },
+        now + Duration::from_secs(119),
+    );
     assert!(!closes(&actions).contains(&CloseReason::WaitExpired));
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(120),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(120),
+        },
+        now + Duration::from_secs(120),
+    );
     assert!(closes(&actions).contains(&CloseReason::WaitExpired));
 
     // Lowering the timeout to 5 s at +20 s (after the raise) recomputes
@@ -253,13 +293,21 @@ fn live_timing_reload_rescales_an_existing_arbitration_wait() {
     m.handle(frame(now, 1, &hello_ack(120)));
     m.set_liveness_timeout(Duration::from_secs(30), now + Duration::from_secs(10));
     m.set_liveness_timeout(Duration::from_secs(5), now + Duration::from_secs(20));
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(19),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(19),
+        },
+        now + Duration::from_secs(19),
+    );
     assert!(!closes(&actions).contains(&CloseReason::WaitExpired));
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(20),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(20),
+        },
+        now + Duration::from_secs(20),
+    );
     assert!(closes(&actions).contains(&CloseReason::WaitExpired));
 }
 
@@ -269,12 +317,14 @@ fn hello_ack_deadline_bounds_the_unregistered_wait() {
     // liveness (which only fires on unanswered pings) — the HelloAck
     // wait needs its own deadline, measured from the Hello.
     let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
+    let (mut m, actions) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
+    // The Hello write completes at construction time (instant adapter).
+    confirm_sends(&mut m, &actions, now);
     // Answer every ping promptly so PeerDead can never fire; only the
     // HelloAck deadline may close the connection.
     for (i, secs) in [5u64, 10].iter().enumerate() {
         let at = now + Duration::from_secs(*secs);
-        let actions = m.handle(ClientEvent::Tick { now: at });
+        let actions = handle_confirmed(&mut m, ClientEvent::Tick { now: at }, at);
         let nonce = sends(&actions)
             .iter()
             .find_map(|(_, msg)| match msg {
@@ -287,30 +337,80 @@ fn hello_ack_deadline_bounds_the_unregistered_wait() {
     }
     // +15 s — the liveness timeout measured from the Hello: the
     // HelloAck deadline fires even though every ping was answered.
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(15),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(15),
+        },
+        now + Duration::from_secs(15),
+    );
     assert!(closes(&actions).contains(&CloseReason::HelloAckTimeout));
     assert!(!closes(&actions).contains(&CloseReason::PeerDead));
 }
 
 #[test]
 fn hello_ack_deadline_follows_live_timing_reload() {
-    // The deadline derives from the Hello time and the CURRENT
-    // liveness timeout, so a reload moves it like the arbitration
-    // wait cap does.
+    // The deadline derives from the Hello's confirmed transmission
+    // and the CURRENT liveness timeout, so a reload moves it like the
+    // arbitration wait cap does.
     let now = t0();
-    let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
+    let (mut m, actions) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
+    // The Hello write completes at construction time (instant adapter).
+    confirm_sends(&mut m, &actions, now);
     // Lower the timeout to 10 s at +5 s → the deadline moves to +10 s.
     m.set_liveness_timeout(Duration::from_secs(10), now + Duration::from_secs(5));
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(9),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(9),
+        },
+        now + Duration::from_secs(9),
+    );
     assert!(!closes(&actions).contains(&CloseReason::HelloAckTimeout));
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(10),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(10),
+        },
+        now + Duration::from_secs(10),
+    );
     assert!(closes(&actions).contains(&CloseReason::HelloAckTimeout));
+}
+
+#[test]
+fn hello_ack_deadline_measures_from_transmission_not_decision() {
+    // Regression: the HelloAck deadline is armed by the Hello's Sent
+    // feedback, not by construction. A Hello write that stalls for
+    // 16.5 s must not eat the wait — the deadline measures from
+    // transmission. (Pre-feedback code stamped the construction time
+    // and fired HelloAckTimeout at +15 s although the Hello had only
+    // just been written.)
+    let now = t0();
+    let (mut m, actions) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
+    let hello_seq = sends(&actions)[0].0;
+
+    // The write is still in flight at +16 s: no deadline may fire
+    // (defensive — the adapter processes Sent feedback before any
+    // tick that follows the write).
+    let at = now + Duration::from_secs(16);
+    let actions = m.handle(ClientEvent::Tick { now: at });
+    assert!(!closes(&actions).contains(&CloseReason::HelloAckTimeout));
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
+
+    // The write completes at +16.5 s; the deadline is now
+    // +16.5 s + liveness. A tick at +17 s is long before it.
+    m.handle(ClientEvent::Sent {
+        seq: hello_seq,
+        at: now + Duration::from_millis(16_500),
+    });
+    let at = now + Duration::from_secs(17);
+    let actions = m.handle(ClientEvent::Tick { now: at });
+    assert!(!closes(&actions).contains(&CloseReason::HelloAckTimeout));
+
+    // The HelloAck arrives at +17.2 s → established.
+    let actions = m.handle(frame(now + Duration::from_millis(17_200), 1, &hello_ack(0)));
+    assert!(actions.contains(&ClientAction::ReadyForSnapshot));
+    assert!(closes(&actions).is_empty());
 }
 
 #[test]
@@ -330,25 +430,41 @@ fn client_deferred_flow_and_wait_cap() {
     );
 
     // Wait cap: hint 15 < max 60 → deadline at +15 s.
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(14),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(14),
+        },
+        now + Duration::from_secs(14),
+    );
     assert!(!closes(&actions).contains(&CloseReason::WaitExpired));
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(16),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(16),
+        },
+        now + Duration::from_secs(16),
+    );
     assert!(closes(&actions).contains(&CloseReason::WaitExpired));
 
     // Hint above the effective 4× local-timeout cap is clamped to 60 s.
     let (mut m2, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     m2.handle(frame(now, 1, &hello_ack(120)));
-    let actions = m2.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(59),
-    });
+    let actions = handle_confirmed(
+        &mut m2,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(59),
+        },
+        now + Duration::from_secs(59),
+    );
     assert!(!closes(&actions).contains(&CloseReason::WaitExpired));
-    let actions = m2.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(61),
-    });
+    let actions = handle_confirmed(
+        &mut m2,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(61),
+        },
+        now + Duration::from_secs(61),
+    );
     assert!(closes(&actions).contains(&CloseReason::WaitExpired));
 }
 
@@ -496,13 +612,21 @@ fn ping_schedule_and_pong_matching() {
     let now = t0();
     let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     // Ping interval = 15/3 = 5 s.
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(4),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(4),
+        },
+        now + Duration::from_secs(4),
+    );
     assert!(sends(&actions).is_empty(), "no ping before the interval");
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(5),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(5),
+        },
+        now + Duration::from_secs(5),
+    );
     let sent = sends(&actions);
     assert_eq!(sent.len(), 1);
     let nonce = match &sent[0].1 {
@@ -556,13 +680,21 @@ fn liveness_deadline_declares_the_peer_dead() {
     // Pings at +5, +10, +15 … none answered. The oldest unanswered ping
     // (sent at +5) exceeds the 15 s timeout at +21.
     for secs in [5, 10, 15, 20] {
-        m.handle(ClientEvent::Tick {
-            now: now + Duration::from_secs(secs),
-        });
+        handle_confirmed(
+            &mut m,
+            ClientEvent::Tick {
+                now: now + Duration::from_secs(secs),
+            },
+            now + Duration::from_secs(secs),
+        );
     }
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(21),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(21),
+        },
+        now + Duration::from_secs(21),
+    );
     assert!(closes(&actions).contains(&CloseReason::PeerDead));
     assert!(m.is_closed());
 }
@@ -575,9 +707,13 @@ fn late_pong_does_not_erase_the_liveness_deadline() {
     // connection more time.
     let now = t0();
     let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(5),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(5),
+        },
+        now + Duration::from_secs(5),
+    );
     let sent = sends(&actions);
     let nonce = match &sent[0].1 {
         Message::Ping(Liveness { nonce }) => *nonce,
@@ -607,9 +743,13 @@ fn pongs_keep_the_connection_alive() {
     let now = t0();
     let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     // Ping at +5 (nonce 1); answer it at +6.
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(5),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(5),
+        },
+        now + Duration::from_secs(5),
+    );
     let nonce = match sends(&actions)[0].1 {
         Message::Ping(Liveness { nonce }) => nonce,
         _ => panic!(),
@@ -620,9 +760,13 @@ fn pongs_keep_the_connection_alive() {
         &Message::Pong(Liveness { nonce }),
     ));
     // Ping at +10 (nonce 2); answer at +11.
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(10),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(10),
+        },
+        now + Duration::from_secs(10),
+    );
     let nonce2 = match sends(&actions)[0].1 {
         Message::Ping(Liveness { nonce }) => nonce,
         _ => panic!(),
@@ -633,9 +777,13 @@ fn pongs_keep_the_connection_alive() {
         &Message::Pong(Liveness { nonce: nonce2 }),
     ));
     // At +21 the oldest outstanding ping is from +10 → age 11 < 15: alive.
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(21),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(21),
+        },
+        now + Duration::from_secs(21),
+    );
     assert!(!closes(&actions).contains(&CloseReason::PeerDead));
 }
 
@@ -899,16 +1047,24 @@ fn liveness_timeout_update_reschedules_the_ping_schedule() {
     // The old schedule fires at now+1200 (interval 3600/3 = 1200 s): a
     // tick just before sends nothing, the tick at it sends the first ping.
     let (mut old, _) = ClientMachine::new(cfg.clone(), now, "stack-a".into(), 0, NO_WAIT_CAP);
-    let actions = old.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(1199),
-    });
+    let actions = handle_confirmed(
+        &mut old,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(1199),
+        },
+        now + Duration::from_secs(1199),
+    );
     assert!(
         sends(&actions).is_empty(),
         "no ping before the old interval"
     );
-    let actions = old.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(1200),
-    });
+    let actions = handle_confirmed(
+        &mut old,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(1200),
+        },
+        now + Duration::from_secs(1200),
+    );
     assert!(sends(&actions)
         .iter()
         .any(|(_, msg)| matches!(msg, Message::Ping(_))));
@@ -920,7 +1076,7 @@ fn liveness_timeout_update_reschedules_the_ping_schedule() {
     // No ping outstanding → a probe is armed immediately: the tick at the
     // reload time itself already sends the ping — the old schedule would
     // not fire until now+1200.
-    let actions = m.handle(ClientEvent::Tick { now: later });
+    let actions = handle_confirmed(&mut m, ClientEvent::Tick { now: later }, later);
     assert!(sends(&actions)
         .iter()
         .any(|(_, msg)| matches!(msg, Message::Ping(_))));
@@ -944,7 +1100,7 @@ fn liveness_timeout_update_with_outstanding_ping_enforces_new_deadline() {
     // An outstanding ping at the old schedule time — observed via the
     // Send action, not the internal outstanding list.
     let ping_time = now + Duration::from_secs(1200);
-    let actions = m.handle(ClientEvent::Tick { now: ping_time });
+    let actions = handle_confirmed(&mut m, ClientEvent::Tick { now: ping_time }, ping_time);
     let sent = sends(&actions);
     assert_eq!(sent.len(), 1, "the tick emits exactly one ping");
     assert!(matches!(sent[0].1, Message::Ping(_)));
@@ -955,17 +1111,25 @@ fn liveness_timeout_update_with_outstanding_ping_enforces_new_deadline() {
     // one second after the reload already emits the next ping — under the
     // old schedule it would not fire for another ~1200 s. (The
     // outstanding ping is 2 s old here, still within the new 3 s timeout.)
-    let actions = m.handle(ClientEvent::Tick {
-        now: later + Duration::from_secs(1),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: later + Duration::from_secs(1),
+        },
+        later + Duration::from_secs(1),
+    );
     assert!(sends(&actions)
         .iter()
         .any(|(_, msg)| matches!(msg, Message::Ping(_))));
     assert!(!closes(&actions).contains(&CloseReason::PeerDead));
     // Tick at sent+4 (> the new 3 s timeout) → peer declared dead.
-    let actions = m.handle(ClientEvent::Tick {
-        now: ping_time + Duration::from_secs(4),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: ping_time + Duration::from_secs(4),
+        },
+        ping_time + Duration::from_secs(4),
+    );
     assert!(matches!(
         closes(&actions).as_slice(),
         [CloseReason::PeerDead]
@@ -1090,19 +1254,31 @@ fn liveness_timeout_retunes_on_a_live_machine() {
     let (mut m, _) = ClientMachine::new(cfg(), now, "stack-a".into(), 0, NO_WAIT_CAP);
     m.handle(frame(now, 1, &hello_ack(0)));
     // Ping sent at +5 (interval = 15/3), left unanswered.
-    m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(5),
-    });
+    handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(5),
+        },
+        now + Duration::from_secs(5),
+    );
     // Still alive at +12 under the default 15 s timeout (ping age 7 s).
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(12),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(12),
+        },
+        now + Duration::from_secs(12),
+    );
     assert!(!closes(&actions).contains(&CloseReason::PeerDead));
     // Lower the timeout to 6 s on the live machine: the same ping
     // (age 7 s at +12) now exceeds it → dead on the next tick.
     m.set_liveness_timeout(Duration::from_secs(6), now + Duration::from_secs(12));
-    let actions = m.handle(ClientEvent::Tick {
-        now: now + Duration::from_secs(13),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ClientEvent::Tick {
+            now: now + Duration::from_secs(13),
+        },
+        now + Duration::from_secs(13),
+    );
     assert!(closes(&actions).contains(&CloseReason::PeerDead));
 }

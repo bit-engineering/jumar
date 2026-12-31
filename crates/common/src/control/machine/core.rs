@@ -23,6 +23,18 @@ pub(crate) enum Prelude {
     Closed,
 }
 
+/// One ordinary ping awaiting its Pong. `sent` is the CONFIRMED
+/// transmission time: None until the adapter's Sent feedback arrives
+/// (the write is still in flight; a failed write tears the connection
+/// down, so an unconfirmed ping is bounded by the write stall
+/// timeout). Confirmations arrive in send order, so the confirmed
+/// entries form a prefix of the queue.
+pub(crate) struct OutstandingPing {
+    pub(crate) nonce: u64,
+    pub(crate) seq: u32,
+    pub(crate) sent: Option<Instant>,
+}
+
 /// Seq numbers, ordinary pings and the liveness schedule — the state
 /// both roles share. Fields are pub(crate) so the role machines' unit
 /// tests can assert on them.
@@ -32,7 +44,7 @@ pub(crate) struct ChannelCore {
     pub(crate) seq_send: u32,
     /// Next seq expected from the peer (strict +1 per frame).
     pub(crate) seq_recv: u32,
-    pub(crate) outstanding_pings: VecDeque<(u64, Instant)>,
+    pub(crate) outstanding_pings: VecDeque<OutstandingPing>,
     pub(crate) next_ping_at: Instant,
     nonce_counter: u64,
     closed: bool,
@@ -304,10 +316,17 @@ impl ChannelCore {
         arrived_at: Instant,
         actions: &mut Vec<A>,
     ) -> PingMatch {
-        let Some(pos) = self.outstanding_pings.iter().position(|(n, _)| *n == nonce) else {
+        let Some(pos) = self.outstanding_pings.iter().position(|p| p.nonce == nonce) else {
             return PingMatch::Unmatched;
         };
-        let (_, sent) = self.outstanding_pings[pos];
+        let Some(sent) = self.outstanding_pings[pos].sent else {
+            // Defensive: the adapter queues Sent feedback immediately
+            // after the write completes, before any frame read
+            // afterwards is processed, so a Pong is always processed
+            // after its ping's confirmation. Never count an
+            // unconfirmed ping as liveness.
+            return PingMatch::Unmatched;
+        };
         if arrived_at.saturating_duration_since(sent) > self.cfg.liveness_timeout {
             actions.push(CoreAction::Close(CloseReason::PeerDead).into());
             self.closed = true;
@@ -319,21 +338,42 @@ impl ChannelCore {
 
     /// Read-only query for the adapter's tick reconciliation: does the
     /// OLDEST outstanding ping have a read-time Pong arrival that
-    /// postdates the ping and lands within the liveness timeout? Only
-    /// the oldest ping matters — the tick's deadline check looks at
-    /// exactly that one. An arrival predating the ping is a nonce
+    /// postdates the ping's confirmed transmission and lands within
+    /// the liveness timeout? An arrival predating the ping is a nonce
     /// spray, not an answer (ping nonces are sequential, hence
-    /// guessable), so it never counts.
+    /// guessable), so it never counts. A ping whose write has not been
+    /// confirmed yet has nothing to reconcile — under the ordering
+    /// contract no later ping is confirmed either.
     pub(crate) fn has_timely_pong_arrival(
         &self,
         arrivals: &std::collections::HashMap<u64, Instant>,
     ) -> bool {
-        let Some((nonce, sent)) = self.outstanding_pings.front() else {
+        let Some(ping) = self.outstanding_pings.front() else {
             return false;
         };
-        arrivals.get(nonce).is_some_and(|at| {
-            *at >= *sent && at.saturating_duration_since(*sent) <= self.cfg.liveness_timeout
+        let Some(sent) = ping.sent else {
+            return false;
+        };
+        arrivals.get(&ping.nonce).is_some_and(|at| {
+            *at >= sent && at.saturating_duration_since(sent) <= self.cfg.liveness_timeout
         })
+    }
+
+    /// Transmission feedback: the adapter confirms that the write of
+    /// the frame with this seq completed at `at`. Arms the liveness
+    /// deadline of the matching outstanding ping (ordinary pings
+    /// only — probe pings are matched through the server machine's
+    /// probe state and never enter this list). Feedback for any other
+    /// seq is a no-op. Contract: the adapter queues this feedback
+    /// immediately after the write completes, before any frame read
+    /// afterwards is processed.
+    pub(crate) fn on_sent(&mut self, seq: u32, at: Instant) {
+        if self.closed {
+            return;
+        }
+        if let Some(ping) = self.outstanding_pings.iter_mut().find(|p| p.seq == seq) {
+            ping.sent = Some(at);
+        }
     }
 
     /// The shared tick mechanics: the ping schedule and the liveness
@@ -351,20 +391,31 @@ impl ChannelCore {
         if now >= self.next_ping_at {
             self.next_ping_at = now + self.cfg.ping_interval();
             let nonce = self.fresh_nonce();
-            self.outstanding_pings.push_back((nonce, now));
-            self.send(Message::Ping(Liveness { nonce }), actions);
+            let seq = self.send(Message::Ping(Liveness { nonce }), actions);
             if self.closed {
                 return false; // the seq-exhaustion farewell closed us
             }
+            // The deadline is armed by the adapter's Sent feedback
+            // (on_sent), not here: decision time is not transmission
+            // time — a stalled write must not eat the liveness budget.
+            self.outstanding_pings.push_back(OutstandingPing {
+                nonce,
+                seq,
+                sent: None,
+            });
         }
-        // Liveness: the oldest unanswered ping older than the timeout → dead.
+        // Liveness: any CONFIRMED unanswered ping older than the timeout
+        // → dead. An unconfirmed ping (write still in flight) cannot
+        // expire here — a stalled write is bounded by the write stall
+        // timeout, which tears the connection down on failure.
         // ONE termination action — Close carries the reason.
-        if let Some((_, sent)) = self.outstanding_pings.front() {
-            if now.saturating_duration_since(*sent) > self.cfg.liveness_timeout {
-                actions.push(CoreAction::Close(CloseReason::PeerDead).into());
-                self.closed = true;
-                return false;
-            }
+        if self.outstanding_pings.iter().any(|p| {
+            p.sent
+                .is_some_and(|sent| now.saturating_duration_since(sent) > self.cfg.liveness_timeout)
+        }) {
+            actions.push(CoreAction::Close(CloseReason::PeerDead).into());
+            self.closed = true;
+            return false;
         }
         true
     }

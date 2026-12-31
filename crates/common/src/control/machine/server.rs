@@ -51,6 +51,12 @@ pub enum ServerEvent {
     /// Adapter timer tick — drives the ping schedule, the liveness deadline
     /// and the Hello deadline.
     Tick { now: Instant },
+    /// Adapter feedback: the write of the frame with this seq completed
+    /// at `at` (write-completion time). Queued immediately after the
+    /// write, before any frame read afterwards is processed. Arms the
+    /// liveness deadline of the matching ordinary ping (probe pings
+    /// are confirmed through ProbeSent instead).
+    Sent { seq: u32, at: Instant },
     /// Server adapter: decision for a received Hello.
     HelloDecision { seq: u32, decision: HelloDecision },
     /// Server adapter: validated + applied snapshot result.
@@ -251,6 +257,7 @@ impl ServerMachine {
             ServerEvent::ArbitrationResolved { outcome } => {
                 self.on_arbitration_resolved(outcome, &mut actions)
             }
+            ServerEvent::Sent { seq, at } => self.core.on_sent(seq, at),
             ServerEvent::Probe { nonce } => self.on_probe(nonce, &mut actions),
             ServerEvent::ProbeSent { nonce } => self.on_probe_sent(nonce),
             ServerEvent::ProbeAborted { nonce } => self.on_probe_aborted(nonce),

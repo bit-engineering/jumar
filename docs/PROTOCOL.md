@@ -225,7 +225,8 @@ closes without correlation.
   echoed in `HelloAck`. No bits are defined yet (`SERVER_EVENTS` is
   #98).
 - **HelloAck deadline (client side)**: the client bounds its HelloAck
-  wait by its liveness timeout measured from the Hello — a server
+  wait by its liveness timeout measured from the Hello's confirmed
+  transmission (write completion) — a server
   that answers pings but never sends HelloAck cannot park the client
   connected-but-unregistered (liveness only fires on UNANSWERED
   pings). Expiry closes with a distinct reason, and a connection that
@@ -297,6 +298,10 @@ client `liveness_timeout_secs` (both default 15 s; the value is NOT
 negotiated — the operator aligns the two).
 Ping interval = timeout/3, both directions; no `Pong` within the
 timeout → peer dead → the server purges, the client reconnects.
+The timeout is measured from the ping's confirmed transmission
+(write completion), not from when the send was decided — a stalled
+write must not eat the liveness budget, and a Pong that arrives
+within the timeout of the actual transmission always counts.
 Arbitration deadline = the same timeout, measured from successful probe
 transmission. `wait_hint_secs` = **4× the timeout**: queue (1×) +
 bounded write (1×) + response (1×) + scheduling margin (1×). The client

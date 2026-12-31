@@ -231,6 +231,17 @@ impl ControlDriver {
     /// any probe round-trip, and teardown reports the death to the
     /// arbiter exactly like any other write failure, so no probe state
     /// can strand.
+    /// Queue transmission feedback for a successfully written frame
+    /// (same contract as the client driver's feed_sent: queued at the
+    /// back of `pending`, so any frame read after this write is
+    /// processed after the feedback).
+    fn feed_sent(&mut self, seq: u32) {
+        self.pending.push_back(machine::ServerEvent::Sent {
+            seq,
+            at: Instant::now(),
+        });
+    }
+
     async fn send_frame(&mut self, seq: u32, msg: Message) -> bool {
         let payload = msg.encode();
         // top-bit nonces are arbitration probes. Capture
@@ -328,6 +339,7 @@ impl ControlDriver {
                     if !self.send_frame(seq, msg).await {
                         return false;
                     }
+                    self.feed_sent(seq);
                 }
                 machine::ServerAction::Close(reason) => {
                     match &reason {

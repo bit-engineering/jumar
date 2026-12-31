@@ -292,6 +292,20 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
         }
     }
 
+    /// Queue transmission feedback for a successfully written frame:
+    /// the machine arms its deadlines (ping liveness, HelloAck wait)
+    /// from the write-completion time, not from when the send was
+    /// decided. Queued at the back of `pending`: the drive loop
+    /// drains the reader channel only at the top of the next
+    /// iteration, so any frame read after this write is processed
+    /// after this feedback.
+    pub(super) fn feed_sent(&mut self, seq: u32) {
+        self.pending.push_back(machine::ClientEvent::Sent {
+            seq,
+            at: Instant::now(),
+        });
+    }
+
     pub async fn process(&mut self, event: machine::ClientEvent) -> Result<(), ClientTeardown> {
         let host = self.host.clone();
         let port = self.port;
@@ -315,6 +329,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
             match action {
                 machine::ClientAction::Send { seq, msg } => {
                     self.write_send(seq, &msg).await?;
+                    self.feed_sent(seq);
                 }
                 machine::ClientAction::Close(reason) => {
                     match &reason {
@@ -856,6 +871,20 @@ mod tests {
         (h.msg_type, h.seq, msg)
     }
 
+    /// Process an event and then drain the feedback it queued (Sent
+    /// events), mirroring the drive loop: writes complete inline and
+    /// their Sent feedback is processed before any later event.
+    async fn process_drained(
+        d: &mut ClientDriver<tokio::io::DuplexStream>,
+        event: machine::ClientEvent,
+    ) -> Result<(), ClientTeardown> {
+        d.process(event).await?;
+        while let Some(e) = d.pending.pop_front() {
+            d.process(e).await?;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn expiry_tick_is_dropped_when_a_timely_arrival_is_recorded() {
         let (mut d, mut reader, _initial, _token) = driver();
@@ -863,10 +892,11 @@ mod tests {
         // the first ping fires one ping interval (liveness/3 = 10 s)
         // after machine construction
         let tick_at = start + Duration::from_secs(11);
-        assert!(d
-            .process(machine::ClientEvent::Tick { now: tick_at })
-            .await
-            .is_ok());
+        assert!(
+            process_drained(&mut d, machine::ClientEvent::Tick { now: tick_at })
+                .await
+                .is_ok()
+        );
         let (t, _seq, msg) = read_wire_message(&mut reader).await;
         let nonce = match (t, msg) {
             (proto::msg_type::PING, proto::Message::Ping(l)) => l.nonce,
@@ -877,12 +907,14 @@ mod tests {
         d.arrivals
             .record(ARRIVAL_CONN_KEY, nonce, tick_at + Duration::from_secs(5));
         // past the deadline, with the Pong event never processed
-        let alive = d
-            .process(machine::ClientEvent::Tick {
+        let alive = process_drained(
+            &mut d,
+            machine::ClientEvent::Tick {
                 now: tick_at + Duration::from_secs(31),
-            })
-            .await
-            .is_ok();
+            },
+        )
+        .await
+        .is_ok();
         assert!(alive, "the tick must be dropped, not close the machine");
         assert!(!d.machine.is_closed());
     }
@@ -893,18 +925,21 @@ mod tests {
         let (mut d, mut reader, _initial, _token) = driver();
         let start = Instant::now();
         let tick_at = start + Duration::from_secs(11);
-        assert!(d
-            .process(machine::ClientEvent::Tick { now: tick_at })
-            .await
-            .is_ok());
+        assert!(
+            process_drained(&mut d, machine::ClientEvent::Tick { now: tick_at })
+                .await
+                .is_ok()
+        );
         let (_t, _seq, msg) = read_wire_message(&mut reader).await;
         assert!(matches!(msg, proto::Message::Ping(_)));
-        let alive = d
-            .process(machine::ClientEvent::Tick {
+        let alive = process_drained(
+            &mut d,
+            machine::ClientEvent::Tick {
                 now: tick_at + Duration::from_secs(31),
-            })
-            .await
-            .is_ok();
+            },
+        )
+        .await
+        .is_ok();
         assert!(!alive, "an unanswered ping past the deadline must close");
         assert!(d.machine.is_closed());
     }

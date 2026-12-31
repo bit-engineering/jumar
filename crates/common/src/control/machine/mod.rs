@@ -19,10 +19,15 @@
 //! need server state (grants, caps, arbitration) are emitted as actions
 //! ([`ServerAction::HelloReceived`], [`ServerAction::SnapshotReceived`])
 //! and fed back as events ([`ServerEvent::HelloDecision`],
-//! [`ServerEvent::SnapshotDecision`]) — the machines own protocol
-//! mechanics only: framing-level seq enforcement, message ordering,
-//! ping/pong liveness, seq exhaustion, and the hello/snapshot
-//! choreography.
+//! [`ServerEvent::SnapshotDecision`]). Transmission is fed back the
+//! same way ([`ClientEvent::Sent`], [`ServerEvent::Sent`]): the
+//! adapter confirms each successful write immediately, before any
+//! frame read afterwards is processed, and the machines arm their
+//! deadlines (ping liveness, the HelloAck wait) from the confirmed
+//! transmission time — decision time is not transmission time.
+//! The machines own protocol mechanics only: framing-level seq
+//! enforcement, message ordering, ping/pong liveness, seq exhaustion,
+//! and the hello/snapshot choreography.
 
 pub mod client;
 mod core;

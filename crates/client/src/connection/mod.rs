@@ -161,6 +161,7 @@ pub async fn run_connection(
                 retry_after: None,
             };
         }
+        driver.feed_sent(seq);
     }
 
     // a command stashed mid-dial (Apply) is delivered to the driver

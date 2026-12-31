@@ -295,6 +295,14 @@ impl Fixture {
         self.driver.drain_pending().await
     }
 
+    /// Process an event and drain the feedback it queued (Sent
+    /// events), mirroring the drive loop: writes complete inline and
+    /// their Sent feedback is processed before any later event.
+    async fn process_drained(&mut self, ev: machine::ServerEvent) -> bool {
+        let alive = self.process(ev).await;
+        alive && self.drain_pending().await
+    }
+
     /// Read and decode one frame the driver wrote to the control
     /// stream (header + protobuf message).
     async fn read_message(&mut self) -> (u8, u32, Message) {
@@ -1082,7 +1090,7 @@ async fn expiry_tick_is_dropped_when_a_timely_arrival_is_recorded() {
     // machine construction
     let tick_at = start + Duration::from_secs(6);
     assert!(
-        fx.process(machine::ServerEvent::Tick { now: tick_at })
+        fx.process_drained(machine::ServerEvent::Tick { now: tick_at })
             .await
     );
     let (t, _seq, msg) = fx.read_message().await;
@@ -1098,7 +1106,7 @@ async fn expiry_tick_is_dropped_when_a_timely_arrival_is_recorded() {
         .record(fx.driver.conn_id, nonce, tick_at + Duration::from_secs(5));
     // past the deadline, with the Pong event still unprocessed
     let alive = fx
-        .process(machine::ServerEvent::Tick {
+        .process_drained(machine::ServerEvent::Tick {
             now: tick_at + Duration::from_secs(16),
         })
         .await;
@@ -1114,13 +1122,13 @@ async fn expiry_tick_closes_when_no_arrival_is_recorded() {
     let start = Instant::now();
     let tick_at = start + Duration::from_secs(6);
     assert!(
-        fx.process(machine::ServerEvent::Tick { now: tick_at })
+        fx.process_drained(machine::ServerEvent::Tick { now: tick_at })
             .await
     );
     let (_t, _seq, msg) = fx.read_message().await;
     assert!(matches!(msg, Message::Ping(_)));
     let alive = fx
-        .process(machine::ServerEvent::Tick {
+        .process_drained(machine::ServerEvent::Tick {
             now: tick_at + Duration::from_secs(16),
         })
         .await;

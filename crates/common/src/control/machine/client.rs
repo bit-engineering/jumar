@@ -25,6 +25,12 @@ pub enum ClientEvent {
     /// Adapter timer tick — drives the ping schedule, the liveness deadline
     /// and the arbitration wait cap.
     Tick { now: Instant },
+    /// Adapter feedback: the write of the frame with this seq completed
+    /// at `at` (write-completion time). Queued immediately after the
+    /// write, before any frame read afterwards is processed. Arms the
+    /// liveness deadline of the matching ping and the HelloAck
+    /// deadline of the Hello.
+    Sent { seq: u32, at: Instant },
     /// Local desired state changed → push a snapshot.
     /// DROPPED unless the connection is Established (not "held") —
     /// the client adapter re-sends the current routes when it receives
@@ -106,10 +112,17 @@ enum ClientState {
     /// Waiting for the HelloAck; `hello_seq` correlates a terminal
     /// Result (in_reply_to) against our Hello. `started_at` arms the
     /// HelloAck deadline (the liveness timeout, measured from the
-    /// Hello): a server that answers pings but withholds the HelloAck
-    /// would otherwise park the client connected-but-unregistered
-    /// indefinitely — liveness only fires on UNANSWERED pings.
-    AwaitHelloAck { hello_seq: u32, started_at: Instant },
+    /// Hello's CONFIRMED transmission — adapter Sent feedback): a
+    /// server that answers pings but withholds the HelloAck would
+    /// otherwise park the client connected-but-unregistered
+    /// indefinitely — liveness only fires on UNANSWERED pings. None
+    /// until the Hello write is confirmed; the deadline check waits
+    /// for it (a stalled Hello write is bounded by the write stall
+    /// timeout, which tears the connection down on failure).
+    AwaitHelloAck {
+        hello_seq: u32,
+        started_at: Option<Instant>,
+    },
     /// Deferred by arbitration; the wait data and the Hello seq live
     /// in the state.
     AwaitFinalAck { wait: ClientWait, hello_seq: u32 },
@@ -169,7 +182,7 @@ impl ClientMachine {
             core,
             state: ClientState::AwaitHelloAck {
                 hello_seq,
-                started_at: now,
+                started_at: None,
             },
             max_wait_secs,
         };
@@ -233,9 +246,26 @@ impl ClientMachine {
                 payload,
             } => self.on_frame(now, msg_type, seq, &payload, &mut actions),
             ClientEvent::Tick { now } => self.on_tick(now, &mut actions),
+            ClientEvent::Sent { seq, at } => self.on_sent(seq, at),
             ClientEvent::PushSnapshot { routes } => self.on_push_snapshot(routes, &mut actions),
         }
         actions
+    }
+
+    /// Transmission feedback (see [`ClientEvent::Sent`]). Arms the
+    /// core ping deadline and, for the Hello, the HelloAck deadline —
+    /// both measured from the confirmed write, not from the decision.
+    fn on_sent(&mut self, seq: u32, at: Instant) {
+        self.core.on_sent(seq, at);
+        if let ClientState::AwaitHelloAck {
+            hello_seq,
+            started_at,
+        } = &mut self.state
+        {
+            if *hello_seq == seq {
+                *started_at = Some(at);
+            }
+        }
     }
 
     fn on_frame(
@@ -431,10 +461,16 @@ impl ClientMachine {
             return;
         }
         // HelloAck deadline: the liveness timeout measured from the
-        // Hello. Derived at tick time from the CURRENT timeout, so a
-        // live timing reload moves it like the arbitration wait cap.
-        if let ClientState::AwaitHelloAck { started_at, .. } = &self.state {
-            if now >= *started_at + self.core.cfg.liveness_timeout {
+        // Hello's confirmed transmission. Derived at tick time from
+        // the CURRENT timeout, so a live timing reload moves it like
+        // the arbitration wait cap. Not armed before the Sent
+        // feedback — an unconfirmed Hello write cannot expire here.
+        if let ClientState::AwaitHelloAck {
+            started_at: Some(started),
+            ..
+        } = &self.state
+        {
+            if now >= *started + self.core.cfg.liveness_timeout {
                 actions.push(ClientAction::Close(CloseReason::HelloAckTimeout));
                 self.core.close();
                 return;

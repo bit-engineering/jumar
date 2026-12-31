@@ -46,6 +46,30 @@ fn closes(actions: &[ServerAction]) -> Vec<CloseReason> {
         .collect()
 }
 
+/// Feed Sent feedback for every Send action in `actions` at `at` —
+/// simulating an adapter whose writes complete at `at`. Models the
+/// adapter contract: a frame's transmission is confirmed before any
+/// later-read frame is processed.
+fn confirm_sends(m: &mut ServerMachine, actions: &[ServerAction], at: Instant) {
+    for a in actions {
+        if let ServerAction::Send { seq, .. } = a {
+            let feedback = m.handle(ServerEvent::Sent { seq: *seq, at });
+            debug_assert!(feedback.is_empty(), "Sent feedback emits no actions");
+        }
+    }
+}
+
+/// Handle an event, then confirm transmission of every Send action it
+/// emitted at `at` (an instantly-completing adapter write). Returns
+/// the original actions. With `at` equal to the event's own timestamp
+/// this reproduces the pre-feedback semantics (deadline stamped at
+/// decision time) while exercising the Sent feedback path.
+fn handle_confirmed(m: &mut ServerMachine, event: ServerEvent, at: Instant) -> Vec<ServerAction> {
+    let actions = m.handle(event);
+    confirm_sends(m, &actions, at);
+    actions
+}
+
 /// Answer every Ping send in `actions` with a Pong frame (client frame
 /// seqs increment from `next_seq`), keeping ordinary liveness green while
 /// a test drives ticks. Returns the answered nonces.
@@ -338,7 +362,7 @@ fn late_pong_does_not_erase_the_liveness_deadline() {
     let (mut m, now) = server_ready();
     // default config: liveness 15 s, ping interval 5 s.
     let tick_at = now + Duration::from_secs(5);
-    let actions = m.handle(ServerEvent::Tick { now: tick_at });
+    let actions = handle_confirmed(&mut m, ServerEvent::Tick { now: tick_at }, tick_at);
     let nonce = ping_nonce(&actions);
 
     // arrival at sent + 16 s — one second past the deadline.
@@ -360,6 +384,78 @@ fn late_pong_does_not_erase_the_liveness_deadline() {
 }
 
 #[test]
+fn liveness_deadline_measures_from_transmission_not_decision() {
+    // Regression: a ping whose WRITE stalls must not be judged by its
+    // decision time. The ping is decided at +5 s, the write completes
+    // at +19.9 s and the Pong arrives at +20.1 s — within the 15 s
+    // timeout measured from transmission, though past the deadline
+    // measured from the decision. (Pre-feedback code stamped the
+    // decision time and closed as PeerDead on the timely Pong.)
+    let (mut m, now) = server_ready();
+    let tick_at = now + Duration::from_secs(5);
+    let actions = m.handle(ServerEvent::Tick { now: tick_at });
+    let nonce = ping_nonce(&actions);
+    let seq = sends(&actions)[0].0;
+
+    // The write completes after a 14.9 s stall.
+    m.handle(ServerEvent::Sent {
+        seq,
+        at: now + Duration::from_millis(19_900),
+    });
+    // The Pong arrives 0.2 s after transmission.
+    let actions = m.handle(frame(
+        now + Duration::from_millis(20_100),
+        2,
+        &Message::Pong(Liveness { nonce }),
+    ));
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, ServerAction::PongMatched { .. })),
+        "a Pong within the transmission window matches: {actions:?}"
+    );
+    assert!(closes(&actions).is_empty());
+
+    // A later tick finds liveness green.
+    let at = now + Duration::from_secs(21);
+    let actions = m.handle(ServerEvent::Tick { now: at });
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
+}
+
+#[test]
+fn unconfirmed_ping_cannot_expire_but_a_confirmed_one_does() {
+    // Contract pin: an unconfirmed ping (write still in flight) never
+    // expires — a stalled write is bounded by the write stall timeout,
+    // which tears the connection down on failure. Once the Sent
+    // feedback confirms the transmission, the deadline applies from
+    // THAT time.
+    let (mut m, now) = server_ready();
+    let tick_at = now + Duration::from_secs(5);
+    let actions = m.handle(ServerEvent::Tick { now: tick_at });
+    let seq = sends(&actions)[0].0;
+
+    // Well past the decision-time deadline, still unconfirmed: no
+    // expiry. (Pre-feedback code fired PeerDead here.)
+    let at = now + Duration::from_secs(21);
+    let actions = m.handle(ServerEvent::Tick { now: at });
+    assert!(!closes(&actions).contains(&CloseReason::PeerDead));
+
+    // Confirmed at +20.9 s: the deadline runs from transmission, so
+    // a tick at +36 s (15.1 s after confirmation) declares the peer
+    // dead.
+    m.handle(ServerEvent::Sent {
+        seq,
+        at: now + Duration::from_millis(20_900),
+    });
+    let at = now + Duration::from_secs(36);
+    let actions = m.handle(ServerEvent::Tick { now: at });
+    assert!(
+        closes(&actions).contains(&CloseReason::PeerDead),
+        "a confirmed ping past its transmission-anchored deadline expires: {actions:?}"
+    );
+}
+
+#[test]
 fn timely_pong_matches_and_honors_its_arrival_time() {
     // the timely counterpart plus the direction-(a) contract: the
     // driver queues already-read reader events ahead of a pending
@@ -368,7 +464,7 @@ fn timely_pong_matches_and_honors_its_arrival_time() {
     // passed the deadline. The machine honors the arrival stamp.
     let (mut m, now) = server_ready();
     let tick_at = now + Duration::from_secs(5);
-    let actions = m.handle(ServerEvent::Tick { now: tick_at });
+    let actions = handle_confirmed(&mut m, ServerEvent::Tick { now: tick_at }, tick_at);
     let nonce = ping_nonce(&actions);
 
     // arrival at sent + 14 s — within the 15 s timeout.
@@ -387,9 +483,13 @@ fn timely_pong_matches_and_honors_its_arrival_time() {
 
     // a later tick whose clock is past the original deadline finds no
     // outstanding ping — the timely arrival was honored.
-    let actions = m.handle(ServerEvent::Tick {
-        now: tick_at + Duration::from_secs(20),
-    });
+    let actions = handle_confirmed(
+        &mut m,
+        ServerEvent::Tick {
+            now: tick_at + Duration::from_secs(20),
+        },
+        tick_at + Duration::from_secs(20),
+    );
     assert!(
         !closes(&actions).contains(&CloseReason::PeerDead),
         "the honored arrival keeps liveness green: {actions:?}"
@@ -446,7 +546,7 @@ fn probe_sent_enables_matching_without_generic_peer_dead() {
     // time, the tick would declare the peer dead). The tick's ordinary
     // ping is answered so liveness itself stays green.
     let t20 = now + Duration::from_secs(20);
-    let actions = m.handle(ServerEvent::Tick { now: t20 });
+    let actions = handle_confirmed(&mut m, ServerEvent::Tick { now: t20 }, t20);
     assert!(!closes(&actions).contains(&CloseReason::PeerDead));
     answer_pings(&mut m, t20, &actions, &mut seq);
 
@@ -461,7 +561,7 @@ fn probe_sent_enables_matching_without_generic_peer_dead() {
     // 16 s after the send feedback (past the 15 s timeout): still no
     // PeerDead — probe expiry belongs only to the arbitrator.
     let t36 = t20 + Duration::from_secs(16);
-    let actions = m.handle(ServerEvent::Tick { now: t36 });
+    let actions = handle_confirmed(&mut m, ServerEvent::Tick { now: t36 }, t36);
     assert!(!closes(&actions).contains(&CloseReason::PeerDead));
     answer_pings(&mut m, t36, &actions, &mut seq);
 }
@@ -499,7 +599,7 @@ fn abort_before_send_feedback_retracts_the_queued_probe() {
     assert!(m.probes_awaiting_send.is_empty());
     // And the retracted probe never ages into PeerDead.
     let t16 = now + Duration::from_secs(16);
-    let actions = m.handle(ServerEvent::Tick { now: t16 });
+    let actions = handle_confirmed(&mut m, ServerEvent::Tick { now: t16 }, t16);
     assert!(!closes(&actions).contains(&CloseReason::PeerDead));
     answer_pings(&mut m, t16, &actions, &mut seq);
 }
@@ -537,7 +637,7 @@ fn abort_after_send_feedback_removes_the_outstanding_probe() {
 
     // The retracted probe never ages into PeerDead.
     let t16 = now + Duration::from_secs(16);
-    let actions = m.handle(ServerEvent::Tick { now: t16 });
+    let actions = handle_confirmed(&mut m, ServerEvent::Tick { now: t16 }, t16);
     assert!(!closes(&actions).contains(&CloseReason::PeerDead));
     answer_pings(&mut m, t16, &actions, &mut seq);
 }
@@ -572,7 +672,7 @@ fn abort_then_stale_probe_and_sent_is_inert() {
     );
     // And nothing ages into PeerDead.
     let t100 = now + Duration::from_secs(100);
-    let actions = m.handle(ServerEvent::Tick { now: t100 });
+    let actions = handle_confirmed(&mut m, ServerEvent::Tick { now: t100 }, t100);
     assert!(!closes(&actions).contains(&CloseReason::PeerDead));
     answer_pings(&mut m, t100, &actions, &mut seq);
 }
@@ -595,7 +695,7 @@ fn outstanding_probes_cap_holds_without_evicting_ordinary_pings() {
     // One ordinary outstanding ping, created by a tick at the first
     // schedule slot (interval = 15/3 = 5 s) — observed via its Send action.
     let t5 = now + Duration::from_secs(5);
-    let actions = m.handle(ServerEvent::Tick { now: t5 });
+    let actions = handle_confirmed(&mut m, ServerEvent::Tick { now: t5 }, t5);
     let ordinary: Vec<u64> = sends(&actions)
         .iter()
         .filter_map(|(_, msg)| match msg {
@@ -649,7 +749,7 @@ fn outstanding_probes_cap_holds_without_evicting_ordinary_pings() {
     );
     // …and no PeerDead close occurs.
     let t16 = now + Duration::from_secs(16);
-    let actions = m.handle(ServerEvent::Tick { now: t16 });
+    let actions = handle_confirmed(&mut m, ServerEvent::Tick { now: t16 }, t16);
     assert!(!closes(&actions).contains(&CloseReason::PeerDead));
     assert!(!m.is_closed(), "probe flood must not close the machine");
     answer_pings(&mut m, t16, &actions, &mut seq);
@@ -1119,7 +1219,7 @@ fn timely_arrival_query_postdates_the_ping_and_respects_the_timeout() {
     let tick_at = start + Duration::from_secs(6);
     let mut sent = None;
     let mut nonce = None;
-    for a in m.handle(ServerEvent::Tick { now: tick_at }) {
+    for a in handle_confirmed(&mut m, ServerEvent::Tick { now: tick_at }, tick_at) {
         if let ServerAction::Send {
             msg: Message::Ping(l),
             ..
@@ -1210,7 +1310,7 @@ fn hello_deadline_disarms_once_hello_arrives() {
         .any(|a| matches!(a, ServerAction::HelloReceived { .. })));
     // Well past the deadline: no close from the hello deadline.
     let later = start + Duration::from_secs(3600);
-    let actions = m.handle(ServerEvent::Tick { now: later });
+    let actions = handle_confirmed(&mut m, ServerEvent::Tick { now: later }, later);
     assert!(!m.is_closed());
     assert!(!actions
         .iter()
