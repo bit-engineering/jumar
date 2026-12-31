@@ -39,28 +39,60 @@ pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(60);
 pub const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Stream-count and aggregate-receive-window budget for the yamux
-/// data plane, shared by both peers so the two adapters cannot drift
-/// apart. `data_stream_cap` is the local side's derived concurrent
-/// data-stream cap (server: max_streams_per_client, client:
-/// max_inbound_streams — both 4×V); the budget adds the ONE control
-/// stream every connection carries and sizes the aggregate receive
-/// window to give every allowed stream its initial credit
-/// (`stream_credit` — yamux's DEFAULT_CREDIT, passed in so common
-/// stays transport-agnostic).
+/// Operational ceiling for the yamux aggregate receive window (4 GiB —
+/// four times the former yamux default, allowing large legitimate
+/// deployments while still catching absurd configs). Configs whose
+/// derived budget exceeds it are rejected at validation instead of
+/// silently unbounding the window at connection time.
+pub const MAX_DATA_PLANE_WINDOW: usize = 1 << 32;
+
+/// Stream-count and aggregate-receive-window budget for the yamux data
+/// plane, shared by both peers so the two adapters cannot drift apart.
 ///
-/// Yamux counts ALL active streams of a connection against
-/// max_num_streams (both directions) and terminates the connection
-/// when an incoming open exceeds it, and its setters assert
-/// window >= streams × credit — so cap and window are sized together
-/// here. Worst-case receive buffering per connection is the window:
-/// (4×V + 1) × 256 KiB ≈ 64 MiB at the default V=64, instead of the
-/// 1 GiB yamux default. With matched configs each side's application
-/// cap refuses earlier, so only a malicious or V-mismatched peer can
-/// reach the transport-level cap (see THREAT-MODEL.md).
-pub fn data_plane_stream_budget(data_stream_cap: usize, stream_credit: usize) -> (usize, usize) {
-    let streams = data_stream_cap.saturating_add(1);
-    (streams, streams.saturating_mul(stream_credit))
+/// `app_stream_cap` is the local side's derived concurrent data-stream
+/// cap (server: max_streams_per_client, client: max_inbound_streams —
+/// both 4×V). `headroom` is the transport margin above that cap: yamux
+/// counts ALL active streams (both directions) and TERMINATES the
+/// connection when an incoming open arrives at the cap, so the cap must
+/// sit above the application cap — the application semaphore is the
+/// policy point with graceful, budgeted rejection and must never be
+/// preempted by the transport. The budget adds the ONE control stream
+/// every connection carries. `stream_credit` is the initial per-stream
+/// receive credit (yamux's DEFAULT_CREDIT, passed in so common stays
+/// transport-agnostic); the aggregate window gives every allowed stream
+/// its credit, so worst-case receive buffering per connection is the
+/// window.
+///
+/// All arithmetic is CHECKED and the window is bounded by
+/// MAX_DATA_PLANE_WINDOW: yamux's setters multiply unchecked, so
+/// saturated values would panic (overflow-checked builds) or wrap the
+/// setter assert and silently unbound the window (release builds).
+/// Configs that cannot represent their budget are rejected at validation
+/// on both peers (startup and, client-side, reload).
+pub fn data_plane_stream_budget(
+    app_stream_cap: usize,
+    headroom: usize,
+    stream_credit: usize,
+) -> Result<(usize, usize), crate::config::ConfigError> {
+    let streams = app_stream_cap
+        .checked_add(headroom)
+        .and_then(|s| s.checked_add(1)) // the one control stream
+        .ok_or_else(|| {
+            crate::config::ConfigError::Validation(format!(
+                "data-plane stream budget overflows usize (app cap {app_stream_cap} + headroom {headroom} + 1 control stream) — reduce expected_visitors_per_client"
+            ))
+        })?;
+    let window = streams.checked_mul(stream_credit).ok_or_else(|| {
+        crate::config::ConfigError::Validation(format!(
+            "data-plane receive window overflows usize ({streams} streams x {stream_credit} bytes credit) — reduce expected_visitors_per_client"
+        ))
+    })?;
+    if window > MAX_DATA_PLANE_WINDOW {
+        return Err(crate::config::ConfigError::Validation(format!(
+            "data-plane receive window {window} bytes exceeds the operational ceiling {MAX_DATA_PLANE_WINDOW} bytes (reduce the expected_visitors_per_client knob)"
+        )));
+    }
+    Ok((streams, window))
 }
 
 /// Best-effort TCP keepalive so silently dead peers are noticed (NAT
@@ -80,19 +112,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn data_plane_budget_adds_control_stream_and_sizes_window() {
-        // default V=64: 4×V data streams + 1 control stream, window
-        // gives every allowed stream its initial 256 KiB credit.
+    fn data_plane_budget_adds_headroom_and_control_stream() {
         let credit = 256 * 1024;
-        let (streams, window) = data_plane_stream_budget(256, credit);
-        assert_eq!(streams, 257);
-        assert_eq!(window, 257 * credit);
+        // client shape: app cap 4×V with an equal headroom margin.
+        let (streams, window) = data_plane_stream_budget(256, 256, credit).unwrap();
+        assert_eq!(streams, 513); // 256 app + 256 headroom + 1 control
+        assert_eq!(window, 513 * credit);
         // the yamux setter invariant holds by construction:
         // window >= streams × credit.
         assert!(window >= streams * credit);
-        // saturation instead of overflow on absurd caps.
-        let (streams, window) = data_plane_stream_budget(usize::MAX, credit);
-        assert_eq!(streams, usize::MAX);
-        assert_eq!(window, usize::MAX);
+        // server shape: app cap plus a small spare margin.
+        let (streams, _) = data_plane_stream_budget(256, 2, credit).unwrap();
+        assert_eq!(streams, 259);
+    }
+
+    #[test]
+    fn data_plane_budget_rejects_unrepresentable_values() {
+        let credit = 256 * 1024;
+        // overflow in the stream count.
+        assert!(data_plane_stream_budget(usize::MAX, 1, credit).is_err());
+        // overflow in the window multiplication.
+        assert!(data_plane_stream_budget(usize::MAX / credit, 0, credit).is_err());
+        // above the operational ceiling.
+        assert!(data_plane_stream_budget(MAX_DATA_PLANE_WINDOW / credit, 0, credit).is_err());
+        // exactly at the ceiling is accepted.
+        assert!(data_plane_stream_budget(MAX_DATA_PLANE_WINDOW / credit - 1, 0, credit).is_ok());
     }
 }

@@ -150,6 +150,13 @@ pub const AUTH_FAIL_THRESHOLD: u32 = 5;
 /// Window for auth-failure counting, in seconds.
 pub const AUTH_FAIL_WINDOW_SECS: u64 = 60;
 
+/// Transport headroom above the per-client data-stream app cap for the
+/// yamux stream cap: covers streams released app-side but not yet
+/// removed from yamux's count (dropped handles are removed on the
+/// connection's next poll), so the application's rejection always fires
+/// before the transport's connection-terminating cap.
+pub(crate) const SERVER_STREAM_HEADROOM: usize = 2;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LimitsConfig {
@@ -820,6 +827,16 @@ fn validate_limits(config: &ServerConfig) -> Result<(), ConfigError> {
     ] {
         jumar_common::config::validate_semaphore_permits(name, value)?;
     }
+    // the yamux data-plane budget (stream cap + aggregate receive
+    // window) must be representable and within the operational ceiling
+    // — yamux's setters multiply unchecked, so unrepresentable values
+    // would panic or silently unbound the window at connection time
+    // instead of failing startup here.
+    jumar_common::timing::data_plane_stream_budget(
+        l.max_streams_per_client(),
+        SERVER_STREAM_HEADROOM,
+        yamux::DEFAULT_CREDIT as usize,
+    )?;
     // the control machine stores this cap as u32. Reject values that
     // would truncate in the adapter instead of silently changing the hard
     // cap (2^32 would truncate to zero and fall back to the minimum 256).
@@ -875,6 +892,24 @@ allowed_hostnames = ["*.example.com"]
     fn valid_config_passes() {
         assert!(check(VALID).is_ok());
         assert!(check(&format!("{VALID}\n[limits]\nhandshake_timeout_secs = 5\n")).is_ok());
+    }
+
+    #[test]
+    fn extreme_visitor_knob_is_rejected_by_the_data_plane_budget() {
+        // V=2^44 passes the semaphore permit bound (16×C×V = 2^48) but
+        // the derived yamux budget (4V+headroom+1 streams × 256 KiB)
+        // overflows usize / exceeds the operational ceiling — validation
+        // must reject it at startup instead of panicking or silently
+        // unbounding the window at connection time.
+        let toml = format!(
+            "{VALID}\n[limits]\nexpected_visitors_per_client = {}\n",
+            1u64 << 44
+        );
+        let err = check(&toml).expect_err("extreme V must be rejected");
+        assert!(
+            err.contains("data-plane"),
+            "unexpected error message: {err}"
+        );
     }
 
     #[test]
@@ -1159,17 +1194,25 @@ allowed_hostnames = ["*.example.com"]
         // first for V (V ≤ MAX/16 at C=1), handshakes = 256×C binds
         // first for C (C ≤ MAX/256 at V=1).
         let max = tokio::sync::Semaphore::MAX_PERMITS;
-        // V boundary via the data cap (C=1): 16×1×V == MAX passes.
+        // V boundary via the data cap (C=1): the data-plane window
+        // ceiling binds long before the semaphore bound (V ≈ MAX/16
+        // would derive an astronomical window), so extreme V is
+        // rejected at validation with the knob named; the semaphore
+        // check remains as defense in depth behind the ceiling.
         let mut cfg: ServerConfig = toml::from_str(VALID).unwrap();
         cfg.limits.expected_clients = 1;
         cfg.limits.expected_visitors_per_client = max / 16;
-        assert!(validate_config(&cfg).is_ok(), "16×C×V maximum must pass");
-        cfg.limits.expected_visitors_per_client = max / 16 + 1;
         let error = validate_config(&cfg).unwrap_err();
         assert!(matches!(error, ConfigError::Validation(_)));
-        let error = error.to_string();
-        assert!(error.contains("expected_visitors_per_client"), "{error}");
-        assert!(error.contains("Tokio semaphore maximum"), "{error}");
+        assert!(
+            error.to_string().contains("expected_visitors_per_client"),
+            "{error}"
+        );
+        // a large but representable V still passes.
+        let mut cfg: ServerConfig = toml::from_str(VALID).unwrap();
+        cfg.limits.expected_clients = 1;
+        cfg.limits.expected_visitors_per_client = 512;
+        assert!(validate_config(&cfg).is_ok(), "representable V must pass");
         // C boundary via the handshake backstop (V=1): 256×C == MAX passes.
         let mut cfg: ServerConfig = toml::from_str(VALID).unwrap();
         cfg.limits.expected_visitors_per_client = 1;

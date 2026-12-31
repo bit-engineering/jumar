@@ -570,13 +570,27 @@ fn validate_limits(config: &RawClientConfig) -> Result<(), ConfigError> {
     // the client connection (connection.rs) — above u32::MAX it was
     // silently clamped there with unwrap_or(u32::MAX), contradicting the
     // documented "burst allowance equals max_inbound_streams()". Validate
-    // the consumer bound explicitly (mirroring).
+    // the consumer bound explicitly (mirroring). NOTE: the data-plane
+    // window ceiling checked below binds long before this u32 bound, so
+    // this check is defense in depth behind the ceiling.
     if derived_max_inbound_streams(config.expected_visitors_per_client) > u32::MAX as usize {
         return Err(ConfigError::Validation(format!(
             "expected_visitors_per_client must be <= {} (derived max_inbound_streams = 4×V must fit its u32 consumer)",
             u32::MAX as usize / 4
         )));
     }
+    // the yamux data-plane budget must be representable and within the
+    // operational ceiling (mirroring the server-side check; runs on
+    // reload too since reload goes through into_validated). The
+    // headroom equals one more app cap so the application semaphore
+    // rejection always fires before the transport's
+    // connection-terminating cap.
+    let app_cap = derived_max_inbound_streams(config.expected_visitors_per_client);
+    jumar_common::timing::data_plane_stream_budget(
+        app_cap,
+        app_cap,
+        yamux::DEFAULT_CREDIT as usize,
+    )?;
     Ok(())
 }
 
@@ -616,6 +630,25 @@ mod tests {
     }
 
     #[test]
+    fn extreme_visitor_knob_is_rejected_by_the_data_plane_budget() {
+        // V=4096 passes the u32 consumer bound (4×V = 16384) but the
+        // derived yamux budget ((2×4V+1) streams × 256 KiB ≈ 8.6 GiB)
+        // exceeds the operational ceiling — validation must reject it
+        // at startup/reload instead of unbounding the window later.
+        let mut c = valid();
+        c.expected_visitors_per_client = 4096;
+        let err = validate_client_config(&c).expect_err("extreme V must be rejected");
+        assert!(
+            err.to_string().contains("data-plane"),
+            "unexpected error message: {err}"
+        );
+        // a large but representable deployment still passes.
+        let mut c = valid();
+        c.expected_visitors_per_client = 512;
+        assert!(validate_client_config(&c).is_ok());
+    }
+
+    #[test]
     fn rejects_zero_expected_visitors() {
         // The V knob must be positive (0 would derive a zero inbound
         // cap and drop every visitor stream silently). The semaphore
@@ -629,19 +662,24 @@ mod tests {
     }
 
     #[test]
-    fn derived_cap_fits_its_u32_consumer() {
-        // the derived 4×V cap becomes a u32 token-bucket burst in
-        // the client connection; above u32::MAX it was silently clamped.
+    fn derived_cap_fits_its_consumers() {
+        // the derived 4×V cap feeds a u32 token-bucket burst and the
+        // yamux data-plane budget. The operational window ceiling binds
+        // long before the u32 consumer bound (V ≈ 2^30 would derive a
+        // multi-petabyte window), so extreme V is rejected at validation
+        // with the knob named in the message; the u32 consumer check
+        // remains as defense in depth behind the ceiling.
         let mut c = valid();
         c.expected_visitors_per_client = u32::MAX as usize / 4;
-        assert!(validate_client_config(&c).is_ok());
-        c.expected_visitors_per_client = u32::MAX as usize / 4 + 1;
         let error = validate_client_config(&c).unwrap_err();
         // callers can match the failure CLASS, not the string.
         assert!(matches!(error, ConfigError::Validation(_)));
         let error = error.to_string();
         assert!(error.contains("expected_visitors_per_client"), "{error}");
-        assert!(error.contains("u32"), "{error}");
+        // a large but representable deployment still passes.
+        let mut c = valid();
+        c.expected_visitors_per_client = 512;
+        assert!(validate_client_config(&c).is_ok());
     }
 
     #[test]

@@ -62,12 +62,17 @@ entry, the entry wins.
 - **Memory bound** — the authenticated-memory bound relies on churn/rate
   assumptions (fixed caps exist; `last_probe` is TTL-pruned).
 - **Yamux receive buffering** — per control connection each peer buffers at
-  most its aggregate receive window: (4×V + 1) × 256 KiB ≈ 64 MiB at the
-  default V=64 (data in both directions plus control frames), sized from the
-  derived app caps instead of the 1 GiB yamux default. A peer that opens
-  streams beyond the derived cap (4×V data + 1 control) gets the connection
-  terminated at the yamux layer; with matched configs each side's application
-  cap refuses earlier, so only malicious or V-mismatched peers reach it.
+  most its aggregate receive window: client (2×4×V + 1) × 256 KiB ≈ 128 MiB,
+  server (4×V + 3) × 256 KiB ≈ 64 MiB at the default V=64 (data in both
+  directions plus control frames), sized from the derived app caps instead of
+  the 1 GiB yamux default and bounded by an operational ceiling. The transport
+  stream cap sits ABOVE the application stream cap with headroom, so the
+  application's graceful rejection always fires first; a peer exceeding even
+  the headroom (malicious, or severe misconfiguration) gets the connection
+  terminated at the yamux layer. The reset-lag asymmetry — the server frees
+  its stream slot on visitor reset while the client keeps counting the stream
+  until its backend dial ends — is covered by the reset-aware dial abort plus
+  this headroom (#351).
 
 ### Scope limits (what jumar is not)
 
@@ -155,8 +160,9 @@ are NOT repeated here — see "Accepted decisions" above.
 
 - **Malicious peer buffering** → the yamux stream cap and aggregate receive
   window are sized from the derived app caps (`data_plane_stream_budget`):
-  4×V data streams + 1 control stream, window (4×V + 1) × 256 KiB; the
-  remaining bound is an accepted residual (see Accepted decisions).
+  app cap + headroom + 1 control stream, window scaled to match and bounded
+  by an operational ceiling; the remaining bound is an accepted residual (see
+  Accepted decisions).
 - **Visitor IP spoofing** → the peer is observed from the accepted socket,
   never frame-supplied (`StreamOpenV4.peer`); carried to the stack only when
   PROXY protocol is enabled per route (v1 line / v2 binary header; default

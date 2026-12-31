@@ -2,7 +2,7 @@
 //! Bearer-token auth, version negotiation, 101 — then the v4 driver.
 //! (The server overview lives in main.rs — one copy, not two.)
 
-use jumar_common::logging::info;
+use jumar_common::logging::{info, warn};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpStream;
@@ -263,16 +263,25 @@ pub(crate) async fn handle_control(
     };
     // Yamux receive-side sizing aligned with the derived app caps
     // (data_plane_stream_budget): the stream cap is the per-client
-    // data-stream cap plus the one client-opened control stream, and
-    // the aggregate receive window gives every allowed stream its
-    // initial credit — worst-case buffering per connection is the
-    // window (~64 MiB at the default V=64) instead of the 1 GiB yamux
-    // default. The window is lifted while reconfiguring because every
-    // yamux setter cross-checks it against the CURRENT stream count.
-    let (streams, window) = jumar_common::timing::data_plane_stream_budget(
+    // data-stream cap plus headroom plus the one client-opened control
+    // stream, so the application's stream rejection always fires before
+    // the transport's connection-terminating cap; the aggregate receive
+    // window gives every allowed stream its initial credit. The window
+    // is lifted while reconfiguring because every yamux setter
+    // cross-checks it against the CURRENT stream count.
+    let (streams, window) = match jumar_common::timing::data_plane_stream_budget(
         shared.limits.max_streams_per_client(),
+        crate::config::SERVER_STREAM_HEADROOM,
         yamux::DEFAULT_CREDIT as usize,
-    );
+    ) {
+        Ok(budget) => budget,
+        Err(e) => {
+            // unreachable after startup validation — fail closed,
+            // kept honest anyway.
+            warn!("control {peer}: data-plane budget invalid: {e}");
+            return;
+        }
+    };
     let mut yamux_config = yamux::Config::default();
     yamux_config.set_max_connection_receive_window(None);
     yamux_config.set_max_num_streams(streams);
