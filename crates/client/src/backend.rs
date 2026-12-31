@@ -231,9 +231,13 @@ pub async fn handle_request<S>(
         }
         return;
     }
-    // bound the backend connect so a dead backend cannot hold the
-    // stream (and the visitor) indefinitely.
-    match tokio::time::timeout(connect_timeout, TcpStream::connect(&backend)).await {
+    // bound the backend OPEN — connect plus the PROXY header write —
+    // by ONE absolute deadline: a backend that accepts TCP but does
+    // not read (zero window) must not hold the stream task, its
+    // inbound permit and the backend socket in write_all before any
+    // idle timeout exists.
+    let open_deadline = tokio::time::Instant::now() + connect_timeout;
+    match tokio::time::timeout_at(open_deadline, TcpStream::connect(&backend)).await {
         Ok(Ok(mut backend_stream)) => {
             match proxy_header_bytes(
                 mode,
@@ -243,7 +247,9 @@ pub async fn handle_request<S>(
                 open.tls_terminated,
             ) {
                 Ok(Some(bytes)) => {
-                    if let Err(e) = backend_stream.write_all(&bytes).await {
+                    if let Err(e) =
+                        write_proxy_header(&mut backend_stream, &bytes, open_deadline).await
+                    {
                         if proxy_log_budget.take() {
                             warn!("request for {label:?}: cannot write PROXY header: {e}");
                         }
@@ -282,6 +288,41 @@ pub async fn handle_request<S>(
                 );
             }
         }
+    }
+}
+
+/// Why the PROXY header write failed.
+#[derive(Debug)]
+enum ProxyHeaderWriteError {
+    Io(std::io::Error),
+    /// the opening deadline expired — the backend is not reading.
+    Deadline,
+}
+
+impl std::fmt::Display for ProxyHeaderWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "{e}"),
+            Self::Deadline => write!(f, "timed out (backend not reading)"),
+        }
+    }
+}
+
+/// Write the PROXY header within the remaining opening budget. A
+/// backend that accepts TCP but does not read must not hold the
+/// stream task, its inbound permit and the backend socket in
+/// write_all before any idle timeout exists. Generic over AsyncWrite
+/// so the backpressure behavior is unit-testable with a duplex
+/// stream.
+async fn write_proxy_header<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    bytes: &[u8],
+    open_deadline: tokio::time::Instant,
+) -> Result<(), ProxyHeaderWriteError> {
+    match tokio::time::timeout_at(open_deadline, w.write_all(bytes)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(ProxyHeaderWriteError::Io(e)),
+        Err(_) => Err(ProxyHeaderWriteError::Deadline),
     }
 }
 
@@ -839,6 +880,34 @@ mod tests {
         let mut out = (payload.len() as u32).to_le_bytes().to_vec();
         out.extend_from_slice(&payload);
         out
+    }
+
+    #[tokio::test]
+    async fn proxy_header_write_times_out_on_a_backpressured_backend() {
+        // duplex capacity 8 < header 64: the write blocks after 8
+        // bytes — the deterministic stand-in for a backend that
+        // accepts TCP but never reads (zero window). The opening
+        // deadline must fire instead of parking the task forever.
+        // The read half stays alive (dropping it would fail the
+        // write with BrokenPipe instead of blocking).
+        let (mut w, _r) = tokio::io::duplex(8);
+        let header = vec![b'x'; 64];
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let err = write_proxy_header(&mut w, &header, deadline)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProxyHeaderWriteError::Deadline));
+    }
+
+    #[tokio::test]
+    async fn proxy_header_write_succeeds_within_the_deadline() {
+        let (mut w, mut r) = tokio::io::duplex(64);
+        let header = b"PROXY TCP4 203.0.113.7 198.51.100.1 51234 443\r\n";
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        write_proxy_header(&mut w, header, deadline).await.unwrap();
+        let mut buf = vec![0u8; header.len()];
+        r.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, header);
     }
 
     async fn run_one_stream(
