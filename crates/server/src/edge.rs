@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{oneshot, watch, OwnedSemaphorePermit};
+use tokio::sync::{oneshot, watch};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 
 use jumar_common::control::frame;
@@ -33,8 +33,6 @@ use crate::state::{ClientDest, RouteEntry, Shared};
 /// Why a client stream could not be opened.
 #[derive(Debug)]
 enum OpenError {
-    /// Per-client concurrent stream limit reached.
-    Limit,
     /// The owning connection is gone.
     Gone,
     /// the stream open did not complete within the timeout — the
@@ -43,22 +41,17 @@ enum OpenError {
     Timeout,
 }
 
-/// Open a request stream on a client connection. The returned permit must
-/// be held for as long as the stream is in use (bounds concurrent
-/// streams per client connection). ONE `timeout` around send +
+/// Open a request stream on a client connection. Pure I/O: the
+/// per-client stream permit is acquired by the caller BEFORE this
+/// (admission::stream_permit, inside the OpeningStreamBudget), so no
+/// permit is held loose across the await. ONE `timeout` around send +
 /// wait — the channel send itself can block when the driver is not
 /// draining `out_rx`, and visitors must not park holding their permits
 /// before the timeout even starts.
 async fn open_stream(
     dest: &ClientDest,
-    ip: std::net::IpAddr,
-    host: Option<&str>,
-    shared: &Arc<Shared>,
     timeout: Duration,
-) -> Result<(OwnedSemaphorePermit, Compat<yamux::Stream>), OpenError> {
-    // permit acquisition lives in the admission module.
-    // stream_permit records its own rejection like its siblings.
-    let permit = admission::stream_permit(dest, ip, host, shared).map_err(|_| OpenError::Limit)?;
+) -> Result<Compat<yamux::Stream>, OpenError> {
     let (resp_tx, resp_rx) = oneshot::channel();
     let open = async {
         dest.open.send(resp_tx).await.map_err(|_| OpenError::Gone)?;
@@ -68,7 +61,7 @@ async fn open_stream(
         }
     };
     match tokio::time::timeout(timeout, open).await {
-        Ok(Ok(s)) => Ok((permit, s.compat())),
+        Ok(Ok(s)) => Ok(s.compat()),
         Ok(Err(e)) => Err(e),
         Err(_) => Err(OpenError::Timeout),
     }
@@ -250,28 +243,32 @@ where
     // other routes. Held for the stream lifetime.
     let ip_permit = admission::ip_stream_permit(dest, ip, host, shared)
         .map_err(|_| EdgeRejectReason::StreamLimitPerIp)?;
-    let (stream_permit, mut stream) =
-        open_stream(dest, ip, host, shared, shared.limits.liveness_timeout())
-            .await
-            .map_err(|e| match e {
-                // Limit is recorded inside admission::stream_permit
-                // like its siblings — no double record here.
-                OpenError::Limit => EdgeRejectReason::StreamLimit,
-                OpenError::Gone => {
-                    shared
-                        .edge_log
-                        .record_opt(EdgeRejectReason::OwnerGone, ip, host);
-                    EdgeRejectReason::OwnerGone
-                }
-                OpenError::Timeout => {
-                    // the client's yamux window is exhausted — the
-                    // open did not complete within the liveness timeout.
-                    shared
-                        .edge_log
-                        .record_opt(EdgeRejectReason::StreamOpenTimeout, ip, host);
-                    EdgeRejectReason::StreamOpenTimeout
-                }
-            })?;
+    // per-client stream permit, acquired before any I/O — recorded
+    // inside admission::stream_permit like its siblings (no double
+    // record here).
+    let stream_permit = admission::stream_permit(dest, ip, host, shared)
+        .map_err(|_| EdgeRejectReason::StreamLimit)?;
+    // one typed budget across the open I/O: the permits move into it
+    // here, at their acquisition site.
+    let opening = visitor.into_opening(ip_permit, stream_permit);
+    let mut stream = open_stream(dest, shared.limits.liveness_timeout())
+        .await
+        .map_err(|e| match e {
+            OpenError::Gone => {
+                shared
+                    .edge_log
+                    .record_opt(EdgeRejectReason::OwnerGone, ip, host);
+                EdgeRejectReason::OwnerGone
+            }
+            OpenError::Timeout => {
+                // the client's yamux window is exhausted — the
+                // open did not complete within the liveness timeout.
+                shared
+                    .edge_log
+                    .record_opt(EdgeRejectReason::StreamOpenTimeout, ip, host);
+                EdgeRejectReason::StreamOpenTimeout
+            }
+        })?;
     // the open-frame write itself can block on a backpressured client
     // (yamux window full, peer not reading) — bounded with the same liveness
     // budget as the open, so visitor tasks never park holding their permits.
@@ -291,7 +288,7 @@ where
     }
     // the streaming budget holds visitor + ip-stream + stream
     // permits across the pipe.
-    let _stream = visitor.into_streaming(ip_permit, stream_permit);
+    let _stream = opening.into_streaming();
     // Pipe raw from the first byte — the edge read nothing.
     // Idle timeout (default 300 s since ; 0 opts out).
     let _ = pipe_with_owner_shutdown(
@@ -482,16 +479,9 @@ mod tests {
             ip_streams: Arc::new(crate::limits::IpStreamBudget::new(0)),
             visitor_shutdown: crate::state::VisitorShutdown::new(),
         };
-        let shared = test_shared();
-        let err = open_stream(
-            &dest,
-            "203.0.113.7".parse().unwrap(),
-            Some("app.example.com"),
-            &shared,
-            Duration::from_millis(50),
-        )
-        .await
-        .expect_err("a blocked send must time out");
+        let err = open_stream(&dest, Duration::from_millis(50))
+            .await
+            .expect_err("a blocked send must time out");
         assert!(
             matches!(err, OpenError::Timeout),
             "expected Timeout, got {err:?}"
@@ -499,9 +489,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_stream_limit_is_reported_before_any_send() {
-        // no permit, no request — the limit is answered instantly.
-        // the rejection is recorded inside admission::stream_permit.
+    async fn stream_limit_is_answered_before_any_open_io() {
+        // dispatch acquires the per-client stream permit before
+        // open_stream's I/O: no permit means the limit is answered
+        // instantly, no open request is sent, and the rejection is
+        // recorded inside admission::stream_permit.
         let (tx, _rx) = mpsc::channel::<crate::state::OpenRequest>(1);
         let dest = ClientDest {
             open: tx,
@@ -510,16 +502,18 @@ mod tests {
             visitor_shutdown: crate::state::VisitorShutdown::new(),
         };
         let shared = test_shared();
-        let err = open_stream(
+        let result = admission::stream_permit(
             &dest,
             "203.0.113.7".parse().unwrap(),
             Some("app.example.com"),
             &shared,
-            Duration::from_millis(50),
-        )
-        .await
-        .expect_err("no permit must fail");
-        assert!(matches!(err, OpenError::Limit), "got {err:?}");
+        );
+        assert!(result.is_err(), "no permit must fail");
+        assert_eq!(
+            dest.open.capacity(),
+            1,
+            "no open request may be sent when the limit rejects"
+        );
     }
 
     #[tokio::test]

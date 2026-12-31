@@ -11,7 +11,8 @@
 //! The budget TYPES make the connection's current phase explicit in the
 //! type system: transitions are methods on the concrete budget
 //! (`AcceptBudget::into_visitor`, `PreAuthBudget::into_authed`,
-//! `VisitorBudget::into_streaming`), so a wrong transition does not
+//! `VisitorBudget::into_opening` → `OpeningStreamBudget::into_streaming`),
+//! so a wrong transition does not
 //! compile instead of looking like a limit rejection. Every swap
 //! secures the new budget FIRST, so a connection never holds neither
 //! old nor new.
@@ -158,6 +159,17 @@ pub struct StreamBudget {
     _stream: OwnedSemaphorePermit,
 }
 
+/// Visitor stream being opened: the same three permits, assembled
+/// BEFORE the open I/O (the yamux open and the bounded open-frame
+/// write) so they travel as one typed value through the error-prone
+/// phase — raw permits can no longer be paired with the wrong
+/// visitor or destination after the fact.
+pub struct OpeningStreamBudget {
+    _visitor: VisitorBudget,
+    _ip_stream: IpStreamPermit,
+    _stream: OwnedSemaphorePermit,
+}
+
 /// Accept phase: per-IP connection guard + handshake-phase guards
 ///. Records the matching edge-log reason on
 /// every rejection. Rate checks stay at the call site (stateless).
@@ -297,19 +309,34 @@ impl PreAuthBudget {
 }
 
 impl VisitorBudget {
-    /// Streaming phase: visitor budget + per-IP stream guard +
-    /// per-stream permit, held for the pipe lifetime. Infallible — only
-    /// a VisitorBudget can stream — wrong-phase transitions are
+    /// Opening phase: assemble the stream budget BEFORE the open I/O.
+    /// The permits move into one typed value here, at their
+    /// acquisition site, so the open and the frame write cannot pair
+    /// them with the wrong visitor afterwards. Infallible — only a
+    /// VisitorBudget can open a stream; wrong-phase transitions are
     /// unrepresentable (typestate), not silently swallowed.
-    pub fn into_streaming(
+    pub fn into_opening(
         self,
         ip_stream: IpStreamPermit,
         stream: OwnedSemaphorePermit,
-    ) -> StreamBudget {
-        StreamBudget {
+    ) -> OpeningStreamBudget {
+        OpeningStreamBudget {
             _visitor: self,
             _ip_stream: ip_stream,
             _stream: stream,
+        }
+    }
+}
+
+impl OpeningStreamBudget {
+    /// Streaming phase: the open I/O succeeded; the same permits now
+    /// bound the pipe lifetime. Argument-free — the budget already
+    /// holds exactly the permits it was assembled with.
+    pub fn into_streaming(self) -> StreamBudget {
+        StreamBudget {
+            _visitor: self._visitor,
+            _ip_stream: self._ip_stream,
+            _stream: self._stream,
         }
     }
 }
