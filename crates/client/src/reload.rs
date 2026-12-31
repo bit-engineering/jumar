@@ -68,6 +68,17 @@ struct WatchState {
     read_error_latched: bool,
 }
 
+/// CA-file watch state. `baseline` is the last content that read
+/// SUCCESSFULLY — a read failure never overwrites it, so a failure
+/// is not conflated with "no CA configured" (None == None would
+/// stay silent forever). `unreadable` latches a persistent read
+/// failure so the revocation is reported once, not every poll.
+#[derive(Default)]
+struct CaWatchState {
+    baseline: Option<Vec<u8>>,
+    unreadable: bool,
+}
+
 #[derive(Debug)]
 enum WatchOutcome {
     Unchanged,
@@ -139,30 +150,42 @@ async fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
     }
 }
 
-/// compare the CA file's current content against the baseline.
-/// Returns true (and updates the baseline) when the content changed —
-/// including the file becoming unreadable/deleted, which is a
+/// compare the CA file's current content against the last good
+/// baseline. Returns true when the trust anchor changed — a content
+/// change, or the transition into unreadable/deleted, which is a
 /// revocation and must tear the connection down. Content comparison
 /// (not mtime) also catches timestamp-preserving replaces.
 ///
-/// the read is the bounded async variant — a blocked read must
-/// not stop subsequent revocation polls.
-async fn check_ca_content(current: &ClientConfig, baseline: &mut Option<Vec<u8>>) -> bool {
+/// a read failure is neither "unchanged" nor "no CA": it fires once
+/// (latched) when a good baseline exists that a live connection
+/// could be running with, and preserves that baseline — so a file
+/// that recovers with the same bytes stays silent (the connection
+/// recovers on the redial schedule) while a recovery with new
+/// bytes is still detected. The read is the bounded async variant —
+/// a blocked read must not stop subsequent revocation polls.
+async fn check_ca_content(current: &ClientConfig, ca: &mut CaWatchState) -> bool {
     let Some(path) = current.ca_trust.path() else {
         return false;
     };
     // capped read (mirrors the server's) — a huge/sparse file
-    // at the CA path must not be read whole on every poll; over-cap reads
-    // as unreadable, i.e. a content change → teardown (fail-closed).
-    let now =
-        jumar_common::fsutil::read_file_capped_async(path, jumar_common::fsutil::MAX_PEM_BYTES)
-            .await
-            .ok();
-    if now != *baseline {
-        *baseline = now;
-        true
-    } else {
-        false
+    // at the CA path must not be read whole on every poll; over-cap
+    // reads fail like any other read failure (fail-closed).
+    match jumar_common::fsutil::read_file_capped_async(path, jumar_common::fsutil::MAX_PEM_BYTES)
+        .await
+    {
+        Ok(bytes) => {
+            let changed = ca.baseline.as_deref() != Some(bytes.as_slice());
+            if changed {
+                ca.baseline = Some(bytes);
+            }
+            ca.unreadable = false;
+            changed
+        }
+        Err(_) => {
+            let changed = !ca.unreadable && ca.baseline.is_some();
+            ca.unreadable = true;
+            changed
+        }
     }
 }
 
@@ -179,7 +202,7 @@ async fn watcher_poll(
     path: &Path,
     state: &mut WatchState,
     current: &mut ClientConfig,
-    ca_baseline: &mut Option<Vec<u8>>,
+    ca: &mut CaWatchState,
     tx: &tokio::sync::mpsc::Sender<ReloadEvent>,
 ) {
     match poll_config(path, state).await {
@@ -190,7 +213,7 @@ async fn watcher_poll(
             // assigning `current` — the baseline update inside
             // check_ca_content is what makes the loop-top check below a
             // no-op for this same change (exactly one event).
-            let ca_changed = check_ca_content(&cfg, ca_baseline).await;
+            let ca_changed = check_ca_content(&cfg, ca).await;
             *current = cfg;
             // Sending fails only if the main loop is gone. The send
             // awaits capacity on the bounded queue — backpressure is
@@ -209,7 +232,7 @@ async fn watcher_poll(
     }
     // CA content check. After a config reload the baseline was
     // just retaken, so this is a no-op then.
-    if check_ca_content(current, ca_baseline).await {
+    if check_ca_content(current, ca).await {
         info!("CA file content changed at the same path — identity change");
         let _ = tx.send(ReloadEvent::CaChanged(current.clone())).await;
     }
@@ -234,7 +257,7 @@ async fn watcher_poll(
 ///
 /// `initial_config_bytes` / `initial_ca_bytes` are the exact bytes
 /// main loaded at startup (it parses the very bytes it read,
-/// pattern). They seed `last_ok` / `ca_baseline` so a write racing the
+/// pattern). They seed `last_ok` / the CA baseline so a write racing the
 /// watcher startup is detected as a change instead of being latched as
 /// already-applied.
 pub fn spawn_config_watcher(
@@ -251,10 +274,13 @@ pub fn spawn_config_watcher(
             read_error_latched: false,
         };
         let mut current = initial;
-        let mut ca_baseline: Option<Vec<u8>> = initial_ca_bytes;
+        let mut ca = CaWatchState {
+            baseline: initial_ca_bytes,
+            unreadable: false,
+        };
         loop {
             tokio::time::sleep(CONFIG_POLL_INTERVAL).await;
-            watcher_poll(&path, &mut state, &mut current, &mut ca_baseline, &tx).await;
+            watcher_poll(&path, &mut state, &mut current, &mut ca, &tx).await;
         }
     })
 }
@@ -298,7 +324,7 @@ backend = "127.0.0.1:3000"
         cfg_path: PathBuf,
         state: WatchState,
         current: ClientConfig,
-        baseline: Option<Vec<u8>>,
+        ca_state: CaWatchState,
         tx: tokio::sync::mpsc::Sender<ReloadEvent>,
         rx: tokio::sync::mpsc::Receiver<ReloadEvent>,
     }
@@ -315,7 +341,10 @@ backend = "127.0.0.1:3000"
         .unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         Fixture {
-            baseline: std::fs::read(&ca).ok(),
+            ca_state: CaWatchState {
+                baseline: std::fs::read(&ca).ok(),
+                unreadable: false,
+            },
             state: WatchState {
                 last_ok: std::fs::read(&cfg_path).ok(),
                 last_failed: None,
@@ -335,7 +364,7 @@ backend = "127.0.0.1:3000"
                 &self.cfg_path,
                 &mut self.state,
                 &mut self.current,
-                &mut self.baseline,
+                &mut self.ca_state,
                 &self.tx,
             )
             .await;
@@ -682,18 +711,21 @@ backend = "127.0.0.1:3000"
         .into_validated()
         .unwrap();
         cfg.ca_trust = crate::config::CaTrust::Additional(ca.to_string_lossy().into_owned());
-        let mut baseline = std::fs::read(&ca).ok();
+        let mut ca_state = CaWatchState {
+            baseline: std::fs::read(&ca).ok(),
+            unreadable: false,
+        };
         // Unchanged content → no change.
-        assert!(!check_ca_content(&cfg, &mut baseline).await);
+        assert!(!check_ca_content(&cfg, &mut ca_state).await);
         // Same-path replace with new content (mtime preserved or not —
         // content comparison catches both) → detected.
         std::fs::write(&ca, "CA-CONTENT-V2").unwrap();
-        assert!(check_ca_content(&cfg, &mut baseline).await);
+        assert!(check_ca_content(&cfg, &mut ca_state).await);
         // Baseline updated: no repeat.
-        assert!(!check_ca_content(&cfg, &mut baseline).await);
+        assert!(!check_ca_content(&cfg, &mut ca_state).await);
         // Deletion (trust removed) is also a change.
         std::fs::remove_file(&ca).unwrap();
-        assert!(check_ca_content(&cfg, &mut baseline).await);
+        assert!(check_ca_content(&cfg, &mut ca_state).await);
         // No CA configured → never a change.
         let mut no_ca: ClientConfig = jumar_common::startup::load_config_bytes::<
             crate::config::RawClientConfig,
@@ -703,8 +735,60 @@ backend = "127.0.0.1:3000"
         .into_validated()
         .unwrap();
         no_ca.ca_trust = crate::config::CaTrust::System;
-        let mut empty: Option<Vec<u8>> = None;
+        let mut empty = CaWatchState::default();
         assert!(!check_ca_content(&no_ca, &mut empty).await);
+        let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[tokio::test]
+    async fn ca_read_failure_is_a_latched_revocation_not_silence() {
+        // a read failure must not conflate with "no CA": with a good
+        // baseline the transition into unreadable fires ONCE (a
+        // persistent failure is not re-reported every poll), the
+        // baseline is preserved, and a recovery with the same bytes
+        // stays silent while new bytes are still detected.
+        let ca = temp_file("ca-latch", "CA-LATCH-V1");
+        let cfg_path = temp_file("ca-latch-cfg", VALID);
+        let mut cfg: ClientConfig = jumar_common::startup::load_config_bytes::<
+            crate::config::RawClientConfig,
+        >(cfg_path.to_str().unwrap())
+        .unwrap()
+        .0
+        .into_validated()
+        .unwrap();
+        cfg.ca_trust = crate::config::CaTrust::Additional(ca.to_string_lossy().into_owned());
+        let mut ca_state = CaWatchState {
+            baseline: std::fs::read(&ca).ok(),
+            unreadable: false,
+        };
+
+        // Transition into unreadable (file deleted): revocation, fires.
+        std::fs::remove_file(&ca).unwrap();
+        assert!(check_ca_content(&cfg, &mut ca_state).await);
+        // Persistent failure: latched, silent — no event storm.
+        assert!(!check_ca_content(&cfg, &mut ca_state).await);
+        assert!(!check_ca_content(&cfg, &mut ca_state).await);
+        // The good baseline survived the failure.
+        assert_eq!(ca_state.baseline.as_deref(), Some("CA-LATCH-V1".as_bytes()));
+
+        // Recovery with the SAME bytes: not a change — the connection
+        // recovers on the redial schedule, no spurious teardown.
+        std::fs::write(&ca, "CA-LATCH-V1").unwrap();
+        assert!(!check_ca_content(&cfg, &mut ca_state).await);
+        // Recovery with NEW bytes: detected against the preserved baseline.
+        std::fs::write(&ca, "CA-LATCH-V2").unwrap();
+        assert!(check_ca_content(&cfg, &mut ca_state).await);
+
+        // Without a good baseline there is nothing to revoke: a read
+        // failure stays silent, but the file appearing is detected.
+        let mut fresh = CaWatchState::default();
+        std::fs::remove_file(&ca).unwrap();
+        assert!(!check_ca_content(&cfg, &mut fresh).await);
+        assert!(!check_ca_content(&cfg, &mut fresh).await);
+        std::fs::write(&ca, "CA-LATCH-V3").unwrap();
+        assert!(check_ca_content(&cfg, &mut fresh).await);
+
+        let _ = std::fs::remove_file(&ca);
         let _ = std::fs::remove_file(&cfg_path);
     }
 

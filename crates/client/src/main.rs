@@ -118,15 +118,33 @@ async fn main() {
     // identity change instead of being latched as already-applied.
     // (Connections re-read the CA file per dial; a difference from these
     // bytes surfaces as a watcher notice and a teardown+redial.)
+    // A configured CA that fails to read here is FATAL, not "no CA":
+    // every dial would fail closed anyway, and seeding the baseline
+    // with the failure would conflate it with an absent CA — a later
+    // revocation would then compare None == None and stay silent
+    // while the old-CA connection lives on.
     // capped read (mirrors the server's) — a huge/sparse file
     // at the CA path must not be read whole at startup either.
     // async variant — the whole open+fstat+read runs inside one
     // deadline with a race-free non-regular-file check.
     let initial_ca = match config.ca_trust.path() {
         Some(p) => {
-            jumar_common::fsutil::read_file_capped_async(p, jumar_common::fsutil::MAX_PEM_BYTES)
-                .await
-                .ok()
+            match jumar_common::fsutil::read_file_capped_async(
+                p,
+                jumar_common::fsutil::MAX_PEM_BYTES,
+            )
+            .await
+            {
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    // pre-init — no logging subscriber yet, eprintln.
+                    eprintln!(
+                        "cannot read CA certificate {p}: {}",
+                        jumar_common::logging::error_chain(&e)
+                    );
+                    std::process::exit(1);
+                }
+            }
         }
         None => None,
     };
