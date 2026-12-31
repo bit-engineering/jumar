@@ -226,7 +226,31 @@ enum DialCmd {
 fn dial_command(cmd: Option<ConnCommand>, deferred: &mut Option<ConnCommand>) -> DialCmd {
     match cmd {
         Some(c) => {
-            *deferred = Some(c);
+            // Coalesce mid-dial Applies: the latest config wins, but
+            // the delta flags OR together — two disjoint reloads during
+            // ONE dial (routes-only then timing-only, or vice versa)
+            // must both take effect at delivery. Over-applying is
+            // safe: route pushes are full-state and idempotent, and
+            // timing applies in place.
+            *deferred = Some(match (deferred.take(), c) {
+                (
+                    Some(ConnCommand::Apply {
+                        update_timing: old_timing,
+                        push_routes: old_routes,
+                        ..
+                    }),
+                    ConnCommand::Apply {
+                        config,
+                        update_timing,
+                        push_routes,
+                    },
+                ) => ConnCommand::Apply {
+                    config,
+                    update_timing: old_timing || update_timing,
+                    push_routes: old_routes || push_routes,
+                },
+                (_, c) => c,
+            });
             DialCmd::Continue
         }
         None => DialCmd::SupervisorGone,
@@ -238,6 +262,10 @@ mod tests {
     use super::*;
 
     fn apply(client_id: &str) -> ConnCommand {
+        apply_flags(client_id, true, true)
+    }
+
+    fn apply_flags(client_id: &str, update_timing: bool, push_routes: bool) -> ConnCommand {
         ConnCommand::Apply {
             config: Arc::new(ClientConfig {
                 server_addr: "jumar.example.com".to_string(),
@@ -251,8 +279,8 @@ mod tests {
                 log: Default::default(),
                 routes: vec![],
             }),
-            update_timing: true,
-            push_routes: true,
+            update_timing,
+            push_routes,
         }
     }
 
@@ -277,5 +305,46 @@ mod tests {
             panic!("expected a parked Apply");
         };
         assert_eq!(config.client_id, "b", "the latest Apply wins");
+    }
+
+    #[test]
+    fn disjoint_reloads_coalesce_flags_routes_then_timing() {
+        // Two disjoint reloads during ONE dial: routes-only first,
+        // timing-only second. The latest config wins AND both deltas
+        // must survive (previously the second Apply's flags replaced
+        // the first, losing the routes push).
+        let mut deferred = None;
+        dial_command(Some(apply_flags("a", false, true)), &mut deferred);
+        dial_command(Some(apply_flags("b", true, false)), &mut deferred);
+        let Some(ConnCommand::Apply {
+            config,
+            update_timing,
+            push_routes,
+        }) = deferred
+        else {
+            panic!("expected a parked Apply");
+        };
+        assert_eq!(config.client_id, "b", "the latest config wins");
+        assert!(update_timing, "the earlier timing delta survives");
+        assert!(push_routes, "the earlier routes delta survives");
+    }
+
+    #[test]
+    fn disjoint_reloads_coalesce_flags_timing_then_routes() {
+        // The reversed ordering loses the timing update without the
+        // flag OR-merge.
+        let mut deferred = None;
+        dial_command(Some(apply_flags("a", true, false)), &mut deferred);
+        dial_command(Some(apply_flags("b", false, true)), &mut deferred);
+        let Some(ConnCommand::Apply {
+            config,
+            update_timing,
+            push_routes,
+        }) = deferred
+        else {
+            panic!("expected a parked Apply");
+        };
+        assert_eq!(config.client_id, "b");
+        assert!(update_timing && push_routes, "both disjoint deltas survive");
     }
 }
