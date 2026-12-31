@@ -102,7 +102,8 @@ pub enum CoreAction {
         in_reply_to: u32,
     },
     /// A Pong matched an outstanding ping — liveness proof. `at` is the
-    /// FRAME-ARRIVAL time carried from the reader (#110 race 2).
+    /// FRAME-ARRIVAL time carried from the reader, not the processing
+    /// time — under queue backlog the two differ.
     PongMatched { nonce: u64, at: std::time::Instant },
     /// Unknown message type skipped via its length prefix (counted/logged
     /// by the adapter).

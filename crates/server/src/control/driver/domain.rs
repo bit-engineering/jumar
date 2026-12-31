@@ -381,8 +381,8 @@ impl ControlDriver {
                 }
                 machine::ServerAction::PongMatched { nonce, at } => {
                     if let Some((owner, _)) = self.registration.registered() {
-                        // #110 race 2: the arbitrator compares the Pong's
-                        // ARRIVAL time (carried from the reader's frame
+                        // The arbitrator compares the Pong's ARRIVAL
+                        // time (carried from the reader's frame
                         // timestamp) against the deadline — not the
                         // processing time, which under queue backlog
                         // could purge a live incumbent.
@@ -519,8 +519,8 @@ impl ControlDriver {
         }
     }
 
-    /// #110 race 3: the winner purges the arbitration loser and claims
-    /// the owner key atomically under ONE lock hold (the Registry
+    /// The winner purges the arbitration loser and claims the owner
+    /// key atomically under ONE lock hold (the Registry
     /// lock), so no third Hello can register the freed key
     /// between purge and claim. Runs in the winner's own driver BEFORE
     /// the machine sends the final HelloAck (otherwise the first
@@ -706,9 +706,9 @@ impl ControlDriver {
                 None
             }
             ArbMsg::ArbitrationWon { incumbent } => {
-                // #110 race 3: purge the loser and claim the owner key
-                // atomically under one lock hold, BEFORE the machine
-                // sends the final HelloAck.
+                // Purge the loser and claim the owner key atomically
+                // under one lock hold, BEFORE the machine sends the
+                // final HelloAck.
                 if !self.claim_after_arbitration_win(incumbent).await {
                     return Some(ServerTeardown::ArbitrationClaimFailed);
                 }

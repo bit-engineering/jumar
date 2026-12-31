@@ -170,9 +170,9 @@ pub struct OpeningStreamBudget {
     _stream: OwnedSemaphorePermit,
 }
 
-/// Accept phase: per-IP connection guard + handshake-phase guards
-///. Records the matching edge-log reason on
-/// every rejection. Rate checks stay at the call site (stateless).
+/// Accept phase: per-IP connection guard + handshake-phase guards.
+/// Records the matching edge-log reason on every rejection. Rate
+/// checks stay at the call site (stateless).
 pub fn accept(
     shared: &Arc<Shared>,
     ip: IpAddr,
@@ -368,9 +368,8 @@ pub fn ip_stream_permit(
 }
 
 /// per-client concurrent stream permit — acquired before any send,
-/// so the limit is answered instantly. No logging here; the caller maps
-/// the error to its OpenError and records the reason.
-/// records its own rejection like its siblings (ip_stream_permit etc.).
+/// so the limit is answered instantly. Records StreamLimit on
+/// refusal, like its siblings (ip_stream_permit etc.).
 pub fn stream_permit(
     dest: &ClientDest,
     ip: IpAddr,

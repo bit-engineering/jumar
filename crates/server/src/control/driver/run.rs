@@ -216,8 +216,8 @@ pub(crate) async fn drive_control_v4(
             _ = &mut control_deadline, if matches!(driver.stream, ControlStream::Awaiting(_)) => {
                 break 'drive ServerTeardown::ControlStreamTimeout;
             }
-            // #110 race 2: channel messages are drained BEFORE the tick
-            // fires (biased select) — a Pong that already arrived must be
+            // Channel messages are drained BEFORE the tick fires
+            // (biased select) — a Pong that already arrived must be
             // processed before the tick can expire the arbitration it
             // answers. Deadline expiry only matters for dead incumbents,
             // whose drivers are not flooded and keep ticking.

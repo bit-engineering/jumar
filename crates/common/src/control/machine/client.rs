@@ -57,7 +57,7 @@ pub enum ClientAction {
     },
     /// A Pong matched an outstanding ping — liveness proof. `at` is the
     /// FRAME-ARRIVAL time carried from the reader, not the processing
-    /// time (#110 race 2).
+    /// time — under queue backlog the two differ.
     PongMatched { nonce: u64, at: Instant },
     /// Unknown message type skipped via its length prefix (counted/logged
     /// by the adapter).

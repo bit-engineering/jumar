@@ -259,7 +259,7 @@ impl IpStreamBudget {
 }
 
 // ---------------------------------------------------------------------------
-// Edge limiters (issues,)
+// Edge limiters
 // ---------------------------------------------------------------------------
 
 /// Per-source-IP concurrent connection limit. The guard decrements on drop,

@@ -32,9 +32,9 @@ pub type ReaderMsg = channel::ReaderMsg<MachineEvent>;
 pub enum ArbMsg {
     /// A machine event routed from another driver or the actor.
     Event(MachineEvent),
-    /// #110 race 3: this connection WON an arbitration — purge the loser
-    /// (conn id) and claim the owner key atomically under one lock hold,
-    /// then accept.
+    /// This connection WON an arbitration — purge the loser (conn id)
+    /// and claim the owner key atomically under one lock hold, then
+    /// accept.
     ArbitrationWon { incumbent: ConnId },
 }
 
@@ -342,8 +342,8 @@ impl Registry {
     }
 
     /// Arbitration win: purge the loser and claim the owner key
-    /// atomically under ONE lock hold (#110 race 3), so no third Hello
-    /// can register the freed key between purge and claim.
+    /// atomically under ONE lock hold, so no third Hello can register
+    /// the freed key between purge and claim.
     pub async fn claim(
         &self,
         owner: &Arc<Owner>,

@@ -49,6 +49,17 @@ check_regex 'step [0-9]'
 check_regex 'round-[0-9]'
 check_fixed 'per ;'
 check_fixed '(class).'
+# mangled-reference remnants of mechanical cleanups
+check_fixed ', /)'
+check_fixed 'since ;'
+check_fixed '(issues,)'
+# a doc line that is nothing but "///." (severed sentence remnant)
+check_regex '^[[:space:]]*///\.[[:space:]]*$'
+# issue-reference narration at the START of a comment line — code states
+# the invariant, not the history (CODING-STYLE.md); mid-comment
+# back-references for accepted residuals go through the allowlist count
+# below instead.
+check_regex '^[[:space:]]*//+[[:space:]]*#[0-9]'
 
 # --- 2. issue-reference occurrences ---------------------------------------
 # \b after the digits excludes Rust format specifiers like {:#04x}.

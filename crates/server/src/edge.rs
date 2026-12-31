@@ -328,7 +328,7 @@ where
     // permits across the pipe.
     let _stream = opening.into_streaming();
     // Pipe raw from the first byte — the edge read nothing.
-    // Idle timeout (default 300 s since ; 0 opts out).
+    // Idle timeout (default 300 s; 0 opts out).
     let _ = pipe_with_owner_shutdown(
         io,
         &mut stream,

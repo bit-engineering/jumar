@@ -108,7 +108,8 @@ pub enum AskEvent {
 pub enum ArbAction {
     /// Send a Ping with this nonce on the incumbent (proof of life).
     /// Carries the owner key so the adapter can report a demonstrable
-    /// death (Closed) when the probe is undeliverable (#110 race 1).
+    /// death (Closed) when the probe is undeliverable — a driver that
+    /// cannot receive the probe is gone.
     Probe {
         key: OwnerKey,
         incumbent: ConnId,
@@ -133,9 +134,9 @@ pub enum ArbAction {
         nonce: u64,
     },
     /// Incumbent lost: the winner's driver purges the loser and claims
-    /// the owner key atomically under one lock hold (#110 race 3) —
-    /// delivered as a driver message, not two separate actions, so no
-    /// third Hello can register the freed key in between.
+    /// the owner key atomically under one lock hold — delivered as a
+    /// driver message, not two separate actions, so no third Hello can
+    /// register the freed key in between.
     ContenderWon {
         key: OwnerKey,
         incumbent: ConnId,

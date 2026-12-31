@@ -187,7 +187,7 @@ pub enum LogDecision {
 ///
 /// - `first_then_suppress(n)`: log the first n events, then one
 ///   suppression notice, then silence — for peer-controlled detail
-///   strings (Result frames, /).
+///   strings (Result frames).
 /// - `every_k(k)`: log the first event, then every k-th, with the
 ///   running total available as `count` — for unknown message types
 ///   (PROTOCOL.md §3.3).

@@ -378,10 +378,9 @@ fn route_action(
                 ArbMsg::Event(machine::ServerEvent::Probe { nonce }),
             );
             if !delivered {
-                // #110 race 1, structural: the incumbent's driver is
-                // gone — teardown and purge both exit the driver and
-                // close its channel, so send-failure IS the demonstrable
-                // death the send-failure itself demonstrates.
+                // The incumbent's driver is gone: teardown and purge
+                // both exit the driver and close its channel, so a
+                // failed send IS the demonstrable death.
                 queue.extend(arbitrator.handle_ask(AskEvent::Closed {
                     key,
                     conn: incumbent,

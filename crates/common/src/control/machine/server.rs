@@ -111,8 +111,8 @@ pub enum ServerAction {
     /// A Pong matched an outstanding ping or probe — liveness proof (the
     /// server adapter routes it to the arbitrator). `at` is the
     /// FRAME-ARRIVAL time carried from the reader, not the processing
-    /// time (#110 race 2: under queue backlog the two differ, and the
-    /// arbitrator must compare arrival against the deadline).
+    /// time — under queue backlog the two differ, and the arbitrator
+    /// must compare arrival against the deadline.
     PongMatched { nonce: u64, at: Instant },
     /// Unknown message type skipped via its length prefix (counted/logged
     /// by the adapter).

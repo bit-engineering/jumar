@@ -2,7 +2,7 @@
 //!
 //! Terminates TLS on the configured sni-mode listeners (one or more
 //! wildcard certificates, selected by SNI; unmatched SNI names are refused
-//! at the handshake, /). Listeners route exclusively by the SNI name
+//! at the handshake). Listeners route exclusively by the SNI name
 //! under the (port, optional hostname) key — the edge never parses
 //! visitor HTTP. The reserved `control` address dispatches to the
 //! v4 control channel (HTTP Upgrade with Bearer auth + version negotiation
