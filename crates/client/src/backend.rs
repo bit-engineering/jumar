@@ -369,10 +369,18 @@ async fn open_backend(
 }
 
 /// Upper bound for visitor bytes stashed while the backend opens.
-/// Beyond the cap the read branch disables and the bytes stay in the
+/// Beyond the cap reads stay disabled and the bytes remain in the
 /// transport's flow-controlled buffer (bounded by the stream receive
-/// window); the pipe drains them once the open completes.
+/// window); the pipe drains them once the open completes. Reset
+/// detection switches to a periodic write probe at the cap (see
+/// [`watch_visitor`]) so a reset still aborts the open promptly.
 const VISITOR_STASH_CAP: usize = 64 * 1024;
+
+/// Reset-probe interval once the visitor stash is full: reads stay
+/// disabled at the cap, so reset detection switches to a periodic
+/// empty-write probe. Well below the backend connect timeout, so a
+/// reset still aborts the open promptly.
+const STASH_FULL_PROBE_INTERVAL: Duration = Duration::from_millis(150);
 
 /// What one read of the visitor stream during the backend open
 /// yielded.
@@ -385,6 +393,9 @@ enum VisitorChunk {
     HalfClosed,
     /// Reset or connection error — the visitor is gone.
     Gone,
+    /// Stash full: the periodic reset probe found the stream still
+    /// writable (or inconclusive) — keep waiting.
+    ProbePassed,
 }
 
 /// Race the backend-open phase against the visitor stream: abort when
@@ -409,9 +420,9 @@ where
     let step = loop {
         tokio::select! {
             r = &mut phase => break Some(r),
-            chunk = read_visitor_chunk(stream, &mut stash), if reading && stash.len() < VISITOR_STASH_CAP => {
+            chunk = watch_visitor(stream, &mut stash), if reading => {
                 match chunk {
-                    VisitorChunk::Data => {}
+                    VisitorChunk::Data | VisitorChunk::ProbePassed => {}
                     VisitorChunk::HalfClosed => reading = false,
                     VisitorChunk::Gone => break None,
                 }
@@ -422,6 +433,31 @@ where
         Some(Ok(t)) => Ok(OpenOutcome::Open(t, stash)),
         Some(Err(e)) => Err(e),
         None => Ok(OpenOutcome::VisitorGone),
+    }
+}
+
+/// Watch the visitor stream during the backend open: stash payload
+/// until the cap, then keep watching for a reset with a periodic
+/// empty-write probe — otherwise a reset after a full stash would go
+/// unnoticed until the phase ends (the read branch disables at the
+/// cap). One branch future, so the select never holds two mutable
+/// borrows of the stream.
+async fn watch_visitor<S>(stream: &mut S, stash: &mut Vec<u8>) -> VisitorChunk
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    if stash.len() < VISITOR_STASH_CAP {
+        return read_visitor_chunk(stream, stash).await;
+    }
+    // Stash full: reads stay disabled (bytes remain in the
+    // flow-controlled transport buffer), so detect a reset by probing
+    // the write side periodically. A reset fails the empty write; a
+    // half-close stays writable, and an inconclusive poll never
+    // aborts (the known never-false-abort trade-off).
+    tokio::time::sleep(STASH_FULL_PROBE_INTERVAL).await;
+    match probe_stream_write(stream).await {
+        WriteProbe::Reset => VisitorChunk::Gone,
+        WriteProbe::Writable | WriteProbe::Unknown => VisitorChunk::ProbePassed,
     }
 }
 
@@ -1294,6 +1330,29 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(outcome, OpenOutcome::Open(1, _)));
+    }
+
+    #[tokio::test]
+    async fn reset_after_the_stash_fills_is_still_detected() {
+        // Regression: once the stash is full the read branch disables,
+        // so reset detection switches to the periodic write probe — a
+        // visitor that fills the stash and then resets must still
+        // abort the open promptly instead of waiting for the phase.
+        let (mut a, mut b) = tokio::io::duplex(64);
+        let writer = tokio::spawn(async move {
+            // Exactly the cap: the reader stashes all of it, then the
+            // visitor resets (dropping the peer fails later writes).
+            let payload = vec![b'x'; VISITOR_STASH_CAP];
+            b.write_all(&payload).await.unwrap();
+            drop(b);
+        });
+        let phase = std::future::pending::<Result<(), OpenError>>();
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(5), open_with_reset_abort(&mut a, phase))
+                .await
+                .expect("a reset after a full stash must still be detected");
+        assert!(matches!(outcome, Ok(OpenOutcome::VisitorGone)));
+        writer.await.unwrap();
     }
 
     #[tokio::test]
