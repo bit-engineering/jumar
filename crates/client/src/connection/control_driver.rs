@@ -10,6 +10,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::backend::RouteTable;
 use crate::config::ClientConfig;
 use jumar_common::control::{channel, machine, Teardown};
 use tokio::io::AsyncWrite;
@@ -134,7 +135,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
     ) -> Self {
         let inbound = InboundGate::new(
             &config,
-            Arc::new(config.routes.clone()),
+            Arc::new(RouteTable::new(&config.routes)),
             edge_ip,
             &host,
             port,
@@ -347,7 +348,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                         self.config.routes.len()
                     );
                     self.inbound
-                        .set_routes(Arc::new(self.config.routes.clone()));
+                        .set_routes(Arc::new(RouteTable::new(&self.config.routes)));
                     self.pending.push_back(machine::ClientEvent::PushSnapshot {
                         routes: self
                             .config

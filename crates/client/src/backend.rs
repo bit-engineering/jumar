@@ -86,13 +86,43 @@ fn check_peer(peer: &str, mode: ProxyMode) -> Result<(), &'static str> {
 /// 10 s is generous for real networks.
 pub const OPEN_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The data-plane route table: ONE exact hash lookup per stream open
+/// instead of an O(routes) scan that re-normalizes (and allocates)
+/// every examined route. Keys are normalized ONCE at construction
+/// (config load/reload), so the per-open work is a single hash of the
+/// already-normalized stream-open key. Config validation rejects
+/// duplicate normalized keys, so the map cannot silently drop a route.
+#[derive(Clone, Default)]
+pub struct RouteTable {
+    by_key: std::collections::HashMap<RouteKey, RouteConfig>,
+}
+
+impl RouteTable {
+    pub fn new(routes: &[RouteConfig]) -> Self {
+        let by_key = routes
+            .iter()
+            .map(|r| (r.edge.normalized(), r.clone()))
+            .collect();
+        Self { by_key }
+    }
+
+    pub fn get(&self, key: &RouteKey) -> Option<&RouteConfig> {
+        self.by_key.get(key)
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.by_key.len()
+    }
+}
+
 /// Per-connection data-plane parameters for [`handle_request`]:
 /// one struct instead of nine arguments, so a new knob cannot be
 /// forgotten at a call site and the live-reload path updates exactly
 /// the fields that are live-mutable.
 #[derive(Clone)]
 pub struct DataPlaneConfig {
-    pub routes: Arc<Vec<RouteConfig>>,
+    pub routes: Arc<RouteTable>,
     /// Edge IP as connected (PROXY destination address; the destination
     /// PORT comes from each stream frame).
     pub edge_ip: Option<IpAddr>,
@@ -181,7 +211,7 @@ pub async fn handle_request<S>(
     // not be able to flood or forge the client log via oversized or
     // bidi-laden hostnames).
     let label = jumar_common::logging::sanitize_log_field(&format_edge(&key), 128);
-    let Some(route) = routes.iter().find(|r| r.edge.normalized() == key).cloned() else {
+    let Some(route) = routes.get(&key).cloned() else {
         if proxy_log_budget.take() {
             warn!("request for {label:?}: no local route, dropping stream");
         }
@@ -448,6 +478,53 @@ mod tests {
 
     fn v4(s: &str) -> Option<IpAddr> {
         Some(s.parse().unwrap())
+    }
+
+    #[test]
+    fn route_table_lookup_is_exact_and_normalized() {
+        // keys are normalized ONCE at construction; a stream-open key
+        // in any case/trailing-dot variant hits the same entry, and
+        // an unknown key misses — one hash lookup, no per-open scan.
+        let routes = vec![
+            RouteConfig {
+                edge: jumar_common::parse_edge("App.Example.COM:443").expect("valid route"),
+                backend: "127.0.0.1:3000".to_string(),
+                proxy_protocol: Default::default(),
+            },
+            RouteConfig {
+                edge: jumar_common::parse_edge(":8443").expect("valid route"),
+                backend: "127.0.0.1:8443".to_string(),
+                proxy_protocol: Default::default(),
+            },
+        ];
+        let table = RouteTable::new(&routes);
+        assert_eq!(table.len(), 2);
+
+        let hit = RouteKey {
+            port: 443,
+            hostname: Some("app.example.com.".to_string()),
+        }
+        .normalized();
+        assert_eq!(
+            table.get(&hit).map(|r| r.backend.as_str()),
+            Some("127.0.0.1:3000")
+        );
+
+        let any_host = RouteKey {
+            port: 8443,
+            hostname: None,
+        };
+        assert_eq!(
+            table.get(&any_host).map(|r| r.backend.as_str()),
+            Some("127.0.0.1:8443")
+        );
+
+        let miss = RouteKey {
+            port: 443,
+            hostname: Some("other.example.com".to_string()),
+        }
+        .normalized();
+        assert!(table.get(&miss).is_none());
     }
 
     #[tokio::test]
@@ -766,7 +843,7 @@ mod tests {
 
     async fn run_one_stream(
         budget: Arc<LogTokens>,
-        routes: Arc<Vec<RouteConfig>>,
+        routes: Arc<RouteTable>,
         frame: Option<Vec<u8>>,
         open_frame_timeout: Duration,
     ) {
@@ -794,7 +871,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_stream_open_warning_path_draws_from_the_budget() {
-        let routes: Arc<Vec<RouteConfig>> = Arc::new(Vec::new());
+        let routes: Arc<RouteTable> = Arc::new(RouteTable::default());
         let flooded = |budget: &Arc<LogTokens>| {
             assert_eq!(
                 budget.remaining(),

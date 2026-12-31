@@ -9,7 +9,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::config::{ClientConfig, RouteConfig};
+use crate::backend::RouteTable;
+use crate::config::ClientConfig;
 use jumar_common::control::frame;
 use tokio::sync::Semaphore;
 
@@ -44,7 +45,7 @@ pub struct InboundGate {
 impl InboundGate {
     pub fn new(
         config: &ClientConfig,
-        routes: Arc<Vec<RouteConfig>>,
+        routes: Arc<RouteTable>,
         edge_ip: Option<IpAddr>,
         host: &str,
         port: u16,
@@ -65,7 +66,7 @@ impl InboundGate {
 
     #[allow(clippy::too_many_arguments)]
     fn with_limits(
-        routes: Arc<Vec<RouteConfig>>,
+        routes: Arc<RouteTable>,
         edge_ip: Option<IpAddr>,
         host: String,
         port: u16,
@@ -178,7 +179,7 @@ impl InboundGate {
 
     /// Config reload changed only the routes (PROTOCOL.md §4.2): new streams get the
     /// new route set.
-    pub fn set_routes(&mut self, routes: Arc<Vec<RouteConfig>>) {
+    pub fn set_routes(&mut self, routes: Arc<RouteTable>) {
         self.data_plane.routes = routes;
     }
 
@@ -190,7 +191,7 @@ impl InboundGate {
     }
 
     #[cfg(test)]
-    pub fn data_plane_routes(&self) -> &Arc<Vec<RouteConfig>> {
+    pub fn data_plane_routes(&self) -> &Arc<RouteTable> {
         &self.data_plane.routes
     }
 
@@ -209,7 +210,7 @@ mod tests {
 
     fn gate(max_inbound: usize, rate_burst: u32, refill_per_sec: f64) -> InboundGate {
         InboundGate::with_limits(
-            Arc::new(vec![]),
+            Arc::new(RouteTable::default()),
             None,
             "edge.example.com".to_string(),
             443,
@@ -291,7 +292,7 @@ mod tests {
     #[test]
     fn set_routes_replaces_the_data_plane_routes() {
         let mut g = gate(4, 4, 8.0);
-        let routes: Arc<Vec<RouteConfig>> = Arc::new(vec![]);
+        let routes: Arc<RouteTable> = Arc::new(RouteTable::default());
         g.set_routes(routes.clone());
         assert!(Arc::ptr_eq(&g.data_plane.routes, &routes));
     }
