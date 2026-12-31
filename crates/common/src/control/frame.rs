@@ -187,10 +187,17 @@ pub fn decode_data_frame(buf: &[u8], max_payload: u32) -> Result<(usize, &[u8]),
     if len > max_payload {
         return Err(FrameError::TooLarge(len));
     }
-    if buf.len() < 4 + len as usize {
+    // checked_add: on a 32-bit target a peer-supplied len near
+    // u32::MAX would overflow 4 + len when a caller's max_payload
+    // permits it (latent — current caps are far below). The length
+    // that cannot even be addressed is too large by construction.
+    let end = 4usize
+        .checked_add(len as usize)
+        .ok_or(FrameError::TooLarge(len))?;
+    if buf.len() < end {
         return Err(FrameError::TruncatedPayload);
     }
-    Ok((4 + len as usize, &buf[4..4 + len as usize]))
+    Ok((end, &buf[4..end]))
 }
 
 // ---------------------------------------------------------------------------
@@ -510,6 +517,21 @@ mod tests {
             decode_data_frame(&buf[..2], MAX_FRAME_PAYLOAD),
             Err(FrameError::TruncatedHeader)
         );
+    }
+
+    #[test]
+    fn data_frame_length_at_the_u32_boundary_never_overflows() {
+        // a peer-supplied length at the u32 boundary must produce a
+        // clean error, never an arithmetic overflow (32-bit targets:
+        // 4 + len wraps) or an invalid slice range. 64-bit targets
+        // reach the truncated-payload check; 32-bit targets reject
+        // at the checked add — both are clean rejections.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_data_frame(&buf, u32::MAX),
+            Err(FrameError::TruncatedPayload | FrameError::TooLarge(_))
+        ));
     }
 
     #[test]
