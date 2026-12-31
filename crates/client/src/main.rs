@@ -40,7 +40,7 @@ async fn main() {
     // watcher startup is detected as a change instead of being latched
     // as "already applied". One shared loader (capped, FIFO-safe,
     // deadline-bounded read + UTF-8 check + parse).
-    let (config, raw_config_bytes): (ClientConfig, Vec<u8>) =
+    let (raw_config, raw_config_bytes): (crate::config::RawClientConfig, Vec<u8>) =
         match jumar_common::startup::load_config_bytes_async(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -49,14 +49,19 @@ async fn main() {
                 std::process::exit(1);
             }
         };
-    if let Err(e) = crate::config::validate_client_config(&config) {
-        // pre-init, see above.
-        eprintln!(
-            "invalid config {path}: {}",
-            jumar_common::logging::error_chain(&e)
-        );
-        std::process::exit(1);
-    }
+    // validate + convert into the typed runtime config (the raw CA
+    // pair becomes the CaTrust enum here).
+    let config: ClientConfig = match raw_config.into_validated() {
+        Ok(c) => c,
+        Err(e) => {
+            // pre-init, see above.
+            eprintln!(
+                "invalid config {path}: {}",
+                jumar_common::logging::error_chain(&e)
+            );
+            std::process::exit(1);
+        }
+    };
 
     // structured logging — installed once the config is known.
     jumar_common::logging::init(&config.log);
@@ -110,7 +115,7 @@ async fn main() {
     // at the CA path must not be read whole at startup either.
     // async variant — the whole open+fstat+read runs inside one
     // deadline with a race-free non-regular-file check.
-    let initial_ca = match config.ca_cert.as_deref() {
+    let initial_ca = match config.ca_trust.path() {
         Some(p) => {
             jumar_common::fsutil::read_file_capped_async(p, jumar_common::fsutil::MAX_PEM_BYTES)
                 .await

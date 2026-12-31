@@ -10,13 +10,20 @@ use jumar_common::{
     MAX_CLIENT_LABEL_LEN,
 };
 
-/// Client-side configuration (`jumar client`).
+/// Client-side configuration, RAW serde surface (`jumar client`).
+///
+/// This struct mirrors the TOML file exactly — flat keys, including
+/// the `ca_cert` / `ca_cert_only` pair, which allows invalid
+/// combinations. It is converted into the typed [`ClientConfig`] at
+/// load ([`RawClientConfig::into_validated`]), so the invalid states
+/// never reach runtime — mirroring the server's RawAuthRule →
+/// AuthCredential conversion.
 ///
 /// Debug is hand-written: the derived impl would print the plaintext
 /// token — a latent leak if anyone ever logs `{config:?}`.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ClientConfig {
+pub struct RawClientConfig {
     /// The server's address, e.g. "jumar.example.com" (port defaults to
     /// 443) or "jumar.example.com:8443". IPv6 literals use brackets:
     /// "[::1]:443". The host part is used for DNS, TCP, TLS SNI
@@ -71,9 +78,9 @@ pub struct ClientConfig {
     pub routes: Vec<RouteConfig>,
 }
 
-impl std::fmt::Debug for ClientConfig {
+impl std::fmt::Debug for RawClientConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ClientConfig")
+        f.debug_struct("RawClientConfig")
             .field("server_addr", &self.server_addr)
             .field("client_id", &self.client_id)
             .field("token", &"<redacted>")
@@ -116,6 +123,128 @@ fn default_expected_visitors_per_client() -> usize {
     64
 }
 
+/// Trust mode for the server certificate — the interpreted form of
+/// the raw `ca_cert` / `ca_cert_only` TOML pair. Exactly one variant
+/// applies by construction; the pair is converted into this at load,
+/// so the invalid combination (only without a CA) is unrepresentable
+/// at runtime.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum CaTrust {
+    /// Built-in public roots only (no `ca_cert` configured).
+    System,
+    /// Built-in public roots PLUS the configured CA.
+    Additional(String),
+    /// ONLY the configured CA — built-in public roots dropped.
+    Only(String),
+}
+
+impl CaTrust {
+    /// The configured CA path, if any.
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            CaTrust::System => None,
+            CaTrust::Additional(p) | CaTrust::Only(p) => Some(p),
+        }
+    }
+
+    /// Trust only the configured CA (built-in roots dropped).
+    pub fn only_configured(&self) -> bool {
+        matches!(self, CaTrust::Only(_))
+    }
+}
+
+/// Client-side configuration, TYPED runtime form. Same fields as
+/// [`RawClientConfig`] except the CA pair, which is the [`CaTrust`]
+/// enum — produced only by [`RawClientConfig::into_validated`].
+///
+/// Debug is hand-written: the derived impl would print the plaintext
+/// token — a latent leak if anyone ever logs `{config:?}`.
+#[derive(Clone)]
+pub struct ClientConfig {
+    pub server_addr: String,
+    pub client_id: String,
+    pub token: String,
+    pub ca_trust: CaTrust,
+    pub backend_connect_timeout_secs: u64,
+    pub liveness_timeout_secs: u64,
+    pub stream_idle_timeout_secs: u64,
+    pub expected_visitors_per_client: usize,
+    pub log: LogConfig,
+    pub routes: Vec<RouteConfig>,
+}
+
+impl std::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("server_addr", &self.server_addr)
+            .field("client_id", &self.client_id)
+            .field("token", &"<redacted>")
+            .field("ca_trust", &self.ca_trust)
+            .field(
+                "backend_connect_timeout_secs",
+                &self.backend_connect_timeout_secs,
+            )
+            .field("liveness_timeout_secs", &self.liveness_timeout_secs)
+            .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
+            .field(
+                "expected_visitors_per_client",
+                &self.expected_visitors_per_client,
+            )
+            .field("log", &self.log)
+            .field("routes", &self.routes)
+            .finish()
+    }
+}
+
+impl RawClientConfig {
+    /// Validate, then convert into the typed runtime config. The raw
+    /// `ca_cert` / `ca_cert_only` pair becomes the [`CaTrust`] enum
+    /// here, so the invalid combination never reaches runtime. The
+    /// complete destructuring — no `..` — keeps the raw and typed
+    /// field lists in sync at compile time: adding a field to either
+    /// struct breaks the build.
+    pub fn into_validated(self) -> Result<ClientConfig, ConfigError> {
+        validate_client_config(&self)?;
+        let RawClientConfig {
+            server_addr,
+            client_id,
+            token,
+            ca_cert,
+            ca_cert_only,
+            backend_connect_timeout_secs,
+            liveness_timeout_secs,
+            stream_idle_timeout_secs,
+            expected_visitors_per_client,
+            log,
+            routes,
+        } = self;
+        let ca_trust = match (ca_cert, ca_cert_only) {
+            (None, false) => CaTrust::System,
+            (Some(path), false) => CaTrust::Additional(path),
+            (Some(path), true) => CaTrust::Only(path),
+            // validation rejects this above; fail closed anyway
+            // (defense in depth, mirroring the old connect-time check)
+            (None, true) => {
+                return Err(ConfigError::Validation(
+                    "ca_cert_only requires ca_cert".to_string(),
+                ))
+            }
+        };
+        Ok(ClientConfig {
+            server_addr,
+            client_id,
+            token,
+            ca_trust,
+            backend_connect_timeout_secs,
+            liveness_timeout_secs,
+            stream_idle_timeout_secs,
+            expected_visitors_per_client,
+            log,
+            routes,
+        })
+    }
+}
+
 impl ClientConfig {
     pub fn backend_connect_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.backend_connect_timeout_secs)
@@ -134,7 +263,7 @@ impl ClientConfig {
     /// malicious server can pin (buffers, tasks, backend sockets); the
     /// effective end-to-end limit is min(server-derived pool, this).
     pub fn max_inbound_streams(&self) -> usize {
-        self.expected_visitors_per_client.saturating_mul(4)
+        derived_max_inbound_streams(self.expected_visitors_per_client)
     }
 
     /// Derived sustained rate limit for inbound (data-plane) stream
@@ -145,10 +274,23 @@ impl ClientConfig {
     /// churn cannot starve legitimate visitors while still bounding a
     /// compromised server's churn.
     pub fn max_inbound_streams_per_sec(&self) -> u64 {
-        u64::try_from(self.expected_visitors_per_client)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(8)
+        derived_max_inbound_streams_per_sec(self.expected_visitors_per_client)
     }
+}
+
+/// Derived cap on concurrently live inbound streams: 4×V. Free
+/// function so validation (on the raw config) and the runtime getter
+/// (on the typed config) share one definition.
+fn derived_max_inbound_streams(expected_visitors_per_client: usize) -> usize {
+    expected_visitors_per_client.saturating_mul(4)
+}
+
+/// Derived sustained rate limit for inbound stream opens: 8×V per
+/// second. See [`derived_max_inbound_streams`].
+fn derived_max_inbound_streams_per_sec(expected_visitors_per_client: usize) -> u64 {
+    u64::try_from(expected_visitors_per_client)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(8)
 }
 /// Parse a numeric port string; must be 1-65535. `addr` is the full
 /// address, used for the error message.
@@ -314,7 +456,7 @@ fn validate_backend(backend: &str) -> Result<(), ConfigError> {
     }
 }
 
-pub fn validate_client_config(config: &ClientConfig) -> Result<(), ConfigError> {
+pub fn validate_client_config(config: &RawClientConfig) -> Result<(), ConfigError> {
     validate_identity(config)?;
     validate_tls(config)?;
     validate_routes(config)?;
@@ -323,7 +465,7 @@ pub fn validate_client_config(config: &ClientConfig) -> Result<(), ConfigError> 
 }
 
 /// Address, client label and auth token.
-fn validate_identity(config: &ClientConfig) -> Result<(), ConfigError> {
+fn validate_identity(config: &RawClientConfig) -> Result<(), ConfigError> {
     // Strict address parsing: a typo'd port fails here, not after
     // reconnecting forever.
     parse_server_addr(&config.server_addr)?;
@@ -353,7 +495,7 @@ fn validate_identity(config: &ClientConfig) -> Result<(), ConfigError> {
 }
 
 /// CA certificate settings.
-fn validate_tls(config: &ClientConfig) -> Result<(), ConfigError> {
+fn validate_tls(config: &RawClientConfig) -> Result<(), ConfigError> {
     // ca_cert_only without ca_cert would trust nothing at all —
     // every dial would fail. Fail fast at startup instead.
     if config.ca_cert_only && config.ca_cert.is_none() {
@@ -367,7 +509,7 @@ fn validate_tls(config: &ClientConfig) -> Result<(), ConfigError> {
 /// Routes: at least one entry, valid hostnames, unique normalized keys,
 /// parseable backends. (Server-side listener and grant checks happen at
 /// registration.)
-fn validate_routes(config: &ClientConfig) -> Result<(), ConfigError> {
+fn validate_routes(config: &RawClientConfig) -> Result<(), ConfigError> {
     if config.routes.is_empty() {
         return Err(ConfigError::Validation(
             "at least one [[routes]] entry is required".to_string(),
@@ -397,7 +539,7 @@ fn validate_routes(config: &ClientConfig) -> Result<(), ConfigError> {
 }
 
 /// Durations and derived caps.
-fn validate_limits(config: &ClientConfig) -> Result<(), ConfigError> {
+fn validate_limits(config: &RawClientConfig) -> Result<(), ConfigError> {
     // the shared duration bound check (common::config::
     // check_secs). stream_idle_timeout_secs may be 0 (explicit
     // opt-out), so only the upper bound applies to it.
@@ -422,14 +564,14 @@ fn validate_limits(config: &ClientConfig) -> Result<(), ConfigError> {
     }
     validate_semaphore_permits(
         "expected_visitors_per_client (derived max_inbound_streams = 4×)",
-        config.max_inbound_streams(),
+        derived_max_inbound_streams(config.expected_visitors_per_client),
     )?;
     // the same derived cap also feeds a u32 token-bucket burst in
     // the client connection (connection.rs) — above u32::MAX it was
     // silently clamped there with unwrap_or(u32::MAX), contradicting the
     // documented "burst allowance equals max_inbound_streams()". Validate
     // the consumer bound explicitly (mirroring).
-    if config.max_inbound_streams() > u32::MAX as usize {
+    if derived_max_inbound_streams(config.expected_visitors_per_client) > u32::MAX as usize {
         return Err(ConfigError::Validation(format!(
             "expected_visitors_per_client must be <= {} (derived max_inbound_streams = 4×V must fit its u32 consumer)",
             u32::MAX as usize / 4
@@ -443,8 +585,8 @@ mod tests {
     use super::*;
     use jumar_common::config::MAX_CONFIG_DURATION_SECS;
 
-    fn valid() -> ClientConfig {
-        ClientConfig {
+    fn valid() -> RawClientConfig {
+        RawClientConfig {
             server_addr: "jumar.example.com".to_string(),
             client_id: "stack-a".to_string(),
             token: "0123456789abcdef0123456789abcdef".to_string(),
@@ -577,6 +719,30 @@ mod tests {
     }
 
     #[test]
+    fn ca_pair_converts_into_the_ca_trust_enum() {
+        // the raw pair's four combinations map to exactly three enum
+        // variants; the fourth (only without a CA) is rejected.
+        let mut c = valid();
+        assert!(matches!(
+            c.clone().into_validated().unwrap().ca_trust,
+            CaTrust::System
+        ));
+        c.ca_cert = Some("certs/ca.pem".to_string());
+        assert!(matches!(
+            c.clone().into_validated().unwrap().ca_trust,
+            CaTrust::Additional(p) if p == "certs/ca.pem"
+        ));
+        c.ca_cert_only = true;
+        assert!(matches!(
+            c.clone().into_validated().unwrap().ca_trust,
+            CaTrust::Only(p) if p == "certs/ca.pem"
+        ));
+        c.ca_cert = None;
+        let err = c.into_validated().unwrap_err().to_string();
+        assert!(err.contains("ca_cert_only requires ca_cert"), "{err}");
+    }
+
+    #[test]
     fn rejects_zero_liveness_timeout() {
         // the client liveness knob must be > 0.
         let mut c = valid();
@@ -594,13 +760,13 @@ mod tests {
         for (name, set) in [
             (
                 "backend_connect_timeout_secs",
-                (|c: &mut ClientConfig| c.backend_connect_timeout_secs = u64::MAX)
-                    as fn(&mut ClientConfig),
+                (|c: &mut RawClientConfig| c.backend_connect_timeout_secs = u64::MAX)
+                    as fn(&mut RawClientConfig),
             ),
-            ("liveness_timeout_secs", |c: &mut ClientConfig| {
+            ("liveness_timeout_secs", |c: &mut RawClientConfig| {
                 c.liveness_timeout_secs = u64::MAX
             }),
-            ("stream_idle_timeout_secs", |c: &mut ClientConfig| {
+            ("stream_idle_timeout_secs", |c: &mut RawClientConfig| {
                 c.stream_idle_timeout_secs = u64::MAX
             }),
         ] {
@@ -665,7 +831,7 @@ token = "0123456789abcdef0123456789abcdef"
 edge = "app.example.com"
 backend = "127.0.0.1:3000"
 "#;
-        let c: ClientConfig = toml::from_str(toml).unwrap();
+        let c: RawClientConfig = toml::from_str(toml).unwrap();
         assert_eq!(c.backend_connect_timeout_secs, 10);
         assert!(validate_client_config(&c).is_ok());
     }
@@ -682,17 +848,17 @@ token = "0123456789abcdef0123456789abcdef"
 edge = "app.example.com"
 backend = "127.0.0.1:3000"
 "#;
-        let c: ClientConfig = toml::from_str(base).unwrap();
+        let c: RawClientConfig = toml::from_str(base).unwrap();
         assert_eq!(c.log.format, jumar_common::logging::LogFormat::Human);
         assert_eq!(c.log.level, jumar_common::logging::LogLevel::Info);
 
         let json = format!("{base}\n[log]\nformat = \"json\"\nlevel = \"debug\"\n");
-        let c: ClientConfig = toml::from_str(&json).unwrap();
+        let c: RawClientConfig = toml::from_str(&json).unwrap();
         assert_eq!(c.log.format, jumar_common::logging::LogFormat::Json);
         assert_eq!(c.log.level, jumar_common::logging::LogLevel::Debug);
 
         let bad = format!("{base}\n[log]\nformat = \"xml\"\n");
-        assert!(toml::from_str::<ClientConfig>(&bad).is_err());
+        assert!(toml::from_str::<RawClientConfig>(&bad).is_err());
     }
 
     #[test]
@@ -712,7 +878,7 @@ backend = "127.0.0.1:3000"
 {toml_field}
 "#
             );
-            toml::from_str::<ClientConfig>(&toml)
+            toml::from_str::<RawClientConfig>(&toml)
                 .map(|c| c.routes[0].proxy_protocol)
                 .map_err(|e| e.to_string())
         }
@@ -830,7 +996,7 @@ backend = "127.0.0.1:3000"
 "#
             );
             assert!(
-                toml::from_str::<ClientConfig>(&toml).is_err(),
+                toml::from_str::<RawClientConfig>(&toml).is_err(),
                 "edge {bad:?} must fail deserialization"
             );
         }

@@ -121,14 +121,11 @@ async fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
     // here could see different bytes than the comparison saw (write race),
     // latching content as last_ok/last_failed that was never actually
     // parsed, so the settled file could stay unapplied indefinitely.
-    let loaded = jumar_common::startup::parse_config_bytes::<ClientConfig>(
+    let loaded = jumar_common::startup::parse_config_bytes::<crate::config::RawClientConfig>(
         &content,
         &path.to_string_lossy(),
     )
-    .and_then(|cfg| {
-        crate::config::validate_client_config(&cfg)?;
-        Ok(cfg)
-    });
+    .and_then(|raw| raw.into_validated());
     match loaded {
         Ok(cfg) => {
             state.last_ok = Some(content);
@@ -151,7 +148,7 @@ async fn poll_config(path: &Path, state: &mut WatchState) -> WatchOutcome {
 /// the read is the bounded async variant — a blocked read must
 /// not stop subsequent revocation polls.
 async fn check_ca_content(current: &ClientConfig, baseline: &mut Option<Vec<u8>>) -> bool {
-    let Some(path) = current.ca_cert.as_deref() else {
+    let Some(path) = current.ca_trust.path() else {
         return false;
     };
     // capped read (mirrors the server's) — a huge/sparse file
@@ -309,10 +306,13 @@ backend = "127.0.0.1:3000"
     fn fixture(name: &str) -> Fixture {
         let ca = temp_file(&format!("{name}-ca"), "CA-V1");
         let cfg_path = temp_file(&format!("{name}-cfg"), &with_ca(VALID, &ca));
-        let cfg: ClientConfig =
-            jumar_common::startup::load_config_bytes(cfg_path.to_str().unwrap())
-                .unwrap()
-                .0;
+        let cfg: ClientConfig = jumar_common::startup::load_config_bytes::<
+            crate::config::RawClientConfig,
+        >(cfg_path.to_str().unwrap())
+        .unwrap()
+        .0
+        .into_validated()
+        .unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         Fixture {
             baseline: std::fs::read(&ca).ok(),
@@ -674,11 +674,14 @@ backend = "127.0.0.1:3000"
         // response) must be detected by CONTENT, not path or mtime.
         let ca = temp_file("ca", "CA-CONTENT-V1");
         let cfg_path = temp_file("ca-cfg", VALID);
-        let mut cfg: ClientConfig =
-            jumar_common::startup::load_config_bytes(cfg_path.to_str().unwrap())
-                .unwrap()
-                .0;
-        cfg.ca_cert = Some(ca.to_string_lossy().into_owned());
+        let mut cfg: ClientConfig = jumar_common::startup::load_config_bytes::<
+            crate::config::RawClientConfig,
+        >(cfg_path.to_str().unwrap())
+        .unwrap()
+        .0
+        .into_validated()
+        .unwrap();
+        cfg.ca_trust = crate::config::CaTrust::Additional(ca.to_string_lossy().into_owned());
         let mut baseline = std::fs::read(&ca).ok();
         // Unchanged content → no change.
         assert!(!check_ca_content(&cfg, &mut baseline).await);
@@ -692,11 +695,14 @@ backend = "127.0.0.1:3000"
         std::fs::remove_file(&ca).unwrap();
         assert!(check_ca_content(&cfg, &mut baseline).await);
         // No CA configured → never a change.
-        let mut no_ca: ClientConfig =
-            jumar_common::startup::load_config_bytes(cfg_path.to_str().unwrap())
-                .unwrap()
-                .0;
-        no_ca.ca_cert = None;
+        let mut no_ca: ClientConfig = jumar_common::startup::load_config_bytes::<
+            crate::config::RawClientConfig,
+        >(cfg_path.to_str().unwrap())
+        .unwrap()
+        .0
+        .into_validated()
+        .unwrap();
+        no_ca.ca_trust = crate::config::CaTrust::System;
         let mut empty: Option<Vec<u8>> = None;
         assert!(!check_ca_content(&no_ca, &mut empty).await);
         let _ = std::fs::remove_file(&cfg_path);

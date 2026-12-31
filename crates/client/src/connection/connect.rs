@@ -120,23 +120,18 @@ impl DialError {
 }
 
 pub async fn tls_connector(
-    ca_cert: &Option<String>,
-    ca_cert_only: bool,
+    ca_trust: &crate::config::CaTrust,
 ) -> Result<tokio_rustls::TlsConnector, DialError> {
-    // ca_cert_only drops the built-in public roots — trust is
-    // restricted to the configured CA. Fail closed if it is set without
-    // a CA (validation rejects this at startup; defense in depth here).
-    if ca_cert_only && ca_cert.is_none() {
-        return Err(DialError::TlsSetup(ConfigError::Validation(
-            "ca_cert_only requires ca_cert".to_string(),
-        )));
-    }
-    let mut roots = if ca_cert_only {
+    // CaTrust::Only drops the built-in public roots — trust is
+    // restricted to the configured CA. The invalid combination (only
+    // without a CA) is unrepresentable in the enum; validation
+    // rejects it at load.
+    let mut roots = if ca_trust.only_configured() {
         rustls::RootCertStore::empty()
     } else {
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
     };
-    if let Some(path) = ca_cert {
+    if let Some(path) = ca_trust.path() {
         // capped read (mirrors the server's) — a huge/sparse
         // file at the CA path must not be read whole on every dial.
         // bounded async read — a FIFO at the CA path (open blocks
@@ -193,7 +188,7 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, DialError> 
     // timeouts, router reconnects). Best effort — the v4 ping/pong
     // liveness is the primary mechanism (PROTOCOL.md §4.4).
     jumar_common::timing::set_tcp_keepalive(&stream);
-    let connector = tls_connector(&config.ca_cert, config.ca_cert_only).await?;
+    let connector = tls_connector(&config.ca_trust).await?;
     let server_name =
         ServerName::try_from(host.clone()).map_err(|e| DialError::ServerName(Box::new(e)))?;
     let mut tls =
@@ -282,20 +277,24 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn ca_cert_only_without_ca_fails_closed() {
-        // defense in depth — validation rejects this at startup,
-        // the connector refuses it too (trusting nothing would break
-        // every dial silently).
-        let err = match tls_connector(&None, true).await {
+    async fn ca_trust_only_without_a_readable_ca_fails_closed() {
+        // CaTrust::Only always carries a path — the invalid
+        // combination is unrepresentable in the enum — but an
+        // unreadable/missing CA file must still fail the dial loudly.
+        let err = match tls_connector(&crate::config::CaTrust::Only(
+            "/nonexistent/ca.pem".to_string(),
+        ))
+        .await
+        {
             Err(e) => jumar_common::logging::error_chain(&e),
-            Ok(_) => panic!("ca_cert_only without ca_cert must fail"),
+            Ok(_) => panic!("unreadable CA file must fail"),
         };
-        assert!(err.contains("ca_cert_only requires ca_cert"), "{err}");
+        assert!(err.contains("cannot read /nonexistent/ca.pem"), "{err}");
     }
 
     #[tokio::test]
     async fn default_path_builds_public_roots() {
-        // No CA, no ca_cert_only: the built-in public roots path.
-        assert!(tls_connector(&None, false).await.is_ok());
+        // CaTrust::System: the built-in public roots path.
+        assert!(tls_connector(&crate::config::CaTrust::System).await.is_ok());
     }
 }

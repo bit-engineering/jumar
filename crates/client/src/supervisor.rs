@@ -26,8 +26,7 @@ fn is_identity_change(notice: &reload::ReloadNotice, config: &ClientConfig) -> b
     new_config.server_addr != config.server_addr
         || new_config.token != config.token
         || new_config.client_id != config.client_id
-        || new_config.ca_cert != config.ca_cert
-        || new_config.ca_cert_only != config.ca_cert_only
+        || new_config.ca_trust != config.ca_trust
         || notice.ca_content_changed
 }
 
@@ -448,8 +447,7 @@ mod tests {
             server_addr: "jumar.example.com".to_string(),
             client_id: "test-client".to_string(),
             token: "0123456789abcdef0123456789abcdef".to_string(),
-            ca_cert: None,
-            ca_cert_only: false,
+            ca_trust: crate::config::CaTrust::System,
             backend_connect_timeout_secs: 5,
             liveness_timeout_secs: 30,
             stream_idle_timeout_secs: 300,
@@ -740,16 +738,21 @@ mod tests {
     fn expected_visitors_per_client_defaults_and_derives() {
         // absent → 64, deriving 256 streams / 512 per
         // second (≈ the pre-0.5 defaults of 256 / 500).
-        let minimal = "server_addr = \"jumar.example.com\"\nclient_id = \"c\"\ntoken = \"0123456789abcdef0123456789abcdef\"\nroutes = []";
-        let cfg: ClientConfig = jumar_common::startup::load_config_str(minimal, "test").unwrap();
+        let base = "server_addr = \"jumar.example.com\"\nclient_id = \"c\"\ntoken = \"0123456789abcdef0123456789abcdef\"\n";
+        let routes = "\n[[routes]]\nedge = \"app.example.com\"\nbackend = \"127.0.0.1:3000\"\n";
+        let parse = |toml: &str| {
+            jumar_common::startup::load_config_str::<crate::config::RawClientConfig>(toml, "test")
+                .unwrap()
+                .into_validated()
+                .unwrap()
+        };
+        let cfg: ClientConfig = parse(&format!("{base}{routes}"));
         assert_eq!(cfg.expected_visitors_per_client, 64);
         assert_eq!(cfg.max_inbound_streams(), 256);
         assert_eq!(cfg.max_inbound_streams_per_sec(), 512);
-        let cfg: ClientConfig = jumar_common::startup::load_config_str(
-            &format!("{minimal}\nexpected_visitors_per_client = 10"),
-            "test",
-        )
-        .unwrap();
+        let cfg: ClientConfig = parse(&format!(
+            "{base}expected_visitors_per_client = 10\n{routes}"
+        ));
         assert_eq!(cfg.max_inbound_streams(), 40);
         assert_eq!(cfg.max_inbound_streams_per_sec(), 80);
     }
