@@ -282,13 +282,27 @@ impl ControlDriver {
         // purge observation (mirrors the client's write_send). The drive
         // loop maps the cancelled token back to PurgedByArbitration at
         // its drain check.
+        //
+        // Pre-auth writes share the carried pre-auth deadline: bound the
+        // write by the REMAINING pre-auth budget (never more than the
+        // liveness timeout), so a backpressured peer cannot hold the
+        // connection past the pre-auth budget while the driver sits in
+        // a write. Once the HelloDecision is applied the deadline
+        // disarms and writes use the full liveness timeout again.
+        let write_timeout = match self.machine.hello_deadline() {
+            Some(deadline) => self
+                .cfg
+                .liveness_timeout
+                .min(deadline.saturating_duration_since(Instant::now())),
+            None => self.cfg.liveness_timeout,
+        };
         let write = channel::write_frame(
             w,
             msg.type_id(),
             seq,
             &payload,
             self.cfg.max_frame_payload,
-            self.cfg.liveness_timeout,
+            write_timeout,
         );
         tokio::pin!(write);
         let result = tokio::select! {

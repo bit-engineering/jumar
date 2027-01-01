@@ -128,12 +128,13 @@ pub(crate) async fn drive_control_v4(
     // The authenticated budget (conn guard + principal guard + control
     // permit) is held for the driver lifetime — as a parameter, not a
     // caller convention: driving without it does not compile. A
-    // connection that never sent a Hello holds no registry entry and
-    // no arbitration reference, so its permits are released BEFORE the
-    // graceful close and cleanup (see the drop at the end) — a client
-    // that completes the upgrade but never sends Hello must not hold a
-    // control permit through the close-drain + close + cleanup
-    // round-trips.
+    // connection that never COMPLETED registration (never sent a
+    // Hello, or sent one but lost/timed out of registration) holds no
+    // registry entry, so its permits are released BEFORE the graceful
+    // close and cleanup (see the drop at the end) — such a client must
+    // not hold a control permit through the close-drain + close +
+    // cleanup round-trips. Registered connections keep the budget
+    // through teardown.
     authed: crate::admission::AuthedBudget,
     // The yamux max_num_streams set on this connection by the handshake
     // (same budget call) — the open guard's transport cap.
@@ -380,11 +381,13 @@ pub(crate) async fn drive_control_v4(
     // channel.
     drop(out_rx);
     drop(opener);
-    if driver.registration.hello_owner().is_none() {
-        // never sent a Hello: no registry entry, no arbitration
-        // reference — cleanup needs no admission permit, so release
-        // the permits before the graceful close (see the parameter
-        // doc above).
+    if driver.registration.registered().is_none() {
+        // Not registered — never sent a Hello, or sent one but never
+        // completed registration (a deferred contender that lost or
+        // timed out): cleanup needs no admission permit, so release
+        // the permits before the graceful close and the arbiter
+        // round-trips (see the parameter doc above). Registered
+        // connections keep their budget through teardown.
         drop(authed);
     }
     driver.teardown(&mut conn, reason).await;
@@ -432,7 +435,17 @@ impl ControlDriver {
         .await;
 
         // ── cleanup ────────────────────────────────────────────────────
-        shared.arbiter.deregister_conn(conn_id).await;
+        // Every arbiter round-trip gets an absolute bound: a wedged or
+        // backlogged actor must not hold the tearing-down connection
+        // and its task indefinitely. Cleanup is best-effort at this
+        // point — the connection is dying either way.
+        let round_trip = self.cfg.liveness_timeout;
+        if tokio::time::timeout(round_trip, shared.arbiter.deregister_conn(conn_id))
+            .await
+            .is_err()
+        {
+            warn!("control {peer}: arbiter deregister timed out during cleanup");
+        }
         if let ControlStream::Open { reader, .. } = &self.stream {
             reader.abort();
         }
@@ -466,7 +479,12 @@ impl ControlDriver {
             // specialized cleanup notification — the caller is dead and
             // has no reply channel; nothing is routed back into the
             // tearing-down driver (remote Aborted/ContenderWon still route).
-            shared.arbiter.closed(owner.key(), conn_id).await;
+            if tokio::time::timeout(round_trip, shared.arbiter.closed(owner.key(), conn_id))
+                .await
+                .is_err()
+            {
+                warn!("control {peer}: arbiter closed-notify timed out during cleanup");
+            }
         }
 
         // bound the generations map — prune the entry when no live
@@ -474,7 +492,13 @@ impl ControlDriver {
         // hello_owner (set on BOTH Hello paths), so a deferred winner that dies
         // before registration also prunes after releasing its claim reservation.
         if let Some(owner) = self.registration.hello_owner().cloned() {
-            let arbitration_in_progress = shared.arbiter.in_progress(&owner.key()).await;
+            // Fail closed on timeout: treat the key as still referenced
+            // and skip the prune rather than pruning a generation an
+            // arbitration might reference.
+            let arbitration_in_progress =
+                tokio::time::timeout(round_trip, shared.arbiter.in_progress(&owner.key()))
+                    .await
+                    .unwrap_or(true);
             if shared
                 .registry
                 .prune_generation_if_idle(&owner, arbitration_in_progress)
