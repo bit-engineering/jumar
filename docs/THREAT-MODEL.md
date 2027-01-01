@@ -75,15 +75,19 @@ entry, the entry wins.
   WHOLE connection (headroom alone does not hold). Mitigations on the server:
   the edge drops the yamux handle before releasing the app slot, the driver
   polls inbound before outbound, and the outbound opener's guard never opens
-  at the estimated transport cap — it briefly pauses visitor data writes so
+  at the estimated transport cap, reserving one slot for the client-opened
+  control stream that yamux also counts — it briefly pauses visitor data writes so
   reclamation can catch up and rejects single opens gracefully (stream-limit
   rejection) when the estimate stays at the cap. Accepted residual: the
   guard's estimate confirms drops at pause expiry on the assumption that the
-  pause let reclamation run; under a fully stalled peer that assumption can
-  fail, but the write stall timeout tears the connection down regardless, so
-  the residual is bounded by that timeout. Workaround removal condition: a
-  yamux release with non-fatal TooManyStreams and drop reclamation not gated
-  on the pending write frame (libp2p/rust-yamux PR 223 / issue 235); the
+  pause let reclamation run; under sustained backpressure (not only a fully
+  stalled peer) that assumption can fail, and the estimate can run below the
+  real count; a fully stalled peer is additionally bounded by the write stall
+  timeout. Workaround removal condition: a yamux RELEASE containing the
+  upstream fixes — non-fatal cap handling on both the outbound and the
+  inbound path and drop reclamation not gated on the pending write frame
+  (tracked in libp2p/rust-yamux#242; PR #223 closed unmerged, PR #235 merged
+  but unreleased as of this writing); the
   client side relies on its one-app-cap headroom plus the reset-aware dial
   abort (the client drops the stream as soon as a reset arrives, even
   mid-dial).

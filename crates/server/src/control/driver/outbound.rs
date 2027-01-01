@@ -41,8 +41,11 @@ const PAUSE_BOUND: Duration = Duration::from_millis(100);
 pub(super) struct OutboundOpener {
     pending: VecDeque<OpenRequest>,
     cap: usize,
-    /// yamux max_num_streams of this connection (the transport cap the
-    /// guard must never reach with a real open).
+    /// yamux max_num_streams of this connection. yamux counts EVERY
+    /// stream — including the one client-opened control stream (v4
+    /// invariant: exactly one) — while the estimate counts only
+    /// server-outbound opens, so the guard reserves one slot for the
+    /// control stream (see [`OutboundOpener::outbound_cap`]).
     transport_cap: usize,
     /// Drop reports for handed-out handles, counted by the edge.
     drops: Arc<AtomicUsize>,
@@ -111,9 +114,19 @@ impl OutboundOpener {
         self.opened.saturating_sub(self.confirmed_drops)
     }
 
+    /// The cap for server-outbound opens: the transport cap minus one,
+    /// reserving the single client-opened control stream that yamux
+    /// also counts. Without this reservation the guard's stop line sits
+    /// one open too high: at estimate == transport_cap - 1 it would still
+    /// open, while the real yamux count (estimate + control stream) is
+    /// already AT the cap — the fatal open this guard exists to prevent.
+    fn outbound_cap(&self) -> usize {
+        self.transport_cap.saturating_sub(1)
+    }
+
     /// The cap guard, pure apart from starting the pause gate.
     fn guard(&mut self, now: Instant) -> Guard {
-        if self.estimate() < self.transport_cap {
+        if self.estimate() < self.outbound_cap() {
             return Guard::Open;
         }
         let Some(c) = self.pause else {
@@ -136,7 +149,7 @@ impl OutboundOpener {
         let snapshot = c.snapshot;
         self.pause = None;
         self.confirmed_drops = self.confirmed_drops.max(snapshot);
-        if self.estimate() >= self.transport_cap {
+        if self.estimate() >= self.outbound_cap() {
             Guard::Reject
         } else {
             Guard::Open
@@ -335,7 +348,9 @@ mod tests {
 
     #[test]
     fn internal_drops_feed_the_pause_snapshot() {
-        let mut o = opener(4, 4);
+        // transport_cap 5 → outbound cap 4 (one slot reserved for the
+        // control stream); opened 4 sits AT the outbound cap.
+        let mut o = opener(4, 5);
         o.opened = 4;
         o.internal_drops = 1; // an opened stream dropped with no waiter
         let now = Instant::now();
@@ -344,5 +359,28 @@ mod tests {
                                                // estimate recovers by exactly that drop.
         assert_eq!(o.guard(now + PAUSE_BOUND), Guard::Open);
         assert_eq!(o.estimate(), 3);
+    }
+
+    #[test]
+    fn guard_reserves_one_slot_for_the_control_stream() {
+        // The transport cap includes the one client-opened control
+        // stream, but the estimate counts only server-outbound opens.
+        // Without the reservation the guard would
+        // still Open at estimate == transport_cap - 1 while the real
+        // yamux count (estimate + control stream) is already AT the cap
+        // — the fatal open. transport_cap 5 → outbound cap 4.
+        let mut o = opener(4, 5);
+        let now = Instant::now();
+        // estimate 3 < outbound cap 4: open (real count 3 + 1 = 4 < 5, safe).
+        o.opened = 3;
+        assert_eq!(o.guard(now), Guard::Open);
+        // estimate 4 == outbound cap 4: HOLD, not Open — the real count
+        // would be 4 + 1 = 5 == transport cap, the fatal boundary.
+        o.opened = 4;
+        assert_eq!(o.guard(now), Guard::Hold);
+        assert!(o.gate.is_paused(), "the boundary starts a pause cycle");
+        // Pause expires with no drops confirmed: still at the cap →
+        // reject one waiter gracefully instead of opening fatally.
+        assert_eq!(o.guard(now + PAUSE_BOUND), Guard::Reject);
     }
 }
