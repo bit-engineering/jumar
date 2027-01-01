@@ -72,77 +72,15 @@ pub(crate) async fn accept_loop(
                 let pre_auth_deadline =
                     tokio::time::Instant::now() + shared.limits.handshake_timeout();
                 let handle = tokio::spawn(async move {
-                    if mode == ListenerMode::Passthrough {
-                        // Passthrough never dispatches to the control route
-                        // (the control key carries a hostname). The accept
-                        // budget moves into the visitor phase, which swaps
-                        // the handshake guards for the data permit; a
-                        // control_only policy here means control_only on a
-                        // passthrough listener — config validation rejects
-                        // it, the admission module defends anyway.
-                        match budget.into_visitor(&shared, ip, None) {
-                            Ok(visitor) => {
-                                crate::edge::handle_passthrough(
-                                    stream,
-                                    shared,
-                                    peer_addr,
-                                    port,
-                                    pre_auth_deadline,
-                                    visitor,
-                                )
-                                .await
-                            }
-                            Err(_) => return,
-                        }
-                        return;
-                    }
-                    // Per-connection acceptor: clone the shared config and
-                    // wrap the cert resolver so the requested SNI is recorded
-                    // for the bounded aggregate failure summary below
-                    // (normalized hostname; see SniRecorder in tls.rs).
-                    let (recorder, sni_log) = SniRecorder::new(tls_config.cert_resolver.clone());
-                    let mut conn_config = (*tls_config).clone();
-                    conn_config.cert_resolver = Arc::new(recorder);
-                    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(conn_config));
-                    // the TLS handshake gets the pre-auth
-                    // deadline (shared with the header read below).
-                    let tls =
-                        match tokio::time::timeout_at(pre_auth_deadline, acceptor.accept(stream))
-                            .await
-                        {
-                            Ok(Ok(tls)) => tls,
-                            Ok(Err(_e)) => {
-                                shared.edge_log.record_with_detail(
-                                    EdgeRejectReason::TlsHandshakeFailed,
-                                    ip,
-                                    &sni_log.get().to_string(),
-                                );
-                                return;
-                            }
-                            Err(_) => {
-                                shared.edge_log.record_with_detail(
-                                    EdgeRejectReason::TlsHandshakeTimeout,
-                                    ip,
-                                    &sni_log.get().to_string(),
-                                );
-                                return;
-                            }
-                        };
-                    // single TLS-terminating mode — SNI routing, no
-                    // visitor HTTP parsing on data routes.
-                    // the accept budget moves into
-                    // handle_sni together with the pre-auth deadline,
-                    // which passes both to handle_control on the control
-                    // dispatch (pre-auth; the handshake guards are
-                    // released only post-auth) or into the visitor budget
-                    // on visitor routes (data permit swap, post-SNI).
-                    crate::edge::handle_sni(
-                        tls,
-                        shared,
+                    handle_connection(
+                        stream,
                         peer_addr,
+                        mode,
                         port,
-                        pre_auth_deadline,
+                        shared,
+                        tls_config,
                         budget,
+                        pre_auth_deadline,
                     )
                     .await;
                 });
@@ -165,6 +103,99 @@ pub(crate) async fn accept_loop(
                 warn!("accept on {local} failed: {e}; retrying in {delay:?}");
                 tokio::time::sleep(delay).await;
             }
+        }
+    }
+}
+
+/// One accepted connection: dispatch by listener mode, then the
+/// mode's protocol work. Kept out of the accept loop so the loop
+/// reads as accept → rate/admission → spawn → supervise.
+#[allow(clippy::too_many_arguments)]
+async fn handle_connection(
+    stream: tokio::net::TcpStream,
+    peer_addr: std::net::SocketAddr,
+    mode: ListenerMode,
+    port: u16,
+    shared: Arc<Shared>,
+    tls_config: Arc<rustls::ServerConfig>,
+    budget: crate::admission::AcceptBudget,
+    pre_auth_deadline: tokio::time::Instant,
+) {
+    let ip = peer_addr.ip();
+    if mode == ListenerMode::Passthrough {
+        // Passthrough never dispatches to the control route
+        // (the control key carries a hostname). The accept
+        // budget moves into the visitor phase, which swaps
+        // the handshake guards for the data permit; a
+        // control_only policy here means control_only on a
+        // passthrough listener — config validation rejects
+        // it, the admission module defends anyway.
+        match budget.into_visitor(&shared, ip, None) {
+            Ok(visitor) => {
+                crate::edge::handle_passthrough(
+                    stream,
+                    shared,
+                    peer_addr,
+                    port,
+                    pre_auth_deadline,
+                    visitor,
+                )
+                .await
+            }
+            Err(_) => return,
+        }
+        return;
+    }
+    let Some(tls) = accept_tls(stream, tls_config, pre_auth_deadline, &shared, ip).await else {
+        return;
+    };
+    // single TLS-terminating mode — SNI routing, no
+    // visitor HTTP parsing on data routes.
+    // the accept budget moves into
+    // handle_sni together with the pre-auth deadline,
+    // which passes both to handle_control on the control
+    // dispatch (pre-auth; the handshake guards are
+    // released only post-auth) or into the visitor budget
+    // on visitor routes (data permit swap, post-SNI).
+    crate::edge::handle_sni(tls, shared, peer_addr, port, pre_auth_deadline, budget).await;
+}
+
+/// The TLS handshake under the pre-auth deadline (shared with the
+/// header read below). Failures are recorded here with the requested
+/// SNI as the bounded diagnostic detail; None means the connection
+/// is over.
+async fn accept_tls(
+    stream: tokio::net::TcpStream,
+    tls_config: Arc<rustls::ServerConfig>,
+    pre_auth_deadline: tokio::time::Instant,
+    shared: &Shared,
+    ip: std::net::IpAddr,
+) -> Option<tokio_rustls::server::TlsStream<tokio::net::TcpStream>> {
+    // Per-connection acceptor: clone the shared config and
+    // wrap the cert resolver so the requested SNI is recorded
+    // for the bounded aggregate failure summary below
+    // (normalized hostname; see SniRecorder in tls.rs).
+    let (recorder, sni_log) = SniRecorder::new(tls_config.cert_resolver.clone());
+    let mut conn_config = (*tls_config).clone();
+    conn_config.cert_resolver = Arc::new(recorder);
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(conn_config));
+    match tokio::time::timeout_at(pre_auth_deadline, acceptor.accept(stream)).await {
+        Ok(Ok(tls)) => Some(tls),
+        Ok(Err(_e)) => {
+            shared.edge_log.record_with_detail(
+                EdgeRejectReason::TlsHandshakeFailed,
+                ip,
+                &sni_log.get().to_string(),
+            );
+            None
+        }
+        Err(_) => {
+            shared.edge_log.record_with_detail(
+                EdgeRejectReason::TlsHandshakeTimeout,
+                ip,
+                &sni_log.get().to_string(),
+            );
+            None
         }
     }
 }
