@@ -236,17 +236,33 @@ pub async fn dial_tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStr
     })))
 }
 
+/// Strip IPv6 brackets STRICTLY. A host starting with '[' must end
+/// with ']' immediately before the port delimiter, enclosing a valid
+/// IPv6 literal; any other bracket use (unmatched, trailing junk,
+/// brackets around a hostname) is malformed. Shared by config
+/// validation and dial time so a malformed address fails at startup
+/// with a clear error instead of failing at resolution.
+pub(crate) fn strip_brackets(host: &str) -> Option<&str> {
+    if let Some(rest) = host.strip_prefix('[') {
+        let inner = rest.strip_suffix(']')?;
+        inner.parse::<std::net::Ipv6Addr>().ok()?;
+        Some(inner)
+    } else if host.contains('[') || host.contains(']') {
+        None
+    } else {
+        Some(host)
+    }
+}
+
 /// Split a config-validated `host:port` backend address into
-/// (host, port); brackets around an IPv6 literal are stripped. The
-/// port rule is the shared strict one (`parse_port_strict`), same as
-/// the client config validation. Returns None for malformed input —
-/// unreachable after startup validation, kept honest anyway.
+/// (host, port); brackets around an IPv6 literal are stripped
+/// strictly (see [`strip_brackets`]). The port rule is the shared
+/// strict one (`parse_port_strict`), same as the client config
+/// validation. Returns None for malformed input — unreachable after
+/// startup validation, kept honest anyway.
 pub fn split_backend(addr: &str) -> Option<(&str, u16)> {
     let (host, port) = addr.rsplit_once(':')?;
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
+    let host = strip_brackets(host)?;
     if host.is_empty() {
         return None;
     }
@@ -269,6 +285,18 @@ mod tests {
         assert_eq!(split_backend("host:"), None);
         assert_eq!(split_backend("host:0"), None);
         assert_eq!(split_backend("host:+80"), None);
+        // Strict brackets: unmatched, trailing junk, and brackets
+        // around a hostname are malformed — rejected at validation,
+        // not at resolution.
+        assert_eq!(split_backend("[::1:3000"), None, "unmatched bracket");
+        assert_eq!(split_backend("[::1]junk:3000"), None, "trailing junk");
+        assert_eq!(
+            split_backend("[example.com]:3000"),
+            None,
+            "bracketed hostname"
+        );
+        assert_eq!(split_backend("ho[st]:3000"), None, "stray bracket");
+        assert_eq!(split_backend("[::1]:8080"), Some(("::1", 8080)));
         assert_eq!(split_backend("host:70000"), None);
     }
 

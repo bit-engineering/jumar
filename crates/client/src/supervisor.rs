@@ -376,6 +376,12 @@ async fn connected(
     let mut task_done: Option<Result<ConnectionEnd, tokio::task::JoinError>> = None;
     let mut notice: Option<reload::ReloadNotice> = None;
     tokio::select! {
+        biased;
+        // Prefer the completed task when both are ready: a finished
+        // task must not ride into the next Connected state, where its
+        // stale Retry-After would override a concurrently queued
+        // identity reload. Consumed now, the queued notice interrupts
+        // the following Backoff state (which resets the backoff).
         res = &mut task => { task_done = Some(res); }
         n = next_notice(&mut ctx.reload_rx) => { notice = Some(n); }
     }
@@ -559,6 +565,50 @@ mod tests {
         assert_eq!(ctx.backoff, MIN_BACKOFF);
         // the reloaded config was picked up for the next dial
         assert_eq!(ctx.config.routes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn finished_task_result_wins_over_a_queued_identity_notice() {
+        // Regression: the unbiased select could take the reload branch
+        // while the task had already finished — the finished task rode
+        // into the next Connected state and its stale Retry-After then
+        // overrode the identity reload's backoff reset (up to
+        // MAX_RETRY_AFTER despite the corrected credential). The biased
+        // select consumes the finished task first; the queued notice
+        // interrupts the following Backoff state.
+        let (reload_tx, reload_rx) = tokio::sync::mpsc::channel::<reload::ReloadEvent>(8);
+        let mut ctx = SupervisorCtx::new(base_config(), reload_rx);
+        let task = tokio::spawn(async move {
+            ConnectionEnd {
+                connected_for: None,
+                retry_after: Some(Duration::from_secs(300)),
+            }
+        });
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        // an identity-changing reload (new token) is queued
+        let mut new = base_config();
+        new.token = "fedcba9876543210fedcba9876543210".to_string();
+        reload_tx
+            .send(reload::ReloadEvent::Config(new))
+            .await
+            .unwrap();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel::<ConnCommand>(8);
+        let shutdown = CancellationToken::new();
+        let next = connected(&mut ctx, task, cmd_tx, shutdown).await;
+        // The finished task's result is consumed NOW: Backoff with the
+        // clamped Retry-After — the task does not ride into the next
+        // Connected state.
+        let deadline = match next {
+            Supervisor::Backoff { deadline } => deadline,
+            _ => panic!("the finished task must be consumed before the notice"),
+        };
+        // The queued identity notice interrupts the Backoff state.
+        let next = backoff(&mut ctx, deadline).await;
+        assert!(matches!(next, Supervisor::Dial));
+        assert_eq!(ctx.backoff, MIN_BACKOFF);
+        assert_eq!(ctx.config.token, "fedcba9876543210fedcba9876543210");
     }
 
     fn base_config() -> ClientConfig {

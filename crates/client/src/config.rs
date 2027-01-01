@@ -438,10 +438,14 @@ impl Serialize for ProxyMode {
 fn validate_backend(backend: &str) -> Result<(), ConfigError> {
     match backend.rsplit_once(':') {
         Some((host, port)) => {
-            let host = host
-                .strip_prefix('[')
-                .and_then(|h| h.strip_suffix(']'))
-                .unwrap_or(host);
+            // The same strict bracket rule dial time uses: malformed
+            // bracketed addresses fail here at startup, not at
+            // resolution.
+            let host = crate::dial::strip_brackets(host).ok_or_else(|| {
+                ConfigError::Validation(format!(
+                    "invalid backend {backend:?}: malformed brackets (brackets only around a complete IPv6 literal)"
+                ))
+            })?;
             if host.is_empty() {
                 return Err(ConfigError::Validation(format!(
                     "invalid backend {backend:?}: empty host"
@@ -949,12 +953,16 @@ backend = "127.0.0.1:3000"
     #[test]
     fn rejects_bad_backends() {
         for bad in [
-            "127.0.0.1",       // no port
-            "127.0.0.1:",      // empty port
-            "127.0.0.1:3000O", // non-numeric port
-            "127.0.0.1:0",     // port zero
-            "127.0.0.1:99999", // out of range
-            ":3000",           // empty host
+            "127.0.0.1",          // no port
+            "127.0.0.1:",         // empty port
+            "127.0.0.1:3000O",    // non-numeric port
+            "127.0.0.1:0",        // port zero
+            "127.0.0.1:99999",    // out of range
+            ":3000",              // empty host
+            "[::1:3000",          // unmatched bracket
+            "[::1]junk:3000",     // trailing junk after the bracket
+            "[example.com]:3000", // brackets around a hostname
+            "ho[st]:3000",        // stray bracket
         ] {
             let mut c = valid();
             c.routes[0].backend = bad.to_string();
@@ -963,6 +971,10 @@ backend = "127.0.0.1:3000"
                 "backend {bad:?} must be rejected"
             );
         }
+        // a complete bracketed IPv6 literal stays valid
+        let mut c = valid();
+        c.routes[0].backend = "[::1]:3000".to_string();
+        assert!(validate_client_config(&c).is_ok());
     }
 
     #[test]
