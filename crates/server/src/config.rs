@@ -660,90 +660,7 @@ fn validate_auth(
                 "duplicate principal id {pid:?} (explicit id or array position)"
             )));
         }
-        if let Some(id) = &rule.id {
-            if id.is_empty() || id.chars().any(|c| c.is_control()) {
-                return Err(ConfigError::Validation(format!(
-                    "auth rule with invalid id {id:?}"
-                )));
-            }
-        }
-        // exactly one of `token` / `token_sha256` must be set; the raw
-        // pair converts into the credential enum here, so the invalid
-        // combinations never reach runtime.
-        let credential = match (&rule.token_sha256, rule.token.is_empty()) {
-            (Some(_), false) => {
-                return Err(ConfigError::Validation(format!(
-                    "auth rule {pid:?} sets both token and token_sha256: set exactly one"
-                )))
-            }
-            (None, true) => {
-                return Err(ConfigError::Validation(format!(
-                    "auth rule {pid:?} with empty token: set token or token_sha256"
-                )))
-            }
-            (Some(h), true) => {
-                if h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
-                    return Err(ConfigError::Validation(format!(
-                        "auth rule {pid:?} token_sha256 must be 64 hex characters (print with `openssl dgst -sha256`)"
-                    )));
-                }
-                AuthCredential::Sha256(h.to_ascii_lowercase())
-            }
-            (None, false) => {
-                // candidate tokens are trimmed before hashing while rule
-                // tokens are hashed raw — a whitespace-padded rule token would
-                // resolve as its trimmed twin (credential confusion between two
-                // rules). Reject at validation, fail fast. The token itself is
-                // never echoed in the error (tokens never logged).
-                if rule.token.trim() != rule.token {
-                    return Err(ConfigError::Validation(format!(
-                        "auth rule {pid:?} token has leading/trailing whitespace"
-                    )));
-                }
-                // short tokens are brute-forceable within the rate limits.
-                // the minimum is 32 BYTES (UTF-8), not characters — the
-                // message must say bytes (THREAT-MODEL aligned in the docs pass).
-                if rule.token.len() < 32 {
-                    return Err(ConfigError::Validation(format!(
-                        "auth rule token too short ({} bytes, minimum 32 bytes)",
-                        rule.token.len()
-                    )));
-                }
-                AuthCredential::Plaintext(rule.token.clone())
-            }
-        };
-        if rule.allowed_hostnames.is_empty() && rule.allowed_tcp_ports.is_empty() {
-            return Err(ConfigError::Validation(
-                "auth rule with no grants (allowed_hostnames and allowed_tcp_ports are both empty)"
-                    .into(),
-            ));
-        }
-        for p in &rule.allowed_hostnames {
-            validate_pattern(p)?;
-        }
-        // TCP port grants are a strict allowlist — the port must be a
-        // configured passthrough listener.
-        for p in &rule.allowed_tcp_ports {
-            if *p == 0 {
-                return Err(ConfigError::Validation(format!(
-                    "auth rule grants invalid tcp port {p}"
-                )));
-            }
-            match listener_modes.get(p) {
-                None => {
-                    return Err(ConfigError::Validation(format!(
-                        "auth rule grants tcp port {p} but no listener is configured for it"
-                    )));
-                }
-                Some(m) if *m != ListenerMode::Passthrough => {
-                    return Err(ConfigError::Validation(format!(
-                        "auth rule grants tcp port {p} but its listener mode is {} (only passthrough ports accept TCP routes)",
-                        m.as_str()
-                    )));
-                }
-                _ => {}
-            }
-        }
+        let auth_rule = validate_auth_rule(rule, &pid, listener_modes)?;
         // a token may appear in exactly ONE [[auth]] rule. Two rules
         // sharing a token would have different principal ids, and the
         // principals map insert would silently make the last rule win —
@@ -752,19 +669,116 @@ fn validate_auth(
         // used by many clients, not two rules.) Compared on the lookup KEY,
         // so a plaintext rule and a hash rule of the same token
         // collide too.
-        if !tokens.insert(credential.lookup_key()) {
+        if !tokens.insert(auth_rule.credential.lookup_key()) {
             return Err(ConfigError::Validation(
                 "duplicate token in [[auth]] rules".to_string(),
             ));
         }
-        rules.push(AuthRule {
-            id: rule.id.clone(),
-            credential,
-            allowed_hostnames: rule.allowed_hostnames.clone(),
-            allowed_tcp_ports: rule.allowed_tcp_ports.clone(),
-        });
+        rules.push(auth_rule);
     }
     Ok(rules)
+}
+
+/// Per-rule validation: id shape, exactly-one credential, grants and
+/// the TCP port allowlist. Cross-rule uniqueness (principal ids,
+/// tokens) stays in `validate_auth` so the error precedence is
+/// unchanged: duplicate principal first, per-rule validation second,
+/// duplicate token last.
+fn validate_auth_rule(
+    rule: &RawAuthRule,
+    pid: &str,
+    listener_modes: &HashMap<u16, ListenerMode>,
+) -> Result<AuthRule, ConfigError> {
+    if let Some(id) = &rule.id {
+        if id.is_empty() || id.chars().any(|c| c.is_control()) {
+            return Err(ConfigError::Validation(format!(
+                "auth rule with invalid id {id:?}"
+            )));
+        }
+    }
+    // exactly one of `token` / `token_sha256` must be set; the raw
+    // pair converts into the credential enum here, so the invalid
+    // combinations never reach runtime.
+    let credential = match (&rule.token_sha256, rule.token.is_empty()) {
+        (Some(_), false) => {
+            return Err(ConfigError::Validation(format!(
+                "auth rule {pid:?} sets both token and token_sha256: set exactly one"
+            )))
+        }
+        (None, true) => {
+            return Err(ConfigError::Validation(format!(
+                "auth rule {pid:?} with empty token: set token or token_sha256"
+            )))
+        }
+        (Some(h), true) => {
+            if h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(ConfigError::Validation(format!(
+                    "auth rule {pid:?} token_sha256 must be 64 hex characters (print with `openssl dgst -sha256`)"
+                )));
+            }
+            AuthCredential::Sha256(h.to_ascii_lowercase())
+        }
+        (None, false) => {
+            // candidate tokens are trimmed before hashing while rule
+            // tokens are hashed raw — a whitespace-padded rule token would
+            // resolve as its trimmed twin (credential confusion between two
+            // rules). Reject at validation, fail fast. The token itself is
+            // never echoed in the error (tokens never logged).
+            if rule.token.trim() != rule.token {
+                return Err(ConfigError::Validation(format!(
+                    "auth rule {pid:?} token has leading/trailing whitespace"
+                )));
+            }
+            // short tokens are brute-forceable within the rate limits.
+            // the minimum is 32 BYTES (UTF-8), not characters — the
+            // message must say bytes (THREAT-MODEL aligned in the docs pass).
+            if rule.token.len() < 32 {
+                return Err(ConfigError::Validation(format!(
+                    "auth rule token too short ({} bytes, minimum 32 bytes)",
+                    rule.token.len()
+                )));
+            }
+            AuthCredential::Plaintext(rule.token.clone())
+        }
+    };
+    if rule.allowed_hostnames.is_empty() && rule.allowed_tcp_ports.is_empty() {
+        return Err(ConfigError::Validation(
+            "auth rule with no grants (allowed_hostnames and allowed_tcp_ports are both empty)"
+                .into(),
+        ));
+    }
+    for p in &rule.allowed_hostnames {
+        validate_pattern(p)?;
+    }
+    // TCP port grants are a strict allowlist — the port must be a
+    // configured passthrough listener.
+    for p in &rule.allowed_tcp_ports {
+        if *p == 0 {
+            return Err(ConfigError::Validation(format!(
+                "auth rule grants invalid tcp port {p}"
+            )));
+        }
+        match listener_modes.get(p) {
+            None => {
+                return Err(ConfigError::Validation(format!(
+                    "auth rule grants tcp port {p} but no listener is configured for it"
+                )));
+            }
+            Some(m) if *m != ListenerMode::Passthrough => {
+                return Err(ConfigError::Validation(format!(
+                    "auth rule grants tcp port {p} but its listener mode is {} (only passthrough ports accept TCP routes)",
+                    m.as_str()
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(AuthRule {
+        id: rule.id.clone(),
+        credential,
+        allowed_hostnames: rule.allowed_hostnames.clone(),
+        allowed_tcp_ports: rule.allowed_tcp_ports.clone(),
+    })
 }
 
 /// Limits: positive base knobs, bounded durations (shared
