@@ -9,14 +9,12 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, watch};
-use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 
 use jumar_common::control::frame;
 use jumar_common::control::proto::StreamOpenV4;
@@ -26,7 +24,7 @@ use prost::Message as _;
 
 use crate::admission::{self, AcceptBudget, VisitorBudget};
 use crate::edge_log::EdgeRejectReason;
-use crate::state::{ClientDest, OpenFailure, RouteEntry, Shared};
+use crate::state::{ClientDest, CountedStream, OpenFailure, RouteEntry, Shared};
 
 // Permit/guard types and ALL acquisition live in the admission module;
 // this file keeps routing, stream establishment and pipes.
@@ -53,10 +51,7 @@ enum OpenError {
 /// wait — the channel send itself can block when the driver is not
 /// draining `out_rx`, and visitors must not park holding their permits
 /// before the timeout even starts.
-async fn open_stream(
-    dest: &ClientDest,
-    timeout: Duration,
-) -> Result<Compat<yamux::Stream>, OpenError> {
+async fn open_stream(dest: &ClientDest, timeout: Duration) -> Result<CountedStream, OpenError> {
     let (resp_tx, resp_rx) = oneshot::channel();
     let open = async {
         dest.open.send(resp_tx).await.map_err(|_| OpenError::Gone)?;
@@ -67,8 +62,11 @@ async fn open_stream(
         }
     };
     match tokio::time::timeout(timeout, open).await {
-        Ok(Ok(s)) => Ok(s.compat()),
+        Ok(Ok(s)) => Ok(s),
         Ok(Err(e)) => Err(e),
+        // On timeout resp_rx is dropped; if the open completed meanwhile,
+        // the oneshot drops the completed value — and the CountedStream
+        // inside reports the drop to the open guard exactly once.
         Err(_) => Err(OpenError::Timeout),
     }
 }
@@ -323,8 +321,9 @@ where
     {
         // the bounded write returns the shared reason directly.
         shared.edge_log.record_opt(reason, ip, host);
-        // the handle dies on return — report the drop to the open guard.
-        dest.stream_drops.fetch_add(1, Ordering::Relaxed);
+        // the handle dies on return — the CountedStream's Drop reports
+        // the drop to the open guard at the actual drop (after this
+        // rejection write), not before it.
         respond_rejection(io).await;
         return Err(reason);
     }
@@ -344,10 +343,10 @@ where
     .await;
     // Workaround (upstream yamux; see outbound.rs): drop the yamux handle
     // BEFORE the app slot (`_stream`, declared later, drops at scope end)
-    // so the drop command reaches yamux before the slot can be re-issued,
-    // and report the drop to the open guard's estimate.
+    // so the drop command reaches yamux before the slot can be re-issued.
+    // The CountedStream inside reports the drop to the open guard's
+    // estimate at this exact point.
     drop(stream);
-    dest.stream_drops.fetch_add(1, Ordering::Relaxed);
     if let Err(e) = pipe_result {
         if let Some(t) = jumar_common::pipe::idle_timeout(&e) {
             if dest.visitor_log_budget.take() {

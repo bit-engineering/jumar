@@ -1,12 +1,18 @@
 //! Shared server state and routing-table types.
 
 use std::collections::HashMap;
+use std::io;
+use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Semaphore};
+use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::arbitration::{AskEvent, ConnId, OwnerKey};
@@ -192,7 +198,71 @@ pub enum OpenFailure {
 /// Request to open a new stream on a client's connection; the driver task
 /// answers through the oneshot once the stream is established. `Err`
 /// carries the failure kind so the edge maps the rejection reason.
-pub type OpenRequest = oneshot::Sender<Result<yamux::Stream, OpenFailure>>;
+pub type OpenRequest = oneshot::Sender<Result<CountedStream, OpenFailure>>;
+
+/// A yamux stream handle that reports its own drop to the connection's
+/// open-guard counter exactly once, wherever the handle dies.
+///
+/// WORKAROUND (upstream yamux 0.14.1, tracked in rust-yamux#242): the
+/// open guard's estimate counts opened minus confirmed drops, so EVERY
+/// drop must be reported — a missed report inflates the estimate
+/// permanently (a sticky pause/Reject cycle until reconnect). Manual
+/// report sites missed drops in narrow races (a failed oneshot send, a
+/// receiver dropped after a successful send, a report issued before the
+/// handle actually died); RAII makes the report inseparable from the
+/// handle's death: sender failure, receiver cancellation, timeout,
+/// purge and every early return are covered structurally, and the
+/// report fires at the actual drop, not before it. REMOVAL CONDITION:
+/// same as the open guard — remove once a yamux release reclaims
+/// dropped handles without the pending-write-frame gate.
+#[derive(Debug)]
+pub struct CountedStream {
+    inner: Compat<yamux::Stream>,
+    drops: Arc<AtomicUsize>,
+}
+
+impl CountedStream {
+    pub fn new(stream: yamux::Stream, drops: Arc<AtomicUsize>) -> Self {
+        CountedStream {
+            inner: stream.compat(),
+            drops,
+        }
+    }
+}
+
+impl AsyncRead for CountedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CountedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl Drop for CountedStream {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// A live control connection's handle: the shutdown signal used to tear
 /// the connection down remotely (arbitration purge, PROTOCOL.md §4.3).
@@ -551,5 +621,64 @@ impl Shared {
     pub fn next_conn_id(&self) -> ConnId {
         self.next_conn_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    /// A real yamux stream over an in-memory duplex: the SYN rides on
+    /// the first data frame, so poll_new_outbound returns the handle
+    /// without any I/O.
+    async fn real_stream() -> yamux::Stream {
+        let (a_io, _b_io) = tokio::io::duplex(1024);
+        let mut conn =
+            yamux::Connection::new(a_io.compat(), yamux::Config::default(), yamux::Mode::Server);
+        futures::future::poll_fn(|cx| conn.poll_new_outbound(cx))
+            .await
+            .expect("yamux outbound stream")
+    }
+
+    #[tokio::test]
+    async fn counted_stream_reports_its_drop_exactly_once() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let s = CountedStream::new(real_stream().await, drops.clone());
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        drop(s);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_send_returns_the_stream_and_reports_the_drop() {
+        // Window: the receiver closes between the opener's is_closed
+        // check and the send — the failed send returns the stream in
+        // the Err, and dropping it must report the drop (previously
+        // ignored, inflating the guard's estimate permanently).
+        let drops = Arc::new(AtomicUsize::new(0));
+        let counted = CountedStream::new(real_stream().await, drops.clone());
+        let (tx, rx) = oneshot::channel::<Result<CountedStream, OpenFailure>>();
+        drop(rx);
+        let returned = match tx.send(Ok(counted)) {
+            Err(Ok(s)) => s,
+            _ => panic!("the send must fail and return the stream"),
+        };
+        drop(returned);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn receiver_dropped_after_send_reports_the_drop() {
+        // Window: the edge's receiver is dropped after a successful
+        // send but before polling (timeout/cancellation) — the oneshot
+        // drops the completed value, and the CountedStream inside must
+        // report the drop (previously uncounted).
+        let drops = Arc::new(AtomicUsize::new(0));
+        let counted = CountedStream::new(real_stream().await, drops.clone());
+        let (tx, rx) = oneshot::channel::<Result<CountedStream, OpenFailure>>();
+        tx.send(Ok(counted)).expect("the receiver is alive");
+        drop(rx);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 }

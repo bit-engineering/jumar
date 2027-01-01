@@ -8,3 +8,9 @@
 ; #197: the accepted /56 residual of the hierarchical IP limiter
 ;       (documented in THREAT-MODEL.md).
 #197
+;
+; rust-yamux#242: the upstream tracker for the yamux stream-cap
+;       termination / drop-reclamation workaround (open guard,
+;       DataPauseGate, CountedStream). Deliberate removal-condition
+;       pointer, reviewed in PRs.
+rust-yamux#242

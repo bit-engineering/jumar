@@ -9,10 +9,10 @@
 //! the application's slots — and an outbound open at the count cap
 //! tears down the WHOLE connection (TooManyStreams -> cleanup ->
 //! drop_all_streams). REMOVAL CONDITION: remove the guard, the pause
-//! gate (pipe::DataPauseGate) and the drop counter once a yamux release
-//! contains the upstream fix (libp2p/rust-yamux PR 223 / issue 235:
-//! non-fatal TooManyStreams, drop reclamation not gated on the pending
-//! write frame). Until then the guard never calls poll_new_outbound at
+//! gate (pipe::DataPauseGate) and the drop counter once a yamux RELEASE
+//! contains the upstream fix (tracked in rust-yamux#242: non-fatal
+//! TooManyStreams on both paths, drop reclamation not gated on the
+//! pending write frame). Until then the guard never calls poll_new_outbound at
 //! the estimated cap: it pauses visitor data writes briefly so
 //! reclamation can catch up, and rejects single opens gracefully when
 //! the estimate stays at the cap.
@@ -27,7 +27,7 @@ use futures::io::{AsyncRead, AsyncWrite};
 
 use jumar_common::pipe::DataPauseGate;
 
-use crate::state::{OpenFailure, OpenRequest};
+use crate::state::{CountedStream, OpenFailure, OpenRequest};
 
 /// How long a guard pause parks visitor data writes. Tuned
 /// empirically; safety never depends on it — when the bound expires
@@ -47,10 +47,11 @@ pub(super) struct OutboundOpener {
     /// server-outbound opens, so the guard reserves one slot for the
     /// control stream (see [`OutboundOpener::outbound_cap`]).
     transport_cap: usize,
-    /// Drop reports for handed-out handles, counted by the edge.
+    /// Drop reports for handed-out handles. Every opened stream is
+    /// wrapped in a [`CountedStream`] whose Drop reports here exactly
+    /// once — sender failure, receiver cancellation and the no-waiter
+    /// case included — so no manual report site can miss a drop.
     drops: Arc<AtomicUsize>,
-    /// Drops of streams this opener dropped itself (no live waiter).
-    internal_drops: usize,
     /// Data-write pause gate shared with this connection's visitor pipes.
     gate: DataPauseGate,
     /// Successful opens so far.
@@ -90,7 +91,6 @@ impl OutboundOpener {
             cap,
             transport_cap,
             drops,
-            internal_drops: 0,
             gate,
             opened: 0,
             confirmed_drops: 0,
@@ -98,9 +98,9 @@ impl OutboundOpener {
         }
     }
 
-    /// All drop reports observed so far (edge + internal).
+    /// All drop reports observed so far.
     fn observed_drops(&self) -> usize {
-        self.drops.load(Ordering::Relaxed) + self.internal_drops
+        self.drops.load(Ordering::Relaxed)
     }
 
     /// Upper-bound estimate of yamux's stream count: every opened stream
@@ -214,11 +214,18 @@ impl OutboundOpener {
         match conn.poll_new_outbound(cx) {
             Poll::Ready(Ok(s)) => {
                 self.opened += 1;
+                // The RAII wrapper reports the drop wherever the handle
+                // dies: a failed send returns it in the Err and it drops
+                // at the end of the statement; no live waiter drops it
+                // here; a receiver dropped after a successful send drops
+                // the completed value inside the oneshot.
+                let counted = CountedStream::new(s, self.drops.clone());
                 if let Some(r) = self.pop_live() {
-                    let _ = r.send(Ok(s));
+                    let _ = r.send(Ok(counted));
                 } else {
-                    // No live waiter: the opened stream is dropped unused.
-                    self.internal_drops += 1;
+                    // No live waiter: the opened stream is dropped
+                    // unused — and reported by the wrapper's Drop.
+                    drop(counted);
                 }
                 None
             }
@@ -237,10 +244,11 @@ impl OutboundOpener {
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
+    use tokio_util::compat::TokioAsyncReadCompatExt;
 
     fn channel() -> (
         OpenRequest,
-        oneshot::Receiver<Result<yamux::Stream, OpenFailure>>,
+        oneshot::Receiver<Result<CountedStream, OpenFailure>>,
     ) {
         oneshot::channel()
     }
@@ -346,19 +354,33 @@ mod tests {
         assert_eq!(o.estimate(), 2);
     }
 
-    #[test]
-    fn internal_drops_feed_the_pause_snapshot() {
-        // transport_cap 5 → outbound cap 4 (one slot reserved for the
-        // control stream); opened 4 sits AT the outbound cap.
-        let mut o = opener(4, 5);
-        o.opened = 4;
-        o.internal_drops = 1; // an opened stream dropped with no waiter
-        let now = Instant::now();
-        assert_eq!(o.guard(now), Guard::Hold); // starts the cycle
-                                               // The snapshot includes the internal drop; after the bound the
-                                               // estimate recovers by exactly that drop.
-        assert_eq!(o.guard(now + PAUSE_BOUND), Guard::Open);
-        assert_eq!(o.estimate(), 3);
+    #[tokio::test]
+    async fn no_waiter_open_reports_the_drop_through_the_counter() {
+        // A queued request whose visitor timed out (receiver closed)
+        // leaves no live waiter: the opened stream is dropped unused,
+        // and the RAII wrapper must report that drop exactly once —
+        // the case the removed internal_drops counter used to cover.
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut o = OutboundOpener::new(4, 8, drops.clone(), DataPauseGate::default());
+        let (req, rx) = oneshot::channel();
+        o.push(req);
+        drop(rx);
+        let (a_io, _b_io) = tokio::io::duplex(1024);
+        let mut conn =
+            yamux::Connection::new(a_io.compat(), yamux::Config::default(), yamux::Mode::Server);
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            futures::future::poll_fn(|cx| std::task::Poll::Ready(o.poll_outbound(&mut conn, cx))),
+        )
+        .await
+        .expect("poll_outbound must not park");
+        assert!(err.is_none());
+        assert_eq!(o.opened, 1);
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            1,
+            "the no-waiter drop is reported exactly once"
+        );
     }
 
     #[test]
