@@ -265,14 +265,17 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, UpdateErr
     })
 }
 
-/// Parse "v1.2.3" / "1.2.3" into a comparable tuple.
+/// Parse "v1.2.3" / "1.2.3" into a comparable tuple. Only clean x.y.z
+/// versions compare: trailing components or a trailing dot make the
+/// version unparseable rather than silently truncated.
 fn version_tuple(v: &str) -> Option<(u64, u64, u64)> {
     let mut parts = v.strip_prefix('v').unwrap_or(v).split('.');
-    Some((
+    let tuple = (
         parts.next()?.parse().ok()?,
         parts.next()?.parse().ok()?,
         parts.next()?.parse().ok()?,
-    ))
+    );
+    parts.next().is_none().then_some(tuple)
 }
 
 /// The breaking line of a version per docs/PROTOCOL.md: pre-1.0 `0.a.b`
@@ -375,6 +378,11 @@ mod tests {
         assert_eq!(version_tuple("1.10.3"), Some((1, 10, 3)));
         assert_eq!(version_tuple("gc"), None);
         assert_eq!(version_tuple("1.2"), None);
+        // Only clean x.y.z compares: extra components and trailing
+        // dots are rejected, not silently truncated.
+        assert_eq!(version_tuple("v0.6.1.0-rc1"), None, "four components");
+        assert_eq!(version_tuple("v0.6.1."), None, "trailing dot");
+        assert_eq!(version_tuple("v0.6.1-rc1"), None, "suffix on patch");
     }
 
     #[test]

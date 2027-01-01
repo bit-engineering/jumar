@@ -70,9 +70,10 @@ pub async fn read_headers<S: AsyncRead + Unpin>(
         if remaining.is_zero() {
             return Err(HeaderReadError::Deadline);
         }
-        // Read at most one byte past the cap and reject BEFORE
-        // extending: an over-cap header must never grow the buffer by
-        // a full read chunk (per-handshake memory stays within cap+1).
+        // Read at most one byte past the cap: an over-cap header must
+        // never grow the buffer by a full read chunk (per-handshake
+        // memory stays within cap+1). The over-cap decision happens
+        // AFTER the terminator search below.
         let room = cap.saturating_add(1).saturating_sub(buf.len());
         if room == 0 {
             return Err(HeaderReadError::TooLarge);
@@ -87,16 +88,30 @@ pub async fn read_headers<S: AsyncRead + Unpin>(
         if n == 0 {
             return Err(HeaderReadError::Closed);
         }
-        if n > cap.saturating_sub(buf.len()) {
-            // the read reached past the cap (the +1 probe byte)
-            return Err(HeaderReadError::TooLarge);
-        }
+        // Extend first (the read is bounded at cap+1-len, so the
+        // buffer never grows past cap+1), then search: a terminator
+        // whose END is within the cap is a valid header even when
+        // pipelined post-header bytes share the read — those bytes
+        // belong to the next protocol layer, and acceptance must not
+        // depend on TCP packetization.
         buf.extend_from_slice(&tmp[..n]);
         // Search only the new bytes plus a 3-byte overlap: a terminator
         // can straddle the previous read boundary by at most 3 bytes.
         let from = scanned.saturating_sub(3);
         if let Some(p) = buf[from..].windows(4).position(|w| w == b"\r\n\r\n") {
-            return Ok((buf, from + p + 4));
+            let end = from + p + 4;
+            if end <= cap {
+                return Ok((buf, end));
+            }
+            // The terminator itself ends past the cap: the header
+            // block is over the cap.
+            return Err(HeaderReadError::TooLarge);
+        }
+        // No terminator yet: over-cap only when the buffered length
+        // itself passed the cap (the +1 probe byte with no in-cap
+        // terminator).
+        if buf.len() > cap {
+            return Err(HeaderReadError::TooLarge);
         }
         scanned = buf.len();
     }
@@ -244,5 +259,39 @@ mod tests {
             written <= 64 + 33,
             "reader consumed {written} bytes, far past cap+1"
         );
+    }
+
+    #[tokio::test]
+    async fn terminator_at_cap_with_pipelined_byte_is_accepted() {
+        // Regression: the over-cap check ran BEFORE the terminator
+        // search, so a valid at-cap header plus one coalesced
+        // post-header byte (cap+1 total in one read) was rejected —
+        // acceptance depended on TCP packetization.
+        let (mut a, mut b) = tokio::io::duplex(256);
+        let header = b"GET / HTTP/1.1\r\n\r\n";
+        let mut sent = header.to_vec();
+        sent.push(b'X'); // one pipelined post-header byte
+        b.write_all(&sent).await.unwrap();
+        let (buf, end) = read_headers(&mut a, Duration::from_secs(5), header.len())
+            .await
+            .unwrap();
+        assert_eq!(&buf[..end], header);
+        assert_eq!(&buf[end..], b"X", "the pipelined byte is preserved");
+    }
+
+    #[tokio::test]
+    async fn near_cap_terminator_with_full_leftover_read_is_accepted() {
+        // Same class, deeper leftover: a 13-byte header block inside a
+        // cap of 16, with 4 pipelined bytes filling the read to cap+1.
+        let (mut a, mut b) = tokio::io::duplex(256);
+        let header = b"GET / HTT\r\n\r\n"; // 13 bytes
+        let mut sent = header.to_vec();
+        sent.extend_from_slice(b"YZ12"); // 17 total = cap+1
+        b.write_all(&sent).await.unwrap();
+        let (buf, end) = read_headers(&mut a, Duration::from_secs(5), 16)
+            .await
+            .unwrap();
+        assert_eq!(end, header.len());
+        assert_eq!(&buf[end..], b"YZ12");
     }
 }

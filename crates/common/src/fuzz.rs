@@ -570,17 +570,22 @@ async fn read_headers_caps_hold() {
         // Chunked reader delivers at most 7 bytes per read, so a read
         // overshoots the terminator by at most 6 bytes:
         // - no terminator in the input  -> Err (EOF/Closed or TooLarge)
-        // - terminator ends beyond cap   -> Err (TooLarge fires first)
-        // - terminator ends 7+ under cap -> Ok at exactly that end
-        // - in between                   -> chunk-overshoot dependent
+        // - terminator ends beyond cap   -> Err (TooLarge)
+        // - terminator ends within cap   -> Ok at exactly that end;
+        //   pipelined bytes sharing the final read are preserved for
+        //   the next protocol layer, so the buffer can reach cap+1
         let term_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
         let mut reader = Chunked::new(&buf, Rng::new(rng.next_u64()));
         match read_headers(&mut reader, Duration::from_secs(30), cap).await {
             Ok((got, end)) => {
                 accepted += 1;
                 assert!(end <= got.len(), "iteration={i} master_seed={master}");
+                // The buffer bound is cap+1 by construction (reads are
+                // capped at cap+1-len): on Ok the header block ends
+                // within the cap, but pipelined post-header bytes
+                // sharing the final read are preserved.
                 assert!(
-                    got.len() <= cap,
+                    got.len() <= cap + 1,
                     "cap exceeded on Ok: iteration={i} master_seed={master} input={}",
                     show(&buf)
                 );
