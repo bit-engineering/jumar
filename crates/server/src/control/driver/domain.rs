@@ -417,10 +417,23 @@ impl ControlDriver {
                         // timestamp) against the deadline — not the
                         // processing time, which under queue backlog
                         // could purge a live incumbent.
-                        let msgs = self
-                            .shared
-                            .arbiter
-                            .handle(
+                        // Bound the arbiter round-trip by the SAME
+                        // pre-auth deadline the machine carries while
+                        // the Hello phase is open (armed until the
+                        // HelloDecision is applied): drain blocks the
+                        // drive loop's select, so an unbounded wait
+                        // here would stall tick-based deadline
+                        // enforcement past the pre-auth budget.
+                        // Drop-safe: an unsent ask mutates nothing; a
+                        // sent ask's late reply dies with the dropped
+                        // oneshot, and teardown deregisters the
+                        // connection.
+                        let deadline = self
+                            .machine
+                            .hello_deadline()
+                            .map(tokio::time::Instant::from_std);
+                        let msgs = {
+                            let ask = self.shared.arbiter.handle(
                                 AskEvent::Pong {
                                     key: owner.key(),
                                     conn: self.conn_id,
@@ -428,10 +441,65 @@ impl ControlDriver {
                                     now: at,
                                 },
                                 self.conn_id,
-                            )
-                            .await;
-                        if self.deliver_arb(msgs).await.is_some() {
-                            return false;
+                            );
+                            tokio::pin!(ask);
+                            let bounded = async {
+                                match deadline {
+                                    Some(d) => tokio::time::timeout_at(d, &mut ask).await.ok(),
+                                    None => Some(ask.await),
+                                }
+                            };
+                            tokio::pin!(bounded);
+                            tokio::select! {
+                                biased;
+                                _ = self.shutdown.cancelled() => return false,
+                                outcome = &mut bounded => match outcome {
+                                    Some(m) => m,
+                                    None => {
+                                        warn!(
+                                            "control {}: pre-auth deadline expired during Pong delivery — closing",
+                                            self.peer
+                                        );
+                                        // Close through the machine's
+                                        // own enforcement, exactly like
+                                        // the registration path: the fed
+                                        // Tick trips the carried-deadline
+                                        // check on the next drain.
+                                        self.pending.push_back(machine::ServerEvent::Tick {
+                                            now: Instant::now(),
+                                            pong_arrivals: std::collections::HashMap::new(),
+                                        });
+                                        return true;
+                                    }
+                                },
+                            }
+                        };
+                        // Post-ask feedback delivery bounded by the same
+                        // deadline, mirroring the registration path's
+                        // post-registration delivery bound.
+                        let delivered = match deadline {
+                            Some(d) => tokio::time::timeout_at(d, self.deliver_arb(msgs))
+                                .await
+                                .ok(),
+                            None => Some(self.deliver_arb(msgs).await),
+                        };
+                        match delivered {
+                            Some(Some(reason)) => {
+                                warn!("control {}: {reason}", self.peer);
+                                return false;
+                            }
+                            Some(None) => {}
+                            None => {
+                                warn!(
+                                    "control {}: pre-auth deadline expired during Pong feedback delivery — closing",
+                                    self.peer
+                                );
+                                self.pending.push_back(machine::ServerEvent::Tick {
+                                    now: Instant::now(),
+                                    pong_arrivals: std::collections::HashMap::new(),
+                                });
+                                return true;
+                            }
                         }
                     }
                 }
