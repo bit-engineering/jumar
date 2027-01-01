@@ -8,9 +8,9 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -151,25 +151,39 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityStream<S> {
 /// stream-open guard pauses visitor data writes briefly so that
 /// reclamation can catch up. REMOVAL CONDITION: delete this gate,
 /// [`PauseStream`] and the guard in the server outbound opener once a
-/// yamux release contains the upstream fix (libp2p/rust-yamux PR 223 /
-/// issue 235: non-fatal TooManyStreams, drop reclamation not gated on
-/// the pending write frame).
+/// yamux release contains the upstream fix (tracked in rust-yamux#242:
+/// non-fatal TooManyStreams, drop reclamation not gated on the
+/// pending write frame).
 #[derive(Clone, Default)]
 pub struct DataPauseGate {
-    /// Pause deadline as milliseconds since the UNIX epoch; 0 = open.
+    /// Pause deadline as milliseconds on the monotonic base; 0 = open.
     until_ms: Arc<AtomicU64>,
+}
+
+/// Monotonic base for the gate's deadlines. Wall-clock steps (NTP
+/// correction, VM resume, manual change) must neither extend nor open
+/// a pause — the previous epoch-millis deadline did both, and mapped
+/// clock errors to the OPEN state.
+fn gate_base() -> Instant {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    *BASE.get_or_init(Instant::now)
+}
+
+/// Milliseconds since the monotonic base, saturating at u64::MAX.
+fn base_millis() -> u64 {
+    gate_base().elapsed().as_millis().min(u64::MAX as u128) as u64
 }
 
 impl DataPauseGate {
     /// Park data writes for `d` from now. Self-expiring by deadline, so
     /// a dead opener task cannot leave the gate stuck.
     pub fn pause(&self, d: Duration) {
-        let ms = SystemTime::now()
-            .checked_add(d)
-            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        self.until_ms.store(ms, Ordering::Relaxed);
+        // Checked addition on the monotonic base; overflow saturates
+        // instead of wrapping into the past. A stored pause never
+        // reads 0 (0 means "open"), so clock arithmetic can never
+        // fail open.
+        let until = base_millis().saturating_add(d.as_millis().min(u64::MAX as u128) as u64);
+        self.until_ms.store(until.max(1), Ordering::Relaxed);
     }
 
     pub fn is_paused(&self) -> bool {
@@ -182,11 +196,7 @@ impl DataPauseGate {
         if until == 0 {
             return Duration::ZERO;
         }
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        Duration::from_millis(until.saturating_sub(now))
+        Duration::from_millis(until.saturating_sub(base_millis()))
     }
 }
 
@@ -226,10 +236,16 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PauseStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.gate.is_paused() {
+        // Re-check the gate after EVERY wake: a write parked on pause
+        // generation A can wake exactly as a new generation B starts —
+        // only a final zero-remaining check may release the inner write.
+        loop {
+            let rem = self.gate.remaining();
+            if rem.is_zero() {
+                break;
+            }
             // Park until the gate's deadline; the sleep registers the
             // waker so the task resumes exactly when the pause ends.
-            let rem = self.gate.remaining();
             self.sleep.as_mut().reset(tokio::time::Instant::now() + rem);
             match self.sleep.as_mut().poll(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -331,5 +347,67 @@ mod tests {
             .expect("pipe did not time out after traffic stopped")
             .unwrap();
         assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn write_rechecks_the_gate_after_every_wake() {
+        // Regression: a write parked on pause generation A woke when A
+        // expired and ran the inner write WITHOUT re-reading the gate —
+        // a replacement generation B started in between was not
+        // observed. Two consecutive generations: the write must not
+        // complete before B expires.
+        let gate = DataPauseGate::default();
+        let (a, mut b) = tokio::io::duplex(1024);
+        let mut stream = PauseStream::new(a, gate.clone());
+        gate.pause(Duration::from_millis(100));
+        let mut write = Box::pin(stream.write_all(b"x"));
+        // First poll: the write parks on generation A (registers the
+        // waker), so B unambiguously starts while the write is parked.
+        std::future::poll_fn(|cx| {
+            assert!(
+                write.as_mut().poll(cx).is_pending(),
+                "the pause must park the write"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        let start = tokio::time::Instant::now();
+        // Generation B starts just before A expires.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        gate.pause(Duration::from_millis(100));
+        // The peer reads immediately, so only the gate can delay the
+        // write.
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 1];
+            b.read_exact(&mut buf).await.unwrap();
+        });
+        tokio::time::timeout(Duration::from_secs(5), write)
+            .await
+            .expect("the write must complete after the pauses expire")
+            .unwrap();
+        reader.await.unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "the write slipped a replacement pause: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_pause_expires_on_the_monotonic_base() {
+        // Basic behavior on the monotonic base: a pause is visible,
+        // its remaining time shrinks, and it expires — wall-clock
+        // steps cannot extend or open it (no clock injection needed:
+        // the base is Instant, not SystemTime, by construction).
+        let gate = DataPauseGate::default();
+        assert!(!gate.is_paused());
+        assert_eq!(gate.remaining(), Duration::ZERO);
+        gate.pause(Duration::from_millis(60));
+        assert!(gate.is_paused());
+        let rem = gate.remaining();
+        assert!(rem > Duration::ZERO && rem <= Duration::from_millis(60));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!gate.is_paused());
+        assert_eq!(gate.remaining(), Duration::ZERO);
     }
 }
