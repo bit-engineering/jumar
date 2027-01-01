@@ -14,7 +14,7 @@ use crate::config::ClientConfig;
 use jumar_common::control::frame;
 use tokio::sync::Semaphore;
 
-use crate::backend::{handle_request, DataPlaneConfig, OPEN_FRAME_TIMEOUT};
+use crate::backend::{handle_request, DataPlaneConfig, ResetVisible, OPEN_FRAME_TIMEOUT};
 
 /// All inbound-visitor state of one connection.
 pub struct InboundGate {
@@ -109,7 +109,7 @@ impl InboundGate {
     /// connection itself stays up (throttled, not killed).
     pub fn accept<S>(&mut self, stream: S)
     where
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ResetVisible + Send + 'static,
     {
         let host = &self.host;
         let port = self.port;

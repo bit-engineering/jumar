@@ -154,7 +154,7 @@ pub async fn handle_request<S>(
     _permit: tokio::sync::OwnedSemaphorePermit,
     cfg: DataPlaneConfig,
 ) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ResetVisible,
 {
     let DataPlaneConfig {
         routes,
@@ -421,7 +421,7 @@ async fn open_with_reset_abort<S, F, T>(
     phase: F,
 ) -> Result<OpenOutcome<T>, OpenError>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ResetVisible,
     F: std::future::Future<Output = Result<T, OpenError>>,
 {
     tokio::pin!(phase);
@@ -465,7 +465,7 @@ where
 /// never holds two mutable borrows of the stream.
 async fn watch_visitor<S>(stream: &mut S, stash: &mut Vec<u8>, mode: WatchMode) -> VisitorChunk
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ResetVisible,
 {
     match mode {
         WatchMode::Reading => read_visitor_chunk(stream, stash).await,
@@ -491,7 +491,7 @@ where
 /// reset removes write permission.
 async fn read_visitor_chunk<S>(stream: &mut S, stash: &mut Vec<u8>) -> VisitorChunk
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ResetVisible,
 {
     let mut buf = [0u8; 8192];
     // Never exceed the stash cap: limit the read to the remaining
@@ -529,12 +529,48 @@ enum WriteProbe {
     Unknown,
 }
 
+/// Conclusive reset visibility independent of write readiness.
+///
+/// The empty-write probe pends on the yamux command queue's capacity
+/// BEFORE the stream state is examined (yamux 0.14.1 stream.rs
+/// poll_write), so under backpressure a processed RST maps to
+/// `Unknown` and reset detection stalls until the queue drains. The
+/// transport state itself is conclusive: a processed RST sets the
+/// yamux state to `Closed`, while a remote half-close (FIN) sets
+/// `RecvClosed` — which stays writable — so `is_closed()` is true
+/// exactly for a reset (or a fully closed stream), never for a
+/// half-close.
+pub(crate) trait ResetVisible {
+    /// True when the transport already knows the stream is closed.
+    fn reset_visible(&self) -> bool;
+}
+
+impl ResetVisible for tokio_util::compat::Compat<yamux::Stream> {
+    fn reset_visible(&self) -> bool {
+        self.get_ref().is_closed()
+    }
+}
+
+impl ResetVisible for tokio::io::DuplexStream {
+    fn reset_visible(&self) -> bool {
+        // Duplex has no reset state; the write probe decides.
+        false
+    }
+}
+
 /// Poll an empty write exactly once. A remote reset and a remote
 /// half-close read identically (EOF), but only the reset makes the
 /// stream non-writable. The empty write carries no payload bytes; a
 /// pending poll says nothing about the stream state, so the probe
 /// never parks the task.
-async fn probe_stream_write<S: tokio::io::AsyncWrite + Unpin>(stream: &mut S) -> WriteProbe {
+async fn probe_stream_write<S: tokio::io::AsyncWrite + Unpin + ResetVisible>(
+    stream: &mut S,
+) -> WriteProbe {
+    // Conclusive first: the transport state sees a processed RST even
+    // when the command queue is full and the write probe would pend.
+    if stream.reset_visible() {
+        return WriteProbe::Reset;
+    }
     let probe = std::future::poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_write(cx, &[]));
     match tokio::time::timeout(Duration::ZERO, probe).await {
         Ok(Ok(_)) => WriteProbe::Writable,
@@ -744,6 +780,74 @@ fn split_host_port(addr: &str) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
+
+    /// Test double whose transport already knows the stream is closed
+    /// (a processed RST) while the write side would still accept bytes.
+    struct PresetReset(tokio::io::DuplexStream);
+
+    impl tokio::io::AsyncRead for PresetReset {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for PresetReset {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            data: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.0).poll_write(cx, data)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl ResetVisible for PresetReset {
+        fn reset_visible(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn conclusive_reset_state_short_circuits_the_write_probe() {
+        // Regression: under command-queue backpressure the empty-write
+        // probe pends (yamux checks queue capacity before the stream
+        // state) and maps to Unknown — a processed RST stayed
+        // undetected. The conclusive transport-state check must fire
+        // FIRST, before any write poll: here the write side would
+        // happily accept bytes, yet the probe must report Reset.
+        let (a, _b) = tokio::io::duplex(64);
+        let mut stream = PresetReset(a);
+        let probe = probe_stream_write(&mut stream).await;
+        assert!(
+            matches!(probe, WriteProbe::Reset),
+            "a conclusive reset state must short-circuit the write probe"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplex_probe_still_uses_the_write_side() {
+        // The duplex fallback keeps the old behavior: no transport
+        // state, so the empty-write probe decides.
+        let (mut a, _b) = tokio::io::duplex(64);
+        let probe = probe_stream_write(&mut a).await;
+        assert!(matches!(probe, WriteProbe::Writable));
+    }
 
     /// Test helper: parse + serialize a v1 line (mirrors
     /// proxy_header_bytes for ProxyMode::V1).
