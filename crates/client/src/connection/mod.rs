@@ -31,6 +31,30 @@ pub struct ConnectionEnd {
     pub retry_after: Option<Duration>,
 }
 
+impl ConnectionEnd {
+    /// An attempt that ended before the drive loop ran (shutdown during
+    /// dial, a gone supervisor, or a setup failure after the transport
+    /// was up): never registered, no server-directed delay.
+    fn aborted() -> Self {
+        Self {
+            connected_for: None,
+            retry_after: None,
+        }
+    }
+}
+
+/// Abort the reader task when the guard drops, so every exit path of
+/// [`run_connection`] releases it without a manual `abort()` call that
+/// a future path could forget. An explicit `drop(reader)` keeps the
+/// current ordering where it matters (after the graceful close).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// One connection attempt. Returns how it ended (see [`ConnectionEnd`]).
 pub async fn run_connection(
     config: ClientConfig,
@@ -40,6 +64,77 @@ pub async fn run_connection(
     // one Arc is the connection's single config source; routes derive
     // from it (see ConnCommand::Apply).
     let config = Arc::new(config);
+    let (established, deferred) = match dial_phase(&config, &mut cmd_rx, &shutdown).await {
+        Ok(pair) => pair,
+        Err(end) => return end,
+    };
+    let Established {
+        host,
+        port,
+        edge_ip,
+        mut conn,
+        control,
+    } = established;
+    let StartedDriver {
+        mut driver,
+        reader,
+        ctrl_rx,
+    } = match start_driver(&config, host.clone(), port, edge_ip, control, &shutdown).await {
+        Ok(started) => started,
+        Err(end) => return end,
+    };
+
+    // a command stashed mid-dial (Apply) is delivered to the driver
+    // now that the connection is up; a failure tears down like the
+    // drive loop's own command handling.
+    let reason = match deferred {
+        Some(cmd) => match driver.handle_command(cmd) {
+            Ok(()) => driver.drive(&mut conn, cmd_rx, ctrl_rx).await,
+            Err(reason) => reason,
+        },
+        None => driver.drive(&mut conn, cmd_rx, ctrl_rx).await,
+    };
+
+    close_transport(&mut conn).await;
+    // abort the reader only now — after the graceful close (the guard
+    // covers every earlier exit path).
+    drop(reader);
+    // abort all request tasks — yamux's Drop for Connection does
+    // not wake parked streams in the Closing/Closed states, so without
+    // this the tasks (and their backend sockets/permits) would survive
+    // the teardown and leak across reconnects. (JoinSet's own Drop would
+    // abort them too; explicit is clearer.)
+    driver.inbound_mut().abort_all();
+    warn!(
+        "connection to {host}:{port} ended: {}",
+        jumar_common::logging::error_chain(&reason)
+    );
+    ConnectionEnd {
+        connected_for: driver.registered_at().map(|t| t.elapsed()),
+        retry_after: None,
+    }
+}
+
+/// The control-channel write half the driver writes through.
+type ControlWrite = tokio::io::WriteHalf<connect::ControlIo>;
+
+/// The pieces [`start_driver`] hands to the drive phase.
+struct StartedDriver {
+    driver: control_driver::ClientDriver<ControlWrite>,
+    reader: AbortOnDrop,
+    ctrl_rx: mpsc::Receiver<jumar_common::control::channel::ReaderMsg<machine::ClientEvent>>,
+}
+
+/// The dial phase: race the establish future against the operator
+/// shutdown and the command channel. An Apply that arrives mid-dial is
+/// stashed and returned for post-establish delivery. Err is the
+/// ConnectionEnd for an attempt that never established a control
+/// channel.
+async fn dial_phase(
+    config: &Arc<ClientConfig>,
+    cmd_rx: &mut mpsc::Receiver<ConnCommand>,
+    shutdown: &CancellationToken,
+) -> Result<(Established, Option<ConnCommand>), ConnectionEnd> {
     // Cancellation-aware dial: an operator shutdown (identity change)
     // while the attempt is still in flight aborts the dial instead of
     // parking the task until every phase timeout expires — it rides
@@ -48,40 +143,28 @@ pub async fn run_connection(
     // a gone supervisor. An Apply that arrives mid-dial is stashed and
     // delivered to the driver once the connection is up.
     let mut deferred: Option<ConnCommand> = None;
-    let mut establish = std::pin::pin!(connect::establish(&config));
+    let mut establish = std::pin::pin!(connect::establish(config));
     let established = loop {
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => {
                 info!("shutdown during dial to {} — abandoning the attempt", config.server_addr);
-                return ConnectionEnd {
-                    connected_for: None,
-                    retry_after: None,
-                };
+                return Err(ConnectionEnd::aborted());
             }
             cmd = cmd_rx.recv() => {
                 match dial_command(cmd, &mut deferred) {
                     DialCmd::Continue => {}
                     // the supervisor is gone — stop the attempt.
                     DialCmd::SupervisorGone => {
-                        return ConnectionEnd {
-                            connected_for: None,
-                            retry_after: None,
-                        };
+                        return Err(ConnectionEnd::aborted());
                     }
                 }
             }
             r = &mut establish => break r,
         }
     };
-    let Established {
-        host,
-        port,
-        edge_ip,
-        mut conn,
-        control,
-    } = match established {
-        Ok(e) => e,
+    match established {
+        Ok(e) => Ok((e, deferred)),
         Err(e) => {
             // one boundary log for the whole dial: the stage plus the
             // cause chain (Display carries context only).
@@ -90,14 +173,28 @@ pub async fn run_connection(
                 config.server_addr,
                 jumar_common::logging::error_chain(&e)
             );
-            return ConnectionEnd {
+            Err(ConnectionEnd {
                 // a control-stream-stage failure had the data plane up
                 // only momentarily — far below any stability threshold.
                 connected_for: e.was_connected().then_some(Duration::ZERO),
                 retry_after: e.retry_after(),
-            };
+            })
         }
-    };
+    }
+}
+
+/// Set up the control channel on an established transport: the
+/// sans-I/O machine, the driver, the reader task and the initial
+/// sends (the Hello). Err is the ConnectionEnd for a setup failure —
+/// the reader guard aborts the task on every such path.
+async fn start_driver(
+    config: &Arc<ClientConfig>,
+    host: String,
+    port: u16,
+    edge_ip: Option<std::net::IpAddr>,
+    control: connect::ControlIo,
+    shutdown: &CancellationToken,
+) -> Result<StartedDriver, ConnectionEnd> {
     let (ctrl_rd, ctrl_w) = tokio::io::split(control);
     // The stability timer starts at REGISTRATION (ReadyForSnapshot),
     // not here: a peer that accepts the connection but never completes
@@ -130,12 +227,12 @@ pub async fn run_connection(
     );
     // the reader hook records Pong arrivals into the driver's shared
     // read-time record (tick reconciliation).
-    let reader = control_driver::spawn_control_reader(
+    let reader = AbortOnDrop(control_driver::spawn_control_reader(
         ctrl_rd,
         ctrl_tx,
         max_frame_payload,
         driver.arrivals(),
-    );
+    ));
     // Write the initial actions (the Hello) directly, then run the loop.
     // A fresh machine's initial actions are exactly one Hello send; any
     // other variant is a construction bug — handled loudly, not filtered
@@ -143,38 +240,26 @@ pub async fn run_connection(
     for action in initial {
         let machine::ClientAction::Send { seq, msg } = action else {
             warn!("unexpected initial action on control stream to {host}:{port} — reconnecting");
-            reader.abort();
-            return ConnectionEnd {
-                connected_for: None,
-                retry_after: None,
-            };
+            return Err(ConnectionEnd::aborted());
         };
         if driver.write_send(seq, &msg).await.is_err() {
-            reader.abort();
-            return ConnectionEnd {
-                connected_for: None,
-                retry_after: None,
-            };
+            return Err(ConnectionEnd::aborted());
         }
         driver.feed_sent(seq);
     }
+    Ok(StartedDriver {
+        driver,
+        reader,
+        ctrl_rx,
+    })
+}
 
-    // a command stashed mid-dial (Apply) is delivered to the driver
-    // now that the connection is up; a failure tears down like the
-    // drive loop's own command handling.
-    let reason = match deferred {
-        Some(cmd) => match driver.handle_command(cmd) {
-            Ok(()) => driver.drive(&mut conn, cmd_rx, ctrl_rx).await,
-            Err(reason) => reason,
-        },
-        None => driver.drive(&mut conn, cmd_rx, ctrl_rx).await,
-    };
-
-    // Flush + graceful close: a final frame (e.g. the SEQ_EXHAUSTED
-    // farewell) must reach the socket before the connection is dropped.
-    // Intentionally duplicated with the server's drain-and-close
-    // (server/src/control/driver/run.rs, "Flush + graceful close") — a
-    // close-handshake fix must land in BOTH copies.
+/// Flush + graceful close: a final frame (e.g. the SEQ_EXHAUSTED
+/// farewell) must reach the socket before the connection is dropped.
+/// Intentionally duplicated with the server's drain-and-close
+/// (server/src/control/driver/run.rs, "Flush + graceful close") — a
+/// close-handshake fix must land in BOTH copies.
+async fn close_transport(conn: &mut connect::EdgeConn) {
     let flush = async {
         while let Some(Ok(_)) = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await {}
     };
@@ -184,22 +269,6 @@ pub async fn run_connection(
         futures::future::poll_fn(|cx| conn.poll_close(cx)),
     )
     .await;
-
-    reader.abort();
-    // abort all request tasks — yamux's Drop for Connection does
-    // not wake parked streams in the Closing/Closed states, so without
-    // this the tasks (and their backend sockets/permits) would survive
-    // the teardown and leak across reconnects. (JoinSet's own Drop would
-    // abort them too; explicit is clearer.)
-    driver.inbound_mut().abort_all();
-    warn!(
-        "connection to {host}:{port} ended: {}",
-        jumar_common::logging::error_chain(&reason)
-    );
-    ConnectionEnd {
-        connected_for: driver.registered_at().map(|t| t.elapsed()),
-        retry_after: None,
-    }
 }
 
 /// What the dial loop does with one command received mid-dial.
