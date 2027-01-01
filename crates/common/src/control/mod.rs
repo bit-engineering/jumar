@@ -32,8 +32,12 @@ pub mod proto;
 pub enum Teardown {
     /// The machine emitted a Close action.
     MachineClosed,
-    /// The control stream ended (EOF).
-    ControlStreamClosed,
+    /// The control stream ended (EOF). `source` keeps the typed io
+    /// cause for abnormal ends (reset, truncated frame) and is None
+    /// for a clean close between frames; the Display text stays
+    /// context-only and log sites render the chain via
+    /// `logging::error_chain`.
+    ControlStreamClosed { source: Option<crate::BoxError> },
     /// A frame-level error ended the connection. The reader reports
     /// protocol errors as diagnostic text already (bad version,
     /// oversized frame) — there is no typed cause upstream to keep.
@@ -52,7 +56,7 @@ impl std::fmt::Display for Teardown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Teardown::MachineClosed => write!(f, "machine closed the connection"),
-            Teardown::ControlStreamClosed => write!(f, "control stream closed"),
+            Teardown::ControlStreamClosed { .. } => write!(f, "control stream closed"),
             Teardown::FrameError(e) => write!(f, "frame error: {e}"),
             Teardown::ConnectionError { message, .. } => write!(f, "connection error: {message}"),
             Teardown::ConnectionClosedByPeer => write!(f, "connection closed by peer"),
@@ -81,6 +85,9 @@ impl std::error::Error for Teardown {
             Teardown::ConnectionError { source, .. } => {
                 source.as_deref().map(|e| e as &dyn std::error::Error)
             }
+            Teardown::ControlStreamClosed { source } => {
+                source.as_deref().map(|e| e as &dyn std::error::Error)
+            }
             _ => None,
         }
     }
@@ -97,7 +104,7 @@ mod tests {
             "machine closed the connection"
         );
         assert_eq!(
-            Teardown::ControlStreamClosed.to_string(),
+            Teardown::ControlStreamClosed { source: None }.to_string(),
             "control stream closed"
         );
         assert_eq!(
@@ -115,6 +122,24 @@ mod tests {
         assert_eq!(
             Teardown::ConnectionClosedByPeer.to_string(),
             "connection closed by peer"
+        );
+    }
+
+    #[test]
+    fn control_stream_closed_keeps_the_typed_cause_in_source() {
+        // Display stays context-only; the io cause travels in `source`
+        // and the operator log line renders the whole chain.
+        let e = Teardown::ControlStreamClosed {
+            source: Some(Box::new(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset by peer",
+            ))),
+        };
+        assert_eq!(e.to_string(), "control stream closed");
+        let chain = crate::logging::error_chain(&e);
+        assert!(
+            chain.contains("reset by peer"),
+            "cause must render in the chain, got {chain}"
         );
     }
 }

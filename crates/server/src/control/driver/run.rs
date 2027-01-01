@@ -102,10 +102,12 @@ fn queue_reader_msg(
             Ok(())
         }
         ReaderMsg::Eof(cause) => {
-            if let Some(c) = cause {
-                warn!("control {peer}: control stream read failed: {c}");
+            // The typed io cause travels in the teardown's `source`;
+            // the final log line renders the chain via error_chain.
+            Err(Teardown::ControlStreamClosed {
+                source: cause.map(|e| Box::new(e) as jumar_common::BoxError),
             }
-            Err(Teardown::ControlStreamClosed.into())
+            .into())
         }
         ReaderMsg::ProtocolError(e) => {
             warn!("control {peer}: frame error: {e}");

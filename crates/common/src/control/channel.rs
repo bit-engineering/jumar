@@ -19,10 +19,11 @@ pub enum ReaderMsg<E> {
     /// A decoded frame turned into a machine event.
     Event(E),
     /// The control stream reached EOF or a read error. `cause` carries
-    /// the io error text for abnormal ends (reset, truncated frame) and
-    /// is None for a clean close between frames; roles log it with
-    /// their connection context.
-    Eof(Option<String>),
+    /// the typed io error for abnormal ends (reset, truncated frame)
+    /// and is None for a clean close between frames; roles carry it
+    /// into their teardown's `source` so the operator log line renders
+    /// the chain via `logging::error_chain`.
+    Eof(Option<std::io::Error>),
     /// A frame-level protocol error detected by the reader (bad version,
     /// oversized frame, truncated header) — protocol-error close.
     ProtocolError(String),
@@ -73,7 +74,7 @@ impl<E: Send + 'static, H: ReadHook> FrameSink for ChannelSink<E, H> {
         self.hook.on_read(msg_type, payload, at).await;
     }
 
-    async fn on_eof(&mut self, cause: Option<String>) {
+    async fn on_eof(&mut self, cause: Option<std::io::Error>) {
         let _ = self.tx.send(ReaderMsg::Eof(cause)).await;
     }
 
@@ -118,10 +119,10 @@ pub trait FrameSink: Send + 'static {
         std::future::ready(())
     }
 
-    /// EOF or read error on the control stream. `cause` is the io
-    /// error text for abnormal ends (reset, truncated frame) and None
+    /// EOF or read error on the control stream. `cause` is the typed
+    /// io error for abnormal ends (reset, truncated frame) and None
     /// for a clean close between frames.
-    fn on_eof(&mut self, cause: Option<String>) -> impl Future<Output = ()> + Send;
+    fn on_eof(&mut self, cause: Option<std::io::Error>) -> impl Future<Output = ()> + Send;
 
     /// Frame-level protocol error (bad header, oversized frame, rate
     /// limit exceeded).
@@ -174,8 +175,9 @@ where
                     Err(e) => {
                         // a real I/O error (reset, timeout) is
                         // abnormal regardless of how many header
-                        // bytes arrived — worth logging.
-                        sink.on_eof(Some(e.to_string())).await;
+                        // bytes arrived — worth logging. The typed
+                        // error travels in `source`, not as text.
+                        sink.on_eof(Some(e)).await;
                         return;
                     }
                 }
@@ -196,7 +198,7 @@ where
             if let Err(e) = rd.read_exact(&mut payload).await {
                 // A valid header followed by a failed payload read is
                 // a truncated frame — abnormal regardless of the kind.
-                sink.on_eof(Some(e.to_string())).await;
+                sink.on_eof(Some(e)).await;
                 return;
             }
             // stamp the arrival at READ COMPLETION, before the hook
@@ -293,7 +295,7 @@ mod tests {
             false // stop the reader after one frame
         }
 
-        async fn on_eof(&mut self, _cause: Option<String>) {}
+        async fn on_eof(&mut self, _cause: Option<std::io::Error>) {}
         async fn on_protocol_error(&mut self, _err: String) {}
     }
 
@@ -346,7 +348,7 @@ mod tests {
         async fn on_frame(&mut self, _frame: InboundFrame) -> bool {
             true // keep reading until a terminal outcome
         }
-        async fn on_eof(&mut self, cause: Option<String>) {
+        async fn on_eof(&mut self, cause: Option<std::io::Error>) {
             *self.terminal.lock().unwrap() = Some(match cause {
                 Some(c) => format!("eof:{c}"),
                 None => "eof:clean".to_string(),
