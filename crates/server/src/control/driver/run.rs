@@ -204,31 +204,28 @@ pub(crate) async fn drive_control_v4(
     // ordering — see below).
     let mut tick_pending = false;
 
+    // Checked ONCE, before the loop — it is loop-invariant. A connection
+    // whose arbiter registration did not complete before the pre-auth
+    // deadline never enters the drive loop; the reason is the same
+    // deadline reason as every other pre-Hello phase.
+    if !registered {
+        finish_connection(
+            driver,
+            &mut conn,
+            out_rx,
+            opener,
+            authed,
+            ServerTeardown::ControlStreamTimeout,
+        )
+        .await;
+        return;
+    }
+
     let reason: ServerTeardown = 'drive: loop {
-        if !registered {
-            // the pre-auth deadline expired during registration — the
-            // same deadline reason as every other pre-Hello phase.
-            break 'drive ServerTeardown::ControlStreamTimeout;
-        }
-        // Liveness ordering: queue already-read reader events BEFORE a
-        // pending tick — a timely Pong that arrived in the channel since
-        // the last iteration must be processed before the tick can
-        // expire the ping it answers. A frame channeled while earlier
-        // pending events process still queues behind the tick, but its
-        // read-time arrival is already in the shared record, which
-        // `process` reconciles before running the tick.
-        loop {
-            match driver_rx.try_recv() {
-                Ok(msg) => {
-                    if let Err(t) = queue_reader_msg(&mut driver, msg, &peer) {
-                        break 'drive t;
-                    }
-                }
-                Err(mpsc::error::TryRecvError::Empty) => break,
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    break 'drive ServerTeardown::DriverChannelClosed;
-                }
-            }
+        // Liveness ordering: already-read reader events drain BEFORE a
+        // pending tick (see drain_reader).
+        if let Err(t) = drain_reader(&mut driver, &mut driver_rx, &peer) {
+            break 'drive t;
         }
         if tick_pending {
             tick_pending = false;
@@ -339,29 +336,16 @@ pub(crate) async fn drive_control_v4(
                         // deadline — one total pre-auth budget, so a
                         // slow earlier phase cannot restart the clock.
                         driver.machine.arm_hello_deadline(pre_auth_deadline.into_std());
-                        // MOVE the reader sender out of the Awaiting
-                        // state into the reader task — no clone remains in
-                        // the drive loop, so a reader panic drops the last
-                        // sender and `recv()` returns None (reader death
-                        // becomes visible as DriverChannelClosed). The
-                        // Closed placeholder exists only for this move.
-                        let ControlStream::Awaiting(tx) =
-                            std::mem::replace(&mut driver.stream, ControlStream::Closed)
-                        else {
-                            // Open was rejected as a second stream above;
-                            // Closed is this move's own placeholder.
-                            unreachable!("control stream is Awaiting at open")
-                        };
-                        driver.stream = ControlStream::Open {
-                            w: wr,
-                            reader: spawn_control_reader(
-                                rd,
-                                tx,
-                                driver.machine.config().max_frame_payload,
-                                shared.clone(),
-                                conn_id,
-                            ),
-                        };
+                        let max_frame_payload = driver.machine.config().max_frame_payload;
+                        if let Err(t) = driver.stream.open(
+                            rd,
+                            wr,
+                            max_frame_payload,
+                            shared.clone(),
+                            conn_id,
+                        ) {
+                            break 'drive t;
+                        }
                         info!("control {peer}: control stream open (conn {conn_id})");
                     }
                     Some(Err(e)) => {
@@ -383,26 +367,98 @@ pub(crate) async fn drive_control_v4(
         }
     };
 
-    // Drop the open-request receiver and the opener BEFORE the first
-    // teardown await. The opener is no longer polled, so queued
-    // waiters would otherwise park until their own open timeouts
-    // holding visitor + stream permits through the whole close window.
-    // Dropping the opener drops the pending oneshot senders (each
-    // edge resp_rx resolves as Gone), and dropping out_rx makes new
-    // edge sends fail immediately instead of parking in an unpolled
-    // channel.
+    finish_connection(driver, &mut conn, out_rx, opener, authed, reason).await;
+}
+
+/// The common end-of-connection tail, shared by the drive-loop exit and
+/// the never-registered early exit.
+///
+/// Drop the open-request receiver and the opener BEFORE the first
+/// teardown await. The opener is no longer polled, so queued waiters
+/// would otherwise park until their own open timeouts, holding visitor
+/// and stream permits through the whole close window. Dropping the
+/// opener drops the pending oneshot senders (each edge resp_rx
+/// resolves as Gone), and dropping out_rx makes new edge sends fail
+/// immediately instead of parking in an unpolled channel.
+///
+/// A connection that never COMPLETED registration (never sent a Hello,
+/// or sent one but lost/timed out of registration) holds no registry
+/// entry, so its permits are released BEFORE the graceful close and
+/// cleanup — such a client must not hold a control permit through the
+/// close-drain + close + cleanup round-trips. Registered connections
+/// keep the budget through teardown.
+async fn finish_connection(
+    driver: ControlDriver,
+    conn: &mut ServerConn,
+    out_rx: mpsc::Receiver<OpenRequest>,
+    opener: OutboundOpener,
+    authed: crate::admission::AuthedBudget,
+    reason: ServerTeardown,
+) {
     drop(out_rx);
     drop(opener);
     if driver.registration.registered().is_none() {
-        // Not registered — never sent a Hello, or sent one but never
-        // completed registration (a deferred contender that lost or
-        // timed out): cleanup needs no admission permit, so release
-        // the permits before the graceful close and the arbiter
-        // round-trips (see the parameter doc above). Registered
-        // connections keep their budget through teardown.
         drop(authed);
     }
-    driver.teardown(&mut conn, reason).await;
+    driver.teardown(conn, reason).await;
+}
+
+/// Drain already-read reader events into the driver's pending queue —
+/// the liveness ordering: a timely Pong that arrived in the channel
+/// since the last iteration must be processed BEFORE a pending tick
+/// can expire the ping it answers. A frame channeled while earlier
+/// pending events process still queues behind the tick, but its
+/// read-time arrival is already in the shared record, which `process`
+/// reconciles before running the tick. Err is the teardown reason (a
+/// queue failure or a disconnected channel).
+fn drain_reader(
+    driver: &mut ControlDriver,
+    rx: &mut mpsc::Receiver<ReaderMsg>,
+    peer: &str,
+) -> Result<(), ServerTeardown> {
+    loop {
+        match rx.try_recv() {
+            Ok(msg) => queue_reader_msg(driver, msg, peer)?,
+            Err(mpsc::error::TryRecvError::Empty) => return Ok(()),
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                return Err(ServerTeardown::DriverChannelClosed);
+            }
+        }
+    }
+}
+
+impl ControlStream {
+    /// Transition Awaiting → Open: MOVE the reader sender out of the
+    /// Awaiting state into the reader task — no clone remains in the
+    /// drive loop, so a reader panic drops the last sender and
+    /// `recv()` returns None (reader death becomes visible as
+    /// DriverChannelClosed) — and install the write half.
+    ///
+    /// Err when the stream is not Awaiting: the caller rejects a second
+    /// client-opened stream before this, so the Err arm is defensive
+    /// only (the Closed placeholder exists solely for this move and is
+    /// never observed outside it).
+    pub(super) fn open(
+        &mut self,
+        rd: tokio::io::ReadHalf<tokio_util::compat::Compat<yamux::Stream>>,
+        wr: tokio::io::WriteHalf<tokio_util::compat::Compat<yamux::Stream>>,
+        max_frame_payload: u32,
+        shared: Arc<Shared>,
+        conn_id: ConnId,
+    ) -> Result<(), ServerTeardown> {
+        let tx = match std::mem::replace(self, ControlStream::Closed) {
+            ControlStream::Awaiting(tx) => tx,
+            other => {
+                *self = other;
+                return Err(ServerTeardown::SecondClientStream);
+            }
+        };
+        *self = ControlStream::Open {
+            w: wr,
+            reader: spawn_control_reader(rd, tx, max_frame_payload, shared, conn_id),
+        };
+        Ok(())
+    }
 }
 
 /// The server-side yamux connection type (TLS over TCP, prefixed).
