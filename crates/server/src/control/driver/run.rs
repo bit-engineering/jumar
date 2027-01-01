@@ -429,9 +429,8 @@ impl ControlDriver {
         // TCP/TLS close and never learns why. poll_close then performs the
         // yamux closing handshake and the TLS close_notify.
         // Intentionally duplicated with the client's drain-and-close
-        // (client/src/connection/mod.rs, "Flush + graceful close"): common
-        // stays transport-agnostic (no yamux dependency), so a close-
-        // handshake fix must land in BOTH copies.
+        // (client/src/connection/mod.rs, "Flush + graceful close") — a
+        // close-handshake fix must land in BOTH copies.
         let flush = async {
             while let Some(Ok(_)) = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await
             {

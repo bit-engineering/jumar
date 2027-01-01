@@ -178,9 +178,8 @@ pub async fn run_connection(
     // Flush + graceful close: a final frame (e.g. the SEQ_EXHAUSTED
     // farewell) must reach the socket before the connection is dropped.
     // Intentionally duplicated with the server's drain-and-close
-    // (server/src/control/driver.rs, "Flush + graceful close"): common
-    // stays transport-agnostic (no yamux dependency), so a close-
-    // handshake fix must land in BOTH copies.
+    // (server/src/control/driver/run.rs, "Flush + graceful close") — a
+    // close-handshake fix must land in BOTH copies.
     let flush = async {
         while let Some(Ok(_)) = futures::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await {}
     };
