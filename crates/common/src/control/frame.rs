@@ -417,7 +417,12 @@ pub fn length_delimited_capped<'a>(
 ///
 /// - every `Route` carries at most one `Identity` (its field 1);
 /// - every `Rejected` carries at most one wrapper `Route` (its
-///   field 1), itself carrying at most one `Identity`.
+///   field 1), itself carrying at most one `Identity`;
+/// - every collected `Identity` is itself wire-clean — a group hidden
+///   inside the Identity's raw bytes would skip this pre-decode walk
+///   (prost skips unknown groups on decode) and surface only as a
+///   per-route rejection after decode instead of the mandated
+///   protocol-error close.
 ///
 /// Bails early on the first violation. FAIL-CLOSED like the other
 /// walkers: malformed input or groups at any walked level → None.
@@ -426,11 +431,33 @@ pub fn length_delimited_capped<'a>(
 /// and pass through.
 pub fn snapshot_nested_caps(payload: &[u8], msg_type: u8) -> Option<()> {
     use super::proto::msg_type;
+
+    /// At most one Identity (field 1) per Route, and the Identity's
+    /// raw bytes must be wire-clean themselves (see the function doc:
+    /// a group inside the Identity would otherwise slip past this
+    /// pre-decode walk). Identity carries only scalar fields, so
+    /// walking its top level covers every place a group can hide.
+    fn route_identity_clean(route: &[u8]) -> Option<()> {
+        match length_delimited_capped(route, 1, 1) {
+            CappedOccurrences::Clean(identities) => {
+                for identity in identities {
+                    if !wire_clean(identity) {
+                        return None;
+                    }
+                }
+                Some(())
+            }
+            // More than one Identity, or malformed wire — both fail
+            // closed exactly like the previous count check.
+            CappedOccurrences::Exceeded | CappedOccurrences::Malformed => None,
+        }
+    }
+
     match msg_type {
         msg_type::ROUTE_SNAPSHOT => walk_fields(payload, |f| {
             if f.number == 1 {
                 if let Some(route) = f.value {
-                    count_fields_capped(route, 1, 1)?;
+                    route_identity_clean(route)?;
                 }
             }
             Some(())
@@ -438,14 +465,14 @@ pub fn snapshot_nested_caps(payload: &[u8], msg_type: u8) -> Option<()> {
         msg_type::SNAPSHOT_ACK => walk_fields(payload, |f| {
             match f.number {
                 1 => {
-                    // accepted Route: at most one Identity
+                    // accepted Route: at most one wire-clean Identity
                     if let Some(route) = f.value {
-                        count_fields_capped(route, 1, 1)?;
+                        route_identity_clean(route)?;
                     }
                 }
                 2 => {
                     // Rejected: at most one wrapper Route (field 1),
-                    // itself carrying at most one Identity.
+                    // itself carrying at most one wire-clean Identity.
                     if let Some(rejected) = f.value {
                         let mut wrappers = 0usize;
                         walk_fields(rejected, |g| {
@@ -455,7 +482,7 @@ pub fn snapshot_nested_caps(payload: &[u8], msg_type: u8) -> Option<()> {
                                     if wrappers > 1 {
                                         return None;
                                     }
-                                    count_fields_capped(route, 1, 1)?;
+                                    route_identity_clean(route)?;
                                 }
                             }
                             Some(())
@@ -803,6 +830,65 @@ mod tests {
             0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
         ];
         assert_eq!(count_fields_capped(&huge, 1, 10), None);
+    }
+
+    #[test]
+    fn snapshot_nested_caps_rejects_groups_inside_identity() {
+        use crate::control::proto::msg_type;
+        // A shallow protobuf group (field 5, wire types 3/4) hidden
+        // inside the Identity's raw bytes: prost skips unknown groups
+        // on decode, so without the recursive wire-clean check this
+        // would surface only as a per-route rejection after decode
+        // instead of the mandated pre-decode protocol-error close.
+        let identity_with_group = [0x2Bu8, 0x2C]; // start/end group, field 5
+        let mut route = vec![0x0A, identity_with_group.len() as u8];
+        route.extend_from_slice(&identity_with_group);
+
+        // RouteSnapshot: field 1 (repeated Route).
+        let mut snapshot = vec![0x0A, route.len() as u8];
+        snapshot.extend_from_slice(&route);
+        assert_eq!(
+            snapshot_nested_caps(&snapshot, msg_type::ROUTE_SNAPSHOT),
+            None,
+            "group inside Identity in RouteSnapshot must fail the pre-decode walk"
+        );
+
+        // SnapshotAck accepted Route: field 1 (same shape).
+        assert_eq!(
+            snapshot_nested_caps(&snapshot, msg_type::SNAPSHOT_ACK),
+            None,
+            "group inside Identity in an accepted Ack route must fail"
+        );
+
+        // SnapshotAck rejected: field 2 (Rejected) wrapping field 1 (Route).
+        let mut rejected = vec![0x0A, route.len() as u8];
+        rejected.extend_from_slice(&route);
+        let mut ack = vec![0x12, rejected.len() as u8];
+        ack.extend_from_slice(&rejected);
+        assert_eq!(
+            snapshot_nested_caps(&ack, msg_type::SNAPSHOT_ACK),
+            None,
+            "group inside Identity in a rejected Ack route must fail"
+        );
+    }
+
+    #[test]
+    fn snapshot_nested_caps_accepts_clean_identities() {
+        use crate::control::proto::msg_type;
+        use crate::control::proto::Route;
+        use prost::Message;
+        // Positive control: a real prost-encoded snapshot with a clean
+        // Identity passes the nested walk.
+        let snap = crate::control::proto::RouteSnapshot {
+            routes: vec![Route {
+                identity: Some(Identity {
+                    listen_match: "app.example.com".into(),
+                    listen_port: 443,
+                }),
+            }],
+        };
+        let bytes = snap.encode_to_vec();
+        assert!(snapshot_nested_caps(&bytes, msg_type::ROUTE_SNAPSHOT).is_some());
     }
 
     #[test]

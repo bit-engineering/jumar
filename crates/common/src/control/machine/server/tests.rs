@@ -1599,3 +1599,75 @@ fn hello_deadline_disarms_once_the_decision_is_applied() {
         .iter()
         .any(|a| matches!(a, ServerAction::Close(CloseReason::ProtocolError(_)))));
 }
+
+#[test]
+fn seq_exhaustion_in_rejection_paths_emits_exactly_one_close() {
+    // Regression: when send_result crosses the seq threshold it emits
+    // the SEQ_EXHAUSTED farewell AND the terminal Close itself — the
+    // rejection paths then appended their own Close, producing two
+    // terminal actions. Each path must emit exactly one Close.
+    //
+    // Threshold 2 with the default 15 s liveness (5 s ping interval):
+    // two tick-driven pings take send seqs 1 and 2, leaving seq_send
+    // at 3 > 2 so the NEXT send exhausts. Incoming frames stay within
+    // the threshold (the receive side enforces it symmetrically), and
+    // unanswered pings stay inside the liveness window throughout.
+    let cfg = super::super::Config {
+        seq_close_threshold: 2,
+        ..cfg()
+    };
+    let ping = Duration::from_secs(5); // liveness_timeout / 3
+
+    // Path 1: invalid-label Hello — ticks first drive seq_send past
+    // the threshold, then the rejection's send_result exhausts.
+    let mut m = ServerMachine::new(cfg.clone(), t0(), 0);
+    m.handle(tick(t0() + ping));
+    m.handle(tick(t0() + 2 * ping));
+    let actions = m.handle(frame(t0() + 2 * ping, 1, &hello("")));
+    assert_eq!(
+        closes(&actions).as_slice(),
+        &[CloseReason::SeqExhausted],
+        "invalid-label path must emit exactly one Close"
+    );
+
+    // Path 2: HelloDecision::Reject — Hello first, ticks drive
+    // seq_send past the threshold, then the decision's send_result
+    // exhausts.
+    let mut m = ServerMachine::new(cfg.clone(), t0(), 0);
+    m.handle(frame(t0(), 1, &hello("stack-a")));
+    m.handle(tick(t0() + ping));
+    m.handle(tick(t0() + 2 * ping));
+    let actions = m.handle(ServerEvent::HelloDecision {
+        seq: 1,
+        at: t0() + 2 * ping,
+        decision: HelloDecision::Reject {
+            code: ErrorCode::OwnerConflict,
+            detail: "conflict".into(),
+        },
+    });
+    assert_eq!(
+        closes(&actions).as_slice(),
+        &[CloseReason::SeqExhausted],
+        "HelloDecision::Reject path must emit exactly one Close"
+    );
+
+    // Path 3: Superseded — the Wait HelloAck takes send seq 1, one
+    // tick-driven ping takes seq 2, and the Superseded send_result
+    // exhausts.
+    let mut m = ServerMachine::new(cfg, t0(), 0);
+    m.handle(frame(t0(), 1, &hello("stack-a")));
+    m.handle(ServerEvent::HelloDecision {
+        seq: 1,
+        at: t0(),
+        decision: HelloDecision::Wait { hint_secs: 15 },
+    });
+    m.handle(tick(t0() + ping));
+    let actions = m.handle(ServerEvent::ArbitrationResolved {
+        outcome: ArbitrationOutcome::Superseded,
+    });
+    assert_eq!(
+        closes(&actions).as_slice(),
+        &[CloseReason::SeqExhausted],
+        "Superseded path must emit exactly one Close"
+    );
+}

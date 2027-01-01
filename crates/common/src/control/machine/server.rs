@@ -376,6 +376,12 @@ impl ServerMachine {
                     let detail = "invalid client_id".to_string();
                     self.core
                         .send_result(ErrorCode::LabelInvalid, detail.clone(), seq, actions);
+                    // Seq exhaustion inside send_result already emitted
+                    // the farewell and the terminal Close — appending
+                    // another Close would violate single-termination.
+                    if self.core.is_closed() {
+                        return;
+                    }
                     actions.push(ServerAction::Close(CloseReason::Rejected {
                         code: ErrorCode::LabelInvalid,
                         detail,
@@ -686,6 +692,11 @@ impl ServerMachine {
             }
             HelloDecision::Reject { code, detail } => {
                 self.core.send_result(code, detail.clone(), seq, actions);
+                // Seq exhaustion inside send_result already emitted the
+                // farewell and the terminal Close — no second Close.
+                if self.core.is_closed() {
+                    return;
+                }
                 actions.push(ServerAction::Close(CloseReason::Rejected { code, detail }));
                 self.core.close();
             }
@@ -779,6 +790,11 @@ impl ServerMachine {
                 let detail = "a live connection holds this owner key".to_string();
                 self.core
                     .send_result(ErrorCode::Superseded, detail.clone(), hello_seq, actions);
+                // Seq exhaustion inside send_result already emitted the
+                // farewell and the terminal Close — no second Close.
+                if self.core.is_closed() {
+                    return;
+                }
                 actions.push(ServerAction::Close(CloseReason::Superseded));
                 self.core.close();
             }
