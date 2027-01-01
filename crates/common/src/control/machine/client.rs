@@ -139,12 +139,24 @@ enum ClientState {
     /// lost) and they are sent when the ack arrives. A server that
     /// never acks therefore cannot grow client state without bound.
     Established {
-        /// Seq of the one sent-but-unacked snapshot, if any.
-        outstanding_snapshot: Option<u32>,
-        /// Latest desired routes parked while a snapshot is
-        /// outstanding — sent on the next SnapshotAck.
-        pending_routes: Option<Vec<RouteKey>>,
+        /// The one sent-but-unacked snapshot and any routes parked
+        /// behind it; None means idle (no snapshot outstanding), so
+        /// the type cannot represent parked routes without an ack
+        /// owner.
+        in_flight: Option<SnapshotInFlight>,
     },
+}
+
+/// A snapshot sent but not yet acked, plus the newer desired state
+/// parked while it is outstanding. The outstanding seq is deliberately
+/// not stored: SnapshotAck correlation is FIFO over the ordered control
+/// stream (PROTOCOL.md), so the Option's presence IS the correlation
+/// and the seq value would be dead weight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SnapshotInFlight {
+    /// Latest desired routes parked while the snapshot is
+    /// outstanding — sent on the next SnapshotAck.
+    pending_routes: Option<Vec<RouteKey>>,
 }
 
 /// Client-only policy: no additional absolute cap on the arbitration
@@ -325,11 +337,7 @@ impl ClientMachine {
                 ClientState::AwaitHelloAck { hello_seq, .. } => {
                     let hello_seq = *hello_seq;
                     if ack.wait_hint_secs == 0 {
-                        self.state = ClientState::Established {
-                            outstanding_snapshot: None,
-                            pending_routes: None,
-                        };
-                        actions.push(ClientAction::ReadyForSnapshot);
+                        self.mark_established(actions);
                     } else {
                         let cap_secs = self.arbitration_wait_cap(ack.wait_hint_secs);
                         self.state = ClientState::AwaitFinalAck {
@@ -344,11 +352,7 @@ impl ClientMachine {
                 }
                 ClientState::AwaitFinalAck { .. } => {
                     if ack.wait_hint_secs == 0 {
-                        self.state = ClientState::Established {
-                            outstanding_snapshot: None,
-                            pending_routes: None,
-                        };
-                        actions.push(ClientAction::ReadyForSnapshot);
+                        self.mark_established(actions);
                     } else {
                         self.core
                             .protocol_error(actions, "repeated wait-HelloAck".into());
@@ -379,26 +383,21 @@ impl ClientMachine {
                 );
                 return;
             }
-            let ClientState::Established {
-                outstanding_snapshot,
-                pending_routes,
-            } = &mut self.state
-            else {
+            let ClientState::Established { in_flight } = &mut self.state else {
                 // guarded above
                 return;
             };
             // SnapshotAck carries no in_reply_to — correlation
             // is FIFO over the ordered control stream (one ack per
             // snapshot, in order). With at most one snapshot
-            // outstanding the correlation is the Option itself; the
-            // seq value is discarded by design. This assumption is
-            // documented in PROTOCOL.md.
-            if outstanding_snapshot.take().is_none() {
+            // outstanding the correlation is the Option itself.
+            // This assumption is documented in PROTOCOL.md.
+            let Some(flight) = in_flight.take() else {
                 self.core
                     .protocol_error(actions, "SnapshotAck without outstanding snapshot".into());
                 return;
-            }
-            let pending = pending_routes.take();
+            };
+            let pending = flight.pending_routes;
             actions.push(ClientAction::SnapshotApplied {
                 accepted: ack.accepted.iter().filter_map(route_key).collect(),
                 rejected: ack.rejected.iter().map(rejected_route).collect(),
@@ -500,23 +499,26 @@ impl ClientMachine {
         self.core.on_tick(now, pong_arrivals, actions);
     }
 
+    /// Enter Established: idle, no snapshot outstanding. Emits
+    /// ReadyForSnapshot so the adapter pushes the current routes.
+    fn mark_established(&mut self, actions: &mut Vec<ClientAction>) {
+        self.state = ClientState::Established { in_flight: None };
+        actions.push(ClientAction::ReadyForSnapshot);
+    }
+
     fn on_push_snapshot(&mut self, routes: Vec<RouteKey>, actions: &mut Vec<ClientAction>) {
         // dropped unless Established — the adapter re-sends the
         // current routes on ReadyForSnapshot, so a deferred contender's
         // newer desired state is picked up at establishment.
-        let ClientState::Established {
-            outstanding_snapshot,
-            pending_routes,
-        } = &mut self.state
-        else {
+        let ClientState::Established { in_flight } = &mut self.state else {
             return;
         };
-        if outstanding_snapshot.is_some() {
+        if let Some(flight) = in_flight {
             // one snapshot already awaits its ack: park the newer
             // desired state (every snapshot is full state, so this
             // replaces any older parked value — nothing is lost) and
             // send it when the ack arrives.
-            *pending_routes = Some(routes);
+            flight.pending_routes = Some(routes);
             return;
         }
         // self-tune the inbound SnapshotAck hard cap from the
@@ -529,9 +531,11 @@ impl ClientMachine {
         let snapshot = RouteSnapshot {
             routes: routes.iter().map(Route::from_key).collect(),
         };
-        let seq = self.core.send(Message::RouteSnapshot(snapshot), actions);
+        self.core.send(Message::RouteSnapshot(snapshot), actions);
         if !self.core.is_closed() {
-            *outstanding_snapshot = Some(seq);
+            *in_flight = Some(SnapshotInFlight {
+                pending_routes: None,
+            });
         }
     }
 }
