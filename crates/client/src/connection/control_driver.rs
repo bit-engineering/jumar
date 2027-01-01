@@ -4,7 +4,7 @@
 //! client counterpart of the server's ControlDriver. The writer is
 //! generic so the driver can be unit-tested against an in-memory duplex.
 
-use jumar_common::logging::{error_chain, info, sanitize_log_field, warn, LogBudget, LogDecision};
+use jumar_common::logging::{error_chain, info, sanitize_log_field, warn};
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -146,12 +146,10 @@ pub struct ClientDriver<W> {
     ctrl_w: W,
     pending: VecDeque<machine::ClientEvent>,
     inbound: InboundGate,
-    unknown_logs: LogBudget,
-    /// per-connection cap on logged server-controlled Result
-    /// details, mirroring the server's counter — a malicious server
-    /// must not be able to flood the client log with nonterminal Result
-    /// frames.
-    result_logs: LogBudget,
+    /// Unknown message types and Result details are logged through the
+    /// shared PeerReport budgets (PROTOCOL.md §3.3) — one field instead
+    /// of a copied budget pair, so the two roles cannot drift apart.
+    report: jumar_common::logging::PeerReport,
     /// When the machine reached Established (ReadyForSnapshot). The
     /// supervisor's stability timer starts HERE, not at TCP connect:
     /// a peer that never completes the handshake must not reset the
@@ -190,8 +188,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
             ctrl_w,
             pending: VecDeque::new(),
             inbound,
-            unknown_logs: LogBudget::every_k(64),
-            result_logs: LogBudget::first_then_suppress(8),
+            report: jumar_common::logging::PeerReport::new(),
             registered_at: None,
             shutdown,
         }
@@ -333,38 +330,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                     self.feed_sent(seq);
                 }
                 machine::ClientAction::Close(reason) => {
-                    match &reason {
-                        machine::CloseReason::ProtocolError(e) => {
-                            warn!("connection to {host}:{port}: protocol error: {e}")
-                        }
-                        machine::CloseReason::SeqExhausted => {
-                            warn!("connection to {host}:{port}: seq exhausted — reconnecting")
-                        }
-                        machine::CloseReason::Rejected { code, detail } => {
-                            warn!(
-                                "connection to {host}:{port}: rejected ({code:?}): {}",
-                                sanitize_log_field(detail, 256)
-                            )
-                        }
-                        machine::CloseReason::PeerDead => {
-                            warn!("connection to {host}:{port}: server dead (liveness timeout)")
-                        }
-                        machine::CloseReason::WaitExpired => {
-                            warn!(
-                                "connection to {host}:{port}: arbitration wait expired — reconnecting"
-                            )
-                        }
-                        machine::CloseReason::HelloAckTimeout => {
-                            warn!(
-                                "connection to {host}:{port}: no HelloAck within the liveness timeout — reconnecting"
-                            )
-                        }
-                        machine::CloseReason::Superseded => {
-                            warn!(
-                                "connection to {host}:{port}: superseded — a live connection holds this owner key"
-                            )
-                        }
-                    }
+                    warn!("connection to {host}:{port}: {reason}");
                     return Err(Teardown::MachineClosed.into());
                 }
                 machine::ClientAction::ReadyForSnapshot => {
@@ -402,38 +368,26 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                     in_reply_to,
                 } => {
                     // server-controlled detail — sanitized and
-                    // rate-limited per connection (mirrors the server's),
-                    // so a malicious server cannot flood the log with
-                    // nonterminal Result frames.
-                    match self.result_logs.check() {
-                        LogDecision::Log { .. } => {
-                            warn!(
-                                "connection to {host}:{port}: Result from server (code {code}, in_reply_to {in_reply_to}): {}",
-                                sanitize_log_field(&detail, 256)
-                            );
-                        }
-                        LogDecision::Suppress => {
-                            warn!(
-                                "connection to {host}:{port}: further Result details from this server are not logged"
-                            );
-                        }
-                        LogDecision::Silent => {}
-                    }
+                    // rate-limited per connection in the shared
+                    // PeerReport, so a malicious server cannot flood
+                    // the log with nonterminal Result frames.
+                    self.report.log_result(
+                        format_args!("connection to {host}:{port}"),
+                        code,
+                        &detail,
+                        in_reply_to,
+                    );
                 }
                 machine::ClientAction::PongMatched { .. } => {
                     // Liveness proof — nothing to do client-side.
                 }
                 machine::ClientAction::UnknownTypeSkipped { msg_type, seq, len } => {
-                    if let LogDecision::Log { count } = self.unknown_logs.check() {
-                        warn!(
-                            "connection to {host}:{port}: skipped unknown message type {msg_type:#04x} (seq {seq}, {len} B){}",
-                            if count > 1 {
-                                format!(" — {count} total")
-                            } else {
-                                String::new()
-                            }
-                        );
-                    }
+                    self.report.log_unknown(
+                        format_args!("connection to {host}:{port}"),
+                        msg_type,
+                        seq,
+                        len,
+                    );
                 }
             }
         }

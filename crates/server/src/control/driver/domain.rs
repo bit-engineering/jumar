@@ -4,7 +4,7 @@
 //! feedback). The select loop and teardown live in [`super::run`], the
 //! bounded stream-open queue in [`super::outbound`].
 
-use jumar_common::logging::{error_chain, info, sanitize_log_field, warn, LogBudget, LogDecision};
+use jumar_common::logging::{error_chain, info, sanitize_log_field, warn};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
@@ -151,11 +151,10 @@ pub(super) struct ControlDriver {
     pub(super) dest: ClientDest,
     pub(super) shutdown: CancellationToken,
     /// PROTOCOL.md §3.3: unknown message types are logged first, then
-    /// every 64th with the running total.
-    pub(super) unknown_logs: LogBudget,
-    /// per-connection cap on logged peer-controlled Result details
-    /// (flooding protection — see the ResultReceived arm).
-    pub(super) result_logs: LogBudget,
+    /// every 64th with the running total; Result details are logged
+    /// first-then-suppressed. Both budgets live in the shared
+    /// PeerReport so the two roles cannot drift apart.
+    pub(super) report: jumar_common::logging::PeerReport,
 }
 
 impl ControlDriver {
@@ -185,8 +184,7 @@ impl ControlDriver {
             registration: Registration::None,
             dest,
             shutdown: CancellationToken::new(),
-            unknown_logs: LogBudget::every_k(64),
-            result_logs: LogBudget::first_then_suppress(8),
+            report: jumar_common::logging::PeerReport::new(),
         }
     }
 
@@ -353,38 +351,7 @@ impl ControlDriver {
                     self.feed_sent(seq);
                 }
                 machine::ServerAction::Close(reason) => {
-                    match &reason {
-                        machine::CloseReason::ProtocolError(e) => {
-                            warn!("control {}: protocol error: {e}", self.peer)
-                        }
-                        machine::CloseReason::SeqExhausted => {
-                            warn!(
-                                "control {}: seq exhausted — farewell sent, closing",
-                                self.peer
-                            )
-                        }
-                        machine::CloseReason::Rejected { code, detail } => {
-                            warn!(
-                                "control {}: rejected ({code:?}): {}",
-                                self.peer,
-                                sanitize_log_field(detail, 256)
-                            )
-                        }
-                        machine::CloseReason::PeerDead => {
-                            warn!("control {}: peer dead (liveness timeout)", self.peer)
-                        }
-                        machine::CloseReason::WaitExpired => {
-                            warn!("control {}: arbitration wait expired", self.peer)
-                        }
-                        // client-only reason — the server machine never
-                        // emits it; the arm keeps the match exhaustive.
-                        machine::CloseReason::HelloAckTimeout => {
-                            warn!("control {}: hello ack timeout", self.peer)
-                        }
-                        machine::CloseReason::Superseded => {
-                            warn!("control {}: superseded by a live connection", self.peer)
-                        }
-                    }
+                    warn!("control {}: {reason}", self.peer);
                     return false;
                 }
                 machine::ServerAction::HelloReceived {
@@ -507,40 +474,23 @@ impl ControlDriver {
                     detail,
                     in_reply_to,
                 } => {
-                    // peer-controlled detail — sanitized (no log
-                    // forging via control chars, no oversized fields) and
-                    // rate-limited per connection (no journald flooding).
-                    match self.result_logs.check() {
-                        LogDecision::Log { .. } => {
-                            warn!(
-                                "control {}: Result from client (code {code}, in_reply_to {in_reply_to}): {}",
-                                self.peer,
-                                sanitize_log_field(&detail, 256)
-                            );
-                        }
-                        LogDecision::Suppress => {
-                            warn!(
-                                "control {}: further Result details from this client are not logged",
-                                self.peer
-                            );
-                        }
-                        LogDecision::Silent => {}
-                    }
+                    // peer-controlled detail — sanitized and rate-limited
+                    // per connection in the shared PeerReport (no
+                    // journald flooding).
+                    self.report.log_result(
+                        format_args!("control {}", self.peer),
+                        code,
+                        &detail,
+                        in_reply_to,
+                    );
                 }
                 machine::ServerAction::UnknownTypeSkipped { msg_type, seq, len } => {
-                    // Rate-limited warn log (PROTOCOL.md §3.3: metrics
-                    // remain a non-goal).
-                    if let LogDecision::Log { count } = self.unknown_logs.check() {
-                        warn!(
-                            "control {}: skipped unknown message type {msg_type:#04x} (seq {seq}, {len} B){}",
-                            self.peer,
-                            if count > 1 {
-                                format!(" — {count} total")
-                            } else {
-                                String::new()
-                            }
-                        );
-                    }
+                    self.report.log_unknown(
+                        format_args!("control {}", self.peer),
+                        msg_type,
+                        seq,
+                        len,
+                    );
                 }
             }
         }

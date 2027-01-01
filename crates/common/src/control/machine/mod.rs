@@ -135,6 +135,30 @@ pub enum CloseReason {
     Superseded,
 }
 
+impl std::fmt::Display for CloseReason {
+    /// Role-neutral text: both drivers log `warn!("{prefix}: {reason}")`
+    /// with their own connection prefix, so the wording lives in ONE
+    /// place. The peer-controlled Rejected detail is sanitized here (no
+    /// log forging via control chars, no oversized fields).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CloseReason::ProtocolError(e) => write!(f, "protocol error: {e}"),
+            CloseReason::SeqExhausted => write!(f, "seq exhausted — closing"),
+            CloseReason::Rejected { code, detail } => write!(
+                f,
+                "rejected ({code:?}): {}",
+                crate::logging::sanitize_log_field(detail, 256)
+            ),
+            CloseReason::PeerDead => write!(f, "peer dead (liveness timeout)"),
+            CloseReason::WaitExpired => write!(f, "arbitration wait expired"),
+            CloseReason::HelloAckTimeout => {
+                write!(f, "no HelloAck within the liveness timeout")
+            }
+            CloseReason::Superseded => write!(f, "superseded by a live connection"),
+        }
+    }
+}
+
 /// One rejected route inside a SnapshotAck.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RejectedRoute {
@@ -146,4 +170,53 @@ pub struct RejectedRoute {
     pub raw_code: i32,
     /// Precise reason ("not_authorized", "no_listener", …).
     pub detail: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CloseReason;
+
+    #[test]
+    fn close_reason_display_is_role_neutral_and_sanitized() {
+        // Display texts are pinned — operator log lines must not
+        // change accidentally; both drivers render "{prefix}: {reason}".
+        assert_eq!(
+            CloseReason::ProtocolError("bad frame".to_string()).to_string(),
+            "protocol error: bad frame"
+        );
+        assert_eq!(
+            CloseReason::SeqExhausted.to_string(),
+            "seq exhausted — closing"
+        );
+        assert_eq!(
+            CloseReason::PeerDead.to_string(),
+            "peer dead (liveness timeout)"
+        );
+        assert_eq!(
+            CloseReason::WaitExpired.to_string(),
+            "arbitration wait expired"
+        );
+        assert_eq!(
+            CloseReason::HelloAckTimeout.to_string(),
+            "no HelloAck within the liveness timeout"
+        );
+        assert_eq!(
+            CloseReason::Superseded.to_string(),
+            "superseded by a live connection"
+        );
+        // the peer-controlled detail is sanitized (control chars and
+        // oversized fields never reach the log raw).
+        let evil = format!("bad\u{2028}detail{}", "x".repeat(300));
+        let rendered = CloseReason::Rejected {
+            code: crate::control::proto::ErrorCode::OwnerConflict,
+            detail: evil,
+        }
+        .to_string();
+        assert!(
+            rendered.starts_with("rejected (OwnerConflict): "),
+            "got {rendered}"
+        );
+        assert!(!rendered.contains('\u{2028}'), "got {rendered}");
+        assert!(rendered.len() < 400, "got {rendered}");
+    }
 }

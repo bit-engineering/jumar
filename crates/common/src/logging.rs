@@ -230,6 +230,80 @@ impl LogBudget {
     }
 }
 
+/// Per-connection log budgets for peer-controlled frame content,
+/// shared by both roles so the flooding protection cannot drift
+/// apart: unknown message types (first, then every 64th with the
+/// running total — PROTOCOL.md §3.3, metrics remain a non-goal) and
+/// Result details (first 8, then one suppression notice, then
+/// silence). Each driver keeps ONE field of this type instead of a
+/// copied budget pair.
+pub struct PeerReport {
+    unknown: LogBudget,
+    result: LogBudget,
+}
+
+impl PeerReport {
+    pub fn new() -> Self {
+        Self {
+            unknown: LogBudget::every_k(64),
+            result: LogBudget::first_then_suppress(8),
+        }
+    }
+
+    /// Log a peer-controlled Result detail, sanitized (no log forging
+    /// via control chars, no oversized fields) and rate-limited per
+    /// connection — a malicious peer cannot flood the log with
+    /// nonterminal Result frames. `prefix` is the role's connection
+    /// context (e.g. `format_args!("control {peer}")`), taken as
+    /// Display so a silent budget costs no allocation.
+    pub fn log_result(
+        &mut self,
+        prefix: impl std::fmt::Display,
+        code: i32,
+        detail: &str,
+        in_reply_to: u32,
+    ) {
+        match self.result.check() {
+            LogDecision::Log { .. } => {
+                warn!(
+                    "{prefix}: Result from peer (code {code}, in_reply_to {in_reply_to}): {}",
+                    sanitize_log_field(detail, 256)
+                );
+            }
+            LogDecision::Suppress => {
+                warn!("{prefix}: further Result details from this peer are not logged");
+            }
+            LogDecision::Silent => {}
+        }
+    }
+
+    /// Log a skipped unknown message type, rate-limited per connection.
+    pub fn log_unknown(
+        &mut self,
+        prefix: impl std::fmt::Display,
+        msg_type: u8,
+        seq: u32,
+        len: usize,
+    ) {
+        if let LogDecision::Log { count } = self.unknown.check() {
+            warn!(
+                "{prefix}: skipped unknown message type {msg_type:#04x} (seq {seq}, {len} B){}",
+                if count > 1 {
+                    format!(" — {count} total")
+                } else {
+                    String::new()
+                }
+            );
+        }
+    }
+}
+
+impl Default for PeerReport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Atomic countdown budget shared across tasks: `take`
 /// returns true while budget remains (saturating, never wraps). Used
 /// where one connection's warning budget is drawn from several stream
