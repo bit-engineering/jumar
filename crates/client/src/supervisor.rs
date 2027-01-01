@@ -401,6 +401,11 @@ async fn connected(
                 }
             }
         };
+        // A server-directed Retry-After from a connection the operator
+        // already cancelled (identity reload won the select while the
+        // task was still pending) must not delay the reconnect under
+        // the NEW identity — the old connection is torn down regardless.
+        let retry_after = retry_after.filter(|_| !shutdown.is_cancelled());
         if resets_backoff(connected_for) {
             ctx.backoff = MIN_BACKOFF; // reset after a stable connection
         }
@@ -608,6 +613,70 @@ mod tests {
         let next = backoff(&mut ctx, deadline).await;
         assert!(matches!(next, Supervisor::Dial));
         assert_eq!(ctx.backoff, MIN_BACKOFF);
+        assert_eq!(ctx.config.token, "fedcba9876543210fedcba9876543210");
+    }
+
+    #[tokio::test]
+    async fn cancelled_shutdown_suppresses_a_stale_retry_after() {
+        // Regression: the identity notice won the select while the task
+        // was still PENDING, so the both-ready task preference did not
+        // apply; the supervisor cancelled the token and returned
+        // Connected with the old task. When that task then finished
+        // with a server-directed Retry-After, the next step applied the
+        // stale delay to the NEW identity (up to MAX_RETRY_AFTER).
+        let (reload_tx, reload_rx) = tokio::sync::mpsc::channel::<reload::ReloadEvent>(8);
+        let mut ctx = SupervisorCtx::new(base_config(), reload_rx);
+        // The old task stays pending until signalled, then finishes
+        // with a stale server-directed Retry-After.
+        let (signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = signal_rx.await;
+            ConnectionEnd {
+                connected_for: None,
+                retry_after: Some(Duration::from_secs(300)),
+            }
+        });
+        // An identity-changing reload is queued while the task pends.
+        let mut new = base_config();
+        new.token = "fedcba9876543210fedcba9876543210".to_string();
+        reload_tx
+            .send(reload::ReloadEvent::Config(new))
+            .await
+            .unwrap();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel::<ConnCommand>(8);
+        let shutdown = CancellationToken::new();
+        // The notice wins (task pending): reconnect plan cancels the token.
+        let next = connected(&mut ctx, task, cmd_tx, shutdown).await;
+        let Supervisor::Connected {
+            task,
+            cmd_tx,
+            shutdown,
+        } = next
+        else {
+            panic!("expected the Connected state back after the reload");
+        };
+        assert!(
+            shutdown.is_cancelled(),
+            "the reload must cancel the old task"
+        );
+        assert_eq!(ctx.backoff, MIN_BACKOFF);
+        // The old task now finishes with its stale Retry-After.
+        signal_tx.send(()).unwrap();
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        // The cancelled token must suppress the stale delay: Backoff
+        // with the (reset) exponential backoff, not 300 s.
+        let next = connected(&mut ctx, task, cmd_tx, shutdown).await;
+        let deadline = match next {
+            Supervisor::Backoff { deadline } => deadline,
+            _ => panic!("the finished task must produce a Backoff state"),
+        };
+        let wait = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            wait <= MIN_BACKOFF + Duration::from_secs(1),
+            "stale Retry-After leaked through a cancelled shutdown: {wait:?}"
+        );
         assert_eq!(ctx.config.token, "fedcba9876543210fedcba9876543210");
     }
 
