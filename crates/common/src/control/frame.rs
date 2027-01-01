@@ -453,6 +453,24 @@ pub fn snapshot_nested_caps(payload: &[u8], msg_type: u8) -> Option<()> {
         }
     }
 
+    /// At most one wrapper Route (field 1) per Rejected, itself
+    /// carrying at most one wire-clean Identity. Built on
+    /// length_delimited_capped so the cap/fail-closed logic lives in
+    /// exactly one walker.
+    fn rejected_route_clean(rejected: &[u8]) -> Option<()> {
+        match length_delimited_capped(rejected, 1, 1) {
+            CappedOccurrences::Clean(routes) => {
+                for route in routes {
+                    route_identity_clean(route)?;
+                }
+                Some(())
+            }
+            // More than one wrapper Route, or malformed wire — both
+            // fail closed exactly like the previous count check.
+            CappedOccurrences::Exceeded | CappedOccurrences::Malformed => None,
+        }
+    }
+
     match msg_type {
         msg_type::ROUTE_SNAPSHOT => walk_fields(payload, |f| {
             if f.number == 1 {
@@ -474,19 +492,7 @@ pub fn snapshot_nested_caps(payload: &[u8], msg_type: u8) -> Option<()> {
                     // Rejected: at most one wrapper Route (field 1),
                     // itself carrying at most one wire-clean Identity.
                     if let Some(rejected) = f.value {
-                        let mut wrappers = 0usize;
-                        walk_fields(rejected, |g| {
-                            if g.number == 1 {
-                                if let Some(route) = g.value {
-                                    wrappers = wrappers.checked_add(1)?;
-                                    if wrappers > 1 {
-                                        return None;
-                                    }
-                                    route_identity_clean(route)?;
-                                }
-                            }
-                            Some(())
-                        })?;
+                        rejected_route_clean(rejected)?;
                     }
                 }
                 _ => {}
