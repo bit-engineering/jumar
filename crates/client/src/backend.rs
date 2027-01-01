@@ -85,6 +85,18 @@ fn check_peer(peer: &str, mode: ProxyMode) -> Result<(), &'static str> {
 /// 10 s is generous for real networks.
 pub const OPEN_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// One route table entry: the config route plus its backend already
+/// split into (host, port) at construction, so the per-request path
+/// never re-parses load-validated data. The split fails only when
+/// config validation was bypassed; the failure stays as data (None)
+/// rather than a panic, so the request path still drops such streams
+/// honestly.
+#[derive(Clone)]
+pub struct RouteEntry {
+    pub config: RouteConfig,
+    backend: Option<(String, u16)>,
+}
+
 /// The data-plane route table: ONE exact hash lookup per stream open
 /// instead of an O(routes) scan that re-normalizes (and allocates)
 /// every examined route. Keys are normalized ONCE at construction
@@ -93,19 +105,28 @@ pub const OPEN_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 /// duplicate normalized keys, so the map cannot silently drop a route.
 #[derive(Clone, Default)]
 pub struct RouteTable {
-    by_key: std::collections::HashMap<RouteKey, RouteConfig>,
+    by_key: std::collections::HashMap<RouteKey, RouteEntry>,
 }
 
 impl RouteTable {
     pub fn new(routes: &[RouteConfig]) -> Self {
         let by_key = routes
             .iter()
-            .map(|r| (r.edge.normalized(), r.clone()))
+            .map(|r| {
+                (
+                    r.edge.normalized(),
+                    RouteEntry {
+                        config: r.clone(),
+                        backend: crate::dial::split_backend(&r.backend)
+                            .map(|(h, p)| (h.to_string(), p)),
+                    },
+                )
+            })
             .collect();
         Self { by_key }
     }
 
-    pub fn get(&self, key: &RouteKey) -> Option<&RouteConfig> {
+    pub fn get(&self, key: &RouteKey) -> Option<&RouteEntry> {
         self.by_key.get(key)
     }
 
@@ -133,6 +154,129 @@ pub struct DataPlaneConfig {
     /// per-connection warning budget shared by all stream
     /// tasks of this connection.
     pub proxy_log_budget: Arc<LogTokens>,
+}
+
+/// Why a stream-open frame was dropped. Display reproduces the
+/// historical log line exactly, so the handler has ONE log site for
+/// every validation failure. All dynamic values are either
+/// server-controlled numbers/lengths or the already-sanitized label —
+/// no raw server-controlled string ever reaches the log.
+#[derive(Debug)]
+enum DropReason {
+    InvalidPort(u32),
+    Hostname {
+        reason: &'static str,
+        len: usize,
+    },
+    NoRoute {
+        label: String,
+    },
+    Peer {
+        label: String,
+        reason: &'static str,
+        len: usize,
+    },
+    /// Only reachable when config validation was bypassed (the backend
+    /// split is stored in the route table; see RouteEntry).
+    InvalidBackend {
+        label: String,
+        backend: String,
+    },
+}
+
+impl std::fmt::Display for DropReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DropReason::InvalidPort(port) => {
+                write!(f, "stream-open frame with invalid port {port}")
+            }
+            DropReason::Hostname { reason, len } => write!(
+                f,
+                "stream-open frame with {reason} ({len} bytes) — dropping stream"
+            ),
+            DropReason::NoRoute { label } => {
+                write!(f, "request for {label:?}: no local route, dropping stream")
+            }
+            DropReason::Peer { label, reason, len } => write!(
+                f,
+                "request for {label:?}: {reason} ({len} bytes) — dropping stream"
+            ),
+            DropReason::InvalidBackend { label, backend } => {
+                write!(
+                    f,
+                    "request for {label:?}: invalid backend address {backend:?}"
+                )
+            }
+        }
+    }
+}
+
+/// A stream-open frame that passed validation, with everything the
+/// request path needs already derived.
+struct ValidOpen {
+    label: String,
+    route: RouteConfig,
+    backend_host: String,
+    backend_port: u16,
+}
+
+/// The log label for a stream-open key: derived from the
+/// server-controlled StreamOpenV4 (port + hostname) and only used for
+/// logging — sanitized and capped here so every log site is safe (a
+/// malicious server must not be able to flood or forge the client log
+/// via oversized or bidi-laden hostnames).
+fn open_label(key: &RouteKey) -> String {
+    jumar_common::logging::sanitize_log_field(&format_edge(key), 128)
+}
+
+/// Validate the server-controlled stream-open frame and resolve its
+/// route: port range, hostname length, exact-key lookup, peer string
+/// cap and the pre-split backend. Every failure is a [`DropReason`]
+/// whose Display reproduces the historical log line.
+fn validate_open(open: &StreamOpenV4, routes: &RouteTable) -> Result<ValidOpen, DropReason> {
+    if open.port == 0 || open.port > u16::MAX as u32 {
+        return Err(DropReason::InvalidPort(open.port));
+    }
+    // the hostname is server-controlled; enforce the DNS length
+    // limit before cloning/normalizing it (static reason, length only —
+    // the value itself never reaches the log raw).
+    if let Err(reason) = check_hostname(&open.hostname) {
+        return Err(DropReason::Hostname {
+            reason,
+            len: open.hostname.as_deref().map_or(0, str::len),
+        });
+    }
+    let key = RouteKey {
+        port: open.port as u16,
+        hostname: open.hostname.clone(),
+    }
+    .normalized();
+    let label = open_label(&key);
+    let Some(entry) = routes.get(&key).cloned() else {
+        return Err(DropReason::NoRoute { label });
+    };
+    // the peer string is server-controlled (a StreamOpenV4 field,
+    // up to ~1 MiB). Reject oversized values before they reach the PROXY
+    // builders and their error paths (log flooding / Unicode forging).
+    if let Err(reason) = check_peer(&open.peer, entry.config.proxy_protocol) {
+        return Err(DropReason::Peer {
+            label,
+            reason,
+            len: open.peer.len(),
+        });
+    }
+    let Some((backend_host, backend_port)) = entry.backend else {
+        return Err(DropReason::InvalidBackend {
+            label,
+            backend: entry.config.backend.clone(),
+        });
+    };
+    Ok(ValidOpen {
+        label,
+        route: entry.config,
+        backend_host,
+        backend_port,
+    })
 }
 
 /// One inbound stream: read the StreamOpenV4 frame, resolve the route by
@@ -181,55 +325,24 @@ pub async fn handle_request<S>(
             return;
         }
     };
-    if open.port == 0 || open.port > u16::MAX as u32 {
-        if proxy_log_budget.take() {
-            warn!("stream-open frame with invalid port {}", open.port);
+    // every validation failure shares ONE log site; the DropReason
+    // Display reproduces the historical line.
+    let ValidOpen {
+        label,
+        route,
+        backend_host,
+        backend_port,
+    } = match validate_open(&open, &routes) {
+        Ok(valid) => valid,
+        Err(reason) => {
+            if proxy_log_budget.take() {
+                warn!("{reason}");
+            }
+            return;
         }
-        return;
-    }
-    // the hostname is server-controlled; enforce the DNS length
-    // limit before cloning/normalizing it (static reason, length only —
-    // the value itself never reaches the log raw).
-    if let Err(reason) = check_hostname(&open.hostname) {
-        if proxy_log_budget.take() {
-            warn!(
-                "stream-open frame with {reason} ({} bytes) — dropping stream",
-                open.hostname.as_deref().map_or(0, str::len)
-            );
-        }
-        return;
-    }
-    let key = RouteKey {
-        port: open.port as u16,
-        hostname: open.hostname.clone(),
-    }
-    .normalized();
-    // the label derives from the server-controlled StreamOpenV4
-    // (port + hostname) and is only used for logging — sanitize and cap
-    // it here so every log site below is safe (a malicious server must
-    // not be able to flood or forge the client log via oversized or
-    // bidi-laden hostnames).
-    let label = jumar_common::logging::sanitize_log_field(&format_edge(&key), 128);
-    let Some(route) = routes.get(&key).cloned() else {
-        if proxy_log_budget.take() {
-            warn!("request for {label:?}: no local route, dropping stream");
-        }
-        return;
     };
-    let backend = route.backend;
+    let backend = route.backend.clone();
     let mode = route.proxy_protocol;
-    // the peer string is server-controlled (a StreamOpenV4 field,
-    // up to ~1 MiB). Reject oversized values before they reach the PROXY
-    // builders and their error paths (log flooding / Unicode forging).
-    if let Err(reason) = check_peer(&open.peer, mode) {
-        if proxy_log_budget.take() {
-            warn!(
-                "request for {label:?}: {reason} ({} bytes) — dropping stream",
-                open.peer.len()
-            );
-        }
-        return;
-    }
     // bound the backend OPEN — resolution, connect plus the PROXY
     // header write — by ONE absolute deadline: a backend that
     // accepts TCP but does not read (zero window) must not hold the
@@ -239,13 +352,6 @@ pub async fn handle_request<S>(
     // the same deadline — TcpStream::connect(&str) would leak
     // blackholed lookups onto the blocking pool.
     let open_deadline = tokio::time::Instant::now() + connect_timeout;
-    let Some((host, port)) = crate::dial::split_backend(&backend) else {
-        // unreachable after config validation — kept honest.
-        if proxy_log_budget.take() {
-            warn!("request for {label:?}: invalid backend address {backend:?}");
-        }
-        return;
-    };
     // The open phase additionally races the visitor stream: when the
     // server resets the stream while the backend dial is still running
     // (the visitor went away), the task aborts immediately instead of
@@ -261,7 +367,14 @@ pub async fn handle_request<S>(
     // first, so no payload is lost.
     match open_with_reset_abort(
         &mut stream,
-        open_backend(host, port, mode, &open, edge_ip, open_deadline),
+        open_backend(
+            &backend_host,
+            backend_port,
+            mode,
+            &open,
+            edge_ip,
+            open_deadline,
+        ),
     )
     .await
     {
@@ -899,7 +1012,7 @@ mod tests {
         }
         .normalized();
         assert_eq!(
-            table.get(&hit).map(|r| r.backend.as_str()),
+            table.get(&hit).map(|e| e.config.backend.as_str()),
             Some("127.0.0.1:3000")
         );
 
@@ -908,7 +1021,7 @@ mod tests {
             hostname: None,
         };
         assert_eq!(
-            table.get(&any_host).map(|r| r.backend.as_str()),
+            table.get(&any_host).map(|e| e.config.backend.as_str()),
             Some("127.0.0.1:8443")
         );
 
@@ -963,6 +1076,48 @@ mod tests {
         assert!(check_hostname(&Some("a".repeat(253))).is_ok());
         assert!(check_hostname(&Some("a".repeat(254))).is_err());
         assert!(check_hostname(&Some("x".repeat(4096))).is_err());
+    }
+
+    #[test]
+    fn drop_reason_display_matches_the_historical_log_lines() {
+        // the one log site must render exactly what the nine copied
+        // warn! sites rendered before.
+        assert_eq!(
+            DropReason::InvalidPort(70000).to_string(),
+            "stream-open frame with invalid port 70000"
+        );
+        assert_eq!(
+            DropReason::Hostname {
+                reason: "oversized hostname",
+                len: 300
+            }
+            .to_string(),
+            "stream-open frame with oversized hostname (300 bytes) — dropping stream"
+        );
+        assert_eq!(
+            DropReason::NoRoute {
+                label: "example.com:443".to_string()
+            }
+            .to_string(),
+            "request for \"example.com:443\": no local route, dropping stream"
+        );
+        assert_eq!(
+            DropReason::Peer {
+                label: "example.com:443".to_string(),
+                reason: "oversized peer address",
+                len: 200
+            }
+            .to_string(),
+            "request for \"example.com:443\": oversized peer address (200 bytes) — dropping stream"
+        );
+        assert_eq!(
+            DropReason::InvalidBackend {
+                label: "example.com:443".to_string(),
+                backend: "bad".to_string()
+            }
+            .to_string(),
+            "request for \"example.com:443\": invalid backend address \"bad\""
+        );
     }
 
     #[test]
