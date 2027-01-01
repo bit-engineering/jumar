@@ -63,6 +63,112 @@ fn write_budget(pre_auth_deadline: tokio::time::Instant) -> std::time::Duration 
         .max(std::time::Duration::from_secs(1))
 }
 
+/// Why the control handshake ended before the upgrade. `reason` is
+/// None for silent ends (the peer closed, or local misconfiguration)
+/// that are not recorded as rejections.
+struct Rejection {
+    reason: Option<EdgeRejectReason>,
+    detail: Option<String>,
+}
+
+impl Rejection {
+    fn reject(reason: EdgeRejectReason) -> Self {
+        Self {
+            reason: Some(reason),
+            detail: None,
+        }
+    }
+
+    fn silent() -> Self {
+        Self {
+            reason: None,
+            detail: None,
+        }
+    }
+}
+
+/// Read the handshake header block, enforce the per-IP rate limit,
+/// negotiate the protocol version and authenticate the Bearer token.
+/// Returns the principal plus the raw header buffer and its end
+/// offset — the bytes pipelined past the terminator travel into the
+/// yamux stream (see drive_upgraded_control). Every failure is a
+/// [`Rejection`]; the caller has ONE reject call site.
+async fn authenticate(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    shared: &Arc<Shared>,
+    ip: std::net::IpAddr,
+    pre_auth_deadline: tokio::time::Instant,
+) -> Result<(crate::state::Principal, Vec<u8>, usize), Rejection> {
+    // read the handshake header block here. Caps: one total deadline
+    // (the REMAINING pre-auth budget), 64 KiB, 64 headers.
+    let remaining = pre_auth_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let (buf, header_end) = match read_headers(tls, remaining, 64 * 1024).await {
+        Ok(r) => r,
+        Err(HeaderReadError::Deadline) => {
+            return Err(Rejection::reject(EdgeRejectReason::ControlHeaderDeadline))
+        }
+        Err(HeaderReadError::TooLarge) => {
+            return Err(Rejection::reject(EdgeRejectReason::ControlHeaderTooLarge))
+        }
+        // the peer closed — nothing to answer.
+        Err(HeaderReadError::Closed) => return Err(Rejection::silent()),
+        // local misconfiguration (validation rejects
+        // overflowing durations at startup) — fail closed.
+        Err(HeaderReadError::InvalidTimeout) => return Err(Rejection::silent()),
+    };
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    {
+        let mut req = httparse::Request::new(&mut headers);
+        match req.parse(&buf) {
+            Ok(httparse::Status::Complete(_)) => {}
+            _ => {
+                return Err(Rejection::reject(
+                    EdgeRejectReason::ControlHeaderUnparseable,
+                ));
+            }
+        }
+    }
+    let headers = &headers[..];
+
+    // per-IP handshake rate limit, before any auth work.
+    if !shared.control_rate.allow(ip) {
+        return Err(Rejection::reject(EdgeRejectReason::ControlRateLimit));
+    }
+
+    // Protocol version negotiation: v4 only since 0.4.0 (flag day,
+    // PROTOCOL.md §9) — pre-v4 clients get a clear 400 naming the version
+    // the server speaks, not a cryptic handshake failure. The offered
+    // value is NOT reflected (backpressure permit-hold + log-forging
+    // vector); the log field is sanitized and capped.
+    match header(headers, "upgrade") {
+        Some(CONTROL_PROTOCOL_V4) => {}
+        other => {
+            return Err(Rejection {
+                reason: Some(EdgeRejectReason::UnsupportedVersion),
+                detail: Some(format!("{other:?}")),
+            });
+        }
+    }
+
+    // Authenticate: SHA-256(token) lookup into the principal table.
+    // The principal — not the client label — is what ownership binds to.
+    let principal = header(headers, "authorization")
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .and_then(|t| shared.principals.get(&crate::config::token_key(t)).cloned());
+    let Some(principal) = principal else {
+        // count bad-token failures per source IP; over the threshold
+        // the response changes from 401 to 429. Valid tokens are unaffected.
+        if shared.auth_failures.record(ip) {
+            return Err(Rejection::reject(EdgeRejectReason::AuthThrottled));
+        }
+        return Err(Rejection::reject(EdgeRejectReason::AuthFailed));
+    };
+    // Auth succeeded: reset the failure counter for this source IP.
+    shared.auth_failures.reset(ip);
+    Ok((principal, buf, header_end))
+}
+
 /// Handle a request to the reserved control address: authenticate via
 /// Bearer token, negotiate jumar-control-v4, answer 101, then run the v4
 /// control channel. Dispatched by SNI, so the handshake header
@@ -86,132 +192,25 @@ pub(crate) async fn handle_control(
     let peer = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port()).to_string();
     let ip = peer_addr.ip();
 
-    // read the handshake header block here. Caps: one total deadline
-    // (the REMAINING pre-auth budget), 64 KiB, 64 headers.
-    let remaining = pre_auth_deadline.saturating_duration_since(tokio::time::Instant::now());
-    let (buf, header_end) = match read_headers(&mut tls, remaining, 64 * 1024).await {
-        Ok(r) => r,
-        Err(HeaderReadError::Deadline) => {
-            reject(
-                &mut tls,
-                &shared,
-                ip,
-                EdgeRejectReason::ControlHeaderDeadline,
-                None,
-                pre_auth_deadline,
-            )
-            .await;
-            return;
-        }
-        Err(HeaderReadError::TooLarge) => {
-            reject(
-                &mut tls,
-                &shared,
-                ip,
-                EdgeRejectReason::ControlHeaderTooLarge,
-                None,
-                pre_auth_deadline,
-            )
-            .await;
-            return;
-        }
-        Err(HeaderReadError::Closed) => return,
-        // local misconfiguration (validation rejects
-        // overflowing durations at startup) — fail closed.
-        Err(HeaderReadError::InvalidTimeout) => return,
-    };
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    {
-        let mut req = httparse::Request::new(&mut headers);
-        match req.parse(&buf) {
-            Ok(httparse::Status::Complete(_)) => {}
-            _ => {
-                reject(
-                    &mut tls,
-                    &shared,
-                    ip,
-                    EdgeRejectReason::ControlHeaderUnparseable,
-                    None,
-                    pre_auth_deadline,
-                )
-                .await;
+    let (principal, buf, header_end) =
+        match authenticate(&mut tls, &shared, ip, pre_auth_deadline).await {
+            Ok(ok) => ok,
+            Err(rejection) => {
+                // the ONE reject call site for the whole handshake
+                if let Some(reason) = rejection.reason {
+                    reject(
+                        &mut tls,
+                        &shared,
+                        ip,
+                        reason,
+                        rejection.detail.as_deref(),
+                        pre_auth_deadline,
+                    )
+                    .await;
+                }
                 return;
             }
-        }
-    }
-    let headers = &headers[..];
-
-    // per-IP handshake rate limit, before any auth work.
-    if !shared.control_rate.allow(ip) {
-        reject(
-            &mut tls,
-            &shared,
-            ip,
-            EdgeRejectReason::ControlRateLimit,
-            None,
-            pre_auth_deadline,
-        )
-        .await;
-        return;
-    }
-
-    // Protocol version negotiation: v4 only since 0.4.0 (flag day,
-    // PROTOCOL.md §9) — pre-v4 clients get a clear 400 naming the version
-    // the server speaks, not a cryptic handshake failure.
-    match header(headers, "upgrade") {
-        Some(CONTROL_PROTOCOL_V4) => {}
-        other => {
-            // fixed response without reflecting the offered value
-            // (backpressure permit-hold + log-forging vector), written
-            // under the handshake write deadline; the log field is
-            // sanitized and capped.
-            reject(
-                &mut tls,
-                &shared,
-                ip,
-                EdgeRejectReason::UnsupportedVersion,
-                Some(&format!("{other:?}")),
-                pre_auth_deadline,
-            )
-            .await;
-            return;
-        }
-    }
-
-    // Authenticate: SHA-256(token) lookup into the principal table.
-    // The principal — not the client label — is what ownership binds to.
-    let principal = header(headers, "authorization")
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
-        .and_then(|t| shared.principals.get(&crate::config::token_key(t)).cloned());
-    let Some(principal) = principal else {
-        // count bad-token failures per source IP; over the threshold
-        // the response changes from 401 to 429. Valid tokens are unaffected.
-        if shared.auth_failures.record(ip) {
-            reject(
-                &mut tls,
-                &shared,
-                ip,
-                EdgeRejectReason::AuthThrottled,
-                None,
-                pre_auth_deadline,
-            )
-            .await;
-        } else {
-            reject(
-                &mut tls,
-                &shared,
-                ip,
-                EdgeRejectReason::AuthFailed,
-                None,
-                pre_auth_deadline,
-            )
-            .await;
-        }
-        return;
-    };
-    // Auth succeeded: reset the failure counter for this source IP.
-    shared.auth_failures.reset(ip);
+        };
 
     // the per-principal cap, the global control backstop and
     // the POST-AUTH SWAP all live in the admission module — the control
@@ -250,9 +249,34 @@ pub(crate) async fn handle_control(
         principal.id
     );
 
-    // Data plane: yamux over the TLS stream. The client opens exactly one
-    // stream — the control stream; the server opens one stream per
-    // incoming visitor connection.
+    drive_upgraded_control(
+        tls,
+        buf,
+        header_end,
+        shared,
+        principal,
+        peer,
+        pre_auth_deadline,
+        authed,
+    )
+    .await;
+}
+
+/// The post-upgrade data plane: yamux over the TLS stream, then the
+/// v4 driver. The client opens exactly one stream — the control
+/// stream; the server opens one stream per incoming visitor
+/// connection.
+#[allow(clippy::too_many_arguments)]
+async fn drive_upgraded_control(
+    tls: tokio_rustls::server::TlsStream<TcpStream>,
+    buf: Vec<u8>,
+    header_end: usize,
+    shared: Arc<Shared>,
+    principal: crate::state::Principal,
+    peer: String,
+    pre_auth_deadline: tokio::time::Instant,
+    authed: crate::admission::AuthedBudget,
+) {
     // a client may pipeline its first yamux bytes with the Upgrade
     // request; read_headers can consume them past the terminator, so they
     // are prepended to the stream yamux reads instead of being discarded
