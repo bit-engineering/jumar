@@ -33,12 +33,12 @@ Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
 
 ## Comment style
 
-**Code states the invariant, not the history. The "why" belongs in commit messages, issues and docs.** Use at most a single back-reference where it prevents re-reporting a known accepted residual.
+**Code states the invariant, not the history. The "why" belongs in commit messages and issues.** Use at most a single back-reference where it prevents re-reporting a known accepted residual.
 
 ## Issues & workflow
 
 - **One issue per finding; assign a milestone** — milestones are version-shaped: one open milestone per planned release, named after the version; every issue is assigned to the milestone of the version that resolves it.
-- **Issue status = the native planning field:** Backlog (untriaged / needs decision / parked — stays open), Todo (decided, ready, not started), In progress (set at the first push of work toward the issue; fast issues skip this state), Done (closed per the close discipline below), Not planned (closed without implementing — not the same as parked), Duplicate (closed as duplicate, with the canonical ref); In review and Draft are unused. Readiness lives in the status field, not in labels.
+- **Issue status = the native planning field:** Backlog (untriaged / needs decision / parked — stays open), Todo (decided, ready, not started), In progress (set at the first push of work toward the issue; fast issues skip this state), Done (closed per the close discipline below), Not planned (closed without implementing — not the same as parked), Duplicate (closed as duplicate, with the canonical ref); In review and Draft are unused. Readiness lives in the status field, not in labels; In progress can mean a WIP-broken feature branch — the working-state bar applies at merge into dev (see [workflows/dev-main.md](workflows/dev-main.md)).
 - **May-break issues carry `decision` and no milestone until classified** — an issue that may introduce breaking changes is filed with the `decision` label and no milestone: the resolving version is unknown until the classification decision is posted. Once posted, assign the milestone matching the decided classification (non-breaking per Versioning → the lower line; breaking → the breaking line); the label stays as the record that a decision shaped the issue.
 - **Design decisions: discuss one at a time in plain chat, then post the decision as an issue comment immediately.** Present options labeled **A, B, C, …**, each on its own line (one option per row, never run together), and state exactly one recommendation in a separate line ('My recommendation: X') so the maintainer can answer with a single letter.
 - **Close an issue only after push + green CI on the head**; comment naming the commit; verify the closed state via API. **Exception: docs-only changes** (no code touched, previous head green) may close with CI still running — note the exception in the closing comment.
