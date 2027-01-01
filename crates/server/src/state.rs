@@ -222,8 +222,9 @@ pub struct CountedStream {
     // so the yamux handle (and its drop command) is destroyed BEFORE
     // the report fires — the counter never publishes a drop whose
     // handle is still alive (a Drop impl on CountedStream itself would
-    // run before field destruction and publish too early).
-    report: DropReport,
+    // run before field destruction and publish too early). Underscore
+    // prefix: the field exists only for its Drop side effect.
+    _report: DropReport,
 }
 
 #[derive(Debug)]
@@ -239,7 +240,7 @@ impl CountedStream {
     pub fn new(stream: yamux::Stream, drops: Arc<AtomicUsize>) -> Self {
         CountedStream {
             inner: stream.compat(),
-            report: DropReport(drops),
+            _report: DropReport(drops),
         }
     }
 }
