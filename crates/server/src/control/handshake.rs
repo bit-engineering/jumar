@@ -262,21 +262,17 @@ pub(crate) async fn handle_control(
         inner: tls,
     };
     // Yamux receive-side sizing aligned with the derived app caps
-    // (data_plane_stream_budget): the stream cap is the per-client
+    // (data_plane_yamux_config): the stream cap is the per-client
     // data-stream cap plus an equal headroom margin (client-style) plus
     // the one client-opened control stream. Headroom alone does NOT
     // hold under write backpressure (upstream yamux reclaims dropped
     // handles only when no write frame is pending) — the outbound
-    // opener's guard covers that case; see outbound.rs. The aggregate
-    // receive window gives every allowed stream its initial credit.
-    // The window is lifted while reconfiguring because every yamux
-    // setter cross-checks it against the CURRENT stream count.
-    let (streams, window) = match jumar_common::timing::data_plane_stream_budget(
+    // opener's guard covers that case; see outbound.rs.
+    let (yamux_config, streams) = match jumar_common::timing::data_plane_yamux_config(
         shared.limits.max_streams_per_client(),
         shared.limits.max_streams_per_client(), // headroom: one more app cap
-        yamux::DEFAULT_CREDIT as usize,
     ) {
-        Ok(budget) => budget,
+        Ok(pair) => pair,
         Err(e) => {
             // unreachable after startup validation — fail closed,
             // kept honest anyway.
@@ -284,10 +280,6 @@ pub(crate) async fn handle_control(
             return;
         }
     };
-    let mut yamux_config = yamux::Config::default();
-    yamux_config.set_max_connection_receive_window(None);
-    yamux_config.set_max_num_streams(streams);
-    yamux_config.set_max_connection_receive_window(Some(window));
     let conn = yamux::Connection::new(io.compat(), yamux_config, yamux::Mode::Server);
     // the accept-time deadline and the authed budget travel into the
     // driver: the control-stream-open wait and the Hello wait share the

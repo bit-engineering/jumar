@@ -17,6 +17,10 @@ prost = "0.14"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 # TCP keepalive helper shared by both binaries (timing::set_tcp_keepalive).
 socket2 = "0.6"
+# Data-plane transport sizing shared by both peers
+# (timing::data_plane_yamux_config builds the yamux config from the
+# derived app caps so the two adapters cannot drift apart).
+yamux = "0.14"
 # Structured logging facade (#4): macros re-exported via logging.rs so the
 # binaries need no direct tracing dependency.
 tracing = "0.1"

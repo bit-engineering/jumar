@@ -58,10 +58,9 @@ pub const MAX_DATA_PLANE_WINDOW: usize = 1 << 32;
 /// policy point with graceful, budgeted rejection and must never be
 /// preempted by the transport. The budget adds the ONE control stream
 /// every connection carries. `stream_credit` is the initial per-stream
-/// receive credit (yamux's DEFAULT_CREDIT, passed in so common stays
-/// transport-agnostic); the aggregate window gives every allowed stream
-/// its credit, so worst-case receive buffering per connection is the
-/// window.
+/// receive credit (yamux's DEFAULT_CREDIT at both call sites); the
+/// aggregate window gives every allowed stream its credit, so
+/// worst-case receive buffering per connection is the window.
 ///
 /// All arithmetic is CHECKED and the window is bounded by
 /// MAX_DATA_PLANE_WINDOW: yamux's setters multiply unchecked, so
@@ -93,6 +92,26 @@ pub fn data_plane_stream_budget(
         )));
     }
     Ok((streams, window))
+}
+
+/// Build the yamux configuration for a data-plane connection from the
+/// derived app caps, so the server and client adapters cannot drift
+/// apart. Returns the config together with the stream count (the
+/// server's outbound opener guard needs it as its transport cap).
+///
+/// The aggregate receive window is lifted while reconfiguring because
+/// every yamux setter cross-checks it against the CURRENT stream count.
+pub fn data_plane_yamux_config(
+    app_stream_cap: usize,
+    headroom: usize,
+) -> Result<(yamux::Config, usize), crate::config::ConfigError> {
+    let (streams, window) =
+        data_plane_stream_budget(app_stream_cap, headroom, yamux::DEFAULT_CREDIT as usize)?;
+    let mut config = yamux::Config::default();
+    config.set_max_connection_receive_window(None);
+    config.set_max_num_streams(streams);
+    config.set_max_connection_receive_window(Some(window));
+    Ok((config, streams))
 }
 
 /// Best-effort TCP keepalive so silently dead peers are noticed (NAT

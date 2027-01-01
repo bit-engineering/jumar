@@ -283,25 +283,17 @@ pub async fn establish(config: &ClientConfig) -> Result<Established, DialError> 
     };
     let edge_ip: Option<IpAddr> = io.inner.get_ref().0.peer_addr().ok().map(|a| a.ip());
     // Yamux receive-side sizing aligned with the derived app caps
-    // (data_plane_stream_budget): the stream cap is the inbound
+    // (data_plane_yamux_config): the stream cap is the inbound
     // data-stream cap plus an equal headroom margin plus the one
     // control stream, so the application semaphore rejection always
-    // fires before the transport's connection-terminating cap; the
-    // aggregate receive window gives every allowed stream its initial
-    // credit. The window is lifted while reconfiguring because every
-    // yamux setter cross-checks it against the CURRENT stream count.
-    let (streams, window) = match jumar_common::timing::data_plane_stream_budget(
+    // fires before the transport's connection-terminating cap.
+    let (yamux_config, _) = match jumar_common::timing::data_plane_yamux_config(
         config.max_inbound_streams(),
         config.max_inbound_streams(), // headroom: one more app cap
-        yamux::DEFAULT_CREDIT as usize,
     ) {
-        Ok(budget) => budget,
+        Ok(pair) => pair,
         Err(e) => return Err(DialError::DataPlaneBudget(e)),
     };
-    let mut yamux_config = yamux::Config::default();
-    yamux_config.set_max_connection_receive_window(None);
-    yamux_config.set_max_num_streams(streams);
-    yamux_config.set_max_connection_receive_window(Some(window));
     let mut conn = yamux::Connection::new(io.compat(), yamux_config, yamux::Mode::Client);
 
     // Open the control stream (the one client-opened stream, PROTOCOL.md §3.2).

@@ -813,6 +813,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+ "yamux",
 ]
 
 [[package]]
