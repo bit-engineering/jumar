@@ -216,7 +216,11 @@ fn handle_request(
             caller,
             reply,
         } => {
-            queue.extend(arbitrator.handle_ask(event));
+            // Asks are stamped at HANDLING time, not enqueue time:
+            // an enqueue stamp would predate the bounded-mailbox wait
+            // ( ProbeSending's queue-deadline check and postdating
+            // anchor must see the real write-start time).
+            queue.extend(arbitrator.handle_ask(event, Instant::now()));
             let mut reply_msgs = Vec::new();
             {
                 let mut router = Router {
@@ -381,10 +385,13 @@ fn route_action(
                 // The incumbent's driver is gone: teardown and purge
                 // both exit the driver and close its channel, so a
                 // failed send IS the demonstrable death.
-                queue.extend(arbitrator.handle_ask(AskEvent::Closed {
-                    key,
-                    conn: incumbent,
-                }));
+                queue.extend(arbitrator.handle_ask(
+                    AskEvent::Closed {
+                        key,
+                        conn: incumbent,
+                    },
+                    Instant::now(),
+                ));
             }
         }
         ArbAction::WaitHint {
@@ -568,13 +575,16 @@ mod tests {
         let pong_at = t0 - Duration::from_secs(20);
 
         // contender's duplicate Hello -> probe for the incumbent.
-        queue.extend(arbitrator.handle_ask(AskEvent::DuplicateHello {
-            key: key("a"),
-            incumbent: 1,
-            contender: 2,
-            hello_seq: 7,
-            now: t0,
-        }));
+        queue.extend(arbitrator.handle_ask(
+            AskEvent::DuplicateHello {
+                key: key("a"),
+                incumbent: 1,
+                contender: 2,
+                hello_seq: 7,
+                now: t0,
+            },
+            Instant::now(), // ignored for DuplicateHello (event-time stamp)
+        ));
         let nonce = queue
             .iter()
             .find_map(|a| match a {
@@ -586,12 +596,14 @@ mod tests {
 
         // the incumbent starts and completes the probe write — the
         // (already expired) response deadline is armed.
-        queue.extend(arbitrator.handle_ask(AskEvent::ProbeSending {
-            key: key("a"),
-            conn: 1,
-            nonce,
-            now: probe_at,
-        }));
+        queue.extend(arbitrator.handle_ask(
+            AskEvent::ProbeSending {
+                key: key("a"),
+                conn: 1,
+                nonce,
+            },
+            probe_at,
+        ));
         queue.clear();
         arbitrator.handle_tell(TellEvent::ProbeSent {
             key: key("a"),
@@ -800,14 +812,14 @@ mod tests {
             ArbMsg::Event(machine::ServerEvent::Probe { nonce }) => nonce,
             _ => panic!("expected Probe on the incumbent channel"),
         };
-        // Probe write starts at t0+1s; response deadline = start + 15s.
+        // Probe write completes at t0+1s (the ProbeSent stamp);
+        // response deadline = completion + 15s.
         let _ = arbiter
             .handle(
                 AskEvent::ProbeSending {
                     key: k.clone(),
                     conn: 1,
                     nonce,
-                    now: t0 + Duration::from_secs(1),
                 },
                 1,
             )

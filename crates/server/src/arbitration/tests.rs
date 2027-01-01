@@ -37,13 +37,16 @@ fn t0() -> Instant {
 fn duplicate_hello_emits_a_probe_with_a_top_bit_nonce() {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     assert_eq!(actions.len(), 2);
     match &actions[0] {
         ArbAction::Probe {
@@ -63,13 +66,16 @@ fn duplicate_hello_emits_a_probe_with_a_top_bit_nonce() {
 fn duplicate_hello_emits_a_wait_hint_of_four_liveness_timeouts() {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     assert_eq!(actions.len(), 2);
     assert_eq!(
         actions[1],
@@ -85,25 +91,31 @@ fn duplicate_hello_emits_a_wait_hint_of_four_liveness_timeouts() {
 fn pong_in_time_supersedes_the_contender() {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = match actions[0] {
         ArbAction::Probe { nonce, .. } => nonce,
         _ => panic!(),
     };
     mark_probe_sent(&mut a, key(), 1, nonce, now);
     // Pong from the incumbent with the probe nonce, within the deadline.
-    let actions = a.handle_ask(AskEvent::Pong {
-        key: key(),
-        conn: 1,
-        nonce,
-        now: now + Duration::from_secs(10),
-    });
+    let actions = a.handle_ask(
+        AskEvent::Pong {
+            key: key(),
+            conn: 1,
+            nonce,
+            now: now + Duration::from_secs(10),
+        },
+        Instant::now(),
+    );
     assert_eq!(
         actions,
         vec![ArbAction::SupersedeContender { contender: 2 }]
@@ -117,21 +129,27 @@ fn resolved_arbitration_ignores_further_events() {
     // are no-ops.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&actions);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
-    let actions = a.handle_ask(AskEvent::Pong {
-        key: key(),
-        conn: 1,
-        nonce,
-        now: now + Duration::from_secs(10),
-    });
+    let actions = a.handle_ask(
+        AskEvent::Pong {
+            key: key(),
+            conn: 1,
+            nonce,
+            now: now + Duration::from_secs(10),
+        },
+        Instant::now(),
+    );
     assert_eq!(
         actions,
         vec![ArbAction::SupersedeContender { contender: 2 }]
@@ -143,24 +161,30 @@ fn resolved_arbitration_ignores_further_events() {
 fn late_pong_loses() {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = match actions[0] {
         ArbAction::Probe { nonce, .. } => nonce,
         _ => panic!(),
     };
     mark_probe_sent(&mut a, key(), 1, nonce, now);
-    let actions = a.handle_ask(AskEvent::Pong {
-        key: key(),
-        conn: 1,
-        nonce,
-        now: now + Duration::from_secs(16), // past the 15 s deadline
-    });
+    let actions = a.handle_ask(
+        AskEvent::Pong {
+            key: key(),
+            conn: 1,
+            nonce,
+            now: now + Duration::from_secs(16), // past the 15 s deadline
+        },
+        Instant::now(),
+    );
     assert_eq!(
         actions,
         vec![ArbAction::ContenderWon {
@@ -177,13 +201,16 @@ fn driver_pong_uses_reader_arrival_not_later_processing_time() {
     // Pong must not discard the reader's timely arrival proof.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&actions);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
     a.handle_tell(TellEvent::PongArrived {
@@ -192,12 +219,212 @@ fn driver_pong_uses_reader_arrival_not_later_processing_time() {
         at: now + Duration::from_secs(5), // t1 < deadline (15 s)
     });
 
-    let actions = a.handle_ask(AskEvent::Pong {
-        key: key(),
+    let actions = a.handle_ask(
+        AskEvent::Pong {
+            key: key(),
+            conn: 1,
+            nonce,
+            now: now + Duration::from_secs(20), // t2 > deadline
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        actions,
+        vec![ArbAction::SupersedeContender { contender: 2 }]
+    );
+}
+
+#[test]
+fn pong_sprayed_mid_write_does_not_win_mailbox_path() {
+    // The postdating anchor is the CONFIRMED transmission (ProbeSent
+    // completion), not the write start: a Pong that arrives after the
+    // write STARTED but before it COMPLETED is not liveness proof,
+    // even when its tell is processed while the write is in flight.
+    let mut a = Arbitrator::new(&cfg());
+    let now = t0();
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
+    let nonce = probe_nonce(&actions);
+    let write_start = now + Duration::from_secs(1);
+    let write_done = now + Duration::from_secs(2);
+    probe_sending(&mut a, key(), 1, nonce, write_start);
+    // sprayed Pong arrives mid-write; its tell is processed during
+    // Sending — must be ignored, not recorded.
+    a.handle_tell(TellEvent::PongArrived {
         conn: 1,
         nonce,
-        now: now + Duration::from_secs(20), // t2 > deadline
+        at: now + Duration::from_millis(1500),
     });
+    probe_sent(&mut a, key(), 1, nonce, write_done);
+    // Past the deadline (write_done + 15 s): the contender wins — the
+    // mid-write spray was not proof.
+    let actions = a.handle_tick(write_done + Duration::from_secs(16));
+    assert_eq!(
+        actions,
+        vec![ArbAction::ContenderWon {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+        }]
+    );
+}
+
+#[test]
+fn pong_sprayed_mid_write_does_not_win_shared_record_path() {
+    // Same attack through the shared read-time record: the reader
+    // records synchronously at read time, so a mid-write spray can sit
+    // in the shared map while its tell is still in flight. The tick
+    // reconcile re-checks the record against sent_at — the confirmed
+    // completion — not the write start.
+    let mut a = Arbitrator::new(&cfg());
+    let now = t0();
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
+    let nonce = probe_nonce(&actions);
+    let write_start = now + Duration::from_secs(1);
+    let write_done = now + Duration::from_secs(2);
+    probe_sending(&mut a, key(), 1, nonce, write_start);
+    // the reader's synchronous record of the mid-write spray; the
+    // tell never arrives (still in flight at the expiry tick).
+    a.arrivals
+        .record(1, nonce, now + Duration::from_millis(1500));
+    probe_sent(&mut a, key(), 1, nonce, write_done);
+    let actions = a.handle_tick(write_done + Duration::from_secs(16));
+    assert_eq!(
+        actions,
+        vec![ArbAction::ContenderWon {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+        }]
+    );
+}
+
+#[test]
+fn pong_after_confirmed_transmission_wins() {
+    // completion < valid Pong < deadline → the incumbent retains the
+    // owner key.
+    let mut a = Arbitrator::new(&cfg());
+    let now = t0();
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
+    let nonce = probe_nonce(&actions);
+    let write_start = now + Duration::from_secs(1);
+    let write_done = now + Duration::from_secs(2);
+    probe_sending(&mut a, key(), 1, nonce, write_start);
+    probe_sent(&mut a, key(), 1, nonce, write_done);
+    a.handle_tell(TellEvent::PongArrived {
+        conn: 1,
+        nonce,
+        at: write_done + Duration::from_secs(1),
+    });
+    let actions = a.handle_tick(write_done + Duration::from_secs(16));
+    assert_eq!(
+        actions,
+        vec![ArbAction::SupersedeContender { contender: 2 }]
+    );
+}
+
+#[test]
+fn early_invalid_pong_does_not_hide_a_later_valid_one() {
+    // An invalid early Pong (mid-write spray) must not poison the
+    // record so a later valid answer loses: the early tell is ignored
+    // (Sending records nothing), the valid tell records against
+    // sent_at and consumes the shared entry.
+    let mut a = Arbitrator::new(&cfg());
+    let now = t0();
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
+    let nonce = probe_nonce(&actions);
+    let write_start = now + Duration::from_secs(1);
+    let write_done = now + Duration::from_secs(2);
+    let mid_write = now + Duration::from_millis(1500);
+    probe_sending(&mut a, key(), 1, nonce, write_start);
+    a.handle_tell(TellEvent::PongArrived {
+        conn: 1,
+        nonce,
+        at: mid_write,
+    });
+    a.arrivals.record(1, nonce, mid_write);
+    probe_sent(&mut a, key(), 1, nonce, write_done);
+    a.handle_tell(TellEvent::PongArrived {
+        conn: 1,
+        nonce,
+        at: write_done + Duration::from_secs(1),
+    });
+    let actions = a.handle_tick(write_done + Duration::from_secs(16));
+    assert_eq!(
+        actions,
+        vec![ArbAction::SupersedeContender { contender: 2 }]
+    );
+}
+
+#[test]
+fn pong_tell_processed_before_probe_sent_still_wins_via_shared_record() {
+    // Cross-sender race: the PongArrived tell is processed BEFORE the
+    // ProbeSent tell (reader and driver are different mailbox
+    // producers), while the reader's synchronous shared record already
+    // holds the post-completion arrival. The Sending phase must not
+    // consume the shared entry it cannot record — the tick reconcile
+    // finds it there and re-checks it against sent_at.
+    let mut a = Arbitrator::new(&cfg());
+    let now = t0();
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
+    let nonce = probe_nonce(&actions);
+    let write_start = now + Duration::from_secs(1);
+    let write_done = now + Duration::from_secs(2);
+    let arrived = write_done + Duration::from_secs(1);
+    probe_sending(&mut a, key(), 1, nonce, write_start);
+    a.arrivals.record(1, nonce, arrived);
+    // tell processed while still Sending (ProbeSent not yet handled)
+    a.handle_tell(TellEvent::PongArrived {
+        conn: 1,
+        nonce,
+        at: arrived,
+    });
+    probe_sent(&mut a, key(), 1, nonce, write_done);
+    let actions = a.handle_tick(write_done + Duration::from_secs(16));
     assert_eq!(
         actions,
         vec![ArbAction::SupersedeContender { contender: 2 }]
@@ -208,13 +435,16 @@ fn driver_pong_uses_reader_arrival_not_later_processing_time() {
 fn silence_past_deadline_purges_the_incumbent() {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&actions);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
     // Before the deadline: nothing.
@@ -237,22 +467,28 @@ fn silence_past_deadline_purges_the_incumbent() {
 fn pong_from_the_wrong_connection_is_ignored() {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&actions);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
     assert!(a
-        .handle_ask(AskEvent::Pong {
-            key: key(),
-            conn: 2,
-            nonce,
-            now: now + Duration::from_secs(1),
-        })
+        .handle_ask(
+            AskEvent::Pong {
+                key: key(),
+                conn: 2,
+                nonce,
+                now: now + Duration::from_secs(1),
+            },
+            Instant::now()
+        )
         .is_empty());
 }
 
@@ -261,22 +497,28 @@ fn pong_with_a_wrong_nonce_is_ignored() {
     // A regular ping's nonce (top bit clear) is not the probe nonce.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&actions);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
     assert!(a
-        .handle_ask(AskEvent::Pong {
-            key: key(),
-            conn: 1,
-            nonce: nonce & !(1 << 63),
-            now: now + Duration::from_secs(1),
-        })
+        .handle_ask(
+            AskEvent::Pong {
+                key: key(),
+                conn: 1,
+                nonce: nonce & !(1 << 63),
+                now: now + Duration::from_secs(1),
+            },
+            Instant::now()
+        )
         .is_empty());
 }
 
@@ -284,25 +526,31 @@ fn pong_with_a_wrong_nonce_is_ignored() {
 fn pong_for_an_unknown_owner_key_is_ignored() {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&actions);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
     assert!(a
-        .handle_ask(AskEvent::Pong {
-            key: OwnerKey {
-                principal: "px".into(),
-                client_id: "y".into()
+        .handle_ask(
+            AskEvent::Pong {
+                key: OwnerKey {
+                    principal: "px".into(),
+                    client_id: "y".into()
+                },
+                conn: 1,
+                nonce,
+                now: now + Duration::from_secs(1),
             },
-            conn: 1,
-            nonce,
-            now: now + Duration::from_secs(1),
-        })
+            Instant::now()
+        )
         .is_empty());
 }
 
@@ -310,18 +558,24 @@ fn pong_for_an_unknown_owner_key_is_ignored() {
 fn contender_death_aborts_incumbent_keeps() {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let initial = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let initial = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&initial);
-    let actions = a.handle_ask(AskEvent::Closed {
-        key: key(),
-        conn: 2,
-    });
+    let actions = a.handle_ask(
+        AskEvent::Closed {
+            key: key(),
+            conn: 2,
+        },
+        Instant::now(),
+    );
     assert_eq!(
         actions,
         vec![ArbAction::Aborted {
@@ -338,18 +592,24 @@ fn aborted_arbitration_no_longer_fires_its_deadline() {
     // No purge, no accept — and the deadline no longer fires.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let initial = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let initial = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&initial);
-    let actions = a.handle_ask(AskEvent::Closed {
-        key: key(),
-        conn: 2,
-    });
+    let actions = a.handle_ask(
+        AskEvent::Closed {
+            key: key(),
+            conn: 2,
+        },
+        Instant::now(),
+    );
     assert_eq!(
         actions,
         vec![ArbAction::Aborted {
@@ -365,17 +625,23 @@ fn aborted_arbitration_no_longer_fires_its_deadline() {
 fn incumbent_death_accepts_the_contender_immediately() {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
-    let actions = a.handle_ask(AskEvent::Closed {
-        key: key(),
-        conn: 1,
-    });
+    a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
+    let actions = a.handle_ask(
+        AskEvent::Closed {
+            key: key(),
+            conn: 1,
+        },
+        Instant::now(),
+    );
     assert_eq!(
         actions,
         vec![ArbAction::ContenderWon {
@@ -391,19 +657,25 @@ fn incumbent_death_accepts_the_contender_immediately() {
 fn incumbent_death_reserves_the_key_until_the_winner_claims() {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     // Incumbent closes first: the contender-wins action reserves the key
     // until the winner claims it.
-    let first = a.handle_ask(AskEvent::Closed {
-        key: key(),
-        conn: 1,
-    });
+    let first = a.handle_ask(
+        AskEvent::Closed {
+            key: key(),
+            conn: 1,
+        },
+        Instant::now(),
+    );
     assert_eq!(first.len(), 1);
     assert!(a.in_progress(&key()));
 }
@@ -412,28 +684,37 @@ fn incumbent_death_reserves_the_key_until_the_winner_claims() {
 fn winner_death_before_claiming_releases_the_key() {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     // Incumbent closes first: the contender-wins action reserves the key
     // until the winner claims it.
-    let first = a.handle_ask(AskEvent::Closed {
-        key: key(),
-        conn: 1,
-    });
+    let first = a.handle_ask(
+        AskEvent::Closed {
+            key: key(),
+            conn: 1,
+        },
+        Instant::now(),
+    );
     assert_eq!(first.len(), 1);
     assert!(a.in_progress(&key()));
     // The contender then closes before claiming: its death releases the
     // reservation without another action, leaving the key free.
     assert!(a
-        .handle_ask(AskEvent::Closed {
-            key: key(),
-            conn: 2,
-        })
+        .handle_ask(
+            AskEvent::Closed {
+                key: key(),
+                conn: 2,
+            },
+            Instant::now()
+        )
         .is_empty());
     assert!(!a.in_progress(&key()));
 }
@@ -455,13 +736,16 @@ fn third_connection_during_a_pending_claim_is_rejected() {
     // third connection 3 arrives after unregistration but before
     // 2's atomic claim — refused (serialized per key).
     let (mut a, now) = awaiting_claim();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 3,
-        hello_seq: 1,
-        now: now + Duration::from_secs(20),
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 3,
+            hello_seq: 1,
+            now: now + Duration::from_secs(20),
+        },
+        Instant::now(),
+    );
     assert!(matches!(
         actions.as_slice(),
         [ArbAction::RejectThird { contender: 3, .. }]
@@ -489,22 +773,28 @@ fn only_the_winner_may_finish_its_own_claim() {
 fn third_connection_mid_arbitration_is_rejected() {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let initial = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let initial = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&initial);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 3,
-        hello_seq: 1,
-        now: now + Duration::from_secs(1),
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 3,
+            hello_seq: 1,
+            now: now + Duration::from_secs(1),
+        },
+        Instant::now(),
+    );
     assert_eq!(
         actions,
         vec![ArbAction::RejectThird {
@@ -520,22 +810,28 @@ fn third_connection_mid_arbitration_is_rejected() {
 fn a_rejected_third_leaves_the_original_arbitration_running() {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let initial = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let initial = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&initial);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 3,
-        hello_seq: 1,
-        now: now + Duration::from_secs(1),
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 3,
+            hello_seq: 1,
+            now: now + Duration::from_secs(1),
+        },
+        Instant::now(),
+    );
     assert!(matches!(
         actions.as_slice(),
         [ArbAction::RejectThird { contender: 3, .. }]
@@ -553,20 +849,26 @@ fn independent_keys_arbitrate_independently() {
         principal: "p1".into(),
         client_id: "stack-b".into(),
     };
-    let initial = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: other.clone(),
-        incumbent: 5,
-        contender: 6,
-        hello_seq: 1,
-        now,
-    });
+    let initial = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: other.clone(),
+            incumbent: 5,
+            contender: 6,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     assert_eq!(
         actions.len(),
         2,
@@ -612,12 +914,9 @@ fn probe_nonce(actions: &[ArbAction]) -> u64 {
 }
 
 fn probe_sending(a: &mut Arbitrator, key: OwnerKey, conn: ConnId, nonce: u64, now: Instant) {
-    a.handle_ask(AskEvent::ProbeSending {
-        key,
-        conn,
-        nonce,
-        now,
-    });
+    // `now` is the HANDLING-time stamp (write start), not an event
+    // field — ProbeSending carries no timestamp of its own.
+    a.handle_ask(AskEvent::ProbeSending { key, conn, nonce }, now);
 }
 
 fn probe_sent(a: &mut Arbitrator, key: OwnerKey, conn: ConnId, nonce: u64, now: Instant) {
@@ -640,13 +939,16 @@ fn mark_probe_sent(a: &mut Arbitrator, key: OwnerKey, conn: ConnId, nonce: u64, 
 fn awaiting_claim() -> (Arbitrator, Instant) {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let initial = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let initial = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&initial);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
     let actions = a.handle_tick(now + Duration::from_secs(16));
@@ -664,20 +966,26 @@ fn probe_cooldown_rejects_contender_churn_within_window() {
     // probe rate that could drain the incumbent's frame bucket.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     assert_eq!(actions.len(), 2, "first Hello starts a probe");
     let nonce = probe_nonce(&actions);
     // Contender dies mid-arbitration → aborted.
-    let actions = a.handle_ask(AskEvent::Closed {
-        key: key(),
-        conn: 2,
-    });
+    let actions = a.handle_ask(
+        AskEvent::Closed {
+            key: key(),
+            conn: 2,
+        },
+        Instant::now(),
+    );
     assert_eq!(
         actions,
         vec![ArbAction::Aborted {
@@ -687,13 +995,16 @@ fn probe_cooldown_rejects_contender_churn_within_window() {
         }]
     );
     // Immediate re-Hello from a new contender → cooldown rejection.
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 3,
-        hello_seq: 1,
-        now: now + Duration::from_secs(1),
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 3,
+            hello_seq: 1,
+            now: now + Duration::from_secs(1),
+        },
+        Instant::now(),
+    );
     assert_eq!(actions.len(), 1);
     assert!(matches!(
         actions[0],
@@ -716,24 +1027,33 @@ fn probe_cooldown_expires_after_one_liveness_timeout() {
     // after the cooldown window a new contender may probe again.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
-    a.handle_ask(AskEvent::Closed {
-        key: key(),
-        conn: 2,
-    });
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 3,
-        hello_seq: 1,
-        now: now + Duration::from_secs(16),
-    });
+    a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
+    a.handle_ask(
+        AskEvent::Closed {
+            key: key(),
+            conn: 2,
+        },
+        Instant::now(),
+    );
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 3,
+            hello_seq: 1,
+            now: now + Duration::from_secs(16),
+        },
+        Instant::now(),
+    );
     assert_eq!(actions.len(), 2, "cooldown expired — probe allowed");
     assert!(matches!(actions[0], ArbAction::Probe { incumbent: 1, .. }));
     assert_eq!(
@@ -753,13 +1073,16 @@ fn unsent_probe_times_out_without_takeover() {
     // default or leaving the key locked forever.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let initial = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let initial = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&initial);
 
     let actions = a.handle_tick(now + Duration::from_secs(16));
@@ -781,13 +1104,16 @@ fn delayed_probe_gets_a_full_window_from_transmission() {
     // response window ends at t+25 — beyond the original Hello+15 deadline.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&actions);
     let sent_at = now + Duration::from_secs(10);
     probe_sending(&mut a, key(), 1, nonce, sent_at);
@@ -811,13 +1137,16 @@ fn delayed_probe_gets_a_full_window_from_transmission() {
 fn pre_transmission_pong_is_not_liveness_proof() {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&actions);
     a.handle_tell(TellEvent::PongArrived {
         conn: 1,
@@ -831,12 +1160,15 @@ fn pre_transmission_pong_is_not_liveness_proof() {
     // pre-transmission arrival must not have been recorded (a poisoned
     // record would predate the transmission start and make this Pong
     // inert, so the assertion would see no action at all).
-    let actions = a.handle_ask(AskEvent::Pong {
-        key: key(),
-        conn: 1,
-        nonce,
-        now: now + Duration::from_secs(26),
-    });
+    let actions = a.handle_ask(
+        AskEvent::Pong {
+            key: key(),
+            conn: 1,
+            nonce,
+            now: now + Duration::from_secs(26),
+        },
+        Instant::now(),
+    );
     assert_eq!(
         actions,
         vec![ArbAction::ContenderWon {
@@ -854,13 +1186,16 @@ fn duplicate_pong_cannot_overwrite_the_earliest_valid_arrival() {
     // arrival with the later duplicate would purge a live incumbent.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&actions);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
     let timely = now + Duration::from_secs(14);
@@ -879,12 +1214,15 @@ fn duplicate_pong_cannot_overwrite_the_earliest_valid_arrival() {
     // kept the EARLIEST arrival (+14, inside the window). Overwriting
     // it with the +16 duplicate would make this Pong late and hand the
     // key to the contender.
-    let actions = a.handle_ask(AskEvent::Pong {
-        key: key(),
-        conn: 1,
-        nonce,
-        now: now + Duration::from_secs(17),
-    });
+    let actions = a.handle_ask(
+        AskEvent::Pong {
+            key: key(),
+            conn: 1,
+            nonce,
+            now: now + Duration::from_secs(17),
+        },
+        Instant::now(),
+    );
     assert_eq!(
         actions,
         vec![ArbAction::SupersedeContender { contender: 2 }]
@@ -897,21 +1235,26 @@ fn late_probe_send_is_rejected_even_without_a_prior_tick() {
     // transmission event itself must enforce the queue deadline.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&actions);
     let late = now + Duration::from_secs(20);
-    let actions = a.handle_ask(AskEvent::ProbeSending {
-        key: key(),
-        conn: 1,
-        nonce,
-        now: late,
-    });
+    let actions = a.handle_ask(
+        AskEvent::ProbeSending {
+            key: key(),
+            conn: 1,
+            nonce,
+        },
+        late,
+    );
     assert_eq!(
         actions,
         vec![ArbAction::ProbeDeliveryTimeout {
@@ -935,18 +1278,24 @@ fn late_probe_send_is_rejected_even_without_a_prior_tick() {
 fn send_feedback_after_abort_has_no_arbitration_effect() {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&actions);
-    let actions = a.handle_ask(AskEvent::Closed {
-        key: key(),
-        conn: 2,
-    });
+    let actions = a.handle_ask(
+        AskEvent::Closed {
+            key: key(),
+            conn: 2,
+        },
+        Instant::now(),
+    );
     assert_eq!(
         actions,
         vec![ArbAction::Aborted {
@@ -976,13 +1325,16 @@ fn pre_probe_pong_arrival_is_ignored() {
         nonce,
         at: now + Duration::from_secs(5),
     });
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     assert_eq!(probe_nonce(&actions), nonce);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
 
@@ -1006,13 +1358,16 @@ fn unmatched_pong_arrivals_are_not_recorded() {
     // not populate the active arbitration's arrival record.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&actions);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
 
@@ -1030,12 +1385,15 @@ fn unmatched_pong_arrivals_are_not_recorded() {
     // Observable: a Pong processed after the deadline loses — nothing
     // was recorded (a recorded +5 arrival would be timely and
     // supersede the contender).
-    let actions = a.handle_ask(AskEvent::Pong {
-        key: key(),
-        conn: 1,
-        nonce,
-        now: now + Duration::from_secs(20),
-    });
+    let actions = a.handle_ask(
+        AskEvent::Pong {
+            key: key(),
+            conn: 1,
+            nonce,
+            now: now + Duration::from_secs(20),
+        },
+        Instant::now(),
+    );
     assert_eq!(
         actions,
         vec![ArbAction::ContenderWon {
@@ -1050,13 +1408,16 @@ fn unmatched_pong_arrivals_are_not_recorded() {
 fn a_valid_pong_arrival_is_recorded() {
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&actions);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
 
@@ -1067,12 +1428,15 @@ fn a_valid_pong_arrival_is_recorded() {
     // liveness — the arrival was recorded at +6, inside the window
     // (without the record the late Pong would hand the key to the
     // contender).
-    let actions = a.handle_ask(AskEvent::Pong {
-        key: key(),
-        conn: 1,
-        nonce,
-        now: now + Duration::from_secs(20),
-    });
+    let actions = a.handle_ask(
+        AskEvent::Pong {
+            key: key(),
+            conn: 1,
+            nonce,
+            now: now + Duration::from_secs(20),
+        },
+        Instant::now(),
+    );
     assert_eq!(
         actions,
         vec![ArbAction::SupersedeContender { contender: 2 }]
@@ -1087,13 +1451,16 @@ fn timely_recorded_pong_arrival_beats_a_cross_driver_tick() {
     // award the contender — the arrival record decides.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&actions);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
     // Pong arrives at t+5 (deadline is t+15), recorded at read time.
@@ -1119,13 +1486,16 @@ fn timely_arrival_survives_a_very_late_tick() {
     // and supersedes the contender.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&actions);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
     a.handle_tell(TellEvent::PongArrived {
@@ -1146,13 +1516,16 @@ fn late_recorded_pong_arrival_still_loses() {
     // A Pong arriving AFTER the deadline does not save the incumbent.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&actions);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
     a.handle_tell(TellEvent::PongArrived {
@@ -1177,13 +1550,16 @@ fn duplicate_probe_sent_does_not_rearm_the_deadline() {
     // ORIGINAL deadline.
     let mut a = Arbitrator::new(&cfg());
     let now = t0();
-    let actions = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let actions = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&actions);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
 
@@ -1220,13 +1596,16 @@ fn awaiting_pong_with_arrivals() -> (Arbitrator, PongArrivals, u64, Instant) {
     let arrivals = PongArrivals::new();
     let mut a = Arbitrator::with_arrivals(&cfg(), arrivals.clone());
     let now = t0();
-    let initial = a.handle_ask(AskEvent::DuplicateHello {
-        key: key(),
-        incumbent: 1,
-        contender: 2,
-        hello_seq: 1,
-        now,
-    });
+    let initial = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
     let nonce = probe_nonce(&initial);
     mark_probe_sent(&mut a, key(), 1, nonce, now);
     (a, arrivals, nonce, now)

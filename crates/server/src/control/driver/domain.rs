@@ -263,7 +263,6 @@ impl ControlDriver {
                         key: key.clone(),
                         conn: self.conn_id,
                         nonce: *nonce,
-                        now: Instant::now(),
                     },
                     self.conn_id,
                 ) => m,

@@ -56,7 +56,12 @@ pub enum TellEvent {
         at: Instant,
     },
     /// the probe write completed successfully. The arbitration
-    /// response deadline starts here, not when the probe was queued.
+    /// response deadline starts here, not when the probe was queued,
+    /// and this completion stamp is the postdating anchor: a valid
+    /// Pong must arrive at or after it, not merely after the write
+    /// started. `now` is stamped by the driver immediately after the
+    /// write future resolved (event time, deliberately carried
+    /// through the mailbox unchanged).
     ProbeSent {
         key: OwnerKey,
         conn: ConnId,
@@ -91,13 +96,17 @@ pub enum AskEvent {
         nonce: u64,
         now: Instant,
     },
-    /// the adapter is starting the actual probe write. This is the
-    /// lower bound for a valid Pong arrival, not the queue/enqueue time.
+    /// the adapter is starting the actual probe write. Carries NO
+    /// timestamp: the actor stamps it at HANDLING time (the
+    /// `handled_at` parameter of [`Arbitrator::handle_ask`]). An
+    /// enqueue-time stamp would predate the bounded-mailbox wait and
+    /// bypass both the queue-deadline check and the postdating
+    /// anchor. (The other variants keep their event-time stamps:
+    /// the Hello's and the Pong's arrival times.)
     ProbeSending {
         key: OwnerKey,
         conn: ConnId,
         nonce: u64,
-        now: Instant,
     },
     /// A connection of this owner key closed (any reason: TCP close,
     /// liveness deadline, protocol error).
@@ -164,25 +173,28 @@ pub enum ArbAction {
 /// Options (probe_started_at, deadline) plus the awaiting_claim bool,
 /// with resolution logic reading those combinations in several paths.
 /// One enum makes invalid combinations unrepresentable. The Pong
-/// arrival record lives only in the phases where it is
-/// meaningful — Sending and AwaitingPong.
+/// arrival record lives only in AwaitingPong — the one phase where a
+/// recorded arrival can be valid proof.
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     /// Probe emitted; the write has not started. Bounded by
     /// created_at + liveness_timeout (the queue bound).
     Queued,
-    /// Write started; ProbeSent not yet processed (valid Pong
-    /// proof must not predate the write start).
-    Sending {
-        started_at: Instant,
-        /// reader-recorded arrival for THIS probe only.
-        pong_arrival: Option<Instant>,
-    },
-    /// Probe sent; the response deadline is armed.
+    /// Write started; ProbeSent not yet processed. Records NO
+    /// arrivals: no Pong can be valid before the write COMPLETED, so
+    /// there is nothing to record yet (arrivals that raced ahead are
+    /// re-checked against `sent_at` at resolution via the shared
+    /// read-time record).
+    Sending,
+    /// Probe write COMPLETED at `sent_at`; the response deadline is
+    /// armed and `sent_at` is the postdating anchor — a valid Pong
+    /// must arrive at or after the confirmed transmission, not merely
+    /// after the write start.
     AwaitingPong {
-        started_at: Instant,
+        sent_at: Instant,
         deadline: Instant,
-        /// reader-recorded arrival for THIS probe only.
+        /// reader-recorded arrival for THIS probe only; always
+        /// >= sent_at (arrivals predating it are not recorded).
         pong_arrival: Option<Instant>,
     },
     /// ContenderWon was emitted; the owner key stays reserved until the
@@ -296,7 +308,12 @@ impl Arbitrator {
     /// Dispatch one Ask event — the arms that can emit actions. The
     /// per-event `on_*` methods below carry the logic, as the control
     /// machines already do.
-    pub fn handle_ask(&mut self, ask: AskEvent) -> Vec<ArbAction> {
+    /// Dispatch one Ask event. `handled_at` is the actor's handling
+    /// time — captured when the mailbox request is processed, not when
+    /// it was enqueued. Only `ProbeSending` consumes it (write-start
+    /// anchor and queue-deadline check); the other variants carry
+    /// their own event-time stamps.
+    pub fn handle_ask(&mut self, ask: AskEvent, handled_at: Instant) -> Vec<ArbAction> {
         match ask {
             AskEvent::DuplicateHello {
                 key,
@@ -311,12 +328,9 @@ impl Arbitrator {
                 nonce,
                 now,
             } => self.on_pong(key, conn, nonce, now),
-            AskEvent::ProbeSending {
-                key,
-                conn,
-                nonce,
-                now,
-            } => self.on_probe_sending(key, conn, nonce, now),
+            AskEvent::ProbeSending { key, conn, nonce } => {
+                self.on_probe_sending(key, conn, nonce, handled_at)
+            }
             AskEvent::Closed { key, conn } => self.on_closed(key, conn),
         }
     }
@@ -427,7 +441,7 @@ impl Arbitrator {
         // probe was actually written and its deadline armed —
         // only the AwaitingPong phase carries both.
         let Phase::AwaitingPong {
-            started_at: started,
+            sent_at,
             deadline,
             pong_arrival,
         } = arb.phase
@@ -438,7 +452,7 @@ impl Arbitrator {
         // driver-processing timestamp. `now` remains a fallback for
         // direct/synthetic events without a reader record.
         let arrived_at = pong_arrival.unwrap_or(now);
-        if arrived_at < started {
+        if arrived_at < sent_at {
             // Pre-transmission nonce spraying is not liveness proof.
             return vec![];
         }
@@ -463,30 +477,25 @@ impl Arbitrator {
         let Some(key) = self.active_probes.get(&(conn, nonce)).cloned() else {
             return;
         };
-        // The mailbox record makes the shared read-time entry
-        // redundant — consume it. In Queued/AwaitingClaim the entry
-        // was inert anyway (pre-transmission arrivals are not
-        // liveness proof and those phases consult no arrival record).
-        self.arrivals.remove(conn, nonce);
-        if let Some(arb) = self.in_progress.get_mut(&key) {
-            // Record only once transmission has begun (Sending or
-            // AwaitingPong — the only phases carrying the record).
-            // In Queued/AwaitingClaim there is nowhere to record.
-            match &mut arb.phase {
-                Phase::Sending {
-                    started_at,
-                    pong_arrival,
-                }
-                | Phase::AwaitingPong {
-                    started_at,
-                    pong_arrival,
-                    ..
-                } => {
-                    if at >= *started_at {
-                        *pong_arrival = Some(pong_arrival.map_or(at, |first| first.min(at)));
-                    }
-                }
-                Phase::Queued | Phase::AwaitingClaim => {}
+        let Some(arb) = self.in_progress.get_mut(&key) else {
+            return;
+        };
+        // Record only in AwaitingPong and only when the arrival
+        // postdates the CONFIRMED transmission (sent_at): a Pong that
+        // arrived while the probe was still being written is not
+        // liveness proof. The shared read-time entry is consumed only
+        // when this mailbox record actually took over — otherwise it
+        // stays for the tick reconcile, which re-checks it against
+        // sent_at.
+        if let Phase::AwaitingPong {
+            sent_at,
+            pong_arrival,
+            ..
+        } = &mut arb.phase
+        {
+            if at >= *sent_at {
+                *pong_arrival = Some(pong_arrival.map_or(at, |first| first.min(at)));
+                self.arrivals.remove(conn, nonce);
             }
         }
     }
@@ -520,10 +529,7 @@ impl Arbitrator {
             }];
         }
         if let Some(arb) = self.in_progress.get_mut(&key) {
-            arb.phase = Phase::Sending {
-                started_at: now,
-                pong_arrival: None,
-            };
+            arb.phase = Phase::Sending;
         }
         vec![]
     }
@@ -535,15 +541,16 @@ impl Arbitrator {
                 // Arm only from Sending; a duplicate ProbeSent in
                 // AwaitingPong is INERT — repeated/stale feedback must
                 // not extend the established response window.
-                if let Phase::Sending {
-                    started_at,
-                    pong_arrival,
-                } = arb.phase
-                {
+                if matches!(arb.phase, Phase::Sending) {
+                    // Re-anchor at the CONFIRMED write completion:
+                    // `now` is stamped by the driver immediately after
+                    // the write future resolved. Anything that arrived
+                    // while the write was in flight predates it and is
+                    // not proof — the Sending phase recorded none.
                     arb.phase = Phase::AwaitingPong {
-                        started_at,
+                        sent_at: now,
                         deadline: now + timeout,
-                        pong_arrival,
+                        pong_arrival: None,
                     };
                 }
             }
@@ -607,7 +614,7 @@ impl Arbitrator {
                 // writing started, the bounded write/close path owns
                 // the outcome.
                 Phase::Queued => now > a.created_at + timeout,
-                Phase::Sending { .. } => false,
+                Phase::Sending => false,
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -617,7 +624,7 @@ impl Arbitrator {
                 continue;
             };
             let Phase::AwaitingPong {
-                started_at: started,
+                sent_at,
                 deadline,
                 pong_arrival,
             } = arb.phase
@@ -631,24 +638,24 @@ impl Arbitrator {
                 });
                 continue;
             };
-            // a Pong that ARRIVED after write start
+            // a Pong that ARRIVED after the confirmed transmission
             // and before the deadline wins even when driver
             // processing lags past it (cross-driver tick race).
             let timely_pong = match pong_arrival {
-                Some(at) => at >= started && at <= deadline,
+                Some(at) => at >= sent_at && at <= deadline,
                 None => false,
             };
             // Reconcile the shared read-time record: a timely Pong
             // whose mailbox tell is still in flight (enqueued after
             // the drain on another worker, or blocked on a full
             // mailbox) must not lose to this tick. Same guards as the
-            // mailbox record — postdating the write start, within the
-            // deadline.
+            // mailbox record — postdating the confirmed transmission,
+            // within the deadline.
             let timely_pong = timely_pong
                 || self
                     .arrivals
                     .get(arb.incumbent, arb.probe_nonce)
-                    .is_some_and(|at| at >= started && at <= deadline);
+                    .is_some_and(|at| at >= sent_at && at <= deadline);
             if timely_pong {
                 let arb = self.remove_arbitration(&key);
                 actions.push(ArbAction::SupersedeContender {

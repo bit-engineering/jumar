@@ -643,7 +643,6 @@ async fn arbitration_loss_supersedes_deferred_contender() {
                 key: key.clone(),
                 conn: incumbent_id,
                 nonce,
-                now: t0,
             },
             incumbent_id,
         )
@@ -1128,7 +1127,6 @@ async fn read_hook_stamps_pong_arrival_at_the_arbiter() {
                 key: key.clone(),
                 conn: 1,
                 nonce,
-                now: t0,
             },
             1,
         )
