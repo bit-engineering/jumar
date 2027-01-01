@@ -553,6 +553,17 @@ impl ControlDriver {
     /// Returns false when the connection must be torn down (a failed
     /// arbitration claim or a pre-auth deadline expiry during the
     /// post-registration delivery).
+    /// The paired shutdown handle for this connection, constructed in
+    /// ONE place so the two construction sites cannot drift: the pair
+    /// represents this connection's purge signal and visitor shutdown
+    /// together.
+    fn conn_handle(&self) -> ConnHandle {
+        ConnHandle {
+            shutdown: self.shutdown.clone(),
+            visitor_shutdown: self.dest.visitor_shutdown.clone(),
+        }
+    }
+
     pub(super) async fn on_hello(&mut self, seq: u32, client_id: String) -> bool {
         let owner = Arc::new(Owner {
             principal: self.principal.id.clone(),
@@ -568,10 +579,7 @@ impl ControlDriver {
         // lock over conns/routes/generations, held across the arbiter
         // round-trips under the same single lock (see
         // Registry::hello for the safety argument).
-        let handle = ConnHandle {
-            shutdown: self.shutdown.clone(),
-            visitor_shutdown: self.dest.visitor_shutdown.clone(),
-        };
+        let handle = self.conn_handle();
         // The registration wait is bounded by the SAME pre-auth
         // deadline the machine carries (hello_deadline): an arbiter
         // mailbox backlogged by a Pong flood must not hold the
@@ -724,10 +732,7 @@ impl ControlDriver {
         // conn_id-guarded: a no-op when the incumbent is
         // already gone or a third connection holds the key (the claim
         // below fails then).
-        let handle = ConnHandle {
-            shutdown: self.shutdown.clone(),
-            visitor_shutdown: self.dest.visitor_shutdown.clone(),
-        };
+        let handle = self.conn_handle();
         // The claim wait is deliberately NOT raced against the purge
         // token: a third-party purge needs the same registry lock, so
         // it serializes behind this claim anyway, and dropping the
