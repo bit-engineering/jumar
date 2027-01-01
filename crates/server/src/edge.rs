@@ -50,8 +50,17 @@ enum OpenError {
 /// permit is held loose across the await. ONE `timeout` around send +
 /// wait — the channel send itself can block when the driver is not
 /// draining `out_rx`, and visitors must not park holding their permits
-/// before the timeout even starts.
-async fn open_stream(dest: &ClientDest, timeout: Duration) -> Result<CountedStream, OpenError> {
+/// before the timeout even starts. The owner's shutdown watch is
+/// initially checked and then raced against the wait: a tearing-down
+/// owner fails fast instead of parking the visitor until the timeout.
+async fn open_stream(
+    dest: &ClientDest,
+    timeout: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<CountedStream, OpenError> {
+    if *shutdown.borrow_and_update() {
+        return Err(OpenError::Gone);
+    }
     let (resp_tx, resp_rx) = oneshot::channel();
     let open = async {
         dest.open.send(resp_tx).await.map_err(|_| OpenError::Gone)?;
@@ -59,6 +68,19 @@ async fn open_stream(dest: &ClientDest, timeout: Duration) -> Result<CountedStre
             Ok(Ok(s)) => Ok(s),
             Ok(Err(OpenFailure::Gone)) | Err(_) => Err(OpenError::Gone),
             Ok(Err(OpenFailure::AtCapacity)) => Err(OpenError::AtCapacity),
+        }
+    };
+    let open = async {
+        tokio::select! {
+            biased;
+            // The owner began teardown: the opener is no longer polled
+            // and would resolve this only at its own timeout — fail
+            // fast. (changed() also resolves when the sender is gone;
+            // both mean the owner is gone.) Dropping the open future
+            // drops resp_rx; a late opener send then fails and the
+            // CountedStream inside reports its drop.
+            _ = shutdown.changed() => Err(OpenError::Gone),
+            r = open => r,
         }
     };
     match tokio::time::timeout(timeout, open).await {
@@ -145,18 +167,30 @@ async fn send_open_frame_bounded<S>(
     peer: &str,
     tls_terminated: bool,
     timeout: Duration,
+    shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), EdgeRejectReason>
 where
     S: AsyncWrite + Unpin,
 {
-    match tokio::time::timeout(
-        timeout,
-        send_open_frame(stream, port, hostname, peer, tls_terminated),
-    )
-    .await
-    {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) => Err(EdgeRejectReason::SendOpenFrameFailed),
+    // Initially checked, like open_stream: a fresh subscription has
+    // already "seen" the current value, so changed() alone would not
+    // fire for an owner that closed before subscribing.
+    if *shutdown.borrow_and_update() {
+        return Err(EdgeRejectReason::OwnerGone);
+    }
+    let send = async {
+        tokio::select! {
+            biased;
+            // The owner began teardown: fail fast instead of parking on
+            // a backpressured write until the timeout.
+            _ = shutdown.changed() => Err(EdgeRejectReason::OwnerGone),
+            r = send_open_frame(stream, port, hostname, peer, tls_terminated) => {
+                r.map_err(|_| EdgeRejectReason::SendOpenFrameFailed)
+            }
+        }
+    };
+    match tokio::time::timeout(timeout, send).await {
+        Ok(r) => r,
         Err(_) => Err(EdgeRejectReason::StreamOpenTimeout),
     }
 }
@@ -271,7 +305,12 @@ where
     // one typed budget across the open I/O: the permits move into it
     // here, at their acquisition site.
     let opening = visitor.into_opening(ip_permit, stream_permit);
-    let stream = match open_stream(dest, shared.limits.liveness_timeout()).await {
+    // One shutdown subscription for the whole open phase: initially
+    // checked in open_stream, then raced against both the open wait and
+    // the open-frame write — a visitor never parks on a tearing-down
+    // owner until its own timeout.
+    let mut shutdown = dest.visitor_shutdown.subscribe();
+    let stream = match open_stream(dest, shared.limits.liveness_timeout(), &mut shutdown).await {
         Ok(s) => s,
         Err(e) => {
             let reason = match e {
@@ -316,6 +355,7 @@ where
         &peer_string(peer_addr),
         transport.tls_terminated,
         shared.limits.liveness_timeout(),
+        &mut shutdown,
     )
     .await
     {
@@ -599,7 +639,9 @@ mod tests {
             stream_drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             data_pause: jumar_common::pipe::DataPauseGate::default(),
         };
-        let err = open_stream(&dest, Duration::from_millis(50))
+        let visitor_shutdown = crate::state::VisitorShutdown::new();
+        let mut shutdown = visitor_shutdown.subscribe();
+        let err = open_stream(&dest, Duration::from_millis(50), &mut shutdown)
             .await
             .expect_err("a blocked send must time out");
         assert!(
@@ -730,6 +772,8 @@ mod tests {
 
         let task = tokio::spawn(async move {
             let _permit = permit;
+            let visitor_shutdown = crate::state::VisitorShutdown::new();
+            let mut shutdown = visitor_shutdown.subscribe();
             let err = send_open_frame_bounded(
                 &mut writer,
                 443,
@@ -737,6 +781,7 @@ mod tests {
                 "203.0.113.7:1234",
                 true,
                 Duration::from_millis(50),
+                &mut shutdown,
             )
             .await;
             assert!(
@@ -757,6 +802,8 @@ mod tests {
     async fn open_frame_write_succeeds_within_budget() {
         // Happy path through the bounded wrapper: a writable stream passes.
         let (mut writer, _reader) = tokio::io::duplex(1024);
+        let visitor_shutdown = crate::state::VisitorShutdown::new();
+        let mut shutdown = visitor_shutdown.subscribe();
         let res = send_open_frame_bounded(
             &mut writer,
             443,
@@ -764,8 +811,66 @@ mod tests {
             "203.0.113.7:1234",
             true,
             Duration::from_millis(500),
+            &mut shutdown,
         )
         .await;
         assert!(res.is_ok(), "expected Ok, got {res:?}");
+    }
+
+    #[tokio::test]
+    async fn open_stream_fails_fast_when_the_owner_shuts_down() {
+        // The owner began teardown while the open wait is parked (the
+        // driver is not draining the full channel): the shutdown race
+        // must resolve Gone immediately instead of waiting out the
+        // 30 s open timeout.
+        let (tx, _rx) = mpsc::channel::<crate::state::OpenRequest>(1);
+        let (dummy_tx, _dummy_rx) = oneshot::channel();
+        tx.send(dummy_tx).await.expect("fill the channel");
+        let visitor_shutdown = crate::state::VisitorShutdown::new();
+        let dest = ClientDest {
+            open: tx,
+            streams: Arc::new(tokio::sync::Semaphore::new(4)),
+            ip_streams: Arc::new(crate::limits::IpStreamBudget::new(0)),
+            visitor_shutdown: visitor_shutdown.clone(),
+            visitor_log_budget: Arc::new(jumar_common::logging::LogTokens::new(8)),
+            stream_drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            data_pause: jumar_common::pipe::DataPauseGate::default(),
+        };
+        let mut shutdown = visitor_shutdown.subscribe();
+        let task = tokio::spawn(async move {
+            open_stream(&dest, Duration::from_secs(30), &mut shutdown).await
+        });
+        // let the open park on the full channel, then begin teardown
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        visitor_shutdown.close();
+        let err = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the shutdown must resolve the open immediately")
+            .expect("visitor task joined")
+            .expect_err("the owner is gone");
+        assert!(matches!(err, OpenError::Gone), "expected Gone, got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn open_frame_write_fails_fast_when_the_owner_shuts_down() {
+        // An already-closed owner: the write must not even start.
+        let (mut writer, _reader) = tokio::io::duplex(1024);
+        let visitor_shutdown = crate::state::VisitorShutdown::new();
+        visitor_shutdown.close();
+        let mut shutdown = visitor_shutdown.subscribe();
+        let res = send_open_frame_bounded(
+            &mut writer,
+            443,
+            Some("app.example.com"),
+            "203.0.113.7:1234",
+            true,
+            Duration::from_secs(30),
+            &mut shutdown,
+        )
+        .await;
+        assert!(
+            matches!(res, Err(EdgeRejectReason::OwnerGone)),
+            "expected OwnerGone, got {res:?}"
+        );
     }
 }

@@ -370,6 +370,16 @@ pub(crate) async fn drive_control_v4(
         }
     };
 
+    // Drop the open-request receiver and the opener BEFORE the first
+    // teardown await. The opener is no longer polled, so queued
+    // waiters would otherwise park until their own open timeouts
+    // holding visitor + stream permits through the whole close window.
+    // Dropping the opener drops the pending oneshot senders (each
+    // edge resp_rx resolves as Gone), and dropping out_rx makes new
+    // edge sends fail immediately instead of parking in an unpolled
+    // channel.
+    drop(out_rx);
+    drop(opener);
     if driver.registration.hello_owner().is_none() {
         // never sent a Hello: no registry entry, no arbitration
         // reference — cleanup needs no admission permit, so release
