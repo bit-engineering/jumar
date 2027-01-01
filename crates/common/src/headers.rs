@@ -88,12 +88,16 @@ pub async fn read_headers<S: AsyncRead + Unpin>(
         if n == 0 {
             return Err(HeaderReadError::Closed);
         }
-        // Extend first (the read is bounded at cap+1-len, so the
-        // buffer never grows past cap+1), then search: a terminator
-        // whose END is within the cap is a valid header even when
-        // pipelined post-header bytes share the read — those bytes
-        // belong to the next protocol layer, and acceptance must not
-        // depend on TCP packetization.
+        // Extend first (the read is bounded at cap+1-len), reserving
+        // EXACTLY so the Vec capacity — not only the length — stays
+        // within cap+1 (amortized doubling would otherwise grow the
+        // allocation to ~2× cap); then search: a terminator whose END
+        // is within the cap is a valid header even when pipelined
+        // post-header bytes share the read — those bytes belong to the
+        // next protocol layer, and acceptance must not depend on TCP
+        // packetization.
+        buf.reserve_exact(n);
+        debug_assert!(buf.capacity() <= cap.saturating_add(1));
         buf.extend_from_slice(&tmp[..n]);
         // Search only the new bytes plus a 3-byte overlap: a terminator
         // can straddle the previous read boundary by at most 3 bytes.
@@ -277,6 +281,11 @@ mod tests {
             .unwrap();
         assert_eq!(&buf[..end], header);
         assert_eq!(&buf[end..], b"X", "the pipelined byte is preserved");
+        assert!(
+            buf.capacity() <= header.len() + 1,
+            "capacity {} must stay within cap+1",
+            buf.capacity()
+        );
     }
 
     #[tokio::test]
