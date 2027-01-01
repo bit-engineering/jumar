@@ -63,8 +63,16 @@ pub enum ServerEvent {
     /// liveness deadline of the matching ordinary ping (probe pings
     /// are confirmed through ProbeSent instead).
     Sent { seq: u32, at: Instant },
-    /// Server adapter: decision for a received Hello.
-    HelloDecision { seq: u32, decision: HelloDecision },
+    /// Server adapter: decision for a received Hello. `at` is the
+    /// DECISION time (registration completion for adapter-direct
+    /// decisions, arbiter handling time for routed ones) — the machine
+    /// checks it against the carried pre-auth deadline before applying
+    /// anything, mirroring the Hello-arrival check.
+    HelloDecision {
+        seq: u32,
+        at: Instant,
+        decision: HelloDecision,
+    },
     /// Server adapter: validated + applied snapshot result.
     SnapshotDecision {
         seq: u32,
@@ -276,8 +284,8 @@ impl ServerMachine {
             ServerEvent::Tick { now, pong_arrivals } => {
                 self.on_tick(now, &pong_arrivals, &mut actions)
             }
-            ServerEvent::HelloDecision { seq, decision } => {
-                self.on_hello_decision(seq, decision, &mut actions)
+            ServerEvent::HelloDecision { seq, at, decision } => {
+                self.on_hello_decision(seq, at, decision, &mut actions)
             }
             ServerEvent::SnapshotDecision {
                 seq,
@@ -633,16 +641,31 @@ impl ServerMachine {
     fn on_hello_decision(
         &mut self,
         seq: u32,
+        at: Instant,
         decision: HelloDecision,
         actions: &mut Vec<ServerAction>,
     ) {
         let ServerState::AwaitHelloDecision {
-            peer_capabilities, ..
+            peer_capabilities,
+            deadline,
         } = &self.state
         else {
             return;
         };
-        let peer_capabilities = *peer_capabilities;
+        let (peer_capabilities, deadline) = (*peer_capabilities, *deadline);
+        // Check-then-act, mirroring the Hello-arrival check: a decision
+        // made at/past the carried pre-auth deadline must not be
+        // applied — registration shares the pre-auth budget, so a late
+        // Accept would register past it and disarm the deadline. The
+        // tick enforces the same deadline, but a decision applied
+        // between ticks would otherwise slip through unchecked.
+        if let Some(d) = deadline {
+            if at >= d {
+                self.core
+                    .protocol_error(actions, "Hello decision past the pre-auth deadline".into());
+                return;
+            }
+        }
         match decision {
             HelloDecision::Accept => {
                 self.send_hello_ack(0, peer_capabilities, actions);

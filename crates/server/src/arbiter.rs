@@ -403,6 +403,10 @@ fn route_action(
                 contender,
                 ArbMsg::Event(machine::ServerEvent::HelloDecision {
                     seq,
+                    // decision time = arbiter handling time; the
+                    // machine checks it against the carried pre-auth
+                    // deadline before applying.
+                    at: Instant::now(),
                     decision: machine::HelloDecision::Wait { hint_secs },
                 }),
             );
@@ -467,6 +471,7 @@ fn route_action(
                 contender,
                 ArbMsg::Event(machine::ServerEvent::HelloDecision {
                     seq,
+                    at: Instant::now(),
                     decision: machine::HelloDecision::Reject { code, detail },
                 }),
             );
@@ -536,6 +541,7 @@ mod tests {
             ArbMsg::Event(machine::ServerEvent::HelloDecision {
                 seq: 7,
                 decision: machine::HelloDecision::Wait { .. },
+                ..
             })
         ));
         // Remote part: the Probe went straight to the incumbent's channel.

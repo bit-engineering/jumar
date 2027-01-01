@@ -114,6 +114,7 @@ fn server_ready() -> (ServerMachine, Instant) {
     m.handle(frame(now, 1, &hello("stack-a")));
     m.handle(ServerEvent::HelloDecision {
         seq: 1,
+        at: now,
         decision: HelloDecision::Accept,
     });
     (m, now)
@@ -148,6 +149,7 @@ fn server_handshake_flow() {
     // Accept → HelloAck{wait:0} (server's seq 1).
     let actions = m.handle(ServerEvent::HelloDecision {
         seq: 1,
+        at: now,
         decision: HelloDecision::Accept,
     });
     assert_eq!(sends(&actions), vec![(1, hello_ack(0))]);
@@ -215,6 +217,7 @@ fn server_hello_decision_reject() {
     m.handle(frame(now, 1, &hello("stack-a")));
     let actions = m.handle(ServerEvent::HelloDecision {
         seq: 1,
+        at: now,
         decision: HelloDecision::Reject {
             code: ErrorCode::OwnerCapExceeded,
             detail: "owner cap".into(),
@@ -244,6 +247,7 @@ fn server_deferred_flow() {
     m.handle(frame(now, 1, &hello("stack-a")));
     let actions = m.handle(ServerEvent::HelloDecision {
         seq: 1,
+        at: now,
         decision: HelloDecision::Wait { hint_secs: 15 },
     });
     assert_eq!(
@@ -262,6 +266,7 @@ fn server_deferred_flow() {
     m2.handle(frame(now, 1, &hello("stack-a")));
     m2.handle(ServerEvent::HelloDecision {
         seq: 1,
+        at: now,
         decision: HelloDecision::Wait { hint_secs: 15 },
     });
     let snap = Message::RouteSnapshot(RouteSnapshot {
@@ -284,6 +289,7 @@ fn server_deferred_flow() {
     m3.handle(frame(now, 1, &hello("stack-a")));
     m3.handle(ServerEvent::HelloDecision {
         seq: 1,
+        at: now,
         decision: HelloDecision::Wait { hint_secs: 15 },
     });
     let actions = m3.handle(ServerEvent::ArbitrationResolved {
@@ -323,6 +329,7 @@ fn capabilities_intersection() {
     ));
     let actions = m.handle(ServerEvent::HelloDecision {
         seq: 1,
+        at: now,
         decision: HelloDecision::Accept,
     });
     assert_eq!(
@@ -1532,6 +1539,36 @@ fn hello_deadline_stays_armed_until_the_decision_is_applied() {
 }
 
 #[test]
+fn late_hello_decision_is_refused_before_any_send() {
+    // Check-then-act: a decision made at/past the carried pre-auth
+    // deadline is refused with the same protocol error the tick would
+    // emit — BEFORE any HelloAck/Result send or state change, so a
+    // late application cannot disarm the deadline.
+    let mut m = ServerMachine::new(cfg(), t0(), 0);
+    let start = t0();
+    let deadline = start + Duration::from_secs(10);
+    m.arm_hello_deadline(deadline);
+    let actions = m.handle(frame(start, 1, &hello("stack-a")));
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, ServerAction::HelloReceived { .. })));
+    // exactly at the deadline: refused (at >= deadline).
+    let actions = m.handle(ServerEvent::HelloDecision {
+        seq: 1,
+        at: deadline,
+        decision: HelloDecision::Accept,
+    });
+    assert!(m.is_closed());
+    assert!(sends(&actions).is_empty(), "no HelloAck may be sent");
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, ServerAction::Close(CloseReason::ProtocolError(_)))));
+    // the state did not leave AwaitHelloDecision: the deadline is
+    // still reported (the close is the core's, not a transition).
+    assert_eq!(m.hello_deadline(), Some(deadline));
+}
+
+#[test]
 fn hello_deadline_disarms_once_the_decision_is_applied() {
     // once the adapter applies its HelloDecision the connection
     // leaves the pre-auth phase and the deadline no longer applies.
@@ -1548,6 +1585,7 @@ fn hello_deadline_disarms_once_the_decision_is_applied() {
         &mut m,
         ServerEvent::HelloDecision {
             seq: 1,
+            at: decided,
             decision: HelloDecision::Accept,
         },
         decided,

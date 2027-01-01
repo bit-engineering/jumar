@@ -379,7 +379,9 @@ impl ControlDriver {
                     client_id,
                     capabilities: _,
                 } => {
-                    self.on_hello(seq, client_id).await;
+                    if !self.on_hello(seq, client_id).await {
+                        return false;
+                    }
                     if self.machine.is_closed() {
                         return false;
                     }
@@ -466,7 +468,10 @@ impl ControlDriver {
 
     /// Domain decision for a received Hello: claim the owner key, or start
     /// probe-first arbitration against the live incumbent (PROTOCOL.md §4.3).
-    pub(super) async fn on_hello(&mut self, seq: u32, client_id: String) {
+    /// Returns false when the connection must be torn down (a failed
+    /// arbitration claim or a pre-auth deadline expiry during the
+    /// post-registration delivery).
+    pub(super) async fn on_hello(&mut self, seq: u32, client_id: String) -> bool {
         let owner = Arc::new(Owner {
             principal: self.principal.id.clone(),
             label: client_id,
@@ -526,7 +531,7 @@ impl ControlDriver {
                 // claim. Drop-safe: hello mutates nothing before its
                 // final register step, and teardown deregisters a late
                 // entry.
-                _ = self.shutdown.cancelled() => return,
+                _ = self.shutdown.cancelled() => return false,
                 outcome = &mut bounded => match outcome {
                     Some(outcome) => outcome,
                     None => {
@@ -545,23 +550,53 @@ impl ControlDriver {
                             now: Instant::now(),
                             pong_arrivals: std::collections::HashMap::new(),
                         });
-                        return;
+                        // The fed Tick closes the machine through its
+                        // own enforcement on the next pending drain;
+                        // this path itself is not a teardown request.
+                        return true;
                     }
                 },
             }
         };
         match outcome {
             crate::state::HelloOutcome::Arbitration { msgs } => {
-                // on_hello cannot tear down (its caller continues);
-                // the only teardown-requesting message
-                // (ArbitrationWon) is never caller-targeted —
-                // defensive log only (deliver_arb logs; the returned
-                // reason is ignored per this caller's contract).
-                let _ = self.deliver_arb(msgs).await;
+                // Post-registration delivery runs OUTSIDE the
+                // registration wait's bound: bound it by the same
+                // pre-auth deadline. An immediate caller-targeted
+                // ArbitrationWon runs its claim inside deliver_arb;
+                // dropping that wait is safe — the claim's critical
+                // section is synchronous under the Registry lock, so
+                // a timeout can only fire while waiting for the lock,
+                // before anything mutated.
+                let delivered = match deadline {
+                    Some(d) => tokio::time::timeout_at(d, self.deliver_arb(msgs))
+                        .await
+                        .ok(),
+                    None => Some(self.deliver_arb(msgs).await),
+                };
+                match delivered {
+                    Some(None) => {}
+                    Some(Some(reason)) => {
+                        // A caller-targeted ArbitrationWon can fail
+                        // its claim; that must tear the connection
+                        // down (the client reconnects and
+                        // re-arbitrates), not be logged and ignored.
+                        warn!("control {}: {reason}", self.peer);
+                        return false;
+                    }
+                    None => {
+                        warn!(
+                            "control {}: pre-auth deadline expired during arbitration delivery — closing",
+                            self.peer
+                        );
+                        return false;
+                    }
+                }
             }
             crate::state::HelloOutcome::Rejected => {
                 self.pending.push_back(machine::ServerEvent::HelloDecision {
                     seq,
+                    at: Instant::now(),
                     decision: machine::HelloDecision::Reject {
                         code: ErrorCode::OwnerConflict,
                         detail: "arbitration or claim already in progress for this owner".into(),
@@ -579,10 +614,12 @@ impl ControlDriver {
                 );
                 self.pending.push_back(machine::ServerEvent::HelloDecision {
                     seq,
+                    at: Instant::now(),
                     decision: machine::HelloDecision::Accept,
                 });
             }
         }
+        true
     }
 
     /// The winner purges the arbitration loser and claims the owner
