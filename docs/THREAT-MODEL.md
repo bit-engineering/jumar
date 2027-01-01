@@ -61,6 +61,15 @@ entry, the entry wins.
   peer-provided data.
 - **Memory bound** — the authenticated-memory bound relies on churn/rate
   assumptions (fixed caps exist; `last_probe` is TTL-pruned).
+- **Resolver build stall (accepted residual)** — the client's single-flight
+  resolver build reads system configuration through a blocking task; if that
+  read never completes (a stalled local filesystem holding /etc/resolv.conf
+  or the hosts file — a local-actor precondition, not remote-attacker
+  driven), every hostname dial stays pinned to the incomplete build until
+  process restart, surviving configuration repair. Each dial still fails
+  honestly at its own deadline (no hang), literal-IP dials are unaffected,
+  and restart recovers. Accepted: honest failure plus restart recovery is
+  deemed sufficient for a local filesystem precondition.
 - **Yamux receive buffering** — per control connection each peer buffers at
   most its aggregate receive window: client (2×4×V + 1) × 256 KiB ≈ 128 MiB,
   server (2×4×V + 1) × 256 KiB ≈ 128 MiB at the default V=64 (data in both
@@ -87,10 +96,20 @@ entry, the entry wins.
   upstream fixes — non-fatal cap handling on both the outbound and the
   inbound path and drop reclamation not gated on the pending write frame
   (tracked in libp2p/rust-yamux#242; PR #223 closed unmerged, PR #235 merged
-  but unreleased as of this writing); the
-  client side relies on its one-app-cap headroom plus the reset-aware dial
-  abort (the client drops the stream as soon as a reset arrives, even
-  mid-dial).
+  but unreleased as of this writing).
+- **Yamux stream-cap termination on the client (accepted residual)** — the
+  same upstream lag applies to the client's INBOUND path, which has no open
+  guard: finished request tasks free their app slots immediately while yamux
+  still counts those streams until their queued data frames drain (drop
+  commands wait behind the pending write frame and round-robin behind each
+  stream's queue). Under a saturated client→server uplink (visitor
+  downloads) the lag can exceed the one-app-cap headroom, and an inbound SYN
+  past the cap terminates the client's WHOLE control connection — all routes
+  drop, then reconnect and arbitration follow. The reset-aware dial abort
+  covers only streams still dialling, not finished ones; even legitimate
+  peak load can trigger this (reachability math not measured). Accepted:
+  same upstream removal condition as the server residual above
+  (libp2p/rust-yamux#242).
 
 ### Scope limits (what jumar is not)
 
