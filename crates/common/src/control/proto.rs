@@ -102,8 +102,10 @@ pub enum ErrorCode {
     /// Added with the A1 handshake split (PROTOCOL.md §3.1): the label moved
     /// into Hello, so its validation moved post-upgrade.
     LabelInvalid = 6,
-    /// Added with the A1 handshake split: the owner cap is now checked
-    /// at Hello time, post-upgrade.
+    /// Legacy wire value retained for compatibility: registration is
+    /// infallible by design (the per-principal control-connection cap
+    /// always binds before any per-owner cap could), so no production
+    /// path emits this.
     OwnerCapExceeded = 7,
     /// Per-snapshot route cap (renamed from the handshake-era knob).
     RouteLimit = 8,

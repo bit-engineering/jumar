@@ -75,9 +75,10 @@ capacity expectations instead of ~20 individual caps:
   capped at 128 bytes (checked at `Hello` → `LABEL_INVALID`), each
   connection's owner is stored once and shared by its routes via `Arc`,
   and derived caps bound routes per snapshot (`4×R` → per-route
-  `ROUTE_LIMIT`), live owners per principal (`8×C` →
-  `OWNER_CAP_EXCEEDED` at Hello) and live control connections globally
-  (`8×C` → 429 at the handshake). All concurrency caps derive from
+  `ROUTE_LIMIT`), live control connections per principal (`2×C` — which
+  indirectly bounds live owners, since registration is infallible and this
+  cap always binds before any per-owner cap could) and live control
+  connections globally (`8×C` → 429 at the handshake). All concurrency caps derive from
   three base knobs — `expected_clients` (C),
   `expected_visitors_per_client` (V), `expected_routes_per_client` (R);
   only times, abuse rates and the auth throttle stay explicit.

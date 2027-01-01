@@ -106,10 +106,15 @@ impl OutboundOpener {
     /// Upper-bound estimate of yamux's stream count: every opened stream
     /// minus the drops a completed pause cycle confirmed as reclaimed.
     /// Unconfirmed drops count as still held — the pessimistic direction.
+    /// Between pause cycles the estimate counts LIFETIME opens, so it
+    /// reaches the cap periodically even without lag (documented in
+    /// THREAT-MODEL as a periodic-pause throughput tax).
     /// Residual (documented in THREAT-MODEL): confirming at pause expiry
-    /// assumes the pause gave yamux's poll the chance to reclaim; under a
-    /// fully stalled peer that assumption can fail, but the write stall
-    /// timeout tears the connection down regardless, bounding the residual.
+    /// assumes the pause gave yamux's poll the chance to reclaim; under
+    /// sustained backpressure — not only a fully stalled peer — that
+    /// assumption can fail and the estimate can run below the real count;
+    /// a fully stalled peer is additionally bounded by the write stall
+    /// timeout.
     fn estimate(&self) -> usize {
         self.opened.saturating_sub(self.confirmed_drops)
     }

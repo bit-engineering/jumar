@@ -69,7 +69,20 @@ entry, the entry wins.
   process restart, surviving configuration repair. Each dial still fails
   honestly at its own deadline (no hang), literal-IP dials are unaffected,
   and restart recovers. Accepted: honest failure plus restart recovery is
-  deemed sufficient for a local filesystem precondition.
+  deemed sufficient for a local filesystem precondition. The stall covers
+  the CONTROL dial too: with `server_addr` as a hostname the client cannot
+  reconnect at all until restart, not just backend dials.
+- **Blocking file-read accumulation on a stalled filesystem (accepted
+  residual)** — `fsutil` reads run inside one READ_TIMEOUT (10 s), which
+  bounds the await but cannot cancel an underlying blocking syscall; on a
+  permanently stalled filesystem (dead NFS — a local-actor precondition,
+  not remote-attacker driven) each timed-out read leaves its blocking
+  operation outstanding. The client config watcher polls every 5 s flat
+  and every dial re-reads a configured CA, both without single-flight, so
+  blocked work accumulates without a fixed bound until filesystem recovery
+  or process restart. Each read still fails honestly at its own deadline.
+  Accepted: same local-filesystem precondition as the resolver build stall
+  above; honest failure plus restart recovery is deemed sufficient.
 - **Yamux receive buffering** — per control connection each peer buffers at
   most its aggregate receive window: client (2×4×V + 1) × 256 KiB ≈ 128 MiB,
   server (2×4×V + 1) × 256 KiB ≈ 128 MiB at the default V=64 (data in both
@@ -86,8 +99,11 @@ entry, the entry wins.
   polls inbound before outbound, and the outbound opener's guard never opens
   at the estimated transport cap, reserving one slot for the client-opened
   control stream that yamux also counts — it briefly pauses visitor data writes so
-  reclamation can catch up and rejects single opens gracefully (stream-limit
-  rejection) when the estimate stays at the cap. Accepted residual: the
+  reclamation can catch up and rejects the whole queued batch gracefully
+  (stream-limit rejection) when the estimate stays at the cap. Pauses also
+  fire periodically WITHOUT lag: the estimate counts lifetime opens between
+  pause cycles, so a busy connection sees a ~100 ms visitor-data pause every
+  ~(8×V − live) opens by design (a throughput tax, never a termination). Accepted residual: the
   guard's estimate confirms drops at pause expiry on the assumption that the
   pause let reclamation run; under sustained backpressure (not only a fully
   stalled peer) that assumption can fail, and the estimate can run below the
@@ -157,7 +173,9 @@ are NOT repeated here — see "Accepted decisions" above.
 ### Admission & flood protection
 
 - **Slowloris / handshake floods** → ONE total pre-auth deadline
-  (`handshake_timeout_secs`) + hierarchical per-IP handshake cap
+  (`handshake_timeout_secs`; rejection writes carry a deliberate ≤1 s
+  delivery floor while their admission slots are held) + hierarchical
+  per-IP handshake cap
   (/64→/56→/48) + global backstop across all listeners.
 - **Visitor floods blocking client reconnects** → the data permit is acquired
   only at visitor dispatch (post-SNI on sni; immediately on passthrough),
@@ -167,8 +185,9 @@ are NOT repeated here — see "Accepted decisions" above.
   cap, per-client stream cap + per-source budget within each client,
   connection/control rate buckets (LIMITS.md).
 - **Authenticated memory growth** → label length cap, owner stored once via
-  Arc, snapshot soft cap + pre-decode raw hard cap, owner and
-  control-connection caps, fixed caps (pending open requests, outstanding
+  Arc, snapshot soft cap + pre-decode raw hard cap, control-connection caps
+  (which indirectly bound live owners — registration is infallible by
+  design), fixed caps (pending open requests, outstanding
   probes).
 
 ### Route authorization & ownership
