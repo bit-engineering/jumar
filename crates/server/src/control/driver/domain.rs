@@ -17,6 +17,78 @@ use jumar_common::control::proto::{ErrorCode, Message};
 use jumar_common::control::{channel, machine, Teardown};
 use jumar_common::{format_edge, RouteKey};
 
+/// The outcome of one deadline-bounded wait that can also ride the
+/// purge token — the ONE shape for every arbiter/registry round-trip,
+/// so the drop-safety, cancellation and absolute-deadline logic cannot
+/// drift between call sites. The per-site POLICY (whether the purge
+/// token is raced, and what expiry does) stays explicit at each call
+/// site; this type only carries the outcome.
+enum Bounded<T> {
+    /// The wait completed with its value.
+    Done(T),
+    /// The purge token fired first (only where the caller passed one) —
+    /// the connection is being torn down anyway; the caller stops.
+    /// Drop-safe at those call sites: an unsent ask mutates nothing, a
+    /// sent ask's late reply dies with the dropped oneshot, and hello
+    /// mutates nothing before its final register step.
+    Purged,
+    /// The carried deadline expired first. The caller applies its
+    /// site's expiry policy — feed-Tick via
+    /// [`ControlDriver::close_at_deadline`], or inline teardown at the
+    /// arbitration-delivery site (see that call site for why).
+    Expired,
+}
+
+/// Wait for `fut`, bounded by the carried pre-auth deadline (`None`
+/// once the HelloDecision disarms it), optionally racing the purge
+/// token (biased first). The future is dropped on Purged/Expired.
+///
+/// `purge` is None at the DELIVERY waits: they can run an arbitration
+/// claim whose mutation is followed by a post-mutation tell().await —
+/// interrupting there strands the claim — so they are deadline-only,
+/// exactly like the pre-refactor code and the claim path's own
+/// invariant (the claim wait is NOT raced against the purge token).
+/// The ask and registration waits pass Some: they are drop-safe before
+/// any mutation.
+async fn bounded<T>(
+    fut: impl std::future::Future<Output = T>,
+    deadline: Option<tokio::time::Instant>,
+    purge: Option<&CancellationToken>,
+) -> Bounded<T> {
+    tokio::pin!(fut);
+    let wait = async {
+        match deadline {
+            Some(d) => tokio::time::timeout_at(d, &mut fut).await.ok(),
+            None => Some(fut.await),
+        }
+    };
+    tokio::pin!(wait);
+    let purged = async {
+        match purge {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(purged);
+    tokio::select! {
+        biased;
+        _ = &mut purged => Bounded::Purged,
+        outcome = &mut wait => match outcome {
+            Some(v) => Bounded::Done(v),
+            None => Bounded::Expired,
+        },
+    }
+}
+
+/// What an extracted drain handler decided. Replaces the bool that
+/// carried three meanings (teardown / continue / continue-with-queued-
+/// Tick): the queued-Tick case is now explicit at the call site —
+/// `close_at_deadline()` followed by `Flow::Continue`.
+enum Flow {
+    Continue,
+    Stop,
+}
+
 /// Why this server's drive loop ended: the shared reasons ([`Teardown`],
 /// wrapped as `Common`) plus the server-only ones. Role-specific reasons
 /// live in the role's crate so neither side carries the other's
@@ -377,96 +449,8 @@ impl ControlDriver {
                     }
                 }
                 machine::ServerAction::PongMatched { nonce, at } => {
-                    if let Some((owner, _)) = self.registration.registered() {
-                        // The arbitrator compares the Pong's ARRIVAL
-                        // time (carried from the reader's frame
-                        // timestamp) against the deadline — not the
-                        // processing time, which under queue backlog
-                        // could purge a live incumbent.
-                        // Bound the arbiter round-trip by the SAME
-                        // pre-auth deadline the machine carries while
-                        // the Hello phase is open (armed until the
-                        // HelloDecision is applied): drain blocks the
-                        // drive loop's select, so an unbounded wait
-                        // here would stall tick-based deadline
-                        // enforcement past the pre-auth budget.
-                        // Drop-safe: an unsent ask mutates nothing; a
-                        // sent ask's late reply dies with the dropped
-                        // oneshot, and teardown deregisters the
-                        // connection.
-                        let deadline = self
-                            .machine
-                            .hello_deadline()
-                            .map(tokio::time::Instant::from_std);
-                        let msgs = {
-                            let ask = self.shared.arbiter.handle(
-                                AskEvent::Pong {
-                                    key: owner.key(),
-                                    conn: self.conn_id,
-                                    nonce,
-                                    now: at,
-                                },
-                                self.conn_id,
-                            );
-                            tokio::pin!(ask);
-                            let bounded = async {
-                                match deadline {
-                                    Some(d) => tokio::time::timeout_at(d, &mut ask).await.ok(),
-                                    None => Some(ask.await),
-                                }
-                            };
-                            tokio::pin!(bounded);
-                            tokio::select! {
-                                biased;
-                                _ = self.shutdown.cancelled() => return false,
-                                outcome = &mut bounded => match outcome {
-                                    Some(m) => m,
-                                    None => {
-                                        warn!(
-                                            "control {}: pre-auth deadline expired during Pong delivery — closing",
-                                            self.peer
-                                        );
-                                        // Close through the machine's
-                                        // own enforcement, exactly like
-                                        // the registration path: the fed
-                                        // Tick trips the carried-deadline
-                                        // check on the next drain.
-                                        self.pending.push_back(machine::ServerEvent::Tick {
-                                            now: Instant::now(),
-                                            pong_arrivals: std::collections::HashMap::new(),
-                                        });
-                                        return true;
-                                    }
-                                },
-                            }
-                        };
-                        // Post-ask feedback delivery bounded by the same
-                        // deadline, mirroring the registration path's
-                        // post-registration delivery bound.
-                        let delivered = match deadline {
-                            Some(d) => tokio::time::timeout_at(d, self.deliver_arb(msgs))
-                                .await
-                                .ok(),
-                            None => Some(self.deliver_arb(msgs).await),
-                        };
-                        match delivered {
-                            Some(Some(reason)) => {
-                                warn!("control {}: {reason}", self.peer);
-                                return false;
-                            }
-                            Some(None) => {}
-                            None => {
-                                warn!(
-                                    "control {}: pre-auth deadline expired during Pong feedback delivery — closing",
-                                    self.peer
-                                );
-                                self.pending.push_back(machine::ServerEvent::Tick {
-                                    now: Instant::now(),
-                                    pong_arrivals: std::collections::HashMap::new(),
-                                });
-                                return true;
-                            }
-                        }
+                    if let Flow::Stop = self.on_pong_matched(nonce, at).await {
+                        return false;
                     }
                 }
                 machine::ServerAction::ResultReceived {
@@ -495,6 +479,85 @@ impl ControlDriver {
             }
         }
         true
+    }
+
+    /// Close through the machine's own enforcement after a bounded wait
+    /// expired: feed a Tick with the real now — the timeout just fired
+    /// because now reached the carried deadline, so the Tick trips the
+    /// carried-deadline check on the next pending drain, which emits
+    /// the protocol-error close. Used at the sites whose expiry policy
+    /// is feed-Tick; the arbitration-delivery site keeps its inline
+    /// teardown (see that call site — a fed Tick there can queue behind
+    /// a disarming HelloDecision::Wait).
+    fn close_at_deadline(&mut self, context: &str) {
+        warn!(
+            "control {}: pre-auth deadline expired during {context} — closing",
+            self.peer
+        );
+        self.pending.push_back(machine::ServerEvent::Tick {
+            now: Instant::now(),
+            pong_arrivals: std::collections::HashMap::new(),
+        });
+    }
+
+    /// The PongMatched action, extracted from the drain loop: report
+    /// the Pong's ARRIVAL time (carried from the reader's frame
+    /// timestamp) to the arbitrator — it compares arrival, not
+    /// processing, time against the deadline, so queue backlog cannot
+    /// purge a live incumbent. Both round-trips are bounded by the
+    /// SAME pre-auth deadline the machine carries while the Hello
+    /// phase is open (armed until the HelloDecision is applied): drain
+    /// blocks the drive loop's select, so an unbounded wait here would
+    /// stall tick-based deadline enforcement past the pre-auth budget.
+    /// Returns Flow::Stop when the connection must be torn down.
+    async fn on_pong_matched(&mut self, nonce: u64, at: Instant) -> Flow {
+        let Some((owner, _)) = self.registration.registered() else {
+            return Flow::Continue;
+        };
+        let deadline = self
+            .machine
+            .hello_deadline()
+            .map(tokio::time::Instant::from_std);
+        let shutdown = self.shutdown.clone();
+        let msgs = {
+            // Drop-safe: an unsent ask mutates nothing; a sent ask's
+            // late reply dies with the dropped oneshot, and teardown
+            // deregisters the connection.
+            let ask = self.shared.arbiter.handle(
+                AskEvent::Pong {
+                    key: owner.key(),
+                    conn: self.conn_id,
+                    nonce,
+                    now: at,
+                },
+                self.conn_id,
+            );
+            match bounded(ask, deadline, Some(&shutdown)).await {
+                Bounded::Done(m) => m,
+                Bounded::Purged => return Flow::Stop,
+                Bounded::Expired => {
+                    self.close_at_deadline("Pong delivery");
+                    return Flow::Continue;
+                }
+            }
+        };
+        // Post-ask feedback delivery bounded by the same deadline,
+        // mirroring the registration path's post-registration bound.
+        // Deadline-only (purge None): this wait can run an arbitration
+        // claim with a post-mutation tell().await — see bounded().
+        let delivered = bounded(self.deliver_arb(msgs), deadline, None).await;
+        match delivered {
+            Bounded::Done(Some(reason)) => {
+                warn!("control {}: {reason}", self.peer);
+                Flow::Stop
+            }
+            Bounded::Done(None) => Flow::Continue,
+            Bounded::Purged => Flow::Stop,
+            Bounded::Expired => {
+                self.close_at_deadline("Pong feedback delivery");
+                Flow::Continue
+            }
+        }
     }
 
     /// Domain decision for a received Hello: claim the owner key, or start
@@ -554,47 +617,23 @@ impl ControlDriver {
                     peer: &self.peer,
                 },
             );
-            tokio::pin!(registration);
-            let bounded = async {
-                match deadline {
-                    Some(d) => tokio::time::timeout_at(d, &mut registration).await.ok(),
-                    None => Some(registration.await),
+            // A purge during the Hello wait interrupts it: the
+            // connection is being torn down anyway, and dropping the
+            // wait releases the registry lock for the winner's claim.
+            // Drop-safe: hello mutates nothing before its final
+            // register step, and teardown deregisters a late entry.
+            let shutdown = self.shutdown.clone();
+            match bounded(registration, deadline, Some(&shutdown)).await {
+                Bounded::Done(outcome) => outcome,
+                Bounded::Purged => return false,
+                Bounded::Expired => {
+                    // The pre-auth deadline expired while the registry
+                    // decision was in flight; close through the
+                    // machine's own enforcement (the fed Tick trips the
+                    // carried-deadline check on the next drain).
+                    self.close_at_deadline("registration");
+                    return true;
                 }
-            };
-            tokio::pin!(bounded);
-            tokio::select! {
-                biased;
-                // A purge during the Hello wait interrupts it: the
-                // connection is being torn down anyway, and dropping
-                // the wait releases the registry lock for the winner's
-                // claim. Drop-safe: hello mutates nothing before its
-                // final register step, and teardown deregisters a late
-                // entry.
-                _ = self.shutdown.cancelled() => return false,
-                outcome = &mut bounded => match outcome {
-                    Some(outcome) => outcome,
-                    None => {
-                        // The pre-auth deadline expired while the
-                        // registry decision was in flight. Close
-                        // through the machine's own enforcement: the
-                        // fed Tick (real now — the timeout just fired
-                        // because now reached the deadline) trips the
-                        // carried-deadline check, which emits the
-                        // protocol-error close.
-                        warn!(
-                            "control {}: pre-auth deadline expired during registration — closing",
-                            self.peer
-                        );
-                        self.pending.push_back(machine::ServerEvent::Tick {
-                            now: Instant::now(),
-                            pong_arrivals: std::collections::HashMap::new(),
-                        });
-                        // The fed Tick closes the machine through its
-                        // own enforcement on the next pending drain;
-                        // this path itself is not a teardown request.
-                        return true;
-                    }
-                },
             }
         };
         match outcome {
@@ -603,19 +642,15 @@ impl ControlDriver {
                 // registration wait's bound: bound it by the same
                 // pre-auth deadline. An immediate caller-targeted
                 // ArbitrationWon runs its claim inside deliver_arb;
-                // dropping that wait is safe — the claim's critical
-                // section is synchronous under the Registry lock, so
-                // a timeout can only fire while waiting for the lock,
-                // before anything mutated.
-                let delivered = match deadline {
-                    Some(d) => tokio::time::timeout_at(d, self.deliver_arb(msgs))
-                        .await
-                        .ok(),
-                    None => Some(self.deliver_arb(msgs).await),
-                };
+                // dropping that wait is safe ONLY for the deadline —
+                // the claim's mutation is followed by a post-mutation
+                // tell().await, so this wait is deliberately NOT raced
+                // against the purge token (purge None; the claim path's
+                // own invariant).
+                let delivered = bounded(self.deliver_arb(msgs), deadline, None).await;
                 match delivered {
-                    Some(None) => {}
-                    Some(Some(reason)) => {
+                    Bounded::Done(None) => {}
+                    Bounded::Done(Some(reason)) => {
                         // A caller-targeted ArbitrationWon can fail
                         // its claim; that must tear the connection
                         // down (the client reconnects and
@@ -623,7 +658,19 @@ impl ControlDriver {
                         warn!("control {}: {reason}", self.peer);
                         return false;
                     }
-                    None => {
+                    // Unreachable (purge None) — kept exhaustive.
+                    Bounded::Purged => return false,
+                    Bounded::Expired => {
+                        // Site policy, preserved from the pre-refactor
+                        // code: an expired arbitration delivery tears
+                        // down INLINE. Feeding a Tick here is unsafe:
+                        // deliver_arb may already have queued a
+                        // HelloDecision::Wait into pending, and the
+                        // Tick would land BEHIND it — Wait transitions
+                        // the machine to Deferred, which carries no
+                        // Hello deadline, so the Tick would never close
+                        // and the connection would hold its permits
+                        // past the pre-auth budget.
                         warn!(
                             "control {}: pre-auth deadline expired during arbitration delivery — closing",
                             self.peer
