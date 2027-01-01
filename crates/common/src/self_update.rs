@@ -266,14 +266,24 @@ pub fn self_update(binary: &str, force: bool) -> Result<UpdateOutcome, UpdateErr
 }
 
 /// Parse "v1.2.3" / "1.2.3" into a comparable tuple. Only clean x.y.z
-/// versions compare: trailing components or a trailing dot make the
-/// version unparseable rather than silently truncated.
+/// versions compare: trailing components, a trailing dot, or a
+/// non-digit component (Rust's integer parse accepts a leading '+')
+/// make the version unparseable rather than silently truncated.
 fn version_tuple(v: &str) -> Option<(u64, u64, u64)> {
+    /// One version component: non-empty ASCII digits only — the same
+    /// strictness model.rs documents for port parsing (`u64::from_str`
+    /// also accepts a leading '+', which must not parse here).
+    fn component(s: &str) -> Option<u64> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    }
     let mut parts = v.strip_prefix('v').unwrap_or(v).split('.');
     let tuple = (
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
+        component(parts.next()?)?,
+        component(parts.next()?)?,
+        component(parts.next()?)?,
     );
     parts.next().is_none().then_some(tuple)
 }
@@ -383,6 +393,12 @@ mod tests {
         assert_eq!(version_tuple("v0.6.1.0-rc1"), None, "four components");
         assert_eq!(version_tuple("v0.6.1."), None, "trailing dot");
         assert_eq!(version_tuple("v0.6.1-rc1"), None, "suffix on patch");
+        // Rust's integer parse accepts a leading '+' — clean x.y.z
+        // must not (same trap model.rs documents for ports).
+        assert_eq!(version_tuple("v0.4.+1"), None, "plus on patch");
+        assert_eq!(version_tuple("v+0.4.1"), None, "plus on major");
+        assert_eq!(version_tuple("+0.4.1"), None, "plus without v prefix");
+        assert_eq!(version_tuple("v0..1"), None, "empty component");
     }
 
     #[test]
