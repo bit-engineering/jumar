@@ -22,7 +22,7 @@ project only through deliberate adoption — never automatically.
    `.git/conventions-sync/diff-head`. It writes a suggested patch under
    `.git/conventions-sync/`, lists conflicts (local adaptations that block a
    clean apply), upstream files added/removed under tracked paths, and
-   releases in range with breaking classification (decision 7). The patch
+   releases in range with breaking classification. The patch
    itself is content-agnostic — breaking awareness lives in the report.
 
 2. **Present the report and discuss adoption one item at a time** in plain

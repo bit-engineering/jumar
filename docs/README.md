@@ -13,7 +13,7 @@
 | Version and release | [CODING-STYLE.md](CODING-STYLE.md) "Versioning" → [RELEASE.md](RELEASE.md) → [DEPENDENCIES.md](DEPENDENCIES.md) |
 | Test the code | [TESTING.md](TESTING.md) |
 | Check this project for conventions updates | `scripts/conventions-sync.sh check` + [.vibe/skills/conventions-sync/SKILL.md](../.vibe/skills/conventions-sync/SKILL.md) |
-| Understand why a rule exists | jumar issues (project rules) / conventions issue #1 (org-wide rules) |
+| Understand why a rule exists | the issue trackers — jumar issues (project rules), conventions issues (org-wide rules) |
 
 Every document carries an **audience header line** at the top. The organization rules (flat files, size limit, no file moves, living document) are defined in [CODING-STYLE.md](CODING-STYLE.md), "Documentation rules".
 

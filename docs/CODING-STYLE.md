@@ -1,6 +1,6 @@
 # Coding style & conventions
 
-> **Audience:** everyone writing or reviewing code or docs in any repo of this org — humans and coding agents. Binding via the pointer in each repo's `AGENTS.md`. Decisions live in the conventions repo's issue #1 — this file states only the current result.
+> **Audience:** everyone writing or reviewing code or docs in any repo of this org — humans and coding agents. Binding via the pointer in each repo's `AGENTS.md`. This file states only the current result.
 
 How to read this file: every section leads with its **hard rule** (first line); the text below explains and gives context.
 
@@ -18,10 +18,11 @@ The full workflow — local vs published history, push conflicts, bugfix branche
 - **From 1.0: strict semver** — major only for breaking changes, minor for new content, patch for fixes.
 - Examples (conventions repo): renaming/moving a tracked file, changing the `[sync]`/`[project]` pointer or sync-line format, moving the skills/script location, removing a tracked file = **breaking**. Rule-content edits, new docs, typos = non-breaking.
 - Examples (product repo): a config-key rename = **breaking** (users must edit their env); a new feature = minor; a bugfix = patch.
+- Issue classification workflow (may-break → `decision` label, no milestone until decided): see "Issues & workflow" below.
 
 ## Commits
 
-**Published commits: `<type>: <step-description> (#N)` — types: feat/fix/docs/chore/refactor/test; the issue ref on EVERY commit of an issue-series, each description naming that commit's own step. Local checkpoint commits are free-form until cleanup (decision 6). Every commit carries the trailer below.**
+**Published commits: `<type>: <step-description> (#N)` — types: feat/fix/docs/chore/refactor/test; the issue ref on EVERY commit of an issue-series, each description naming that commit's own step. Local checkpoint commits are free-form until cleanup. Every commit carries the trailer below.**
 
 Published history is the clean narrative: local checkpoint commits are reworded, squashed and reordered before pushing (see the workflow file). Every published commit should be in a working state — compilable, gates passing where feasible; broken local steps are squashed or reordered before pushing. Before every push, review messages and diff — see [workflows/dev-main.md](workflows/dev-main.md), "Before pushing".
 
@@ -36,10 +37,11 @@ Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
 
 ## Issues & workflow
 
-- **One issue per finding; assign a milestone** — milestones are version-shaped: one open milestone per planned release, named after the version; every issue is assigned to the milestone of the version that resolves it (decision 12).
-- **Design decisions: discuss one at a time in plain chat, then post the decision as an issue comment immediately.**
+- **One issue per finding; assign a milestone** — milestones are version-shaped: one open milestone per planned release, named after the version; every issue is assigned to the milestone of the version that resolves it.
+- **May-break issues carry `decision` and no milestone until classified** — an issue that may introduce breaking changes is filed with the `decision` label and no milestone: the resolving version is unknown until the classification decision is posted. Once posted, assign the milestone matching the decided classification (non-breaking per Versioning → the lower line; breaking → the breaking line); the label stays as the record that a decision shaped the issue.
+- **Design decisions: discuss one at a time in plain chat, then post the decision as an issue comment immediately.** Present options labeled **A, B, C, …** (recommendation marked) so the maintainer can answer with a single letter.
 - **Close an issue only after push + green CI on the head**; comment naming the commit; verify the closed state via API. **Exception: docs-only changes** (no code touched, previous head green) may close with CI still running — note the exception in the closing comment.
-- **Org-wide labels: exactly `audit`, `refactoring`, `decision`** (decision 13) — `audit` = audit-round category, `refactoring` = maintainability-round category, `decision` = added once a decision is posted. Priority/effort are native issue fields, never label substitutes; project-specific labels stay per-repo. Round findings follow the skills' labeling schemes (`audit-and-fix`, `maintain-and-fix`).
+- **Org-wide labels: exactly `audit`, `refactoring`, `decision`** — `audit` = audit-round category, `refactoring` = maintainability-round category, `decision` = an issue whose course is set by a decision — applied while a may-break classification is open, kept once the decision is posted. Priority/effort are native issue fields, never label substitutes; project-specific labels stay per-repo. Round findings follow the skills' labeling schemes (`audit-and-fix`, `maintain-and-fix`).
 
 ## Documentation rules
 

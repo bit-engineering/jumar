@@ -149,7 +149,9 @@ check)
 			tmaj="$(cut -d. -f1 <<< "${tag#v}")"
 			tmin="$(cut -d. -f2 <<< "${tag#v}")"
 			if [[ "$CUR_MAJ" -eq 0 ]]; then
-				if [[ "$tmin" -gt "$CUR_MIN" ]]; then
+				if [[ "$tmaj" -gt "$CUR_MAJ" ]]; then
+					cls="BREAKING (major bump)"; BREAKING_FOUND=1
+				elif [[ "$tmin" -gt "$CUR_MIN" ]]; then
 					cls="BREAKING (pre-1.0 a-line bump)"; BREAKING_FOUND=1
 				else cls="non-breaking"; fi
 			else
