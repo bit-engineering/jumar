@@ -218,14 +218,28 @@ pub type OpenRequest = oneshot::Sender<Result<CountedStream, OpenFailure>>;
 #[derive(Debug)]
 pub struct CountedStream {
     inner: Compat<yamux::Stream>,
-    drops: Arc<AtomicUsize>,
+    // Declared AFTER inner: struct fields drop in declaration order,
+    // so the yamux handle (and its drop command) is destroyed BEFORE
+    // the report fires — the counter never publishes a drop whose
+    // handle is still alive (a Drop impl on CountedStream itself would
+    // run before field destruction and publish too early).
+    report: DropReport,
+}
+
+#[derive(Debug)]
+struct DropReport(Arc<AtomicUsize>);
+
+impl Drop for DropReport {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl CountedStream {
     pub fn new(stream: yamux::Stream, drops: Arc<AtomicUsize>) -> Self {
         CountedStream {
             inner: stream.compat(),
-            drops,
+            report: DropReport(drops),
         }
     }
 }
@@ -255,12 +269,6 @@ impl AsyncWrite for CountedStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-impl Drop for CountedStream {
-    fn drop(&mut self) {
-        self.drops.fetch_add(1, Ordering::Relaxed);
     }
 }
 
