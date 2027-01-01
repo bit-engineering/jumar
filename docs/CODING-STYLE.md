@@ -16,7 +16,7 @@ The full workflow — local vs published history, push conflicts, bugfix branche
 
 - **Pre-1.0: `0.a.b`** — `a` is the breaking line, `b` bumps for non-breaking changes (nothing is stable yet, so minor bumps may break).
 - **From 1.0: strict semver** — major only for breaking changes, minor for new content, patch for fixes.
-- Examples (conventions repo): renaming/moving a tracked file, changing the `[sync]`/`[project]` pointer or sync-line format, moving the skills/script location, removing a tracked file = **breaking**. Rule-content edits, new docs, typos = non-breaking.
+- Examples (conventions repo): renaming/moving a tracked file, changing the `[sync]`/`[project]`/`[template]` pointer or sync-line format, moving the skills/script location, removing a tracked file = **breaking**. Rule-content edits, new docs, typos = non-breaking.
 - Examples (product repo): a config-key rename = **breaking** (users must edit their env); a new feature = minor; a bugfix = patch.
 - Issue classification workflow (may-break → `decision` label, no milestone until decided): see "Issues & workflow" below.
 
@@ -38,15 +38,16 @@ Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
 ## Issues & workflow
 
 - **One issue per finding; assign a milestone** — milestones are version-shaped: one open milestone per planned release, named after the version; every issue is assigned to the milestone of the version that resolves it.
+- **Issue status = the native planning field:** Backlog (untriaged / needs decision / parked — stays open), Todo (decided, ready, not started), In progress (set at the first push of work toward the issue; fast issues skip this state), Done (closed per the close discipline below), Not planned (closed without implementing — not the same as parked), Duplicate (closed as duplicate, with the canonical ref); In review and Draft are unused. Readiness lives in the status field, not in labels.
 - **May-break issues carry `decision` and no milestone until classified** — an issue that may introduce breaking changes is filed with the `decision` label and no milestone: the resolving version is unknown until the classification decision is posted. Once posted, assign the milestone matching the decided classification (non-breaking per Versioning → the lower line; breaking → the breaking line); the label stays as the record that a decision shaped the issue.
-- **Design decisions: discuss one at a time in plain chat, then post the decision as an issue comment immediately.** Present options labeled **A, B, C, …** (recommendation marked) so the maintainer can answer with a single letter.
+- **Design decisions: discuss one at a time in plain chat, then post the decision as an issue comment immediately.** Present options labeled **A, B, C, …**, each on its own line (one option per row, never run together), and state exactly one recommendation in a separate line ('My recommendation: X') so the maintainer can answer with a single letter.
 - **Close an issue only after push + green CI on the head**; comment naming the commit; verify the closed state via API. **Exception: docs-only changes** (no code touched, previous head green) may close with CI still running — note the exception in the closing comment.
 - **Org-wide labels: exactly `audit`, `refactoring`, `decision`** — `audit` = audit-round category, `refactoring` = maintainability-round category, `decision` = an issue whose course is set by a decision — applied while a may-break classification is open, kept once the decision is posted. Priority/effort are native issue fields, never label substitutes; project-specific labels stay per-repo. Round findings follow the skills' labeling schemes (`audit-and-fix`, `maintain-and-fix`).
 
 ## Documentation rules
 
 - **One home per rule:** a rule lives in exactly one file; `AGENTS.md` holds pointers, never copies.
-- **`AGENTS.md` = router + sync manifest:** task-triggered imperative pointers ("before X, read Y and follow it"), `[sync]`/`[project]` pointer types, and the sync line. Agents don't auto-load pointed-to files, so pointers are binding and task-triggered. Project-specific content lives in project files reached via `[project]` pointers; local modifications of synced files are allowed when they stay diff-friendly (additive; no rewrites of upstream lines).
+- **`AGENTS.md` = router + sync manifest:** task-triggered imperative pointers ("before X, read Y and follow it"), `[sync]`/`[project]`/`[template]` pointer types, and the sync line. Agents don't auto-load pointed-to files, so pointers are binding and task-triggered. Project-specific content lives in project files reached via `[project]` pointers; local modifications of synced files are allowed when they stay diff-friendly (additive; no rewrites of upstream lines).
 - **Hard rule first, explorative text below** — in this file and every task file.
 - **Living document:** every refactoring step updates the docs it touches (definition of done).
 - **Size:** split a file at ~150 lines of markdown text (images excluded) or when it covers two distinct tasks, whichever comes first. Images live as separate files, never inlined.

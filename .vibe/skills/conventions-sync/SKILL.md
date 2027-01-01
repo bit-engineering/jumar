@@ -19,11 +19,16 @@ project only through deliberate adoption — never automatically.
    It reads the sync line, the version row and the `[sync]` pointers from
    AGENTS.md, diffs the conventions repo since the pinned SHA for exactly
    those paths, and records the upstream SHA it diffed in
-   `.git/conventions-sync/diff-head`. It writes a suggested patch under
-   `.git/conventions-sync/`, lists conflicts (local adaptations that block a
-   clean apply), upstream files added/removed under tracked paths, and
-   releases in range with breaking classification. The patch
-   itself is content-agnostic — breaking awareness lives in the report.
+   `.git/conventions-sync/diff-head`. It writes per-file 3-way merge
+   suggestions under `.git/conventions-sync/suggested/` (base = file@pin,
+   ours = local file, theirs = file@upstream; conflict markers where both
+   sides changed the same region), flags every locally adapted file even
+   when a merge is clean, lists upstream files added/removed under tracked
+   paths, and releases in range with breaking classification. It also reads
+   `[template]` rows (source → target) and suggests a 3-way merge of the
+   template into the target file (base = template@pin), warning when the
+   target has diverged too far for a meaningful merge. The suggestions
+   themselves are content-agnostic — breaking awareness lives in the report.
 
 2. **Present the report and discuss adoption one item at a time** in plain
    chat. Never apply a patch without an explicit decision. If the report
@@ -33,12 +38,17 @@ project only through deliberate adoption — never automatically.
 3. **Post each adoption decision as an issue comment** in this project's repo
    (what was adopted, what was declined and why).
 
-4. **Apply only what was agreed**: `git apply .git/conventions-sync/suggested.patch`
-   for clean items; hand-merge conflicts together with the maintainer; apply
-   selectively (per file) when only part of the range was agreed — the patch
-   itself knows nothing about breaking or not. Adding a new `[sync]` pointer
-   is an AGENTS.md edit made here in the conversation — the script stays
-   read-only on AGENTS.md except the sync line.
+4. **Apply only what was agreed**: review each suggestion under
+   `.git/conventions-sync/suggested/` — accept clean merges by copying the
+   file into place, hand-merge conflict markers together with the
+   maintainer; apply selectively (per file) when only part of the range was
+   agreed — the suggestions themselves know nothing about breaking or not.
+   Adding a new `[sync]` pointer is an AGENTS.md edit made here in the
+   conversation — the script stays read-only on AGENTS.md except the sync
+   line. Template suggestions (e.g. into AGENTS.md) require explicit
+   maintainer acceptance: review the merged suggestion line by line before
+   copying anything into place; on a divergence warning, review manually
+   instead of using markers.
 
 5. **Advance the pin** after adopting:
 
@@ -61,7 +71,7 @@ project only through deliberate adoption — never automatically.
 
 - `[project]` pointers and project files are never touched — by the script or
   during adoption.
-- The script never applies patches and never edits AGENTS.md except the sync
+- The script never applies suggestions and never edits AGENTS.md except the sync
   line in `advance`.
 - Declined changes are intentionally not re-reported automatically; the
   maintainer may periodically ask for a full difference check against the

@@ -43,7 +43,7 @@ Examples below ("server", "client") are illustrations, not requirements — adap
 - Before the first decision, enumerate the findings that need one and tell the user the total: "N findings need a decision".
 - Label every decision message with its position: **"Decision <n> of <total>"** (e.g. "Decision 3 of 8 — #N: reload knobs"), so the user always knows where they are in the sequence and how many remain.
 - Keep the decided/pending list in the notes file so the count survives context compaction; after each answer, update it before presenting the next decision.
-- For each finding needing a design decision: present the options labeled **A, B, C, …** with your recommendation marked, ONE per message, and wait for the user's answer — a single letter suffices, no retyping.
+- For each finding needing a design decision: present the options labeled **A, B, C, …**, each on its own line (one option per row, never run together), ONE per message, then state exactly one recommendation in a separate line ('My recommendation: X'), and wait for the user's answer — a single letter suffices, no retyping.
 - Immediately after the user decides, post the decision as a comment on the issue. Issues are the durable record, chats are not.
 - When a decision is posted on an issue, also add the `decision` label to it (create it if missing) and set the **Effort** field if it was left unset at filing — the effort depends on the chosen option.
 

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # conventions-sync.sh — report upstream conventions changes for this project
-# and suggest a patch. Read-only, except `advance`, which updates the sync
+# and suggest 3-way merges. Read-only, except `advance`, which updates the sync
 # line in AGENTS.md after an adopted sync. Never applies patches, never
 # touches [project] pointers, the version row, or project files. The patch
 # itself is content-agnostic — breaking classification lives in the report.
 #
 # Usage (from the project root):
-#   scripts/conventions-sync.sh check            # report + suggested patch (default)
+#   scripts/conventions-sync.sh check            # report + 3-way merge suggestions (default)
 #   scripts/conventions-sync.sh advance [sha]    # move the sync line after adopting
 #
 # Env:
@@ -20,6 +20,7 @@
 #   <!-- conventions-version: vX.Y.Z -->   release line (agent-edited on acceptance)
 #   - [sync] docs/lang/go.md        # tracked: diffed, patch suggested
 #   - [project] docs/MY-PROJECT.md  # project-owned: never touched
+#   - [template] docs/AGENTS.template.md → AGENTS.md  # template sync: 3-way merge suggestion into target
 #
 # State (inside .git, never committed):
 #   conventions-upstream/   bare cache clone of the upstream repo
@@ -27,7 +28,7 @@
 #                                `advance` defaults to this, never the live HEAD,
 #                                so commits arriving during a discussion stay
 #                                unpinned and resurface in the next check
-#   conventions-sync/suggested.patch
+#   conventions-sync/suggested/   per-file 3-way merge results (conflict markers inline)
 #
 # Requirements: Linux, bash >= 4, git. Tracked files keep their upstream
 # relative path in the project, so upstream pathspecs apply here as-is.
@@ -59,6 +60,9 @@ VERSION_ROW="$(grep -oE 'conventions-version:[[:space:]]*v?[0-9]+\.[0-9]+\.[0-9]
 mapfile -t POINTERS < <({ grep -oE '\[sync\][[:space:]]+[^[:space:]]+' "$AGENTS_MD" || true; } \
 	| sed -E 's/.*\[sync\][[:space:]]+//' | sort -u)
 (( ${#POINTERS[@]} > 0 )) || die "no [sync] pointers in $AGENTS_MD"
+
+# --- template pointers: [template] <source> → <target> rows (additive) ---
+TEMPLATE_ROWS="$(grep -E '\[template\]' "$AGENTS_MD" || true)"
 
 MODE="${1:-check}"
 
@@ -112,18 +116,100 @@ check)
 	git -C "$CACHE" log --oneline --no-decorate "$PIN_FULL..$UP_SHA"
 	printf '\n== changes in tracked paths ==\n'
 	git -C "$CACHE" diff --stat "$PIN_FULL..$UP_SHA" -- "${POINTERS[@]}"
-	PATCH="$OUT_DIR/suggested.patch"
-	git -C "$CACHE" diff "$PIN_FULL..$UP_SHA" -- "${POINTERS[@]}" > "$PATCH"
-	if [[ -s "$PATCH" ]]; then
-		printf '\nsuggested patch: %s\n' "$PATCH"
-		if git apply --check "$PATCH" 2>/dev/null; then
-			printf 'applies cleanly to the working tree\n'
-		else
-			printf 'WARNING: does not apply cleanly — local adaptations present.\n'
-			printf 'Review the upstream diff per file and hand-merge; do not force-apply.\n'
+	# --- 3-way merge suggestions: base = file@pin, ours = local, theirs = file@upstream ---
+	SUGGEST_DIR="$OUT_DIR/suggested"
+	rm -rf "$SUGGEST_DIR"
+	mkdir -p "$SUGGEST_DIR"
+	printf '\n== 3-way merge suggestions ==\n'
+	printf 'base = file@pin, ours = local, theirs = file@upstream — written under %s (never applied automatically)\n' "$SUGGEST_DIR"
+	merged=0; conflicted=0; adapted=0; missing_local=0; upstream_unchanged=0
+	while IFS= read -r path; do
+		if [[ -z "$path" ]]; then continue; fi
+		up=false; base=false; loc=false
+		if git -C "$CACHE" cat-file -e "$UP_SHA:$path" 2>/dev/null; then up=true; fi
+		if git -C "$CACHE" cat-file -e "$PIN_FULL:$path" 2>/dev/null; then base=true; fi
+		if [[ -f "$path" ]]; then loc=true; fi
+		if [[ "$up" == true && "$loc" == true && "$base" == true ]]; then
+			base_tmp="$(mktemp)"; theirs_tmp="$(mktemp)"
+			git -C "$CACHE" show "$PIN_FULL:$path" > "$base_tmp"
+			git -C "$CACHE" show "$UP_SHA:$path" > "$theirs_tmp"
+			if cmp -s "$base_tmp" "$theirs_tmp"; then
+				upstream_unchanged=$((upstream_unchanged+1))
+			else
+				adapted_file=false
+				if ! cmp -s "$path" "$base_tmp"; then adapted_file=true; adapted=$((adapted+1)); fi
+				mkdir -p "$SUGGEST_DIR/$(dirname "$path")"
+				set +e
+				git merge-file -p -L "local (project)" -L "base (pin ${PIN_FULL:0:7})" -L "upstream (${UP_SHA:0:7})" "$path" "$base_tmp" "$theirs_tmp" > "$SUGGEST_DIR/$path"
+				rc=$?
+				set -e
+				if [[ $rc -eq 0 ]]; then
+					merged=$((merged+1))
+					if [[ "$adapted_file" == true ]]; then
+						printf '  clean merge, LOCAL ADAPTATIONS present — review carefully: %s\n' "$path"
+					else
+						printf '  clean merge: %s\n' "$path"
+					fi
+				elif [[ $rc -ge 128 ]]; then
+					printf '  ERROR merging %s (rc=%s)\n' "$path" "$rc"
+				else
+					conflicted=$((conflicted+1))
+					printf '  CONFLICTS (%s) — hand-merge the markers in %s\n' "$rc" "$SUGGEST_DIR/$path"
+				fi
+			fi
+			rm -f "$base_tmp" "$theirs_tmp"
+		elif [[ "$up" == true && "$loc" == false && "$base" == true ]]; then
+			missing_local=$((missing_local+1))
+			printf '  present upstream, MISSING LOCALLY (existed at pin): %s — discuss copying or intentional deletion\n' "$path"
 		fi
-	else
-		printf '\nno content changes in tracked paths (commits touched other files only)\n'
+	done < <(
+		for pointer in "${POINTERS[@]}"; do
+			p="${pointer%/}"
+			git -C "$CACHE" ls-tree -r --name-only "$UP_SHA" -- "$p"
+			git -C "$CACHE" ls-tree -r --name-only "$PIN_FULL" -- "$p"
+			if [[ -d "$p" ]]; then find "$p" -type f; elif [[ -f "$p" ]]; then printf '%s\n' "$p"; fi
+		done | sort -u
+	)
+	if [[ $merged -eq 0 && $conflicted -eq 0 && $missing_local -eq 0 ]]; then
+		printf 'no content changes in tracked paths (commits touched other files only)\n'
+	fi
+	printf 'summary: %s clean merges, %s with conflicts, %s with local adaptations, %s missing locally, %s upstream-unchanged\n' "$merged" "$conflicted" "$adapted" "$missing_local" "$upstream_unchanged"
+	if [[ -n "$TEMPLATE_ROWS" ]]; then
+		printf '\n== template suggestions ==\n'
+		while IFS= read -r row; do
+			if [[ -z "$row" ]]; then continue; fi
+			src="$(awk '{print $3}' <<< "$row")"
+			dst="$(awk '{print $NF}' <<< "$row")"
+			if ! git -C "$CACHE" cat-file -e "$UP_SHA:$src" 2>/dev/null; then
+				printf '  template source missing upstream: %s\n' "$src"
+				continue
+			fi
+			base_tmp="$(mktemp)"; theirs_tmp="$(mktemp)"
+			git -C "$CACHE" show "$PIN_FULL:$src" > "$base_tmp" 2>/dev/null || : > "$base_tmp"
+			git -C "$CACHE" show "$UP_SHA:$src" > "$theirs_tmp"
+			if cmp -s "$base_tmp" "$theirs_tmp"; then
+				printf '  template unchanged upstream: %s\n' "$src"
+			else
+				mkdir -p "$SUGGEST_DIR/$(dirname "$dst")"
+				set +e
+				git merge-file -p -L "project $dst" -L "template@pin (${PIN_FULL:0:7})" -L "template@upstream (${UP_SHA:0:7})" "$dst" "$base_tmp" "$theirs_tmp" > "$SUGGEST_DIR/$dst"
+				rc=$?
+				set -e
+				changed=$(diff "$dst" "$base_tmp" | grep -c '^[<>]' || true)
+				base_lines=$(wc -l < "$base_tmp")
+				if [[ $rc -gt 0 && $rc -lt 128 && $changed -gt $base_lines ]]; then
+					rm -f "$SUGGEST_DIR/$dst"
+					printf '  DIVERGED: %s has diverged too far from the template base — review manually, no markers dumped\n' "$dst"
+				elif [[ $rc -eq 0 ]]; then
+					printf '  clean merge: %s -> %s\n' "$src" "$dst"
+				elif [[ $rc -ge 128 ]]; then
+					printf '  ERROR merging template %s (rc=%s)\n' "$src" "$rc"
+				else
+					printf '  CONFLICTS (%s) — hand-merge markers in %s (explicit acceptance required)\n' "$rc" "$SUGGEST_DIR/$dst"
+				fi
+			fi
+			rm -f "$base_tmp" "$theirs_tmp"
+		done <<< "$TEMPLATE_ROWS"
 	fi
 	ADDED="$(git -C "$CACHE" diff --name-only --diff-filter=A "$PIN_FULL..$UP_SHA" -- "${POINTERS[@]}" || true)"
 	REMOVED="$(git -C "$CACHE" diff --name-only --diff-filter=D "$PIN_FULL..$UP_SHA" -- "${POINTERS[@]}" || true)"
@@ -169,7 +255,8 @@ check)
 		printf '\n(no conventions-version row in %s — add <!-- conventions-version: vX.Y.Z --> for release classification)\n' "$AGENTS_MD"
 	fi
 	printf '\nnext: discuss adoption in chat, post the decision as an issue comment,\n'
-	printf 'apply only what was agreed, then run: scripts/conventions-sync.sh advance\n'
+	printf 'review the merged suggestions under %s, apply only what was agreed,\n' "$SUGGEST_DIR"
+	printf 'then run: scripts/conventions-sync.sh advance\n'
 	printf '(advances to the SHA this check diffed, not the live upstream HEAD)\n'
 	;;
 *)
