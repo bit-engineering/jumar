@@ -187,9 +187,10 @@ impl OutboundOpener {
     /// Answer one waiter when yamux has a new outbound stream ready.
     /// Returns the yamux error on open failure so the caller can log it
     /// with the connection context. The cap guard runs first: at the
-    /// estimated transport cap it holds (pause cycle) or rejects one
-    /// waiter gracefully with `AtCapacity`, which the edge maps to its
-    /// stream-limit rejection — never a fatal poll_new_outbound at cap.
+    /// estimated transport cap it holds (pause cycle) or rejects ALL
+    /// queued waiters gracefully with `AtCapacity` (one pause cycle per
+    /// batch), which the edge maps to its stream-limit rejection —
+    /// never a fatal poll_new_outbound at cap.
     pub(super) fn poll_outbound<S>(
         &mut self,
         conn: &mut yamux::Connection<S>,
@@ -204,7 +205,14 @@ impl OutboundOpener {
         match self.guard(Instant::now()) {
             Guard::Hold => return None,
             Guard::Reject => {
-                if let Some(r) = self.pop_live() {
+                // Answer ALL live waiters in this one cycle: a single
+                // pause cycle per batch instead of per waiter (answering
+                // one waiter per cycle used to cost N consecutive 100 ms
+                // data pauses for N queued opens). New arrivals start a
+                // fresh cycle, so the pause share stays ~one bound per
+                // batch. The edge maps AtCapacity to its stream-limit
+                // rejection — never a fatal open at the cap.
+                while let Some(r) = self.pop_live() {
                     let _ = r.send(Err(OpenFailure::AtCapacity));
                 }
                 return None;
@@ -404,5 +412,48 @@ mod tests {
         // Pause expires with no drops confirmed: still at the cap →
         // reject one waiter gracefully instead of opening fatally.
         assert_eq!(o.guard(now + PAUSE_BOUND), Guard::Reject);
+    }
+
+    #[tokio::test]
+    async fn reject_answers_all_queued_waiters_in_one_cycle() {
+        // Regression: answering ONE waiter per Reject cycle reset the
+        // pause each time, so N queued opens at the cap cost N
+        // consecutive 100 ms data pauses. One cycle now rejects the
+        // whole batch.
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut o = OutboundOpener::new(4, 4, drops.clone(), DataPauseGate::default());
+        o.opened = 3; // estimate == outbound_cap (transport 4 − 1 control)
+        let (w1, mut r1) = channel();
+        let (w2, mut r2) = channel();
+        let (w3, mut r3) = channel();
+        o.push(w1);
+        o.push(w2);
+        o.push(w3);
+        let (a_io, _b_io) = tokio::io::duplex(1024);
+        let mut conn =
+            yamux::Connection::new(a_io.compat(), yamux::Config::default(), yamux::Mode::Server);
+        // First wake at the cap: the pause cycle starts, nobody is
+        // answered yet.
+        let err =
+            futures::future::poll_fn(|cx| std::task::Poll::Ready(o.poll_outbound(&mut conn, cx)))
+                .await;
+        assert!(err.is_none());
+        assert!(matches!(
+            r1.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        // After the pause bound expires with no confirmed drops, the
+        // WHOLE batch is rejected in one cycle.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let err =
+            futures::future::poll_fn(|cx| std::task::Poll::Ready(o.poll_outbound(&mut conn, cx)))
+                .await;
+        assert!(err.is_none());
+        for rx in [&mut r1, &mut r2, &mut r3] {
+            assert!(
+                matches!(rx.try_recv(), Ok(Err(OpenFailure::AtCapacity))),
+                "every queued waiter is rejected in the same cycle"
+            );
+        }
     }
 }
