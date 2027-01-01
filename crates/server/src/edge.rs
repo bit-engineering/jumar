@@ -196,9 +196,27 @@ where
 }
 
 /// Look up a route destination under the Registry lock (exact key
-/// match — no fallback, no any-port wildcard).
-async fn lookup(shared: &Shared, key: &RouteKey) -> Option<RouteEntry> {
-    shared.registry.lookup(key).await
+/// match — no fallback, no any-port wildcard), bounded by the ONE
+/// pre-auth deadline: a contended Registry lock must not hold the
+/// accept budget (per-IP conn guard + handshake guards) past it.
+/// A deadline miss is logged here (both host shapes) and reported as
+/// Err, so the callers only handle the found/not-found cases.
+async fn lookup(
+    shared: &Shared,
+    key: &RouteKey,
+    pre_auth_deadline: tokio::time::Instant,
+    ip: std::net::IpAddr,
+    host: Option<&str>,
+) -> Result<Option<RouteEntry>, EdgeRejectReason> {
+    match tokio::time::timeout_at(pre_auth_deadline, shared.registry.lookup(key)).await {
+        Ok(entry) => Ok(entry),
+        Err(_) => {
+            shared
+                .edge_log
+                .record_opt(EdgeRejectReason::RouteLookupDeadline, ip, host);
+            Err(EdgeRejectReason::RouteLookupDeadline)
+        }
+    }
 }
 
 /// Canonical visitor address string (::ffff:a.b.c.d → a.b.c.d).
@@ -444,19 +462,18 @@ pub async fn handle_sni(
         port,
         hostname: Some(host.clone()),
     };
-    // the lookup shares the ONE pre-auth deadline: a contended
-    // Registry lock must not hold the accept budget (per-IP conn
-    // guard + handshake guards) past it.
-    let entry = match tokio::time::timeout_at(pre_auth_deadline, lookup(&shared, &key)).await {
-        Ok(entry) => entry,
-        Err(_) => {
-            shared.edge_log.record_with_detail(
-                EdgeRejectReason::RouteLookupDeadline,
-                peer_addr.ip(),
-                &host,
-            );
-            return;
-        }
+    // the lookup shares the ONE pre-auth deadline and logs a deadline
+    // miss itself (see lookup).
+    let Ok(entry) = lookup(
+        &shared,
+        &key,
+        pre_auth_deadline,
+        peer_addr.ip(),
+        Some(&host),
+    )
+    .await
+    else {
+        return;
     };
     match entry {
         None => {
@@ -534,14 +551,9 @@ pub async fn handle_passthrough(
         hostname: None,
     };
 
-    let entry = match tokio::time::timeout_at(pre_auth_deadline, lookup(&shared, &key)).await {
+    let entry = match lookup(&shared, &key, pre_auth_deadline, peer_addr.ip(), None).await {
         Ok(entry) => entry,
-        Err(_) => {
-            shared
-                .edge_log
-                .record(EdgeRejectReason::RouteLookupDeadline, peer_addr.ip());
-            return;
-        }
+        Err(_) => return,
     };
     let Some(RouteEntry::Client { dest, .. }) = entry else {
         shared
