@@ -1,6 +1,6 @@
 # jumar — repo notes for coding agents
 
-<!-- conventions-sync: bcedac0b0c571243108968de512f3b6df4d5c925 -->
+<!-- conventions-sync: 435db4d16f60b6a05881d52a632ab28c6ad089a7 -->
 <!-- conventions-version: v0.1.4 -->
 
 Binding: read [docs/CODING-STYLE.md](docs/CODING-STYLE.md) before writing or reviewing code or docs, before committing, before pushing, and before filing or closing issues. Not sure which doc you need? [docs/README.md](docs/README.md) is the router.
@@ -28,7 +28,7 @@ Task-triggered pointers (binding — agents don't auto-load pointed-to files):
 - [sync] .vibe/skills/
 - [sync] scripts/conventions-sync.sh
 
-## Template sync — template pointers (3-way merge suggested into the target, never applied)
+## Template sync — [template] pointers (3-way merge suggested into the target, never applied)
 
 - [template] docs/AGENTS.template.md → AGENTS.md
 

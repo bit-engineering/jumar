@@ -21,6 +21,8 @@
 #   - [sync] docs/lang/go.md        # tracked: diffed, patch suggested
 #   - [project] docs/MY-PROJECT.md  # project-owned: never touched
 #   - [template] docs/AGENTS.template.md → AGENTS.md  # template sync: 3-way merge suggestion into target
+#   Pointer rows must start the line (optional leading dash); section headers or
+#   prose containing the literals [sync]/[template] are ignored, not parsed.
 #
 # State (inside .git, never committed):
 #   conventions-upstream/   bare cache clone of the upstream repo
@@ -57,12 +59,14 @@ PIN="$(grep -oE 'conventions-sync:[[:space:]]*[0-9a-f]{7,40}' "$AGENTS_MD" \
 VERSION_ROW="$(grep -oE 'conventions-version:[[:space:]]*v?[0-9]+\.[0-9]+\.[0-9]+' "$AGENTS_MD" \
 	| head -1 | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' || true)"
 
-mapfile -t POINTERS < <({ grep -oE '\[sync\][[:space:]]+[^[:space:]]+' "$AGENTS_MD" || true; } \
+mapfile -t POINTERS < <({ grep -oE '^[[:space:]]*(-[[:space:]]*)?\[sync\][[:space:]]+[^[:space:]]+' "$AGENTS_MD" || true; } \
 	| sed -E 's/.*\[sync\][[:space:]]+//' | sort -u)
 (( ${#POINTERS[@]} > 0 )) || die "no [sync] pointers in $AGENTS_MD"
 
-# --- template pointers: [template] <source> → <target> rows (additive) ---
-TEMPLATE_ROWS="$(grep -E '\[template\]' "$AGENTS_MD" || true)"
+# --- template pointers: [template] <source> → <target> list rows (additive) ---
+# Anchored to list rows (line start, optional leading dash): section headers or
+# prose containing the literal [template] must never be parsed as rows.
+TEMPLATE_ROWS="$(grep -E '^[[:space:]]*(-[[:space:]]*)?\[template\][[:space:]]+' "$AGENTS_MD" || true)"
 
 MODE="${1:-check}"
 
@@ -178,8 +182,8 @@ check)
 		printf '\n== template suggestions ==\n'
 		while IFS= read -r row; do
 			if [[ -z "$row" ]]; then continue; fi
-			src="$(awk '{print $3}' <<< "$row")"
-			dst="$(awk '{print $NF}' <<< "$row")"
+			src="$(sed -E 's/^[[:space:]]*(-[[:space:]]*)?\[template\][[:space:]]+([^[:space:]]+).*/\2/' <<< "$row")"
+			dst="$(sed -E 's/.*→[[:space:]]*([^[:space:]]+).*/\1/' <<< "$row")"
 			if ! git -C "$CACHE" cat-file -e "$UP_SHA:$src" 2>/dev/null; then
 				printf '  template source missing upstream: %s\n' "$src"
 				continue
