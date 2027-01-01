@@ -218,6 +218,20 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
         self.registered_at
     }
 
+    /// Queue a snapshot of the current desired routes — constructed in
+    /// ONE place so the initial-send and reload-push sites cannot
+    /// drift (every snapshot is full state).
+    fn queue_current_snapshot(&mut self) {
+        self.pending.push_back(machine::ClientEvent::PushSnapshot {
+            routes: self
+                .config
+                .routes
+                .iter()
+                .map(|r| r.edge.normalized())
+                .collect(),
+        });
+    }
+
     /// Write one Send action to the control stream. `Err(reason)`
     /// means tear down with that reason. Callers match the action
     /// variant explicitly — a non-Send action is a caller bug, never
@@ -357,14 +371,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                 }
                 machine::ClientAction::ReadyForSnapshot => {
                     self.registered_at = Some(Instant::now());
-                    self.pending.push_back(machine::ClientEvent::PushSnapshot {
-                        routes: self
-                            .config
-                            .routes
-                            .iter()
-                            .map(|r| r.edge.normalized())
-                            .collect(),
-                    });
+                    self.queue_current_snapshot();
                 }
                 machine::ClientAction::SnapshotApplied { accepted, rejected } => {
                     if !accepted.is_empty() {
@@ -474,14 +481,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                     );
                     self.inbound
                         .set_routes(Arc::new(RouteTable::new(&self.config.routes)));
-                    self.pending.push_back(machine::ClientEvent::PushSnapshot {
-                        routes: self
-                            .config
-                            .routes
-                            .iter()
-                            .map(|r| r.edge.normalized())
-                            .collect(),
-                    });
+                    self.queue_current_snapshot();
                 }
             }
         }
