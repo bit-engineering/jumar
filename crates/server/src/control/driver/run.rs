@@ -301,12 +301,16 @@ pub(crate) async fn drive_control_v4(
                 // reader events drained there (liveness ordering).
                 tick_pending = true;
             }
-            req = out_rx.recv() => {
-                match req {
-                    Some(r) => opener.push(r),
-                    None => break 'drive ServerTeardown::EdgeChannelClosed,
-                }
-            }
+            // The yamux transport arm sits BEFORE the open-request
+            // channel: a continuously-ready out_rx must not starve
+            // socket I/O, drop reclamation and the open guard
+            // (hardening — the precondition is not attacker-achievable
+            // at the current rate limits, since the driver consumes
+            // requests far faster than visitors can establish them).
+            // Deliberate orderings are preserved: arbitration and
+            // reader messages still drain before the tick (a Pong that
+            // arrived must be processed before the tick can expire the
+            // arbitration it answers).
             item = futures::future::poll_fn(|cx| {
                 // Workaround (upstream yamux; see outbound.rs): poll
                 // INBOUND first, so drop commands reclaimed during this
@@ -366,6 +370,12 @@ pub(crate) async fn drive_control_v4(
                         .into()
                     }
                     None => break 'drive Teardown::ConnectionClosedByPeer.into(),
+                }
+            }
+            req = out_rx.recv() => {
+                match req {
+                    Some(r) => opener.push(r),
+                    None => break 'drive ServerTeardown::EdgeChannelClosed,
                 }
             }
         }
