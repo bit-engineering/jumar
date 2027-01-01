@@ -139,7 +139,6 @@ pub(super) struct ControlDriver {
     pub(super) principal: Principal,
     pub(super) peer: String,
     pub(super) conn_id: ConnId,
-    pub(super) cfg: machine::Config,
     pub(super) machine: machine::ServerMachine,
     /// Control-stream state.
     pub(super) stream: ControlStream,
@@ -176,8 +175,7 @@ impl ControlDriver {
         Self {
             // no capability bits are defined yet (SERVER_EVENTS is
             // reserved) — server-only policy, a constructor knob
-            machine: machine::ServerMachine::new(cfg.clone(), Instant::now(), 0),
-            cfg,
+            machine: machine::ServerMachine::new(cfg, Instant::now(), 0),
             shared,
             principal,
             peer,
@@ -291,17 +289,18 @@ impl ControlDriver {
         // disarms and writes use the full liveness timeout again.
         let write_timeout = match self.machine.hello_deadline() {
             Some(deadline) => self
-                .cfg
+                .machine
+                .config()
                 .liveness_timeout
                 .min(deadline.saturating_duration_since(Instant::now())),
-            None => self.cfg.liveness_timeout,
+            None => self.machine.config().liveness_timeout,
         };
         let write = channel::write_frame(
             w,
             msg.type_id(),
             seq,
             &payload,
-            self.cfg.max_frame_payload,
+            self.machine.config().max_frame_payload,
             write_timeout,
         );
         tokio::pin!(write);

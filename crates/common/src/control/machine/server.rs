@@ -258,6 +258,12 @@ impl ServerMachine {
         }
     }
 
+    /// The live machine configuration — the single source of truth
+    /// (the driver reads it here instead of keeping its own copy).
+    pub fn config(&self) -> &Config {
+        self.core.config()
+    }
+
     /// The armed pre-auth deadline while the Hello phase is still
     /// open: in AwaitHelloArmed, or carried in AwaitHelloDecision
     /// until the adapter applies its HelloDecision. The adapter

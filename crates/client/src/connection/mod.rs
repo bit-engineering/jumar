@@ -108,12 +108,8 @@ pub async fn run_connection(
     // the liveness timeout is configurable (was hardcoded 15 s via
     // Config::default()); the operator aligns it with the server's
     // limits.liveness_timeout_secs — the value is not negotiated.
-    let cfg = machine::Config {
-        liveness_timeout: config.liveness_timeout(),
-        ..machine::Config::default()
-    };
     let (machine, initial) = machine::ClientMachine::new(
-        cfg.clone(),
+        config.machine_config(),
         Instant::now(),
         config.client_id.clone(),
         0,
@@ -122,14 +118,13 @@ pub async fn run_connection(
     // bounded — a flooding server backs up against TCP instead of
     // growing this queue without bound.
     let (ctrl_tx, ctrl_rx) = mpsc::channel(32);
-    let max_frame_payload = cfg.max_frame_payload;
+    let max_frame_payload = machine.config().max_frame_payload;
     let mut driver = control_driver::ClientDriver::new(
         config.clone(),
         host.clone(),
         port,
         edge_ip,
         machine,
-        cfg,
         ctrl_w,
         shutdown.clone(),
     );

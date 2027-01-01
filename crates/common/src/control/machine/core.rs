@@ -91,6 +91,13 @@ impl ChannelCore {
         self.closed
     }
 
+    /// The live machine configuration — the single source of truth.
+    /// Drivers read it here instead of keeping their own copy, so a
+    /// reload cannot drift two copies apart.
+    pub(crate) fn config(&self) -> &Config {
+        &self.cfg
+    }
+
     pub(crate) fn close(&mut self) {
         self.closed = true;
     }

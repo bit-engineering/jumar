@@ -254,6 +254,16 @@ impl ClientConfig {
         std::time::Duration::from_secs(self.liveness_timeout_secs)
     }
 
+    /// The sans-I/O machine configuration, derived in one place
+    /// (mirroring the server's LimitsConfig::machine_config) so the
+    /// connection setup cannot drift from the driver's reads.
+    pub fn machine_config(&self) -> jumar_common::control::machine::Config {
+        jumar_common::control::machine::Config {
+            liveness_timeout: self.liveness_timeout(),
+            ..jumar_common::control::machine::Config::default()
+        }
+    }
+
     pub fn stream_idle_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.stream_idle_timeout_secs)
     }

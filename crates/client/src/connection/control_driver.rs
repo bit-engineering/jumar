@@ -140,7 +140,6 @@ pub struct ClientDriver<W> {
     host: String,
     port: u16,
     machine: machine::ClientMachine,
-    cfg: machine::Config,
     /// Read-time Pong arrival record shared with the reader hook;
     /// reconciled before a tick can expire the ping it answers.
     arrivals: PongArrivals,
@@ -166,14 +165,12 @@ pub struct ClientDriver<W> {
 }
 
 impl<W: AsyncWrite + Unpin> ClientDriver<W> {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: Arc<ClientConfig>,
         host: String,
         port: u16,
         edge_ip: Option<IpAddr>,
         machine: machine::ClientMachine,
-        cfg: machine::Config,
         ctrl_w: W,
         shutdown: CancellationToken,
     ) -> Self {
@@ -189,7 +186,6 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
             host,
             port,
             machine,
-            cfg,
             arrivals: PongArrivals::new(),
             ctrl_w,
             pending: VecDeque::new(),
@@ -244,8 +240,8 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
         let host = self.host.clone();
         let port = self.port;
         let payload = msg.encode();
-        let max_frame_payload = self.cfg.max_frame_payload;
-        let stall_timeout = self.cfg.liveness_timeout;
+        let max_frame_payload = self.machine.config().max_frame_payload;
+        let stall_timeout = self.machine.config().liveness_timeout;
         // shared bounded write (cap + stall bound); the Display
         // text is shared, the prefix and consequence are not. The
         // operator shutdown token is selected AGAINST THE WRITE
@@ -466,9 +462,8 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                     // deadline is NOT live-mutable — it is the fixed
                     // OPEN_FRAME_TIMEOUT, decoupled from liveness.
                     self.inbound.update_timing(&self.config);
-                    self.cfg.liveness_timeout = self.config.liveness_timeout();
                     self.machine
-                        .set_liveness_timeout(self.cfg.liveness_timeout, Instant::now());
+                        .set_liveness_timeout(self.config.liveness_timeout(), Instant::now());
                     info!(
                         "timing config applied on the live connection: backend_connect_timeout_secs={}, liveness_timeout_secs={}, stream_idle_timeout_secs={}",
                         self.config.backend_connect_timeout_secs,
@@ -583,7 +578,7 @@ impl<W: AsyncWrite + Unpin> ClientDriver<W> {
                     // bounded growth of the read-time arrival record.
                     self.arrivals.prune(
                         Instant::now(),
-                        arrival_ttl(self.cfg.liveness_timeout),
+                        arrival_ttl(self.machine.config().liveness_timeout),
                     );
                     // reap finished request tasks so the set does not
                     // grow for the whole connection lifetime.
@@ -659,12 +654,8 @@ mod tests {
         CancellationToken,
     ) {
         let config = base_config();
-        let cfg = machine::Config {
-            liveness_timeout: config.liveness_timeout(),
-            ..machine::Config::default()
-        };
         let (machine, initial) = machine::ClientMachine::new(
-            cfg.clone(),
+            config.machine_config(),
             Instant::now(),
             config.client_id.clone(),
             0,
@@ -679,7 +670,6 @@ mod tests {
                 443,
                 None,
                 machine,
-                cfg,
                 w,
                 token.clone(),
             ),
@@ -758,12 +748,8 @@ mod tests {
         // immediately instead of waiting out the stall timeout (the
         // liveness timeout — 30 s in this fixture).
         let config = base_config();
-        let cfg = machine::Config {
-            liveness_timeout: config.liveness_timeout(),
-            ..machine::Config::default()
-        };
         let (machine, initial) = machine::ClientMachine::new(
-            cfg.clone(),
+            config.machine_config(),
             Instant::now(),
             config.client_id.clone(),
             0,
@@ -779,7 +765,6 @@ mod tests {
             443,
             None,
             machine,
-            cfg,
             w,
             token.clone(),
         );
@@ -814,7 +799,7 @@ mod tests {
             })
             .is_ok());
         assert_eq!(d.config.backend_connect_timeout_secs, 7);
-        assert_eq!(d.cfg.liveness_timeout, Duration::from_secs(45));
+        assert_eq!(d.machine.config().liveness_timeout, Duration::from_secs(45));
         assert_eq!(
             d.inbound.data_plane_timeouts(),
             (Duration::from_secs(7), Duration::from_secs(42))

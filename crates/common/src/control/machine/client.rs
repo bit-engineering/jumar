@@ -216,6 +216,12 @@ impl ClientMachine {
         self.core.is_closed()
     }
 
+    /// The live machine configuration — the single source of truth
+    /// (the driver reads it here instead of keeping its own copy).
+    pub fn config(&self) -> &Config {
+        self.core.config()
+    }
+
     /// update the liveness timeout on a LIVE machine (adapter
     /// command channel on config reload). an existing deferred
     /// client wait uses the NEW local cap from its ORIGINAL start, not a

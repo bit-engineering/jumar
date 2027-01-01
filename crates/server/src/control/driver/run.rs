@@ -357,7 +357,7 @@ pub(crate) async fn drive_control_v4(
                             reader: spawn_control_reader(
                                 rd,
                                 tx,
-                                driver.cfg.max_frame_payload,
+                                driver.machine.config().max_frame_payload,
                                 shared.clone(),
                                 conn_id,
                             ),
@@ -450,7 +450,7 @@ impl ControlDriver {
         // backlogged actor must not hold the tearing-down connection
         // and its task indefinitely. Cleanup is best-effort at this
         // point — the connection is dying either way.
-        let round_trip = self.cfg.liveness_timeout;
+        let round_trip = self.machine.config().liveness_timeout;
         if tokio::time::timeout(round_trip, shared.arbiter.deregister_conn(conn_id))
             .await
             .is_err()
