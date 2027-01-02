@@ -36,19 +36,6 @@ fn resets_backoff(connected_for: Option<Duration>) -> bool {
     connected_for.is_some_and(|d| d >= STABLE_CONNECTION)
 }
 
-/// does this reload notice change the connection identity
-/// (server/token/label/CA path, or CA content at the same path)? Identity
-/// changes tear the connection down first; routes-only changes are pushed
-/// on the live stream.
-fn is_identity_change(notice: &reload::ReloadNotice, config: &ClientConfig) -> bool {
-    let new_config = &notice.config;
-    new_config.server_addr != config.server_addr
-        || new_config.token != config.token
-        || new_config.client_id != config.client_id
-        || new_config.ca_trust != config.ca_trust
-        || notice.ca_content_changed
-}
-
 /// how a reloaded config affects the live connection.
 /// Classified BEFORE the config assignment in the main loop.
 /// - identity change (server/token/label/CA) or an
@@ -111,16 +98,50 @@ impl ReloadImpact {
 }
 
 fn reload_impact(notice: &reload::ReloadNotice, config: &ClientConfig) -> ReloadImpact {
-    let new = &notice.config;
+    // Exhaustive destructuring of BOTH configs — no `..` — so adding a
+    // config field becomes a compile error HERE, at the classification
+    // site, instead of a silently unclassified reload. Every binding is
+    // used in exactly one comparison below.
+    let ClientConfig {
+        server_addr: new_server_addr,
+        client_id: new_client_id,
+        token: new_token,
+        ca_trust: new_ca_trust,
+        backend_connect_timeout_secs: new_backend_connect_timeout_secs,
+        liveness_timeout_secs: new_liveness_timeout_secs,
+        stream_idle_timeout_secs: new_stream_idle_timeout_secs,
+        expected_visitors_per_client: new_expected_visitors_per_client,
+        log: new_log,
+        routes: new_routes,
+    } = &notice.config;
+    let ClientConfig {
+        server_addr,
+        client_id,
+        token,
+        ca_trust,
+        backend_connect_timeout_secs,
+        liveness_timeout_secs,
+        stream_idle_timeout_secs,
+        expected_visitors_per_client,
+        log,
+        routes,
+    } = config;
     ReloadImpact {
-        identity_changed: is_identity_change(notice, config),
-        inbound_limit_changed: new.expected_visitors_per_client
-            != config.expected_visitors_per_client,
-        timing_changed: new.backend_connect_timeout_secs != config.backend_connect_timeout_secs
-            || new.liveness_timeout_secs != config.liveness_timeout_secs
-            || new.stream_idle_timeout_secs != config.stream_idle_timeout_secs,
-        routes_changed: new.routes != config.routes,
-        logging_changed: new.log != config.log,
+        // identity change (server/token/label/CA path, or CA content at
+        // the same path — carried by the notice, not the config):
+        // tears the connection down first; routes-only changes are
+        // pushed on the live stream.
+        identity_changed: new_server_addr != server_addr
+            || new_token != token
+            || new_client_id != client_id
+            || new_ca_trust != ca_trust
+            || notice.ca_content_changed,
+        inbound_limit_changed: new_expected_visitors_per_client != expected_visitors_per_client,
+        timing_changed: new_backend_connect_timeout_secs != backend_connect_timeout_secs
+            || new_liveness_timeout_secs != liveness_timeout_secs
+            || new_stream_idle_timeout_secs != stream_idle_timeout_secs,
+        routes_changed: new_routes != routes,
+        logging_changed: new_log != log,
     }
 }
 
