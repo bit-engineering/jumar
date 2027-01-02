@@ -1682,3 +1682,64 @@ fn mailbox_tell_consumes_the_shared_entry() {
     });
     assert_eq!(arrivals.get(1, nonce), None);
 }
+
+#[test]
+fn awaiting_claim_backstop_releases_the_reservation_after_two_liveness() {
+    // Backstop: a lost closed()/ClaimFinished must not lock the owner key
+    // until restart. AwaitingClaim expires at created_at + 2×liveness
+    // with the log-only ClaimBackstop action — the registry stays the
+    // source of truth for key ownership.
+    let (mut a, now) = awaiting_claim();
+    assert!(a.in_progress(&key()), "reservation held while fresh");
+    // inside the bound: no expiry.
+    assert!(a.handle_tick(now + Duration::from_secs(29)).is_empty());
+    assert!(a.in_progress(&key()));
+    // past created_at + 2×liveness (30s at the test config): the
+    // backstop releases the reservation.
+    let actions = a.handle_tick(now + Duration::from_secs(31));
+    assert_eq!(
+        actions,
+        vec![ArbAction::ClaimBackstop {
+            key: key(),
+            contender: 2,
+        }]
+    );
+    assert!(!a.in_progress(&key()), "reservation released");
+}
+
+#[test]
+fn sending_backstop_expires_fail_safe_after_two_liveness() {
+    // Backstop: Sending (probe write started, ProbeSent never processed)
+    // expires at created_at + 2×liveness with the fail-safe
+    // ProbeDeliveryTimeout shape: incumbent keeps the key, contender
+    // rejected.
+    let mut a = Arbitrator::new(&cfg());
+    let now = t0();
+    let initial = a.handle_ask(
+        AskEvent::DuplicateHello {
+            key: key(),
+            incumbent: 1,
+            contender: 2,
+            hello_seq: 1,
+            now,
+        },
+        Instant::now(),
+    );
+    let nonce = probe_nonce(&initial);
+    probe_sending(&mut a, key(), 1, nonce, now);
+    // inside the bound: no expiry (the Queued bound no longer applies
+    // once the write started).
+    assert!(a.handle_tick(now + Duration::from_secs(29)).is_empty());
+    assert!(a.in_progress(&key()));
+    // past created_at + 2×liveness: fail-safe expiry.
+    let actions = a.handle_tick(now + Duration::from_secs(31));
+    assert_eq!(
+        actions,
+        vec![ArbAction::ProbeDeliveryTimeout {
+            contender: 2,
+            incumbent: 1,
+            nonce,
+        }]
+    );
+    assert!(!a.in_progress(&key()), "reservation released");
+}

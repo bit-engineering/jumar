@@ -491,6 +491,17 @@ fn route_action(
                 ArbMsg::Event(machine::ServerEvent::ProbeAborted { nonce }),
             );
         }
+        ArbAction::ClaimBackstop { key, contender } => {
+            // Log-only by design — see the action's doc: the contender
+            // may be a live registered winner whose ClaimFinished was
+            // lost; the registry remains the source of truth for key
+            // ownership, so no message is sent to anyone.
+            warn!(
+                "arbiter: claim backstop for {}/{} — reservation released (winner {contender}: closed()/ClaimFinished lost)",
+                key.principal,
+                sanitize_log_field(&key.client_id, 128)
+            );
+        }
     }
 }
 

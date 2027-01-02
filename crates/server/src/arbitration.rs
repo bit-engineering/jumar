@@ -167,6 +167,16 @@ pub enum ArbAction {
         incumbent: ConnId,
         nonce: u64,
     },
+    /// AwaitingClaim backstop: the winner's closed()/ClaimFinished was
+    /// lost and the reservation outlived its owner (a full arbiter
+    /// mailbox during cleanup must not lock the owner key until
+    /// restart). ROUTING IS LOG-ONLY by design: the contender may be a
+    /// LIVE registered winner whose ClaimFinished was lost — messaging
+    /// it Superseded would evict a legitimate holder. The registry is
+    /// the source of truth for key ownership, so releasing the
+    /// reservation is fail-safe in every scenario (dead winner before
+    /// or after the claim, live winner, lost tell).
+    ClaimBackstop { key: OwnerKey, contender: ConnId },
 }
 
 /// Arbitration phase: the phase was encoded in independent
@@ -184,7 +194,9 @@ enum Phase {
     /// arrivals: no Pong can be valid before the write COMPLETED, so
     /// there is nothing to record yet (arrivals that raced ahead are
     /// re-checked against `sent_at` at resolution via the shared
-    /// read-time record).
+    /// read-time record). Backstop: expires at created_at + 2×liveness
+    /// with the fail-safe ProbeDeliveryTimeout action (a lost closed()
+    /// must not lock the key until restart).
     Sending,
     /// Probe write COMPLETED at `sent_at`; the response deadline is
     /// armed and `sent_at` is the postdating anchor — a valid Pong
@@ -199,6 +211,10 @@ enum Phase {
     },
     /// ContenderWon was emitted; the owner key stays reserved until the
     /// winner claims it or dies. Tick/Pong/probe events are inert.
+    /// Backstop: expires at created_at + 2×liveness with the log-only
+    /// ClaimBackstop action (a lost closed()/ClaimFinished must not
+    /// lock the key until restart; the registry stays the source of
+    /// truth for ownership).
     AwaitingClaim,
 }
 
@@ -607,14 +623,32 @@ impl Arbitrator {
             .in_progress
             .iter()
             .filter(|(_, a)| match a.phase {
-                Phase::AwaitingClaim => false,
+                // Backstop: a lost closed()/ClaimFinished must not lock
+                // the owner key until restart. HONEST BOUND: any finite
+                // backstop can fire early on a slow-but-healthy flow —
+                // the normal remote ContenderWon claim path (arb_rx →
+                // deliver_arb → registry.claim → tell) carries NO
+                // timeout of its own, and once the contender is
+                // Deferred no carried pre-auth deadline bounds it
+                // either. Early firing is fail-safe (the claim guard
+                // prevents dual ownership; the registry stays the
+                // source of truth; a displaced winner fails closed with
+                // KeyClaimedElsewhere and re-arbitrates) but costs
+                // availability: a slow healthy claim can be displaced.
+                // Bounding that remote path belongs to the claim-path
+                // restructuring follow-up, not to this backstop.
+                Phase::AwaitingClaim => now > a.created_at + timeout * 2,
                 Phase::AwaitingPong { deadline, .. } => now > deadline,
                 // a probe that never started writing gets a
-                // bounded, fail-safe contender rejection. Once
-                // writing started, the bounded write/close path owns
-                // the outcome.
+                // bounded, fail-safe contender rejection.
                 Phase::Queued => now > a.created_at + timeout,
-                Phase::Sending => false,
+                // Backstop for a lost closed()/ProbeSent tell. Same
+                // honest bound as AwaitingClaim above: the write stall
+                // timeout bounds the write itself, but reply scheduling
+                // and the ProbeSent delivery sit outside it, so a slow
+                // healthy flow can trip this early — fail-safe
+                // (ProbeAborted + Superseded), availability cost only.
+                Phase::Sending => now > a.created_at + timeout * 2,
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -623,46 +657,66 @@ impl Arbitrator {
             let Some(arb) = self.in_progress.get(&key) else {
                 continue;
             };
-            let Phase::AwaitingPong {
-                sent_at,
-                deadline,
-                pong_arrival,
-            } = arb.phase
-            else {
-                // Queued expiry: the probe never started writing.
-                let arb = self.remove_arbitration(&key);
-                actions.push(ArbAction::ProbeDeliveryTimeout {
-                    contender: arb.contender,
-                    incumbent: arb.incumbent,
-                    nonce: arb.probe_nonce,
-                });
-                continue;
-            };
-            // a Pong that ARRIVED after the confirmed transmission
-            // and before the deadline wins even when driver
-            // processing lags past it (cross-driver tick race).
-            let timely_pong = match pong_arrival {
-                Some(at) => at >= sent_at && at <= deadline,
-                None => false,
-            };
-            // Reconcile the shared read-time record: a timely Pong
-            // whose mailbox tell is still in flight (enqueued after
-            // the drain on another worker, or blocked on a full
-            // mailbox) must not lose to this tick. Same guards as the
-            // mailbox record — postdating the confirmed transmission,
-            // within the deadline.
-            let timely_pong = timely_pong
-                || self
-                    .arrivals
-                    .get(arb.incumbent, arb.probe_nonce)
-                    .is_some_and(|at| at >= sent_at && at <= deadline);
-            if timely_pong {
-                let arb = self.remove_arbitration(&key);
-                actions.push(ArbAction::SupersedeContender {
-                    contender: arb.contender,
-                });
-            } else {
-                actions.extend(self.contender_won(&key));
+            let phase = arb.phase; // Phase is Copy; ends the map borrow
+            match phase {
+                Phase::Queued | Phase::Sending => {
+                    // The probe never completed within its bound:
+                    // incumbent keeps the key, contender rejected
+                    // (fail-safe). Sending reuses the Queued action
+                    // shape — ProbeAborted retracts the probe's
+                    // liveness effect and Superseded resolves the
+                    // deferred contender wait; both are no-ops for a
+                    // dead incumbent.
+                    let arb = self.remove_arbitration(&key);
+                    actions.push(ArbAction::ProbeDeliveryTimeout {
+                        contender: arb.contender,
+                        incumbent: arb.incumbent,
+                        nonce: arb.probe_nonce,
+                    });
+                }
+                Phase::AwaitingClaim => {
+                    // Backstop for a lost closed()/ClaimFinished — see
+                    // the action's doc: log-only routing, reservation
+                    // released, the registry stays the source of truth
+                    // for key ownership.
+                    let arb = self.remove_arbitration(&key);
+                    actions.push(ArbAction::ClaimBackstop {
+                        key: key.clone(),
+                        contender: arb.contender,
+                    });
+                }
+                Phase::AwaitingPong {
+                    sent_at,
+                    deadline,
+                    pong_arrival,
+                } => {
+                    // a Pong that ARRIVED after the confirmed transmission
+                    // and before the deadline wins even when driver
+                    // processing lags past it (cross-driver tick race).
+                    let timely_pong = match pong_arrival {
+                        Some(at) => at >= sent_at && at <= deadline,
+                        None => false,
+                    };
+                    // Reconcile the shared read-time record: a timely Pong
+                    // whose mailbox tell is still in flight (enqueued after
+                    // the drain on another worker, or blocked on a full
+                    // mailbox) must not lose to this tick. Same guards as the
+                    // mailbox record — postdating the confirmed transmission,
+                    // within the deadline.
+                    let timely_pong = timely_pong
+                        || self
+                            .arrivals
+                            .get(arb.incumbent, arb.probe_nonce)
+                            .is_some_and(|at| at >= sent_at && at <= deadline);
+                    if timely_pong {
+                        let arb = self.remove_arbitration(&key);
+                        actions.push(ArbAction::SupersedeContender {
+                            contender: arb.contender,
+                        });
+                    } else {
+                        actions.extend(self.contender_won(&key));
+                    }
+                }
             }
         }
         actions
