@@ -370,138 +370,178 @@ async fn connected(
     cmd_tx: tokio::sync::mpsc::Sender<ConnCommand>,
     shutdown: CancellationToken,
 ) -> Supervisor {
-    // Record which branch fired; handle after the select so the
-    // task/cmd_tx borrows are released before they move back into the
-    // state.
-    let mut task_done: Option<Result<ConnectionEnd, tokio::task::JoinError>> = None;
-    let mut notice: Option<reload::ReloadNotice> = None;
-    tokio::select! {
+    // The select chooses exactly ONE branch — the enum makes the
+    // exclusivity explicit instead of two independent Options.
+    // Biased task-first: a finished task must not ride into the next
+    // Connected state, where its stale Retry-After would override a
+    // concurrently queued identity reload. Consumed now, the queued
+    // notice interrupts the following Backoff state (which resets the
+    // backoff).
+    let fired = tokio::select! {
         biased;
-        // Prefer the completed task when both are ready: a finished
-        // task must not ride into the next Connected state, where its
-        // stale Retry-After would override a concurrently queued
-        // identity reload. Consumed now, the queued notice interrupts
-        // the following Backoff state (which resets the backoff).
-        res = &mut task => { task_done = Some(res); }
-        n = next_notice(&mut ctx.reload_rx) => { notice = Some(n); }
-    }
-    if let Some(res) = task_done {
-        let ConnectionEnd {
-            connected_for,
-            retry_after,
-        } = match res {
-            Ok(v) => v,
-            Err(e) => {
-                // a panicked connection task was silently treated
-                // as an ordinary failed dial.
-                error!("connection task failed: {e}");
-                ConnectionEnd {
-                    connected_for: None,
-                    retry_after: None,
-                }
+        res = &mut task => Fired::Task(res),
+        n = next_notice(&mut ctx.reload_rx) => Fired::Notice(n),
+    };
+    match fired {
+        Fired::Task(res) => on_task_end(ctx, res, &shutdown),
+        Fired::Notice(n) => {
+            on_notice(ctx, n, &cmd_tx, &shutdown);
+            Supervisor::Connected {
+                task,
+                cmd_tx,
+                shutdown,
             }
-        };
-        // A server-directed Retry-After from a connection the operator
-        // already cancelled (identity reload won the select while the
-        // task was still pending) must not delay the reconnect under
-        // the NEW identity — the old connection is torn down regardless.
-        let retry_after = retry_after.filter(|_| !shutdown.is_cancelled());
-        if resets_backoff(connected_for) {
-            ctx.backoff = MIN_BACKOFF; // reset after a stable connection
         }
-        // a server-directed Retry-After wins over the exponential
-        // backoff (clamped to a sane range); otherwise back off
-        // exponentially.
-        let delay = match retry_after {
-            Some(d) => d.clamp(MIN_BACKOFF, MAX_RETRY_AFTER),
-            None => ctx.backoff,
-        };
-        info!("reconnecting in {delay:?}");
-        // the next backoff value is fixed now; an identity reload
-        // during the Backoff state resets it to MIN_BACKOFF there.
-        ctx.backoff = if retry_after.is_some() {
-            MIN_BACKOFF
-        } else {
-            std::cmp::min(ctx.backoff * 2, MAX_BACKOFF)
-        };
-        return Supervisor::Backoff {
-            deadline: Instant::now() + delay,
-        };
     }
-    if let Some(notice) = notice {
-        // the connected path uses the same pickup_reload helper as
-        // dial/backoff — classification, logging warning and config
-        // assignment in one place.
-        let impact = pickup_reload(&notice, &mut ctx.config);
-        // one explicit plan — a timing- or logging-only
-        // reload must not push an identical route snapshot.
-        match impact.plan() {
-            ReloadPlan::Reconnect { identity_changed } => {
-                // Tear down first, then redial (PROTOCOL.md
-                // §8): a live old connection would win
-                // arbitration against the new one, and a new
-                // label is a new owner key — the old
-                // connection's routes must not leak into it.
-                if identity_changed {
-                    info!("config reloaded with new identity — tearing down and redialing");
-                } else {
-                    info!("expected_visitors_per_client changed — tearing down and redialing");
-                }
-                // the cancellation token tears the task down even
-                // mid-write — a backpressured control stream must not
-                // delay the revocation until the stall timeout.
-                shutdown.cancel();
-                ctx.backoff = MIN_BACKOFF;
+}
+
+/// Which [`connected`] select branch fired.
+enum Fired {
+    Task(Result<ConnectionEnd, tokio::task::JoinError>),
+    Notice(reload::ReloadNotice),
+}
+
+/// The connection task ended: apply the backoff rule and return the
+/// Backoff state. The stale-Retry-After suppression stays here: a
+/// server-directed Retry-After from a connection the operator already
+/// cancelled (identity reload won the select while the task was still
+/// pending) must not delay the reconnect under the NEW identity — the
+/// old connection is torn down regardless.
+fn on_task_end(
+    ctx: &mut SupervisorCtx,
+    res: Result<ConnectionEnd, tokio::task::JoinError>,
+    shutdown: &CancellationToken,
+) -> Supervisor {
+    let ConnectionEnd {
+        connected_for,
+        retry_after,
+    } = match res {
+        Ok(v) => v,
+        Err(e) => {
+            // a panicked connection task was silently treated
+            // as an ordinary failed dial.
+            error!("connection task failed: {e}");
+            ConnectionEnd {
+                connected_for: None,
+                retry_after: None,
             }
-            ReloadPlan::Apply {
-                update_timing,
-                push_routes,
-            } => {
-                if update_timing || push_routes {
-                    // one Apply carries the whole config; the
-                    // driver derives routes and timing from
-                    // it. Push a snapshot on the live control
-                    // stream — no reconnect, no routing gap.
-                    // (If no connection is live, the redial
-                    // picks the new config up.)
-                    // try_send, never an awaited send: a full queue
-                    // means the driver is not draining (a
-                    // backpressured control stream can wedge it),
-                    // and blocking here would stop the supervisor
-                    // from observing shutdown signals and further
-                    // reloads. On Full, reconnect instead — the
-                    // next dial picks the latest config up.
-                    match cmd_tx.try_send(ConnCommand::Apply {
-                        config: Arc::new(ctx.config.clone()),
-                        update_timing,
-                        push_routes,
-                    }) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(_)) => {
-                            warn!(
-                                "connection command queue full — reconnecting to apply the new config"
-                            );
-                            shutdown.cancel();
-                            ctx.backoff = MIN_BACKOFF;
-                        }
-                        // the task is gone; the task-done arm
-                        // reconnects and the next dial picks the
-                        // config up.
-                        Err(TrySendError::Closed(_)) => {}
+        }
+    };
+    let retry_after = retry_after.filter(|_| !shutdown.is_cancelled());
+    let delay = next_backoff(ctx, retry_after, connected_for);
+    info!("reconnecting in {delay:?}");
+    Supervisor::Backoff {
+        deadline: Instant::now() + delay,
+    }
+}
+
+/// The backoff rule: reset after a stable connection, then either the
+/// server-directed Retry-After (clamped to a sane range) or the
+/// exponential backoff. Updates ctx.backoff for the next round: a
+/// Retry-After round restarts at MIN_BACKOFF, otherwise the backoff
+/// doubles (capped). An identity reload during the Backoff state
+/// resets it to MIN_BACKOFF there.
+fn next_backoff(
+    ctx: &mut SupervisorCtx,
+    retry_after: Option<Duration>,
+    connected_for: Option<Duration>,
+) -> Duration {
+    if resets_backoff(connected_for) {
+        ctx.backoff = MIN_BACKOFF; // reset after a stable connection
+    }
+    // a server-directed Retry-After wins over the exponential
+    // backoff (clamped to a sane range); otherwise back off
+    // exponentially.
+    let delay = match retry_after {
+        Some(d) => d.clamp(MIN_BACKOFF, MAX_RETRY_AFTER),
+        None => ctx.backoff,
+    };
+    // the next backoff value is fixed now; an identity reload
+    // during the Backoff state resets it to MIN_BACKOFF there.
+    ctx.backoff = if retry_after.is_some() {
+        MIN_BACKOFF
+    } else {
+        std::cmp::min(ctx.backoff * 2, MAX_BACKOFF)
+    };
+    delay
+}
+
+/// A reload notice arrived while the connection is live: classify and
+/// apply it — reconnect (tear down first), push an Apply on the live
+/// control stream, or nothing for logging-only changes.
+fn on_notice(
+    ctx: &mut SupervisorCtx,
+    notice: reload::ReloadNotice,
+    cmd_tx: &tokio::sync::mpsc::Sender<ConnCommand>,
+    shutdown: &CancellationToken,
+) {
+    // the connected path uses the same pickup_reload helper as
+    // dial/backoff — classification, logging warning and config
+    // assignment in one place.
+    let impact = pickup_reload(&notice, &mut ctx.config);
+    // one explicit plan — a timing- or logging-only
+    // reload must not push an identical route snapshot.
+    match impact.plan() {
+        ReloadPlan::Reconnect { identity_changed } => {
+            // Tear down first, then redial (PROTOCOL.md
+            // §8): a live old connection would win
+            // arbitration against the new one, and a new
+            // label is a new owner key — the old
+            // connection's routes must not leak into it.
+            if identity_changed {
+                info!("config reloaded with new identity — tearing down and redialing");
+            } else {
+                info!("expected_visitors_per_client changed — tearing down and redialing");
+            }
+            // the cancellation token tears the task down even
+            // mid-write — a backpressured control stream must not
+            // delay the revocation until the stall timeout.
+            shutdown.cancel();
+            ctx.backoff = MIN_BACKOFF;
+        }
+        ReloadPlan::Apply {
+            update_timing,
+            push_routes,
+        } => {
+            if update_timing || push_routes {
+                // one Apply carries the whole config; the
+                // driver derives routes and timing from
+                // it. Push a snapshot on the live control
+                // stream — no reconnect, no routing gap.
+                // (If no connection is live, the redial
+                // picks the new config up.)
+                // try_send, never an awaited send: a full queue
+                // means the driver is not draining (a
+                // backpressured control stream can wedge it),
+                // and blocking here would stop the supervisor
+                // from observing shutdown signals and further
+                // reloads. On Full, reconnect instead — the
+                // next dial picks the latest config up.
+                match cmd_tx.try_send(ConnCommand::Apply {
+                    config: Arc::new(ctx.config.clone()),
+                    update_timing,
+                    push_routes,
+                }) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        warn!(
+                            "connection command queue full — reconnecting to apply the new config"
+                        );
+                        shutdown.cancel();
+                        ctx.backoff = MIN_BACKOFF;
                     }
-                } else {
-                    // Logging-only (or no effective) change:
-                    // the classification already warned about
-                    // the logging part; nothing to do live.
-                    info!("config reloaded — no live-connection change needed");
+                    // the task is gone; the task-done arm
+                    // reconnects and the next dial picks the
+                    // config up.
+                    Err(TrySendError::Closed(_)) => {}
                 }
+            } else {
+                // Logging-only (or no effective) change:
+                // the classification already warned about
+                // the logging part; nothing to do live.
+                info!("config reloaded — no live-connection change needed");
             }
         }
-    }
-    Supervisor::Connected {
-        task,
-        cmd_tx,
-        shutdown,
     }
 }
 
