@@ -274,8 +274,24 @@ pub(crate) async fn drive_control_v4(
                 // messages that must not queue behind a reader flood.
                 match msg {
                     Some(m) => {
-                        if let Some(reason) = driver.deliver_arb([m]).await {
-                            break 'drive reason;
+                        // Bound the delivery wait: the remote
+                        // ContenderWon path carries no deadline of its
+                        // own (a Deferred contender has none). The only
+                        // await inside is the claim's registry lock,
+                        // taken BEFORE any mutation, so dropping the
+                        // wait on timeout is safe; teardown's closed()
+                        // then releases the arbitration. One liveness
+                        // timeout, analogous to the cleanup round-trips.
+                        let round_trip = driver.machine.config().liveness_timeout;
+                        match tokio::time::timeout(round_trip, driver.deliver_arb([m])).await {
+                            Ok(Some(reason)) => break 'drive reason,
+                            Ok(None) => {}
+                            Err(_) => {
+                                warn!(
+                                    "control {peer}: arbitration feedback wait timed out after {round_trip:?} — closing"
+                                );
+                                break 'drive ServerTeardown::ArbitrationClaimFailed;
+                            }
                         }
                     }
                     None => break 'drive ServerTeardown::ArbitrationChannelClosed,

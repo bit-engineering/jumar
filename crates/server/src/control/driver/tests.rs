@@ -816,6 +816,25 @@ async fn arbitration_purge_cancels_token_and_closes_visitor_pipes_synchronously(
         "the claim succeeds"
     );
 
+    // Regression: the Accept is queued inside the claim, ahead of the
+    // fire-and-forget ClaimFinished tell — exactly one, and only on
+    // success, so no bounded wait can drop the future between the
+    // mutation and the machine event that acts on it.
+    let accepts = fx
+        .driver
+        .pending
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                machine::ServerEvent::ArbitrationResolved {
+                    outcome: machine::ArbitrationOutcome::Accept
+                }
+            )
+        })
+        .count();
+    assert_eq!(accepts, 1, "the claim queues exactly one Accept");
+
     // The purge fired the incumbent's token and closed its visitor
     // pipes synchronously — no incumbent driver progress involved.
     assert!(

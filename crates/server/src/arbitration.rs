@@ -625,18 +625,17 @@ impl Arbitrator {
             .filter(|(_, a)| match a.phase {
                 // Backstop: a lost closed()/ClaimFinished must not lock
                 // the owner key until restart. HONEST BOUND: any finite
-                // backstop can fire early on a slow-but-healthy flow —
-                // the normal remote ContenderWon claim path (arb_rx →
-                // deliver_arb → registry.claim → tell) carries NO
-                // timeout of its own, and once the contender is
-                // Deferred no carried pre-auth deadline bounds it
-                // either. Early firing is fail-safe (the claim guard
-                // prevents dual ownership; the registry stays the
-                // source of truth; a displaced winner fails closed with
+                // backstop can fire early on a slow-but-healthy flow.
+                // The remote ContenderWon claim path (arb_rx →
+                // deliver_arb → registry.claim) is now bounded by one
+                // liveness timeout (run.rs), but the backstop clock
+                // starts at arbitration created_at, so a slow healthy
+                // claim can still exceed created_at + 2×liveness.
+                // Early firing is fail-safe (the claim guard prevents
+                // dual ownership; the registry stays the source of
+                // truth; a displaced winner fails closed with
                 // KeyClaimedElsewhere and re-arbitrates) but costs
                 // availability: a slow healthy claim can be displaced.
-                // Bounding that remote path belongs to the claim-path
-                // restructuring follow-up, not to this backstop.
                 Phase::AwaitingClaim => now > a.created_at + timeout * 2,
                 Phase::AwaitingPong { deadline, .. } => now > deadline,
                 // a probe that never started writing gets a

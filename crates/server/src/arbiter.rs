@@ -2,9 +2,12 @@
 //! arbitration routing registry.
 //!
 //! - **One global actor task per server** solely owns the `Arbitrator`;
-//!   all events flow through **one bounded mpsc mailbox** with
-//!   backpressure (`send().await`, never `try_send` — `Closed` and
-//!   `PongArrived` must not be droppable).
+//!   all events flow through **one bounded mpsc mailbox**. Most senders
+//!   use backpressure (`send().await`) — `Closed` and `PongArrived`
+//!   must not be droppable. The single exception is the winner's
+//!   `ClaimFinished` (`try_tell`, fire-and-forget): a full mailbox must
+//!   never park the claim path, and the AwaitingClaim backstop covers
+//!   the loss.
 //! - The actor **never takes the Registry lock**: state transitions
 //!   happen synchronously inside the actor; side effects are executed
 //!   afterwards by the connection tasks. Race classes disappear because
@@ -43,8 +46,10 @@ use crate::state::ArbMsg;
 
 /// Bounded mailbox capacity. Arbitration events are low-rate (one
 /// per control-connection lifecycle event, plus per-Pong arrivals); the
-/// bound exists so a bug cannot grow the queue without limit — senders
-/// feel backpressure, events are never dropped.
+/// bound exists so a bug cannot grow the queue without limit. Senders
+/// feel backpressure and events are never dropped — except the
+/// fire-and-forget `ClaimFinished` (`try_tell`), whose loss is covered
+/// by the AwaitingClaim backstop.
 const MAILBOX_CAP: usize = 256;
 
 enum ArbRequest {
@@ -142,6 +147,16 @@ impl Arbiter {
     /// are unrepresentable here (they need `handle`'s reply channel).
     pub async fn tell(&self, event: TellEvent) {
         let _ = self.tx.send(ArbRequest::Tell(event)).await;
+    }
+
+    /// Fire-and-forget variant of `tell` for notifications whose loss is
+    /// covered by a backstop: the winner's ClaimFinished after a claim.
+    /// A full mailbox must never park the claim path (a mutation
+    /// followed by an interruptible wait); on loss the AwaitingClaim
+    /// backstop (created_at + 2×liveness) releases the reservation
+    /// log-only — the registry is the source of truth.
+    pub fn try_tell(&self, event: TellEvent) {
+        let _ = self.tx.try_send(ArbRequest::Tell(event));
     }
 
     /// cleanup notification for a dead connection. Round-trip like

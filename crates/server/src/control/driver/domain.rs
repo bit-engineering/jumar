@@ -43,13 +43,13 @@ enum Bounded<T> {
 /// once the HelloDecision disarms it), optionally racing the purge
 /// token (biased first). The future is dropped on Purged/Expired.
 ///
-/// `purge` is None at the DELIVERY waits: they can run an arbitration
-/// claim whose mutation is followed by a post-mutation tell().await —
-/// interrupting there strands the claim — so they are deadline-only,
-/// exactly like the pre-refactor code and the claim path's own
-/// invariant (the claim wait is NOT raced against the purge token).
-/// The ask and registration waits pass Some: they are drop-safe before
-/// any mutation.
+/// `purge` is None at the DELIVERY waits as a deliberate policy (kept
+/// from the pre-refactor code; unifying the expiry/purge policy across
+/// the delivery sites is a separate follow-up) — not because dropping
+/// would be unsafe: since the claim restructuring, the claim's only
+/// await is the registry lock acquire, before any mutation, and its
+/// ClaimFinished tell is fire-and-forget. The ask and registration
+/// waits pass Some: they are drop-safe before any mutation.
 async fn bounded<T>(
     fut: impl std::future::Future<Output = T>,
     deadline: Option<tokio::time::Instant>,
@@ -543,8 +543,9 @@ impl ControlDriver {
         };
         // Post-ask feedback delivery bounded by the same deadline,
         // mirroring the registration path's post-registration bound.
-        // Deadline-only (purge None): this wait can run an arbitration
-        // claim with a post-mutation tell().await — see bounded().
+        // Deadline-only (purge None) by delivery-site policy — see
+        // bounded(); dropping this wait is safe at any point since the
+        // claim restructuring.
         let delivered = bounded(self.deliver_arb(msgs), deadline, None).await;
         match delivered {
             Bounded::Done(Some(reason)) => {
@@ -641,12 +642,14 @@ impl ControlDriver {
                 // Post-registration delivery runs OUTSIDE the
                 // registration wait's bound: bound it by the same
                 // pre-auth deadline. An immediate caller-targeted
-                // ArbitrationWon runs its claim inside deliver_arb;
-                // dropping that wait is safe ONLY for the deadline —
-                // the claim's mutation is followed by a post-mutation
-                // tell().await, so this wait is deliberately NOT raced
-                // against the purge token (purge None; the claim path's
-                // own invariant).
+                // ArbitrationWon runs its claim inside deliver_arb.
+                // The claim's only await is the registry lock acquire
+                // (before any mutation) and its ClaimFinished tell is
+                // fire-and-forget, so dropping this wait is safe at
+                // any point. It is still deliberately NOT raced
+                // against the purge token (purge None); unifying the
+                // expiry/purge policy across the delivery sites is a
+                // separate follow-up.
                 let delivered = bounded(self.deliver_arb(msgs), deadline, None).await;
                 match delivered {
                     Bounded::Done(None) => {}
@@ -731,8 +734,11 @@ impl ControlDriver {
         let handle = self.conn_handle();
         // The claim wait is deliberately NOT raced against the purge
         // token: a third-party purge needs the same registry lock, so
-        // it serializes behind this claim anyway, and dropping the
-        // claim mid-lock could leave a purge without its claim.
+        // it serializes behind this claim anyway. The remote delivery
+        // wait IS bounded (one liveness timeout, see run.rs); it can
+        // only drop this future while parked at the lock acquire,
+        // before any mutation — purge+claim run synchronously under
+        // the lock.
         let (purged, result) = self
             .shared
             .registry
@@ -770,18 +776,29 @@ impl ControlDriver {
                 false
             }
         };
+        if claimed {
+            // Queue the Accept BEFORE any further step: after the claim
+            // mutation no interruptible wait may follow, so a bounded
+            // delivery wait (or a purge) can never drop this future
+            // between the mutation and the machine event that acts on
+            // it.
+            self.pending
+                .push_back(machine::ServerEvent::ArbitrationResolved {
+                    outcome: machine::ArbitrationOutcome::Accept,
+                });
+        }
         // conns/routes/generations are already released. Only now may
-        // a no-incumbent Hello pass the registration gate.
-        // The ClaimFinished arm never emits actions — fire-and-forget. A concurrent Hello whose registration query
-        // overtakes this tell still sees the reservation and is rejected
-        // with OwnerConflict (retry path) — the reservation closes the race.
-        self.shared
-            .arbiter
-            .tell(TellEvent::ClaimFinished {
-                key: owner.key(),
-                conn: self.conn_id,
-            })
-            .await;
+        // a no-incumbent Hello pass the registration gate. The
+        // ClaimFinished tell is fire-and-forget on the bounded
+        // mailbox: a concurrent Hello whose registration query
+        // overtakes it still sees the reservation and is rejected with
+        // OwnerConflict (retry path) — the reservation closes the race.
+        // On loss (mailbox full) the AwaitingClaim backstop releases
+        // the reservation log-only.
+        self.shared.arbiter.try_tell(TellEvent::ClaimFinished {
+            key: owner.key(),
+            conn: self.conn_id,
+        });
         claimed
     }
 
@@ -902,14 +919,12 @@ impl ControlDriver {
             ArbMsg::ArbitrationWon { incumbent } => {
                 // Purge the loser and claim the owner key atomically
                 // under one lock hold, BEFORE the machine sends the
-                // final HelloAck.
+                // final HelloAck. The Accept event is queued inside
+                // claim_after_arbitration_win, ahead of its
+                // fire-and-forget ClaimFinished tell.
                 if !self.claim_after_arbitration_win(incumbent).await {
                     return Some(ServerTeardown::ArbitrationClaimFailed);
                 }
-                self.pending
-                    .push_back(machine::ServerEvent::ArbitrationResolved {
-                        outcome: machine::ArbitrationOutcome::Accept,
-                    });
                 None
             }
         }
