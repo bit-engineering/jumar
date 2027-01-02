@@ -17,43 +17,57 @@ use jumar_common::control::proto::{ErrorCode, Message};
 use jumar_common::control::{channel, machine, Teardown};
 use jumar_common::{format_edge, RouteKey};
 
-/// The outcome of one deadline-bounded wait that can also ride the
+/// The outcome of one deadline-bounded wait that also rides the
 /// purge token — the ONE shape for every arbiter/registry round-trip,
 /// so the drop-safety, cancellation and absolute-deadline logic cannot
-/// drift between call sites. The per-site POLICY (whether the purge
-/// token is raced, and what expiry does) stays explicit at each call
-/// site; this type only carries the outcome.
+/// drift between call sites. The purge token is raced at EVERY site
+/// (uniform policy); the expiry policy is the deliberate split
+/// documented on [`bounded`].
 enum Bounded<T> {
     /// The wait completed with its value.
     Done(T),
-    /// The purge token fired first (only where the caller passed one) —
-    /// the connection is being torn down anyway; the caller stops.
-    /// Drop-safe at those call sites: an unsent ask mutates nothing, a
-    /// sent ask's late reply dies with the dropped oneshot, and hello
-    /// mutates nothing before its final register step.
+    /// The purge token fired first — the connection is being torn
+    /// down anyway; the caller stops. Drop-safe at every call site:
+    /// an unsent ask mutates nothing, a sent ask's late reply dies
+    /// with the dropped oneshot, hello mutates nothing before its
+    /// final register step, and the claim's only await is the
+    /// registry lock acquire, before any mutation.
     Purged,
-    /// The carried deadline expired first. The caller applies its
-    /// site's expiry policy — feed-Tick via
-    /// [`ControlDriver::close_at_deadline`], or inline teardown at the
-    /// arbitration-delivery site (see that call site for why).
+    /// The carried deadline expired first. The caller applies the
+    /// deliberate expiry split documented on [`bounded`]: fed Tick
+    /// (machine-authoritative) at the ordering-safe sites, inline
+    /// teardown via [`ControlDriver::expire_inline`] at the
+    /// arbitration-delivery site.
     Expired,
 }
 
 /// Wait for `fut`, bounded by the carried pre-auth deadline (`None`
-/// once the HelloDecision disarms it), optionally racing the purge
-/// token (biased first). The future is dropped on Purged/Expired.
+/// once the HelloDecision disarms it), racing the purge token
+/// (biased first). The future is dropped on Purged/Expired.
 ///
-/// `purge` is None at the DELIVERY waits as a deliberate policy (kept
-/// from the pre-refactor code; unifying the expiry/purge policy across
-/// the delivery sites is a separate follow-up) — not because dropping
-/// would be unsafe: since the claim restructuring, the claim's only
-/// await is the registry lock acquire, before any mutation, and its
-/// ClaimFinished tell is fire-and-forget. The ask and registration
-/// waits pass Some: they are drop-safe before any mutation.
+/// Deliberate policy split (maintainer decision after independent
+/// review):
+/// - PURGE is uniform: the token is raced at all four sites. Dropping
+///   the future on Purged is safe everywhere — since the claim
+///   restructuring, the claim's only await is the registry lock
+///   acquire, before any mutation, and its ClaimFinished tell is
+///   fire-and-forget.
+/// - EXPIRY is machine-authoritative where that is ordering-safe:
+///   the Pong-ask, Pong-feedback and registration sites feed a Tick
+///   ([`ControlDriver::close_at_deadline`]) so the machine applies
+///   its stamp-based timeliness to already-queued decisions (a timely
+///   HelloDecision::Accept is honored even when processed past the
+///   wall). Those sites cannot queue a disarming HelloDecision::Wait
+///   ahead of the Tick: the Pong path requires the domain to be
+///   Registered, and Wait is only queued on the non-registered
+///   arbitration path. The arbitration-delivery site instead tears
+///   down INLINE ([`ControlDriver::expire_inline`]) — a fed Tick
+///   there can land behind a queued Wait, transition the machine to
+///   Deferred (no Hello deadline) and never close.
 async fn bounded<T>(
     fut: impl std::future::Future<Output = T>,
     deadline: Option<tokio::time::Instant>,
-    purge: Option<&CancellationToken>,
+    purge: &CancellationToken,
 ) -> Bounded<T> {
     tokio::pin!(fut);
     let wait = async {
@@ -63,12 +77,7 @@ async fn bounded<T>(
         }
     };
     tokio::pin!(wait);
-    let purged = async {
-        match purge {
-            Some(token) => token.cancelled().await,
-            None => std::future::pending::<()>().await,
-        }
-    };
+    let purged = purge.cancelled();
     tokio::pin!(purged);
     tokio::select! {
         biased;
@@ -82,7 +91,7 @@ async fn bounded<T>(
 
 /// What an extracted drain handler decided. Replaces the bool that
 /// carried three meanings (teardown / continue / continue-with-queued-
-/// Tick): the queued-Tick case is now explicit at the call site —
+/// Tick): the queued-Tick case is explicit at the call site —
 /// `close_at_deadline()` followed by `Flow::Continue`.
 enum Flow {
     Continue,
@@ -107,6 +116,11 @@ pub(super) enum ServerTeardown {
     EdgeChannelClosed,
     /// A second client-opened stream arrived on the control connection.
     SecondClientStream,
+    /// The carried pre-auth deadline expired during the
+    /// arbitration-delivery wait; the domain tears down inline (the
+    /// deliberate expiry exception, see bounded()). The field names
+    /// the wait.
+    PreAuthDeadlineExpired(&'static str),
 }
 
 impl std::error::Error for ServerTeardown {
@@ -143,6 +157,9 @@ impl std::fmt::Display for ServerTeardown {
             ServerTeardown::DriverChannelClosed => write!(f, "driver channel closed"),
             ServerTeardown::EdgeChannelClosed => write!(f, "edge channel closed"),
             ServerTeardown::SecondClientStream => write!(f, "second client-opened stream"),
+            ServerTeardown::PreAuthDeadlineExpired(context) => {
+                write!(f, "pre-auth deadline expired during {context}")
+            }
         }
     }
 }
@@ -222,6 +239,11 @@ pub(super) struct ControlDriver {
     pub(super) registration: Registration,
     pub(super) dest: ClientDest,
     pub(super) shutdown: CancellationToken,
+    /// Set by a bounded-wait site that decides an inline teardown on
+    /// pre-auth deadline expiry; the drive loop prefers this specific
+    /// reason over the generic MachineClosed when the drain reports
+    /// failure, so the teardown log names the expired wait.
+    pub(super) teardown_reason: Option<ServerTeardown>,
     /// PROTOCOL.md §3.3: unknown message types are logged first, then
     /// every 64th with the running total; Result details are logged
     /// first-then-suppressed. Both budgets live in the shared
@@ -256,6 +278,7 @@ impl ControlDriver {
             registration: Registration::None,
             dest,
             shutdown: CancellationToken::new(),
+            teardown_reason: None,
             report: jumar_common::logging::PeerReport::new(),
         }
     }
@@ -481,23 +504,43 @@ impl ControlDriver {
         true
     }
 
-    /// Close through the machine's own enforcement after a bounded wait
-    /// expired: feed a Tick with the real now — the timeout just fired
-    /// because now reached the carried deadline, so the Tick trips the
-    /// carried-deadline check on the next pending drain, which emits
-    /// the protocol-error close. Used at the sites whose expiry policy
-    /// is feed-Tick; the arbitration-delivery site keeps its inline
-    /// teardown (see that call site — a fed Tick there can queue behind
-    /// a disarming HelloDecision::Wait).
+    /// Machine-authoritative expiry at the ordering-safe sites (Pong
+    /// ask, Pong feedback, registration): feed a Tick with the real
+    /// now — the timeout just fired because now reached the carried
+    /// deadline. The Tick trips the carried-deadline check on the
+    /// next pending drain IF the deadline is still carried when it is
+    /// processed: feeding (not inline teardown) lets the machine
+    /// apply its stamp-based timeliness to decisions already queued
+    /// ahead of the Tick — a timely HelloDecision::Accept is honored
+    /// even when processed past the wall, disarms the deadline, and
+    /// the Tick then no-ops. Safe at these sites because none of
+    /// them can queue a disarming HelloDecision::Wait ahead of the
+    /// Tick (see bounded()).
     fn close_at_deadline(&mut self, context: &str) {
         warn!(
-            "control {}: pre-auth deadline expired during {context} — closing",
+            "control {}: pre-auth deadline expired during {context} — enforcing via the machine",
             self.peer
         );
         self.pending.push_back(machine::ServerEvent::Tick {
             now: Instant::now(),
             pong_arrivals: std::collections::HashMap::new(),
         });
+    }
+
+    /// Inline expiry at the arbitration-delivery site, where a fed
+    /// Tick is unsafe: it can land behind a HelloDecision::Wait
+    /// queued by deliver_arb — Wait transitions the machine to
+    /// Deferred, which carries no Hello deadline, so the Tick would
+    /// never close and the connection would hold its permits past the
+    /// pre-auth budget. Stashes the reason so the drive loop's
+    /// teardown log names the expired wait instead of the generic
+    /// machine close.
+    fn expire_inline(&mut self, context: &'static str) {
+        warn!(
+            "control {}: pre-auth deadline expired during {context} — closing",
+            self.peer
+        );
+        self.teardown_reason = Some(ServerTeardown::PreAuthDeadlineExpired(context));
     }
 
     /// The PongMatched action, extracted from the drain loop: report
@@ -532,7 +575,7 @@ impl ControlDriver {
                 },
                 self.conn_id,
             );
-            match bounded(ask, deadline, Some(&shutdown)).await {
+            match bounded(ask, deadline, &shutdown).await {
                 Bounded::Done(m) => m,
                 Bounded::Purged => return Flow::Stop,
                 Bounded::Expired => {
@@ -543,10 +586,9 @@ impl ControlDriver {
         };
         // Post-ask feedback delivery bounded by the same deadline,
         // mirroring the registration path's post-registration bound.
-        // Deadline-only (purge None) by delivery-site policy — see
-        // bounded(); dropping this wait is safe at any point since the
-        // claim restructuring.
-        let delivered = bounded(self.deliver_arb(msgs), deadline, None).await;
+        // Purge raced (uniform); expiry machine-authoritative — see
+        // bounded().
+        let delivered = bounded(self.deliver_arb(msgs), deadline, &shutdown).await;
         match delivered {
             Bounded::Done(Some(reason)) => {
                 warn!("control {}: {reason}", self.peer);
@@ -624,14 +666,14 @@ impl ControlDriver {
             // Drop-safe: hello mutates nothing before its final
             // register step, and teardown deregisters a late entry.
             let shutdown = self.shutdown.clone();
-            match bounded(registration, deadline, Some(&shutdown)).await {
+            match bounded(registration, deadline, &shutdown).await {
                 Bounded::Done(outcome) => outcome,
                 Bounded::Purged => return false,
                 Bounded::Expired => {
                     // The pre-auth deadline expired while the registry
-                    // decision was in flight; close through the
-                    // machine's own enforcement (the fed Tick trips the
-                    // carried-deadline check on the next drain).
+                    // decision was in flight; machine-authoritative
+                    // expiry (see bounded()): the fed Tick trips the
+                    // carried-deadline check on the next drain.
                     self.close_at_deadline("registration");
                     return true;
                 }
@@ -646,11 +688,11 @@ impl ControlDriver {
                 // The claim's only await is the registry lock acquire
                 // (before any mutation) and its ClaimFinished tell is
                 // fire-and-forget, so dropping this wait is safe at
-                // any point. It is still deliberately NOT raced
-                // against the purge token (purge None); unifying the
-                // expiry/purge policy across the delivery sites is a
-                // separate follow-up.
-                let delivered = bounded(self.deliver_arb(msgs), deadline, None).await;
+                // any point. Purge raced (uniform); expiry INLINE
+                // here — this site is the deliberate exception, see
+                // bounded() for why a fed Tick is unsafe here.
+                let shutdown = self.shutdown.clone();
+                let delivered = bounded(self.deliver_arb(msgs), deadline, &shutdown).await;
                 match delivered {
                     Bounded::Done(None) => {}
                     Bounded::Done(Some(reason)) => {
@@ -661,23 +703,17 @@ impl ControlDriver {
                         warn!("control {}: {reason}", self.peer);
                         return false;
                     }
-                    // Unreachable (purge None) — kept exhaustive.
                     Bounded::Purged => return false,
                     Bounded::Expired => {
-                        // Site policy, preserved from the pre-refactor
-                        // code: an expired arbitration delivery tears
-                        // down INLINE. Feeding a Tick here is unsafe:
-                        // deliver_arb may already have queued a
-                        // HelloDecision::Wait into pending, and the
-                        // Tick would land BEHIND it — Wait transitions
-                        // the machine to Deferred, which carries no
-                        // Hello deadline, so the Tick would never close
-                        // and the connection would hold its permits
-                        // past the pre-auth budget.
-                        warn!(
-                            "control {}: pre-auth deadline expired during arbitration delivery — closing",
-                            self.peer
-                        );
+                        // Inline teardown is what makes the deliberate
+                        // split safe HERE: a fed Tick could land
+                        // behind a HelloDecision::Wait queued by
+                        // deliver_arb — Wait transitions the machine
+                        // to Deferred, which carries no Hello deadline,
+                        // so the Tick would never close and the
+                        // connection would hold its permits past the
+                        // pre-auth budget.
+                        self.expire_inline("arbitration delivery");
                         return false;
                     }
                 }
@@ -732,13 +768,15 @@ impl ControlDriver {
         // already gone or a third connection holds the key (the claim
         // below fails then).
         let handle = self.conn_handle();
-        // The claim wait is deliberately NOT raced against the purge
-        // token: a third-party purge needs the same registry lock, so
-        // it serializes behind this claim anyway. The remote delivery
-        // wait IS bounded (one liveness timeout, see run.rs); it can
-        // only drop this future while parked at the lock acquire,
-        // before any mutation — purge+claim run synchronously under
-        // the lock.
+        // The claim wait is NOT independently raced against the purge
+        // token inside this function: a third-party purge needs the
+        // same registry lock, so it serializes behind this claim
+        // anyway. The OUTER delivery wait (bounded() at the call
+        // sites) does race the token — uniformly since the policy
+        // unification — but it can only drop this future while parked
+        // at the lock acquire, before any mutation (the remote wait
+        // is additionally bounded by one liveness timeout, see
+        // run.rs); purge+claim run synchronously under the lock.
         let (purged, result) = self
             .shared
             .registry

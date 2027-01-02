@@ -249,9 +249,12 @@ pub(crate) async fn drive_control_v4(
         // holds here.
         if !driver.drain_pending().await {
             // A write interrupted by the purge token surfaces here as a
-            // plain drain failure — map it back to the purge reason.
+            // plain drain failure — map it back to the purge reason. An
+            // inline expiry teardown stashes its specific reason.
             break 'drive if driver.shutdown.is_cancelled() {
                 ServerTeardown::PurgedByArbitration
+            } else if let Some(reason) = driver.teardown_reason.take() {
+                reason
             } else {
                 Teardown::MachineClosed.into()
             };

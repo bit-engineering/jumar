@@ -609,7 +609,8 @@ impl ServerMachine {
         // AwaitHelloArmed (no Hello yet) and in AwaitHelloDecision
         // (Hello received, registration still pending — the adapter
         // bounds its registry wait by the same deadline and feeds a
-        // Tick when it expires).
+        // Tick when it expires, so this check stays the enforcement
+        // point).
         let hello_deadline = match &self.state {
             ServerState::AwaitHelloArmed { deadline } => {
                 Some((*deadline, "no Hello within the hello deadline"))

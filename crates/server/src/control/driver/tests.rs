@@ -507,7 +507,9 @@ async fn hello_registration_is_bounded_by_the_pre_auth_deadline() {
     // and this connection's permits past the pre-auth budget. The
     // wait is now bounded by the deadline the machine carries; on
     // expiry the driver feeds a Tick and the machine's own
-    // enforcement closes the connection.
+    // enforcement closes the connection. This site keeps
+    // machine-authoritative expiry deliberately (see bounded()): a
+    // timely decision already queued ahead of the Tick is honored.
     let mut fx = Fixture::new().await;
     // an ALREADY-EXPIRED deadline in real time; the Hello frame
     // carries an earlier machine-now, so the machine accepts it and
